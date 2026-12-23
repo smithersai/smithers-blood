@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-cancel-") as directory:
                 ("line-3", "suspended", None, "line-root", 3),
                 ("line-4", "failed", 9, "line-root", 4),
                 ("unrelated", "pending", None, None, None),
+                ("line-race-root", "pending", None, None, None),
+                ("line-race-round", "pending", None, "line-race-root", 1),
                 ("failed-root", "pending", None, None, None),
                 ("failed-round", "pending", None, "failed-root", 1),
             ])
@@ -91,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-cancel-") as directory:
         request = response["requestedAtMs"]
         assert revision(peer) == before + 2
         assert peer.execute("""SELECT run_id, cancel_requested_at_ms FROM flows_runs
-            WHERE run_id LIKE 'line-%' OR run_id = 'unrelated' ORDER BY run_id""").fetchall() == [
+            WHERE (run_id LIKE 'line-%' AND run_id NOT LIKE 'line-race-%') OR run_id = 'unrelated' ORDER BY run_id""").fetchall() == [
                 ("line-1", 8), ("line-2", request), ("line-3", request), ("line-4", 9),
                 ("line-root", None), ("unrelated", None),
             ]
@@ -99,6 +101,16 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-cancel-") as directory:
         peer.execute("UPDATE flows_runs SET status = 'completed' WHERE run_id IN ('line-1', 'line-2', 'line-3')")
         peer.commit()
         assert reply(invoke(db, "line-2", "--lineage")) == {"_tag": "Terminal", "status": "failed"}
+
+        before = revision(peer)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(
+                lambda run_id: reply(invoke(db, run_id, "--lineage")),
+                ("line-race-root", "line-race-round"),
+            ))
+        assert {r["_tag"] for r in responses} == {"CancelRequested", "AlreadyRequested"}
+        assert responses[0]["requestedAtMs"] == responses[1]["requestedAtMs"]
+        assert revision(peer) == before + 2
 
         peer.execute("DROP TRIGGER flows_runs_revision_update")
         assert peer.execute("SELECT cancel_requested_at_ms FROM flows_runs WHERE run_id = 'broken'").fetchone() == (None,)
