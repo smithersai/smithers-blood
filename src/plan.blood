@@ -1,0 +1,146 @@
+namespace smithers.scheduling;
+
+pub const maximum_plan_nodes: u64 = 10000;
+const maximum_edges: u64 = 1000000;
+
+@derive(std.Json)
+pub struct PlanNode {
+    pub id: str,
+    pub kind: str,
+    pub priority: i64,
+    @std.Json(rename: "dependsOn")
+    pub depends_on: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Plan {
+    @std.Json(rename: "planId")
+    pub plan_id: str,
+    pub flow: str,
+    pub nodes: Vec<PlanNode>,
+}
+
+@derive(Copy)
+pub enum PlanCode { Cycle, UnknownDependency, DuplicateNode, InvalidNode, InvalidPlan, GraphTooLarge }
+
+@derive(Copy)
+pub struct PlanError { pub code: PlanCode }
+
+pub fn PlanCode.label(err: PlanCode) -> str {
+    match err {
+        .Cycle => "cycle",
+        .UnknownDependency => "unknown_dependency",
+        .DuplicateNode => "duplicate_node",
+        .InvalidNode => "invalid_node",
+        .InvalidPlan => "invalid_plan",
+        .GraphTooLarge => "graph_too_large",
+    }
+}
+
+@derive(Copy)
+priv enum Phase { Waiting, Ready, Active, Settled }
+
+priv struct Vertex {
+    candidate: Candidate,
+    remaining: u64,
+    next: Vec<u64>,
+    phase: Phase,
+}
+
+/// State owned by one run coordinator. Graph order is the persisted plan order.
+pub struct Graph {
+    priv vertices: Vec<Vertex>,
+    priv ready: Vec<Candidate>,
+    priv held: Usage,
+    priv settled: u64,
+}
+
+pub fn Graph.make(plan: Plan) -> Graph needs { std.sys.Random } fails { PlanError, std.sys.IoError } {
+    if plan.plan_id.is_empty() || plan.flow.is_empty() { fail PlanError { code: .InvalidNode } }
+    if plan.nodes.len() > maximum_plan_nodes { fail PlanError { code: .GraphTooLarge } }
+    let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let vertices: Vec<Vertex> = []
+    let ready: Vec<Candidate> = []
+    let edges: u64 = 0
+    for i in 0..plan.nodes.len() {
+        let node = plan.nodes[i]
+        let candidate = Candidate {
+            node: Node { id: node.id.clone(), kind: node.kind.clone(), priority: node.priority },
+            order: i, waited: 0,
+        }
+        try { candidate_valid(candidate)? } catch { _ => fail PlanError { code: .InvalidNode } }
+        if ids.contains_str(node.id) { fail PlanError { code: .DuplicateNode } }
+        let id = node.id.clone()
+        ids.insert(move id, i)
+        let remaining = node.depends_on.len()
+        if remaining > maximum_edges - edges { fail PlanError { code: .GraphTooLarge } }
+        edges += remaining
+        if remaining == 0 { ready.push(candidate.clone()) }
+        let phase: Phase = if remaining == 0 { .Ready } else { .Waiting }
+        vertices.push(Vertex { candidate: move candidate, remaining, next: [], phase })
+    }
+
+    // Mark a dependency using the consuming node's one-based position.
+    let seen: Vec<u64> = []
+    for _ in plan.nodes { seen.push(0) }
+    for i in 0..plan.nodes.len() {
+        let mark = i + 1
+        for dep in plan.nodes[i].depends_on {
+            let .Some(parent) = ids.get_cloned_str(dep) else { fail PlanError { code: .UnknownDependency } }
+            if seen[parent] == mark { fail PlanError { code: .InvalidPlan } }
+            seen[parent] = mark
+            vertices[parent].next.push(i)
+        }
+    }
+    verify_acyclic(vertices)?
+    Graph { vertices: move vertices, ready: move ready, held: Usage { steps: 0, agents: 0 }, settled: 0 }
+}
+
+priv fn verify_acyclic(vertices: Vec<Vertex>) fails { PlanError } {
+    let remaining: Vec<u64> = []
+    let frontier: Vec<u64> = []
+    for i in 0..vertices.len() {
+        let count = vertices[i].remaining
+        remaining.push(count)
+        if count == 0 { frontier.push(i) }
+    }
+    let offset: u64 = 0
+    while offset < frontier.len() {
+        let index = frontier[offset]
+        offset += 1
+        for successor in vertices[index].next {
+            remaining[successor] -= 1
+            if remaining[successor] == 0 { frontier.push(successor) }
+        }
+    }
+    if offset != vertices.len() { fail PlanError { code: .Cycle } }
+}
+
+pub fn Graph.admit(mut graph: Graph, policy: Policy) -> Vec<Candidate> {
+    let decision = decide(policy, graph.ready, graph.held)
+    for candidate in decision.admitted { graph.vertices[candidate.order].phase = .Active }
+    graph.held.steps += decision.admitted.len()
+    graph.held.agents += decision.agents
+    graph.ready = move decision.deferred
+    move decision.admitted
+}
+
+/// Successful settlement releases both permits and activates each newly ready dependent.
+pub fn Graph.settle(mut graph: Graph, order: u64) fails { PlanError } {
+    if order >= graph.vertices.len() || !(graph.vertices[order].phase is .Active) { fail PlanError { code: .InvalidPlan } }
+    graph.vertices[order].phase = .Settled
+    graph.held.steps -= 1
+    if graph.vertices[order].candidate.node.kind == "agent" { graph.held.agents -= 1 }
+    graph.settled += 1
+    // The edges stay in the settled vertex for inspection and reproducible order.
+    let successors = graph.vertices[order].next.clone()
+    for successor in successors {
+        graph.vertices[successor].remaining -= 1
+        if graph.vertices[successor].remaining == 0 {
+            graph.vertices[successor].phase = .Ready
+            graph.ready.push(graph.vertices[successor].candidate.clone())
+        }
+    }
+}
+
+pub fn Graph.complete(graph: Graph) -> bool { graph.settled == graph.vertices.len() }
