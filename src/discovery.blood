@@ -1,0 +1,251 @@
+namespace smithers.discovery;
+
+@derive(Copy)
+pub enum DiscoveryError { RootMissing, ReadFailed }
+
+pub service Discovery {
+    fn scan(root: str) -> smithers.catalog.Catalog fails { DiscoveryError, smithers.catalog.ResourceLimitError };
+}
+
+const max_depth: u64 = 32;
+const max_visits: u64 = 50000;
+const max_entry_bytes: u64 = 4 * 1024 * 1024;
+const max_metadata_bytes: u64 = 64 * 1024;
+const args_schema: str = r#"{"dialect":"draft-2020-12","schema":{"type":"object","properties":{"args":{"type":"string"}},"required":["args"],"additionalProperties":true},"definitions":{}}"#;
+
+@derive(std.Json)
+priv struct LocatedRow { pub path: str, pub row: smithers.catalog.Row }
+
+priv struct Scan {
+    visits: u64 = 0,
+    budget: smithers.catalog.Budget = smithers.catalog.Budget {},
+    rows: Vec<LocatedRow> = [],
+    warnings: Vec<smithers.catalog.Warning> = [],
+}
+
+pub layer Discovery.Filesystem: Discovery needs { std.os.Libc } {
+    fn scan(root: str) -> smithers.catalog.Catalog fails { DiscoveryError, smithers.catalog.ResourceLimitError } {
+        read(root)?
+    }
+}
+
+priv fn read(root: str) -> smithers.catalog.Catalog needs { std.os.Libc } fails { DiscoveryError, smithers.catalog.ResourceLimitError } {
+    if root.is_empty() || root.contains("\0") { fail DiscoveryError.ReadFailed }
+    let normalized = std.path.normalize(root)
+    let dir = try {
+        std.os.DirFd.open_dir_nofollow(normalized)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { fail DiscoveryError.RootMissing }
+            fail DiscoveryError.ReadFailed
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let scan = Scan {}
+    try { walk(dir, normalized, "", 0, mut scan)? } catch {
+        std.os.Errno { .. } => fail DiscoveryError.ReadFailed,
+        _ => ?,
+    }
+    scan.rows.sort_by { left, right => compare_text(left.path, right.path) }
+    scan.warnings.sort_by { left, right => compare_warnings(left, right) }
+    let rows: Vec<smithers.catalog.Row> = []
+    for entry in scan.rows { rows.push(entry.row.clone()) }
+    smithers.catalog.Catalog { tag: "flows", items: move rows, warnings: move scan.warnings }
+}
+
+priv fn compare_text(left: str, right: str) -> Ordering {
+    if std.text.is_ascii(left) || std.text.is_ascii(right) { return std.text.cmp(left, right) }
+    let a = std.utf16.utf8_to_utf16(left)
+    let b = std.utf16.utf8_to_utf16(right)
+    std.slice.cmp<u16>(a, b)
+}
+
+priv fn compare_warnings(left: smithers.catalog.Warning, right: smithers.catalog.Warning) -> Ordering {
+    if left.path != right.path { return compare_text(left.path, right.path) }
+    if left.code != right.code { return compare_text(left.code, right.code) }
+    compare_text(left.message, right.message)
+}
+
+priv fn warn(mut scan: Scan, code: str, path: str, name: Option<str>, message: str) fails { smithers.catalog.ResourceLimitError } {
+    let warning = smithers.catalog.Warning { code: code.clone(), path: path.clone(), name: name.clone(), message: message.clone(), cause: "" }
+    smithers.catalog.reserve(mut scan.budget, smithers.catalog.default_limits, std.json.encode(warning).len())?
+    scan.warnings.push(move warning)
+}
+
+priv fn walk(dir: std.os.DirFd, location: str, name: str, depth: u64, mut scan: Scan)
+    needs { std.os.Libc } fails { std.os.Errno, smithers.catalog.ResourceLimitError } {
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let files: Vec<str> = []
+    let children: Vec<str> = []
+    while cursor.next(dir, mut buffer, 16 * 1024)? is .Some(entry) {
+        let leaf = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        if leaf == b"." || leaf == b".." { continue }
+        if scan.visits == max_visits { fail smithers.catalog.ResourceLimitError { limit: max_visits, unit: .Events } }
+        scan.visits += 1
+        let text = try { std.text.from_utf8_slice(leaf)? } catch {
+            std.Malformed { .. } => {
+                warn(mut scan, "unreadable", location, .None, "Could not decode a directory entry name")?
+                continue
+            },
+        }
+        let kind = try {
+            std.sys.stat_mode(dir.fstatat(text, std.os.AT_SYMLINK_NOFOLLOW)?) & 0xf000u16
+        } catch {
+            std.os.Errno { .. } => {
+                let path = std.path.join(location, text)
+                warn(mut scan, "unreadable", path, .None, "Could not inspect \"$path\"")?
+                continue
+            },
+        }
+        if kind == 0x8000u16 && precedence(text) != 0 {
+            files.push(move text)
+        } else if kind == 0x4000u16 && visit_directory(text, depth) {
+            children.push(move text)
+        }
+    }
+    if !files.is_empty() {
+        files.sort_by { left, right => if precedence(left) > precedence(right) { .Less } else if left == right { .Equal } else { .Greater } }
+        let selected = files[0]
+        if files.len() > 1 {
+            let candidates = std.text.join(files, ", ")
+            warn(mut scan, "multiple_entry_files", location, .None, "Multiple entry files found ($candidates); using $selected")?
+        }
+        let path = std.path.join(location, selected)
+        if depth == 0 {
+            warn(mut scan, "root_level_entry", path, .None, "Path-named sources cannot contain a root-level entry")?
+        } else if selected == "flow.ts" || selected == "flow.vibe" {
+            warn(mut scan, "unsupported_module", path, .Some(name.clone()), "Module entry discovery is unavailable in this build")?
+        } else {
+            scan_entry(dir, selected, name, path, mut scan)?
+        }
+    }
+    children.sort()
+    for child in children {
+        let path = std.path.join(location, child)
+        if depth == max_depth {
+            warn(mut scan, "max_depth_exceeded", path, .None, "Directory \"$path\" exceeds the maximum discovery depth of ${max_depth} entry-name segments")?
+            continue
+        }
+        let next = try { dir.open_dir_at_nofollow(child)? } catch {
+            std.os.Errno { .. } => {
+                warn(mut scan, "unreadable", path, .None, "Could not read directory \"$path\"")?
+                continue
+            },
+        }
+        defer std.os.DirFd.close_quiet(move next)
+        let id = if name.is_empty() { child.clone() } else { "$name/$child" }
+        try { walk(next, path, id, depth + 1, mut scan)? } catch {
+            std.os.Errno { .. } => { warn(mut scan, "unreadable", path, .None, "Could not read directory \"$path\"")? },
+            _ => ?,
+        }
+    }
+}
+
+pub fn precedence(name: str) -> u64 {
+    match name {
+        "flow.ts" => 4,
+        "flow.vibe" => 3,
+        "flow.mdx" => 2,
+        "SKILL.md" => 1,
+        _ => 0,
+    }
+}
+
+priv fn visit_directory(name: str, depth: u64) -> bool {
+    !name.starts_with(".") && name != "node_modules" && (depth != 0 || (name != "channels" && name != "connections"))
+}
+
+priv enum Entry { TooLarge { size: u64 }, Metadata { text: str, complete: bool } }
+
+priv fn metadata(dir: std.os.DirFd, leaf: str) -> Entry needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let file = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0)?
+    defer std.os.close_quiet(move file)
+    let info = file.fstat()?
+    if std.sys.stat_mode(info) & 0xf000u16 != 0x8000u16 { fail std.os.Errno { code: std.os.EINVAL } }
+    let size = std.sys.stat_size(info)
+    if size > max_entry_bytes.to_i64() { return .TooLarge { size: size.to_u64() } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(max_metadata_bytes, 0)
+    let used: u64 = 0
+    while used < max_metadata_bytes {
+        let tail = bytes.slice_mut(used, max_metadata_bytes)
+        let n = file.pread(mut tail, used)?
+        if n == 0 { break }
+        used += n
+    }
+    let probe = std.bytes.Bytes.new()
+    probe.resize(1, 0)
+    let extra = probe.slice_mut(0, 1)
+    if file.pread(mut extra, max_entry_bytes)? != 0 { return .TooLarge { size: max_entry_bytes + 1 } }
+    let complete = used < max_metadata_bytes || file.pread(mut extra, max_metadata_bytes)? == 0
+    bytes.truncate(used)
+    .Metadata { text: bytes.into_str_lossy(), complete }
+}
+
+priv fn scan_entry(dir: std.os.DirFd, leaf: str, name: str, path: str, mut scan: Scan)
+    needs { std.os.Libc } fails { smithers.catalog.ResourceLimitError } {
+    let entry = try { metadata(dir, leaf)? } catch {
+        std.os.Errno { .. } => {
+            warn(mut scan, "unreadable", path, .None, "Could not read entry metadata from \"$path\"")?
+            return
+        },
+    }
+    if entry is .TooLarge { size } {
+        warn(mut scan, "entry_too_large", path, .None, "Entry \"$path\" is at least $size bytes, exceeding the ${max_entry_bytes}-byte discovery input ceiling")?
+        return
+    }
+    if entry is .Metadata { text, complete } { project(text, complete, name, path, mut scan)? }
+}
+
+priv fn project(text: str, complete: bool, name: str, path: str, mut scan: Scan) fails { smithers.catalog.ResourceLimitError } {
+    let description = ""
+    if smithers.frontmatter.span_prefix(text, complete) is .Some(span) {
+        let content = text[span.start..span.end]
+        if !content.trim().is_empty() {
+            description = project_yaml(content, path, mut scan)?
+        }
+    }
+    if description.trim().is_empty() {
+        warn(mut scan, "missing_description", path, .Some(name.clone()), "Markdown flows require a non-empty frontmatter description")?
+        return
+    }
+    let end = smithers.frontmatter.description_end(description)
+    if end < description.len() {
+        warn(mut scan, "invalid_description", path, .Some(name.clone()),
+            "Frontmatter description exceeds the 1024-character Agent Skills limit; it was truncated")?
+    }
+    if name.starts_with("system/") { return }
+    let row = smithers.catalog.Row {
+        flow_id: name.clone(), description: description[..end].clone(), input_schema: args_schema,
+    }
+    let located = LocatedRow { path: path.clone(), row: move row }
+    smithers.catalog.reserve(mut scan.budget, smithers.catalog.default_limits, std.json.encode(located).len())?
+    scan.rows.push(move located)
+}
+
+priv fn project_yaml(content: str, path: str, mut scan: Scan) -> str fails { smithers.catalog.ResourceLimitError } {
+    let options = yaml.Options {
+        max_depth: max_depth, max_nodes: 8192, max_alias_expansions: 64, max_input_bytes: max_metadata_bytes,
+        max_decoded_bytes: max_metadata_bytes, allow_duplicate_keys: false, validate_aliases: true,
+    }
+    let doc = try { yaml.parse_with(content, options)? } catch {
+        yaml.Error { line, col, .. } => {
+            warn(mut scan, "frontmatter_parse_error", path, .None, "Could not parse frontmatter (YAML_PARSE_ERROR) at line $line, column $col")?
+            return ""
+        },
+    }
+    let .Some(root) = doc.root_id() else { return "" }
+    if !(doc.kind(root) is .Map) {
+        warn(mut scan, "frontmatter_parse_error", path, .None, "Frontmatter must be a YAML object")?
+        return ""
+    }
+    if doc.get(root, "name") is .Some {
+        warn(mut scan, "name_field_ignored", path, .None, "Ignoring frontmatter name because this source uses path-derived names")?
+    }
+    let .Some(field) = doc.get(root, "description") else { return "" }
+    let .Some(value) = doc.resolve(field) else { return "" }
+    if !(doc.kind(value) is .Scalar) { return "" }
+    doc.as_str(value) ?? ""
+}
