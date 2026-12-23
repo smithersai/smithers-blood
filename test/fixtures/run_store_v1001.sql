@@ -1,0 +1,53 @@
+-- SQLite rendition of flows_runs from Smithers 22e35152, run-store migration 0001.
+-- packages/smithers/flows/run-store/src/migrations/0001_initial.ts
+CREATE TABLE flows_runs (
+    run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
+    status TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer' AND created_at_ms >= 0 AND created_at_ms <= 9007199254740991),
+    started_at_ms INTEGER CHECK (started_at_ms IS NULL OR (typeof(started_at_ms) = 'integer' AND started_at_ms >= 0 AND started_at_ms <= 9007199254740991)),
+    finished_at_ms INTEGER CHECK (finished_at_ms IS NULL OR (typeof(finished_at_ms) = 'integer' AND finished_at_ms >= 0 AND finished_at_ms <= 9007199254740991)),
+    owner_host_id TEXT,
+    owner_pid INTEGER,
+    owner_nonce TEXT,
+    heartbeat_at_ms INTEGER CHECK (heartbeat_at_ms IS NULL OR (typeof(heartbeat_at_ms) = 'integer' AND heartbeat_at_ms >= 0 AND heartbeat_at_ms <= 9007199254740991)),
+    claim_host_id TEXT,
+    claim_pid INTEGER,
+    claim_nonce TEXT,
+    claimed_at_ms INTEGER CHECK (claimed_at_ms IS NULL OR (typeof(claimed_at_ms) = 'integer' AND claimed_at_ms >= 0 AND claimed_at_ms <= 9007199254740991)),
+    parent_run_id TEXT CHECK (parent_run_id IS NULL OR length(parent_run_id) > 0),
+    cancel_requested_at_ms INTEGER CHECK (cancel_requested_at_ms IS NULL OR (typeof(cancel_requested_at_ms) = 'integer' AND cancel_requested_at_ms >= 0 AND cancel_requested_at_ms <= 9007199254740991)),
+    waiting_reason TEXT CHECK (waiting_reason IS NULL OR length(waiting_reason) > 0),
+    waiting_wake_at_ms INTEGER CHECK (waiting_wake_at_ms IS NULL OR (typeof(waiting_wake_at_ms) = 'integer' AND waiting_wake_at_ms >= 0 AND waiting_wake_at_ms <= 9007199254740991)),
+    waiting_token TEXT CHECK (waiting_token IS NULL OR length(waiting_token) > 0),
+    state_json TEXT NOT NULL CHECK (json_valid(state_json)),
+    CHECK (status IN ('pending', 'running', 'suspended', 'completed', 'failed', 'cancelled')),
+    CHECK (
+      (
+        status = 'running' AND
+        owner_host_id IS NOT NULL AND
+        length(owner_host_id) > 0 AND
+        owner_pid IS NOT NULL AND
+        typeof(owner_pid) = 'integer' AND owner_pid >= 0 AND
+        owner_nonce IS NOT NULL AND
+        length(owner_nonce) > 0 AND
+        heartbeat_at_ms IS NOT NULL
+      ) OR (
+        status <> 'running' AND
+        owner_host_id IS NULL AND
+        owner_pid IS NULL AND
+        owner_nonce IS NULL AND
+        heartbeat_at_ms IS NULL
+      )
+    ),
+    CHECK (
+      (claim_host_id IS NULL AND claim_pid IS NULL AND claim_nonce IS NULL AND claimed_at_ms IS NULL) OR
+      (claim_host_id IS NOT NULL AND length(claim_host_id) > 0 AND
+       claim_pid IS NOT NULL AND typeof(claim_pid) = 'integer' AND claim_pid >= 0 AND
+       claim_nonce IS NOT NULL AND length(claim_nonce) > 0 AND claimed_at_ms IS NOT NULL)
+    ),
+    CHECK (
+      (waiting_reason IS NULL AND waiting_wake_at_ms IS NULL AND waiting_token IS NULL) OR
+      waiting_reason IS NOT NULL
+    ),
+    FOREIGN KEY (parent_run_id) REFERENCES flows_runs (run_id)
+  );

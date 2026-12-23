@@ -1,0 +1,245 @@
+namespace smithers.sqlite;
+
+@derive(Copy)
+pub enum Stage { Filesystem, Schema, Snapshot, Path, FileType, Version, Open, Timeout, Prepare, Execute, Bind, Step, Decode, Finalize, Close }
+
+pub fn Stage.label(stage: Stage) -> str {
+    match stage {
+        .Filesystem => "filesystem",
+        .Schema => "schema",
+        .Snapshot => "snapshot",
+        .Path => "path",
+        .FileType => "file_type",
+        .Version => "version",
+        .Open => "open",
+        .Timeout => "timeout",
+        .Prepare => "prepare",
+        .Execute => "execute",
+        .Bind => "bind",
+        .Step => "step",
+        .Decode => "decode",
+        .Finalize => "finalize",
+        .Close => "close",
+    }
+}
+
+@derive(Copy)
+pub struct Error { pub stage: Stage, pub code: i32 }
+
+pub extern service Native {
+    fn version() -> i32 = "sqlite3_libversion_number";
+    fn open(path: std.ffi.CStr, @ptr mut out: [u64], flags: i32, vfs: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_open_v2";
+    fn close(db: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_close";
+    fn prepare(db: std.ffi.MutPtr<u8>, sql: std.ffi.CStr, len: i32, @ptr mut out: [u64], tail: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_prepare_v2";
+    fn bind_text(stmt: std.ffi.MutPtr<u8>, index: i32, text: std.ffi.CStr, len: i32, destroy: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_bind_text";
+    fn bind_i64(stmt: std.ffi.MutPtr<u8>, index: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_null(stmt: std.ffi.MutPtr<u8>, index: i32) -> i32 = "sqlite3_bind_null";
+    fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_step";
+    fn finalize(stmt: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_finalize";
+    fn column_type(stmt: std.ffi.MutPtr<u8>, col: i32) -> i32 = "sqlite3_column_type";
+    fn column_i64(stmt: std.ffi.MutPtr<u8>, col: i32) -> i64 = "sqlite3_column_int64";
+    fn column_text(stmt: std.ffi.MutPtr<u8>, col: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text";
+    fn column_bytes(stmt: std.ffi.MutPtr<u8>, col: i32) -> i32 = "sqlite3_column_bytes";
+    fn busy_timeout(db: std.ffi.MutPtr<u8>, ms: i32) -> i32 = "sqlite3_busy_timeout";
+}
+
+const open_read_only: i32 = 1;
+const open_no_follow: i32 = 0x01000000;
+const open_uri: i32 = 0x00000040;
+const sql_row: i32 = 100;
+const sql_done: i32 = 101;
+const sql_integer: i32 = 1;
+const sql_text: i32 = 3;
+const sql_null: i32 = 5;
+const mismatch: i32 = 20;
+
+pub linear struct Connection { priv raw: std.ffi.MutPtr<u8> }
+pub linear struct Statement { priv raw: std.ffi.MutPtr<u8> }
+
+fn check(code: i32, stage: Stage) fails { Error } {
+    if code != 0 { fail Error { stage, code } }
+}
+
+@derive(Copy)
+pub enum OpenMode { Live, Snapshot }
+
+fn ensure_single_file(filename: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let present = try {
+            let _ = std.sys.Fs.lstat("$filename$suffix")?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            _ => ?,
+        }
+        if present { fail Error { stage: .Snapshot, code: mismatch } }
+    }
+}
+
+fn snapshot_uri(filename: str) -> str fails { Error } {
+    let hex = "0123456789ABCDEF"
+    let uri = std.bytes.Bytes.new()
+    // Absolute paths always have an empty URI authority, even if they start with //.
+    uri.push_str(if filename.starts_with("/") { "file://" } else { "file:" })
+    for at in 0..filename.len() {
+        let byte = filename.byte(at)
+        if std.text.is_ascii_alnum(byte) || byte == '/' || byte == '-' || byte == '.' || byte == '_' || byte == '~' {
+            uri.push_byte(byte)
+        } else {
+            uri.push_byte('%')
+            uri.push_byte(hex.byte((byte >> 4).to_u64()))
+            uri.push_byte(hex.byte((byte & 15).to_u64()))
+        }
+    }
+    uri.push_str("?immutable=1")
+    try { uri.into_str()? } catch { std.Malformed { .. } => fail Error { stage: .Path, code: mismatch } }
+}
+
+pub fn open(path: str, mode: OpenMode) -> Connection
+    needs { Native, std.Unsafe, std.sys.Fs, std.mem.Arena } fails { Error, std.sys.IoError } {
+    // Prefix relative filenames so neither a URI nor :memory: is interpreted by SQLite.
+    if path.is_empty() || path.contains("\0") { fail Error { stage: .Path, code: mismatch } }
+    let filename = if path.starts_with("/") { path.clone() } else { "./$path" }
+    let info = std.sys.Fs.lstat(filename)?
+    if !(info.kind is .File) { fail Error { stage: .FileType, code: mismatch } }
+    if Native.version() < 3037000 { fail Error { stage: .Version, code: mismatch } }
+    let target = if mode is .Snapshot {
+        ensure_single_file(filename)?
+        snapshot_uri(filename)?
+    } else { filename.clone() }
+    let cpath = try { std.ffi.CStr.from_str(target)? } catch {
+        std.Malformed { .. } => fail Error { stage: .Path, code: mismatch },
+    }
+    let out: Vec<u64> = [0]
+    let slot = out.items.slice_mut(0, 1)
+    let flags = open_read_only | open_no_follow | (if mode is .Snapshot { open_uri } else { 0i32 })
+    let code = Native.open(cpath, mut slot, flags, .None)
+    let db = std.ffi.MutPtr.from_raw<u8>(slot[0])
+    if code != 0 {
+        if !db.is_null() { let _ = Native.close(db) }
+        fail Error { stage: .Open, code }
+    }
+    if db.is_null() { fail Error { stage: .Open, code: mismatch } }
+    let conn = Connection { raw: db }
+    errdefer discard_connection(move conn)
+    check(Native.busy_timeout(db, 1500), .Timeout)?
+    execute(conn, "PRAGMA trusted_schema=OFF")?
+    execute(conn, "PRAGMA query_only=ON")?
+    move conn
+}
+
+/// Called only after the adapter has finalized every statement on this connection.
+pub fn close(move db: Connection) needs { Native } fails { Error } {
+    let Connection { raw } = move db
+    check(Native.close(raw), .Close)?
+}
+
+fn discard_connection(move db: Connection) needs { Native } {
+    let Connection { raw } = move db
+    // Initializing this connection already failed, and no statement survives execute.
+    let _ = Native.close(raw)
+}
+
+pub fn prepare(db: Connection, sql: str) -> Statement
+    needs { Native, std.Unsafe, std.mem.Arena } fails { Error } {
+    let text = try { std.ffi.CStr.from_str(sql)? } catch {
+        std.Malformed { .. } => fail Error { stage: .Prepare, code: mismatch },
+    }
+    let out: Vec<u64> = [0]
+    let slot = out.items.slice_mut(0, 1)
+    check(Native.prepare(db.raw, text, -1, mut slot, .None), .Prepare)?
+    let raw = std.ffi.MutPtr.from_raw<u8>(slot[0])
+    if raw.is_null() { fail Error { stage: .Prepare, code: mismatch } }
+    Statement { raw }
+}
+
+/// sqlite3_finalize can repeat a failed step. A failing scope keeps its first error.
+pub fn finalize(move stmt: Statement) needs { Native } fails { Error } {
+    let Statement { raw } = move stmt
+    check(Native.finalize(raw), .Finalize)?
+}
+
+pub fn execute(db: Connection, sql: str) needs { Native, std.Unsafe, std.mem.Arena } fails { Error } {
+    let stmt = prepare(db, sql)?
+    defer finalize(move stmt)?
+    if next(stmt)? { fail Error { stage: .Execute, code: mismatch } }
+}
+
+pub fn bind_text(stmt: Statement, index: i32, value: Option<str>)
+    needs { Native, std.Unsafe, std.mem.Arena } fails { Error } {
+    if value is .Some(text) {
+        let ctext = try { std.ffi.CStr.from_str(text)? } catch {
+            std.Malformed { .. } => fail Error { stage: .Bind, code: mismatch },
+        }
+        // SQLite's SQLITE_TRANSIENT sentinel requests an owned copy at bind time.
+        let transient = std.ffi.Ptr.from_raw<u8>(std.u64.MAX)
+        check(Native.bind_text(stmt.raw, index, ctext, -1, .Some(transient)), .Bind)?
+        return
+    }
+    check(Native.bind_null(stmt.raw, index), .Bind)?
+}
+
+pub fn bind_natural(stmt: Statement, index: i32, value: Option<u64>) needs { Native } fails { Error } {
+    if value is .Some(number) {
+        if number > std.i64.MAX.to_u64() { fail Error { stage: .Bind, code: mismatch } }
+        check(Native.bind_i64(stmt.raw, index, number.to_i64()), .Bind)?
+        return
+    }
+    check(Native.bind_null(stmt.raw, index), .Bind)?
+}
+
+pub fn next(stmt: Statement) -> bool needs { Native } fails { Error } {
+    let result = Native.step(stmt.raw)
+    if result == sql_row { return true }
+    if result == sql_done { return false }
+    fail Error { stage: .Step, code: result }
+}
+
+pub fn natural(stmt: Statement, col: i32) -> Option<u64> needs { Native } fails { Error } {
+    let kind = Native.column_type(stmt.raw, col)
+    if kind == sql_null { return .None }
+    if kind != sql_integer { fail Error { stage: .Decode, code: mismatch } }
+    let value = Native.column_i64(stmt.raw, col)
+    if value < 0 || value > 9007199254740991 { fail Error { stage: .Decode, code: mismatch } }
+    .Some(value.to_u64())
+}
+
+pub fn text(stmt: Statement, col: i32, cap: u64) -> Option<str>
+    needs { Native, std.Unsafe } fails { Error } {
+    let kind = Native.column_type(stmt.raw, col)
+    if kind == sql_null { return .None }
+    if kind != sql_text { fail Error { stage: .Decode, code: mismatch } }
+    let .Some(src) = Native.column_text(stmt.raw, col) else { fail Error { stage: .Decode, code: mismatch } }
+    let count = Native.column_bytes(stmt.raw, col)
+    if count < 0 || count.to_u64() > cap { fail Error { stage: .Decode, code: mismatch } }
+    let bytes = std.bytes.Bytes.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() { bytes.push_byte(src.read_at(i)) }
+    let value = try { bytes.into_str()? } catch {
+        std.Malformed { .. } => fail Error { stage: .Decode, code: mismatch },
+    }
+    .Some(move value)
+}
+
+test "SQLite transient binding owns text after its Blood arena closes" {
+    provide { std.Unsafe, Native } {
+        let out: Vec<u64> = [0]
+        let slot = out.items.slice_mut(0, 1)
+        let code = Native.open(c":memory:", mut slot, 6, .None)
+        let raw = std.ffi.MutPtr.from_raw<u8>(slot[0])
+        if code != 0 {
+            if !raw.is_null() { let _ = Native.close(raw) }
+            fail Error { stage: .Open, code }
+        }
+        if raw.is_null() { fail Error { stage: .Open, code: mismatch } }
+        let db = Connection { raw }
+        defer close(move db)?
+        let stmt = provide { std.mem.Arena } { prepare(db, "SELECT ?")? }
+        defer finalize(move stmt)?
+        let expect = std.text.repeat("雪", 8192)
+        provide { std.mem.Arena } { bind_text(stmt, 1, .Some(expect.clone()))? }
+        assert next(stmt)?
+        let column = text(stmt, 0, 32768)?
+        assert column is .Some(value) && value == expect
+        assert !next(stmt)?
+    }
+}

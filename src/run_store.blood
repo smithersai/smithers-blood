@@ -1,0 +1,167 @@
+namespace smithers.run_store;
+
+pub const max_page_size: u64 = 200;
+const max_safe: u64 = 9007199254740991;
+const max_id_units: u64 = 1024;
+
+@derive(Copy)
+pub enum RunStoreError {
+    InvalidRun, NotFoundRow, DecodeFailed,
+    PersistenceFailed { stage: smithers.sqlite.Stage, sqlite_code: Option<i32> },
+}
+
+pub fn RunStoreError.label(err: RunStoreError) -> str {
+    match err {
+        .InvalidRun => "invalid_run",
+        .NotFoundRow => "not_found_row",
+        .DecodeFailed => "decode_failed",
+        .PersistenceFailed { .. } => "persistence_failed",
+    }
+}
+
+@derive(Copy)
+pub enum Sort { Newest, Oldest }
+
+@derive(std.Json)
+pub struct Owner {
+    @std.Json(rename: "hostId")
+    pub host_id: str,
+    pub pid: u64,
+    pub nonce: str,
+}
+
+@derive(std.Json)
+pub struct Metadata {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub status: str,
+    @std.Json(rename: "createdAtMs")
+    pub created_at_ms: u64,
+    @std.Json(rename: "startedAtMs")
+    pub started_at_ms: Option<u64>,
+    @std.Json(rename: "finishedAtMs")
+    pub finished_at_ms: Option<u64>,
+    pub owner: Option<Owner>,
+    @std.Json(rename: "heartbeatAtMs")
+    pub heartbeat_at_ms: Option<u64>,
+    pub claim: Option<Owner>,
+    @std.Json(rename: "claimedAtMs")
+    pub claimed_at_ms: Option<u64>,
+    @std.Json(rename: "parentRunId")
+    pub parent_run_id: Option<str>,
+    @std.Json(rename: "cancelRequestedAtMs")
+    pub cancel_requested_at_ms: Option<u64>,
+    @std.Json(rename: "lineageId")
+    pub lineage_id: Option<str>,
+    @std.Json(rename: "roundOrdinal")
+    pub round_ordinal: Option<u64>,
+}
+
+pub struct Filters {
+    pub run_id: Option<str> = .None,
+    pub status: Option<str> = .None,
+    pub parent_run_id: Option<str> = .None,
+    pub since: Option<u64> = .None,
+    pub until: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Page { pub runs: Vec<Metadata>, pub truncated: bool }
+
+pub service RunStore {
+    fn get(run_id: str) -> Metadata fails { RunStoreError };
+    fn list(filters: Filters, order: Sort, limit: u64) -> Page fails { RunStoreError };
+    fn count(filters: Filters) -> u64 fails { RunStoreError };
+}
+
+pub fn status_valid(status: str) -> bool {
+    match status {
+        "pending" | "running" | "suspended" | "completed" | "failed" | "cancelled" => true,
+        _ => false,
+    }
+}
+
+pub fn durable_identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > max_id_units * 3 || value.contains("\0") { return false }
+    let units: u64 = 0
+    for point in value.chars() {
+        units += if point > 0xffffu32 { 2u64 } else { 1u64 }
+        if units > max_id_units { return false }
+    }
+    true
+}
+
+priv fn validate(filters: Filters) fails { RunStoreError } {
+    if filters.run_id is .Some(id) && !durable_identifier(id) { fail RunStoreError.InvalidRun }
+    if filters.parent_run_id is .Some(id) && !durable_identifier(id) { fail RunStoreError.InvalidRun }
+    if filters.status is .Some(status) && !status_valid(status) { fail RunStoreError.InvalidRun }
+    if filters.since is .Some(since) && since > max_safe { fail RunStoreError.InvalidRun }
+    if filters.until is .Some(until) && until > max_safe { fail RunStoreError.InvalidRun }
+    if filters.since is .Some(since) && filters.until is .Some(until) && since > until {
+        fail RunStoreError.InvalidRun
+    }
+}
+
+priv fn owner_tuple(host: Option<str>, pid: Option<u64>, nonce: Option<str>, at: Option<u64>) -> Option<Owner>
+    fails { RunStoreError } {
+    if host is .None && pid is .None && nonce is .None && at is .None { return .None }
+    if host is .Some(host_id) && pid is .Some(process) && nonce is .Some(key) && at is .Some(timestamp) {
+        if durable_identifier(host_id) && durable_identifier(key) && process <= max_safe && timestamp <= max_safe {
+            return .Some(Owner { host_id: host_id.clone(), pid: process, nonce: key.clone() })
+        }
+    }
+    fail RunStoreError.DecodeFailed
+}
+
+priv fn owner_matches(status: str, has_owner: bool) -> bool {
+    (status == "running") == has_owner
+}
+
+test "metadata identifiers follow the durable UTF-16 boundary" {
+    let id = ""
+    for _ in 0..512u64 { id.push("🚀") }
+    assert durable_identifier(id)
+    id.push("a")
+    assert !durable_identifier(id)
+    assert !durable_identifier("")
+    assert !durable_identifier("a\0b")
+}
+
+test "a claim requires all four durable values even outside a running state" {
+    let absent = owner_tuple(.None, .None, .None, .None)?
+    assert absent is .None
+    let owner = owner_tuple(.Some("host"), .Some(0), .Some("nonce"), .Some(0))?
+    assert owner is .Some(value) && value.pid == 0
+    let partial = try owner_tuple(.Some("host"), .Some(0), .Some("nonce"), .None)
+    assert partial is .Err(RunStoreError.DecodeFailed)
+    assert !owner_matches("pending", true)
+    assert !owner_matches("running", false)
+}
+
+test "run metadata validation follows the independent tuple and UTF-16 rules" (seed: u64, mut tape: std.Tape) {
+    let mask = tape.pick(16)
+    let invalid = tape.pick(5)
+    let symbol = match tape.pick(4) { 0 => "a", 1 => "雪", 2 => "🚀", _ => "🚁" }
+    let near_limit = if symbol == "🚀" || symbol == "🚁" { 512u64 } else { 1024u64 }
+    let repeats = if tape.pick(8) == 0 { near_limit - 3 + tape.pick(7) } else { tape.pick(16) }
+    let text = std.text.repeat(symbol, repeats)
+    for _ in 0..tape.pick(3) {
+        let suffix = match tape.pick(3) { 0 => "a", 1 => "雪", _ => "🚀" }
+        text.push(suffix)
+    }
+    if invalid == 1 { text.push("\0") }
+    let want = !text.is_empty() && !text.contains("\0") && std.utf16.utf8_to_utf16(text).len() <= 1024
+    assert durable_identifier(text) == want
+    let host: Option<str> = if mask & 1 != 0 { .Some(text.clone()) } else { .None }
+    let pid: Option<u64> = if mask & 2 != 0 { .Some(if invalid == 2 { max_safe + 1 } else { 0 }) } else { .None }
+    let nonce: Option<str> = if mask & 4 != 0 { .Some(if invalid == 3 { "" } else { "fence" }) } else { .None }
+    let time: Option<u64> = if mask & 8 != 0 { .Some(if invalid == 4 { max_safe + 1 } else { max_safe }) } else { .None }
+    let result = try owner_tuple(host, pid, nonce, time)
+    if mask == 0 {
+        assert result is .Ok(value) && value.is_none()
+    } else if mask == 15 && want && invalid == 0 {
+        assert result is .Ok(value) && value.is_some()
+    } else {
+        assert result is .Err(RunStoreError.DecodeFailed)
+    }
+}

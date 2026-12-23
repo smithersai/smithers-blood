@@ -6,7 +6,7 @@ The first slice is an offline Control flow catalog. `catalog replay` reads recor
 
 ## Build and try it
 
-Install Blood 0.0.19 and Clang 16 or newer. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Install Blood 0.0.19, Clang 16 or newer, and the SQLite 3.37 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
 
 ```sh
 mkdir -p dist
@@ -33,6 +33,20 @@ printf '%s\n' '{"plan":{"planId":"demo","flow":"demo","nodes":[{"id":"compile","
 
 `smithers-blood plan admit` accepts the ready candidates, active permit counts, and optional concurrency limits. It follows the pinned Smithers policy for exact priority plus age, plan-order ties, saturation, and the separate agent cap. The graph coordinator verifies dependencies and cycles before admitting any node. At the CLI boundary, malformed numeric fields fail JSON validation with `InvalidInput`.
 
+## Inspect engine runs
+
+```sh
+dist/smithers-blood runs get RUN_ID --state /absolute/path/to/engine.sqlite --json
+dist/smithers-blood runs list --state /absolute/path/to/engine.sqlite --json --status running --limit 25
+dist/smithers-blood runs count --state /absolute/path/to/engine.sqlite --json --parent RUN_ID
+```
+
+These commands read the engine's `flows_runs` table through an injected RunStore and a read-only SQLite connection. Output uses durable statuses such as `pending` and `suspended`, with nullable owner, claim, cancellation, and lineage metadata. Queries project only lifecycle metadata. The SQLite reader supports the original table and the lineage columns added later. It rejects database paths that traverse symlinks. Use the resolved path on hosts where paths such as `/tmp` are symlinks. The default reader participates in SQLite locking and reads committed WAL records. Depending on SQLite and the filesystem, opening a WAL-format database can require existing sidecars or a writable directory even when the main database is opened read-only. SQLite can create and leave WAL sidecars in the state directory.
+
+Use `--snapshot` for an offline, checkpointed single-file copy that will stay unchanged for the entire read. It opens the copy with SQLite's immutable mode and refuses any adjacent WAL, shared-memory, or rollback-journal file. Keep the default mode for databases that a live engine may open. [SQLite read-only WAL behavior](https://www.sqlite.org/wal.html#read_only_databases)
+
+`list` and `count` share the `--run-id`, `--status`, `--parent`, `--since`, and `--until` filters. Time bounds are inclusive epoch milliseconds. `list` defaults to newest first and 100 records, accepts `--sort oldest`, and reports truncation at the selected limit of up to 200. Cursor pagination and the Control journal's product-status projection are still open.
+
 ## Verify
 
 ```sh
@@ -40,12 +54,16 @@ blood test
 blood test -k 'budget agrees with checked addition' --fuzz 10000
 blood test -k 'frontmatter recognizes generated fence boundaries' --fuzz 10000
 blood test -k 'admission agrees with independent eligible-candidate selection' --fuzz 10000
+blood test -k 'run metadata validation follows the independent tuple and UTF-16 rules' --fuzz 10000
+blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
 python3 test/scheduling_e2e.py dist/smithers-blood
+python3 test/run_store_e2e.py dist/smithers-blood
 lean -DwarningAsError=true verify/CatalogBudget.lean
 lean -DwarningAsError=true verify/DiscoveryBounds.lean
 lean -DwarningAsError=true verify/Scheduling.lean
+lean -DwarningAsError=true verify/RunMetadata.lean
 ```
 
 The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
@@ -54,6 +72,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `Scheduling.lean` models the guards and arithmetic in `decide` and the dependency counter in `Graph.settle`. It proves permit bounds, the agent subset invariant, saturation and exact score arithmetic, and the last-dependency condition. It assumes that the input limits and scores passed validation and that the coordinator applies each predecessor settlement once. The coordinator tests check those refusals and compare native admission and trace output with independent reference implementations.
 
+`RunMetadata.lean` models `owner_tuple`, `owner_matches`, the identifier byte prefilter, and the page lookahead. It proves complete fencing tuples for running rows, absence of owners on other statuses, refusal of partial identities, and the 201-row lookahead bound. The model assumes a validated UTF-8 value and SQLite's typed column interface. Native fixtures exercise the pinned SQLite schema with an open WAL writer and offline copies, observe committed rows while excluding uncommitted writes, and check refusal of malformed metadata. The SQLite binding test releases the Blood arena before stepping the prepared statement, then verifies that SQLite retained its own text copy. On the development Mac, the system ASan runtime stalled before the test entry point. Running with `BLOOD_CC=/opt/homebrew/opt/llvm@23/bin/clang BLOOD_TEST_CC=clang` passed.
+
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, and admission and dependency scheduling for plan rehearsal. Remote Control, workflow execution, storage, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, and read-only inspection of the Smithers engine database. Remote Control, workflow execution, durable writes, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)

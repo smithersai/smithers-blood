@@ -1,0 +1,164 @@
+namespace smithers.run_store;
+
+pub layer RunStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): RunStore needs {
+    smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena
+} {
+    fn get(run_id: str) -> Metadata fails { RunStoreError } {
+        let filters = Filters { run_id: .Some(run_id.clone()) }
+        validate(filters)?
+        let page = boundary(path, mode, filters, .Newest, 1)?
+        let .Some(row) = page.runs.get_cloned(0) else { fail RunStoreError.NotFoundRow }
+        row
+    }
+
+    fn list(filters: Filters, order: Sort, limit: u64) -> Page fails { RunStoreError } {
+        validate(filters)?
+        if limit == 0 || limit > max_page_size { fail RunStoreError.InvalidRun }
+        boundary(path, mode, filters, order, limit)?
+    }
+
+    fn count(filters: Filters) -> u64 fails { RunStoreError } {
+        validate(filters)?
+        try { count_rows(path, mode, filters)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn sqlite_error(stage: smithers.sqlite.Stage, code: i32) -> RunStoreError {
+    if stage is .Decode { return .DecodeFailed }
+    let sqlite_code: Option<i32> = if stage is .Path || stage is .FileType || stage is .Version || stage is .Snapshot { .None } else { .Some(code) }
+    .PersistenceFailed { stage, sqlite_code }
+}
+
+priv fn boundary(path: str, mode: smithers.sqlite.OpenMode, filters: Filters, order: Sort, limit: u64) -> Page
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena } fails { RunStoreError } {
+    try { read_page(path, mode, filters, order, limit)? } catch {
+        smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+        std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+        _ => ?,
+    }
+}
+
+priv fn predicates(filters: Filters) -> str {
+    let clauses = "WHERE 1 = 1"
+    if filters.run_id is .Some { clauses.push(" AND run_id = ?") }
+    if filters.status is .Some { clauses.push(" AND status = ?") }
+    if filters.parent_run_id is .Some { clauses.push(" AND parent_run_id = ?") }
+    if filters.since is .Some { clauses.push(" AND created_at_ms >= ?") }
+    if filters.until is .Some { clauses.push(" AND created_at_ms <= ?") }
+    clauses
+}
+
+priv fn bind_filters(stmt: smithers.sqlite.Statement, filters: Filters) -> i32 needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena
+} fails { smithers.sqlite.Error } {
+    let index: i32 = 1
+    for value in [filters.run_id.clone(), filters.status.clone(), filters.parent_run_id.clone()] {
+        if value is .Some {
+            smithers.sqlite.bind_text(stmt, index, value)?
+            index += 1
+        }
+    }
+    for value in [filters.since, filters.until] {
+        if value is .Some {
+            smithers.sqlite.bind_natural(stmt, index, value)?
+            index += 1
+        }
+    }
+    index
+}
+
+priv fn has_lineage_columns(db: smithers.sqlite.Connection)
+    -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let sql = """
+        SELECT (SELECT count(*) FROM pragma_table_list('flows_runs') WHERE schema = 'main' AND type = 'table'),
+               (SELECT count(*) FROM pragma_table_info('flows_runs', 'main') WHERE name IN ('lineage_id', 'round_ordinal'))
+        """
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail RunStoreError.PersistenceFailed { stage: .Schema, sqlite_code: .None } }
+    if (smithers.sqlite.natural(stmt, 0)? ?? 0) != 1 { fail RunStoreError.PersistenceFailed { stage: .Schema, sqlite_code: .None } }
+    let present = smithers.sqlite.natural(stmt, 1)? ?? 0
+    if present == 1 { fail RunStoreError.DecodeFailed }
+    present == 2
+}
+
+priv fn read_page(path: str, mode: smithers.sqlite.OpenMode, filters: Filters, order: Sort, limit: u64) -> Page needs {
+    smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena
+} fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, mode)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let lineage = if has_lineage_columns(db)? { "lineage_id, round_ordinal" } else { "NULL, NULL" }
+    let sorted = if order is .Newest { "created_at_ms DESC, run_id DESC" } else { "created_at_ms, run_id" }
+    let fields = """
+        run_id, status, created_at_ms, started_at_ms, finished_at_ms, owner_host_id, owner_pid, owner_nonce,
+        heartbeat_at_ms, claim_host_id, claim_pid, claim_nonce, claimed_at_ms, parent_run_id, cancel_requested_at_ms
+        """
+    let where = predicates(filters)
+    let sql = "SELECT $fields, $lineage FROM main.flows_runs $where ORDER BY $sorted LIMIT ?"
+    let runs: Vec<Metadata> = []
+    let truncated = false
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    let limit_index = bind_filters(stmt, filters)?
+    smithers.sqlite.bind_natural(stmt, limit_index, .Some(limit + 1))?
+    while smithers.sqlite.next(stmt)? {
+        let row = metadata(stmt)?
+        if runs.len() == limit { truncated = true; break }
+        runs.push(move row)
+    }
+    // Closing the read-only connection also ends the snapshot transaction.
+    Page { runs: move runs, truncated }
+}
+
+priv fn count_rows(path: str, mode: smithers.sqlite.OpenMode, filters: Filters) -> u64 needs {
+    smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena
+} fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, mode)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let _ = has_lineage_columns(db)?
+    let where = predicates(filters)
+    let stmt = smithers.sqlite.prepare(db, "SELECT count(*) FROM main.flows_runs $where")?
+    defer smithers.sqlite.finalize(move stmt)?
+    let _ = bind_filters(stmt, filters)?
+    if !smithers.sqlite.next(stmt)? { fail RunStoreError.PersistenceFailed { stage: .Schema, sqlite_code: .None } }
+    let .Some(count) = smithers.sqlite.natural(stmt, 0)? else { fail RunStoreError.DecodeFailed }
+    if smithers.sqlite.next(stmt)? { fail RunStoreError.DecodeFailed }
+    count
+}
+
+priv fn identifier(stmt: smithers.sqlite.Statement, col: i32) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, RunStoreError } {
+    let value = smithers.sqlite.text(stmt, col, max_id_units * 3)?
+    if value is .Some(id) && !durable_identifier(id) { fail RunStoreError.DecodeFailed }
+    value
+}
+
+priv fn metadata(stmt: smithers.sqlite.Statement) -> Metadata needs {
+    smithers.sqlite.Native, std.Unsafe
+} fails { smithers.sqlite.Error, RunStoreError } {
+    let .Some(run_id) = identifier(stmt, 0)? else { fail RunStoreError.DecodeFailed }
+    let .Some(status) = smithers.sqlite.text(stmt, 1, 16)? else { fail RunStoreError.DecodeFailed }
+    if !status_valid(status) { fail RunStoreError.DecodeFailed }
+    let .Some(created_at_ms) = smithers.sqlite.natural(stmt, 2)? else { fail RunStoreError.DecodeFailed }
+    let heartbeat_at_ms = smithers.sqlite.natural(stmt, 8)?
+    let claimed_at_ms = smithers.sqlite.natural(stmt, 12)?
+    let owner = owner_tuple(identifier(stmt, 5)?, smithers.sqlite.natural(stmt, 6)?, identifier(stmt, 7)?, heartbeat_at_ms)?
+    let claim = owner_tuple(identifier(stmt, 9)?, smithers.sqlite.natural(stmt, 10)?, identifier(stmt, 11)?, claimed_at_ms)?
+    if !owner_matches(status, owner.is_some()) { fail RunStoreError.DecodeFailed }
+    Metadata {
+        run_id: move run_id, status: move status, created_at_ms,
+        started_at_ms: smithers.sqlite.natural(stmt, 3)?,
+        finished_at_ms: smithers.sqlite.natural(stmt, 4)?,
+        owner: move owner, heartbeat_at_ms, claim: move claim, claimed_at_ms,
+        parent_run_id: identifier(stmt, 13)?,
+        cancel_requested_at_ms: smithers.sqlite.natural(stmt, 14)?,
+        lineage_id: identifier(stmt, 15)?,
+        round_ordinal: smithers.sqlite.natural(stmt, 16)?,
+    }
+}
