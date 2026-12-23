@@ -63,7 +63,7 @@ Use `--parent ID` for ancestry and `--lineage ID --round N` for a lineage round.
 dist/smithers-blood runs cancel RUN_ID --state /absolute/path/to/engine.sqlite --json
 ```
 
-The command records a cancellation request for a pending, running, or suspended run. Add `--lineage` to request cancellation of every eligible round from any member of the lineage. It returns `CancelRequested`, `AlreadyRequested`, `Terminal`, or `NotFound`. Existing requests retain their timestamps. The writer verifies revision publication for every changed round before committing the batch. The engine observes these requests and handles cancellation. Cancellation acknowledgements remain open.
+The command records a cancellation request for a pending, running, or suspended run. Add `--lineage` to request cancellation of every eligible round from any member of the lineage. It returns `CancelRequested`, `AlreadyRequested`, `Terminal`, or `NotFound`. Existing requests retain their timestamps. The writer verifies revision publication for every changed round before committing the batch. A database that stays busy for 1.5 seconds returns `persistence_failed` with SQLite code 5. The engine observes these requests and handles cancellation. Cancellation acknowledgements remain open.
 
 ## Verify
 
@@ -102,9 +102,9 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunCreate.lean` proves properties of the source and revision guards in `revision_published`, the strictly increasing round check in `lineage_admitted`, and the escape range rules in `paired_json_escapes`. The rollback model assumes that the transaction commits only after publication, and that readers see committed transactions. The round model assumes a lineage without concurrent deletions. Native tests use hand-transcribed fixtures from the pinned migrations to exercise revision triggers, generated columns, a busy writer, rollback after publication failure, and competing lineage inserts.
 
-`RunCancel.lean` models the guarded update in `write_cancel`, the outcome fold in `merge_miss`, and the target count in `verify_lineage`. It proves that terminal runs and earlier requests are immutable under the guarded update, that applying two requests leaves the first request in place, and that the lineage count requires a live revision for every targeted round. The model assumes that SQLite serializes the writers and that the receipt holds one distinct ID per targeted round. Native tests exercise competing requests, preservation of a running owner's metadata, and rollback after missing or partial revision publication.
+`RunCancel.lean` models the guarded update in `write_cancel`, the outcome fold in `merge_miss`, and the target count in `verify_lineage`. It proves that terminal runs and earlier requests are immutable under the guarded update, and that the most recent live request in round order wins the outcome fold. The count lemma assumes the SQL join supplies one correct publication verdict per distinct target. The native tests exercise that join, competing requests, a busy writer, preservation of owner and claim metadata, and rollback after missing or partial revision publication.
 
-`test/run_create_upstream.ts` applies the pinned JavaScript journal and run-store migrations and the engine's execution-listing migration to a temporary database. The JavaScript RunStore reads a record Blood creates, Blood reads the next round created by JavaScript, and both observe cancellation requests written by the other. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. The JavaScript RunStore reads a record Blood creates, Blood reads the next round created by JavaScript, and both observe cancellation requests written by the other. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood

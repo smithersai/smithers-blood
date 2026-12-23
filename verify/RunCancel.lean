@@ -46,6 +46,10 @@ def mergeMiss : Miss → Miss → Miss
   | .alreadyRequested n, .notFound => .alreadyRequested n
   | _, current => current
 
+theorem latest_live_request_wins (previous : Miss) (now : Nat) :
+    mergeMiss previous (.alreadyRequested now) = .alreadyRequested now := by
+  cases previous <;> rfl
+
 theorem terminal_cannot_hide_request (atMs : Nat) (history : List Status) :
     history.foldl (fun last status => mergeMiss last (.terminal status)) (.alreadyRequested atMs) =
       .alreadyRequested atMs := by
@@ -80,6 +84,7 @@ theorem full_publication_checks_every_target (rows : List Bool) (full : publishe
 #print axioms request_is_immutable
 #print axioms status_is_unchanged
 #print axioms at_most_one_request
+#print axioms latest_live_request_wins
 #print axioms terminal_cannot_hide_request
 #print axioms published_count_is_bounded
 #print axioms full_publication_checks_every_target

@@ -12,13 +12,10 @@ const require = createRequire(join(flows, "run-store/package.json"))
 const Effect: typeof import("effect/Effect") = await import(pathToFileURL(require.resolve("effect/Effect")).href)
 const EffectLayer: typeof import("effect/Layer") = await import(pathToFileURL(require.resolve("effect/Layer")).href)
 const modules = {
-  migrations: await import(join(flows, "database/src/Migrations.ts")),
+  migrations: await import(join(flows, "engine-store/src/Migrations.ts")),
   sqlite: await import(join(flows, "database/src/bun/BunDatabase.ts")),
   writer: await import(join(flows, "database/src/DurableWriter.ts")),
-  journal: await import(join(flows, "journal/src/Migrations.ts")),
-  runMigrations: await import(join(flows, "run-store/src/Migrations.ts")),
   runs: await import(join(flows, "run-store/src/RunStore.ts")),
-  listing: await import(join(flows, "engine-store/src/migrations/0006_execution_listing.ts")),
 }
 const binary = resolve(process.argv[2])
 const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-create-upstream-"))
@@ -27,15 +24,8 @@ try {
   const filename = join(scratch, "migrated.sqlite")
   const sqlite = modules.sqlite.layer({ filename, settings: {} })
   const runStore = modules.runs.layer.pipe(EffectLayer.provide(modules.writer.layer()), EffectLayer.provide(sqlite))
-  await Effect.runPromise(modules.migrations.run([
-    modules.journal.set,
-    modules.runMigrations.set,
-    {
-      namespace: "engine-store",
-      idOffset: modules.migrations.idBlock * 3,
-      migrations: { "0006_execution_listing": modules.listing.executionListing },
-    },
-  ]).pipe(Effect.provide(sqlite)))
+  const migrations = await Effect.runPromise(modules.migrations.run.pipe(Effect.provide(sqlite)))
+  assert(migrations.some(([id]: [number, string]) => id === 3011))
 
   const data = ' { "flowName": "blood-created", "payload": ["🚀",0,true] } '
   const create = Bun.spawnSync([binary, "runs", "create", "blood-parent", "--state", filename, "--json"], {
