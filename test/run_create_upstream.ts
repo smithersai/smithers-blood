@@ -10,6 +10,7 @@ import assert from "node:assert/strict"
 const flows = resolve(process.cwd(), "packages/smithers/flows")
 const require = createRequire(join(flows, "run-store/package.json"))
 const Effect: typeof import("effect/Effect") = await import(pathToFileURL(require.resolve("effect/Effect")).href)
+const EffectLayer: typeof import("effect/Layer") = await import(pathToFileURL(require.resolve("effect/Layer")).href)
 const modules = {
   migrations: await import(join(flows, "database/src/Migrations.ts")),
   sqlite: await import(join(flows, "database/src/bun/BunDatabase.ts")),
@@ -25,6 +26,7 @@ const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-create-upstre
 try {
   const filename = join(scratch, "migrated.sqlite")
   const sqlite = modules.sqlite.layer({ filename, settings: {} })
+  const runStore = modules.runs.layer.pipe(EffectLayer.provide(modules.writer.layer()), EffectLayer.provide(sqlite))
   await Effect.runPromise(modules.migrations.run([
     modules.journal.set,
     modules.runMigrations.set,
@@ -53,11 +55,7 @@ try {
       lineageId: "blood-parent",
       roundOrdinal: 1,
     })
-  }).pipe(
-    Effect.provide(modules.runs.layer),
-    Effect.provide(modules.writer.layer()),
-    Effect.provide(sqlite),
-  ))
+  }).pipe(Effect.provide(runStore)))
 
   const read = Bun.spawnSync([binary, "runs", "get", "js-round", "--state", filename, "--json"])
   assert.equal(read.exitCode, 0, read.stderr.toString())
@@ -79,11 +77,7 @@ try {
     assert.deepEqual(yield* store.requestCancel("blood-parent", requested.requestedAtMs), {
       _tag: "CancelRequested", requestedAtMs: requested.requestedAtMs,
     })
-  }).pipe(
-    Effect.provide(modules.runs.layer),
-    Effect.provide(modules.writer.layer()),
-    Effect.provide(sqlite),
-  ))
+  }).pipe(Effect.provide(runStore)))
   const retry = Bun.spawnSync([binary, "runs", "cancel", "blood-parent", "--state", filename, "--json"])
   assert.equal(retry.exitCode, 0, retry.stderr.toString())
   assert.deepEqual(JSON.parse(retry.stdout.toString()), {
@@ -102,6 +96,29 @@ try {
   } finally {
     db.close()
   }
+
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    for (const round of [2, 3]) {
+      yield* store.create(`js-round-${round}`, '{"flowName":"another-round"}', {
+        parentRunId: "js-round", lineageId: "blood-parent", roundOrdinal: round,
+      })
+    }
+  }).pipe(Effect.provide(runStore)))
+  const lineage = Bun.spawnSync([binary, "runs", "cancel", "js-round-2", "--state", filename, "--json", "--lineage"])
+  assert.equal(lineage.exitCode, 0, lineage.stderr.toString())
+  const batch = JSON.parse(lineage.stdout.toString())
+  assert.equal(batch._tag, "CancelRequested")
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    assert.deepEqual(yield* store.requestCancelLineage("blood-parent", batch.requestedAtMs + 1), {
+      _tag: "AlreadyRequested", requestedAtMs: batch.requestedAtMs,
+    })
+    for (const round of [2, 3]) {
+      const row = yield* store.get(`js-round-${round}`)
+      assert.equal(row.cancelRequestedAtMs, batch.requestedAtMs)
+    }
+  }).pipe(Effect.provide(runStore)))
   console.log("Pinned Smithers migrator and RunStore interoperated with the Blood CLI in both directions.")
 } finally {
   rmSync(scratch, { recursive: true })

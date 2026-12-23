@@ -12,18 +12,55 @@ priv fn classify_request(status: str, requested_at: Option<u64>) -> RequestCance
     .AlreadyRequested { requested_at_ms }
 }
 
-priv fn cancel_miss(db: smithers.sqlite.Connection, run_id: str) -> RequestCancelOutcome
+priv const lineage_root: str = "(SELECT coalesce(lineage_id, run_id) FROM main.flows_runs WHERE run_id = ?1)";
+priv const lineage_members: str = "(lineage_id = $lineage_root OR (run_id = $lineage_root AND (lineage_id IS NULL OR lineage_id = $lineage_root)))";
+
+priv fn merge_miss(move previous: RequestCancelOutcome, move current: RequestCancelOutcome) -> RequestCancelOutcome {
+    if previous is .AlreadyRequested && !(current is .AlreadyRequested) { return move previous }
+    move current
+}
+
+priv fn cancel_miss(db: smithers.sqlite.Connection, run_id: str, lineage: bool) -> RequestCancelOutcome
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, RunStoreError } {
-    let stmt = smithers.sqlite.prepare(db,
-        "SELECT status, cancel_requested_at_ms FROM main.flows_runs WHERE run_id = ?")?
+    let selection = if lineage { "$lineage_members ORDER BY coalesce(round_ordinal, 0), run_id" } else { "run_id = ?1" }
+    let stmt = smithers.sqlite.prepare(db, "SELECT status, cancel_requested_at_ms FROM main.flows_runs WHERE $selection")?
     defer smithers.sqlite.finalize(move stmt)?
     smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
-    if !smithers.sqlite.next(stmt)? { return .NotFound }
-    let .Some(status) = smithers.sqlite.text(stmt, 0, 9)? else { fail RunStoreError.DecodeFailed }
-    let requested_at: Option<u64> = if terminal_status(status) { .None } else { smithers.sqlite.natural(stmt, 1)? }
-    if smithers.sqlite.next(stmt)? { fail RunStoreError.DecodeFailed }
-    classify_request(status, requested_at)?
+    let outcome: RequestCancelOutcome = .NotFound
+    while smithers.sqlite.next(stmt)? {
+        let .Some(status) = smithers.sqlite.text(stmt, 0, 9)? else { fail RunStoreError.DecodeFailed }
+        let requested_at: Option<u64> = if terminal_status(status) { .None } else { smithers.sqlite.natural(stmt, 1)? }
+        outcome = merge_miss(move outcome, move classify_request(status, requested_at)?)
+    }
+    move outcome
+}
+
+test "lineage cancellation misses keep the latest live request or latest terminal state" (seed: u64, mut tape: std.Tape) {
+    let outcomes: RequestCancelOutcome = .NotFound
+    let lived: Option<u64> = .None
+    let terminal = ""
+    let terminal_names = ["completed", "failed", "cancelled"]
+    let count = tape.pick(32)
+    for _ in 0..count {
+        let code = tape.pick(4)
+        if code == 3 {
+            let time = tape.draw<u64>() & max_safe
+            outcomes = merge_miss(move outcomes, .AlreadyRequested { requested_at_ms: time })
+            lived = .Some(time)
+        } else {
+            let status = terminal_names[code]
+            outcomes = merge_miss(move outcomes, .Terminal { status: status.clone() })
+            terminal = status.clone()
+        }
+    }
+    if lived is .Some(time) {
+        assert outcomes is .AlreadyRequested { requested_at_ms } && requested_at_ms == time
+    } else if count == 0 {
+        assert outcomes is .NotFound
+    } else {
+        assert outcomes is .Terminal { status } && status == terminal
+    }
 }
 
 test "cancellation misses report terminal state before an earlier request" {
@@ -79,7 +116,7 @@ priv fn cancel_row(path: str, run_id: str, now: u64) -> RequestCancelOutcome nee
     check_write_schema(db)?
     let before = read_position(db)?
     let updated = write_cancel(db, run_id, now)?
-    let outcome = cancel_miss(db, run_id)?
+    let outcome = cancel_miss(db, run_id, false)?
     let result = if updated {
         if !(outcome is .AlreadyRequested { requested_at_ms } && requested_at_ms == now) {
             fail location_failure()
@@ -87,6 +124,78 @@ priv fn cancel_row(path: str, run_id: str, now: u64) -> RequestCancelOutcome nee
         let _ = revision_published(db, run_id, before)?
         RequestCancelOutcome.CancelRequested { requested_at_ms: now }
     } else { move outcome }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move result
+}
+
+priv fn stage_lineage(db: smithers.sqlite.Connection, run_id: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    // The receipt contains only IDs and is private to this connection.
+    smithers.sqlite.execute(db, "CREATE TEMP TABLE cancel_targets (run_id TEXT PRIMARY KEY) WITHOUT ROWID")?
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO temp.cancel_targets SELECT run_id FROM main.flows_runs
+        WHERE $lineage_members AND cancel_requested_at_ms IS NULL AND status NOT IN ('completed', 'failed', 'cancelled')")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn has_lineage_targets(db: smithers.sqlite.Connection) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM temp.cancel_targets LIMIT 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn request_lineage(db: smithers.sqlite.Connection, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_runs SET cancel_requested_at_ms = ?1
+        WHERE run_id IN (SELECT run_id FROM temp.cancel_targets)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_natural(stmt, 1, .Some(now))?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn verify_lineage(db: smithers.sqlite.Connection, before: Position, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let after = read_position(db)?
+    if before.source != after.source || before.revision >= after.revision { fail location_failure() }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT (SELECT count(*) FROM temp.cancel_targets), count(DISTINCT c.run_id), max(c.revision)
+        FROM temp.cancel_targets AS t
+        LEFT JOIN main.flows_runs AS r ON t.run_id = r.run_id AND r.cancel_requested_at_ms = ?1
+          AND r.status IN ('pending', 'running', 'suspended')
+        LEFT JOIN main.flows_run_changes AS c ON r.run_id = c.run_id AND c.deleted = 0
+          AND c.revision > ?2 AND c.revision <= ?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_natural(stmt, 1, .Some(now))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(before.revision))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(after.revision))?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    if smithers.sqlite.natural(stmt, 0)? != smithers.sqlite.natural(stmt, 1)? { fail location_failure() }
+    if smithers.sqlite.natural(stmt, 2)? != .Some(after.revision) { fail location_failure() }
+}
+
+priv fn cancel_lineage(path: str, run_id: str, now: u64) -> RequestCancelOutcome needs {
+    smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena
+} fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let before = read_position(db)?
+    stage_lineage(db, run_id)?
+    let result = if has_lineage_targets(db)? {
+        request_lineage(db, now)?
+        verify_lineage(db, before, now)?
+        RequestCancelOutcome.CancelRequested { requested_at_ms: now }
+    } else { cancel_miss(db, run_id, true)? }
     smithers.sqlite.execute(db, "COMMIT")?
     move result
 }

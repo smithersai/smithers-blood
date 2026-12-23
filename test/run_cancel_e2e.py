@@ -13,9 +13,9 @@ binary = Path(sys.argv[1]).resolve()
 fixtures = Path(__file__).with_name("fixtures")
 
 
-def invoke(db, run_id):
+def invoke(db, run_id, *options):
     return subprocess.run(
-        [binary, "runs", "cancel", run_id, "--state", db, "--json"],
+        [binary, "runs", "cancel", run_id, "--state", db, "--json", *options],
         capture_output=True, timeout=8,
     )
 
@@ -69,6 +69,37 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-cancel-") as directory:
         assert responses[0]["requestedAtMs"] == responses[1]["requestedAtMs"]
         assert revision(peer) == before + 1
 
+        # Resolve membership from any round. Prior requests and settled rounds
+        # retain their metadata, and a different lineage remains untouched.
+        peer.executemany("""INSERT INTO flows_runs
+            (run_id, status, created_at_ms, cancel_requested_at_ms, lineage_id, round_ordinal, state_json)
+            VALUES (?, ?, 1, ?, ?, ?, '{}')""", [
+                ("line-root", "completed", None, None, None),
+                ("line-1", "pending", 8, "line-root", 1),
+                ("line-2", "pending", None, "line-root", 2),
+                ("line-3", "suspended", None, "line-root", 3),
+                ("line-4", "failed", 9, "line-root", 4),
+                ("unrelated", "pending", None, None, None),
+                ("failed-root", "pending", None, None, None),
+                ("failed-round", "pending", None, "failed-root", 1),
+            ])
+        peer.commit()
+        before = revision(peer)
+        assert reply(invoke(db, "missing", "--lineage")) == {"_tag": "NotFound"}
+        response = reply(invoke(db, "line-1", "--lineage"))
+        assert response["_tag"] == "CancelRequested"
+        request = response["requestedAtMs"]
+        assert revision(peer) == before + 2
+        assert peer.execute("""SELECT run_id, cancel_requested_at_ms FROM flows_runs
+            WHERE run_id LIKE 'line-%' OR run_id = 'unrelated' ORDER BY run_id""").fetchall() == [
+                ("line-1", 8), ("line-2", request), ("line-3", request), ("line-4", 9),
+                ("line-root", None), ("unrelated", None),
+            ]
+        assert reply(invoke(db, "line-root", "--lineage")) == {"_tag": "AlreadyRequested", "requestedAtMs": request}
+        peer.execute("UPDATE flows_runs SET status = 'completed' WHERE run_id IN ('line-1', 'line-2', 'line-3')")
+        peer.commit()
+        assert reply(invoke(db, "line-2", "--lineage")) == {"_tag": "Terminal", "status": "failed"}
+
         peer.execute("DROP TRIGGER flows_runs_revision_update")
         assert peer.execute("SELECT cancel_requested_at_ms FROM flows_runs WHERE run_id = 'broken'").fetchone() == (None,)
         before = revision(peer)
@@ -77,5 +108,16 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-cancel-") as directory:
         assert rejected.stderr == b"RunStoreError: persistence_failed (schema)\n", rejected
         assert revision(peer) == before
         assert peer.execute("SELECT cancel_requested_at_ms FROM flows_runs WHERE run_id = 'broken'").fetchone() == (None,)
+        peer.executescript("""
+            CREATE TRIGGER selective_update AFTER UPDATE ON flows_runs WHEN NEW.run_id = 'failed-root' BEGIN
+                UPDATE flows_run_source SET revision = revision + 1 WHERE singleton = 1;
+                UPDATE flows_run_changes SET revision = (SELECT revision FROM flows_run_source) WHERE run_id = NEW.run_id;
+            END;
+        """)
+        rejected_lineage = invoke(db, "failed-round", "--lineage")
+        assert rejected_lineage.returncode == 1 and not rejected_lineage.stdout, rejected_lineage
+        assert rejected_lineage.stderr == b"RunStoreError: persistence_failed (schema)\n", rejected_lineage
+        assert revision(peer) == before
+        assert peer.execute("SELECT cancel_requested_at_ms FROM flows_runs WHERE run_id LIKE 'failed-%'").fetchall() == [(None,), (None,)]
 
-print("Cancellation passed native status, idempotence, revision, competing request, and rollback fixtures.")
+print("Cancellation passed native status, idempotence, lineage selection, revision, contention, and rollback fixtures.")

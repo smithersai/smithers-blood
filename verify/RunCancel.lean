@@ -37,9 +37,51 @@ theorem at_most_one_request (row : Row) (first second : Nat) :
   · simp [update, done]
   · cases h : row.requestedAt <;> simp [update, done, h]
 
+inductive Miss where
+  | notFound | terminal (status : Status) | alreadyRequested (atMs : Nat)
+  deriving DecidableEq
+
+def mergeMiss : Miss → Miss → Miss
+  | .alreadyRequested n, .terminal _ => .alreadyRequested n
+  | .alreadyRequested n, .notFound => .alreadyRequested n
+  | _, current => current
+
+theorem terminal_cannot_hide_request (atMs : Nat) (history : List Status) :
+    history.foldl (fun last status => mergeMiss last (.terminal status)) (.alreadyRequested atMs) =
+      .alreadyRequested atMs := by
+  induction history with
+  | nil => rfl
+  | cons _ _ step => exact step
+
+/-- One bit for each distinct target row in the SQLite receipt. -/
+def publishedCount : List Bool → Nat
+  | [] => 0
+  | good :: tail => good.toNat + publishedCount tail
+
+theorem published_count_is_bounded (rows : List Bool) : publishedCount rows ≤ rows.length := by
+  induction rows with
+  | nil => decide
+  | cons good tail bounded => cases good <;> simp [publishedCount] <;> omega
+
+theorem full_publication_checks_every_target (rows : List Bool) (full : publishedCount rows = rows.length) :
+    ∀ bit ∈ rows, bit = true := by
+  induction rows with
+  | nil => simp
+  | cons good tail step =>
+    have bounded := published_count_is_bounded tail
+    cases good with
+    | false => simp [publishedCount] at full; omega
+    | true =>
+      simp [publishedCount] at full
+      simp only [List.mem_cons, forall_eq_or_imp]
+      exact ⟨True.intro, step (by omega)⟩
+
 #print axioms terminal_is_unchanged
 #print axioms request_is_immutable
 #print axioms status_is_unchanged
 #print axioms at_most_one_request
+#print axioms terminal_cannot_hide_request
+#print axioms published_count_is_bounded
+#print axioms full_publication_checks_every_target
 
 end Smithers.RunCancel
