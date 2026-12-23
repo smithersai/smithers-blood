@@ -1,7 +1,7 @@
 namespace smithers;
 
 @derive(Copy)
-priv enum RunVerb { Get, List, Count }
+priv enum RunVerb { Get, List, Count, Create }
 
 priv struct RunCommand {
     path: str,
@@ -10,6 +10,8 @@ priv struct RunCommand {
     filters: run_store.Filters,
     order: run_store.Sort,
     limit: u64,
+    lineage: Option<str>,
+    round: Option<u64>,
 }
 
 @derive(Copy)
@@ -32,16 +34,19 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
         "get" => .Get,
         "list" => .List,
         "count" => .Count,
+        "create" => .Create,
         _ => fail RunUsageError {},
     }
     let path: Option<str> = .None
-    let mode: sqlite.OpenMode = .Live
+    let mode: sqlite.OpenMode = if verb is .Create { .Writer } else { .Live }
     let json = false
     let filters = run_store.Filters {}
     let order: run_store.Sort = .Newest
     let limit: u64 = 100
+    let lineage: Option<str> = .None
+    let round: Option<u64> = .None
     let at: u64 = 2
-    if verb is .Get {
+    if verb is .Get || verb is .Create {
         if at == args.len() || args[at].starts_with("--") { fail RunUsageError {} }
         if !run_store.durable_identifier(args[at]) { fail RunUsageError {} }
         filters.run_id = .Some(args[at].clone())
@@ -53,12 +58,27 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
         at += 1
         if !seen.insert(flag.clone()) { fail RunUsageError {} }
         if flag == "--json" { json = true; continue }
-        if flag == "--snapshot" { mode = .Snapshot; continue }
+        if flag == "--snapshot" {
+            if verb is .Create { fail RunUsageError {} }
+            mode = .Snapshot
+            continue
+        }
         if at == args.len() || args[at].starts_with("--") { fail RunUsageError {} }
         let value = args[at]
         at += 1
         if flag == "--state" { path = .Some(value.clone()); continue }
         if verb is .Get { fail RunUsageError {} }
+        if verb is .Create && flag != "--parent" {
+            match flag {
+                "--lineage" => {
+                    if !run_store.durable_identifier(value) { fail RunUsageError {} }
+                    lineage = .Some(value.clone())
+                },
+                "--round" => { round = .Some(run_epoch(value)?) },
+                _ => fail RunUsageError {},
+            }
+            continue
+        }
         match flag {
             "--run-id" => {
                 if !run_store.durable_identifier(value) { fail RunUsageError {} }
@@ -85,13 +105,13 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
             _ => fail RunUsageError {},
         }
     }
-    if !json { fail RunUsageError {} }
+    if !json || lineage.is_some() != round.is_some() { fail RunUsageError {} }
     if filters.since is .Some(since) && filters.until is .Some(until) && since > until {
         fail RunUsageError {}
     }
     let .Some(db) = path else { fail RunUsageError {} }
     if db.is_empty() { fail RunUsageError {} }
-    RunCommand { path: db, verb, mode, filters: move filters, order, limit }
+    RunCommand { path: db, verb, mode, filters: move filters, order, limit, lineage: move lineage, round }
 }
 
 @derive(Copy, std.Json)
@@ -100,6 +120,15 @@ priv struct RunCount { pub count: u64 }
 priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys.Stdio } {
     try {
         match command.verb {
+            .Create => {
+                let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
+                let bytes = read_input(run_store.maximum_state_bytes)?
+                let state = try { bytes.into_str()? } catch { std.Malformed { .. } => fail run_store.RunStoreError.InvalidRun }
+                write_document(run_store.RunStore.create(run_store.Create {
+                    run_id: id.clone(), state: move state, parent: command.filters.parent_run_id.clone(),
+                    lineage: command.lineage.clone(), round: command.round,
+                })?)?
+            },
             .Get => {
                 let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
                 write_document(run_store.RunStore.get(id)?)?
@@ -114,6 +143,11 @@ priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys
     } catch {
         run_store.RunStoreError.InvalidRun => { std.sys.Stdio.eprintln("RunStoreError: invalid_run"); 1 },
         run_store.RunStoreError.NotFoundRow => { std.sys.Stdio.eprintln("RunStoreError: not_found_row"); 1 },
+        InputTooLarge {} => { std.sys.Stdio.eprintln("ResourceLimitError"); 1 },
+        run_store.RunStoreError.Constraint { sqlite_code } => {
+            std.sys.Stdio.eprintln("RunStoreError: constraint (SQLite $sqlite_code)")
+            1
+        },
         run_store.RunStoreError.DecodeFailed => { std.sys.Stdio.eprintln("RunStoreError: decode_failed"); 1 },
         run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } => {
             if sqlite_code is .Some(code) {

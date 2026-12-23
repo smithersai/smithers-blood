@@ -47,6 +47,16 @@ Use `--snapshot` for an offline, checkpointed single-file copy that will stay un
 
 `list` and `count` share the `--run-id`, `--status`, `--parent`, `--since`, and `--until` filters. Time bounds are inclusive epoch milliseconds. `list` defaults to newest first and 100 records, accepts `--sort oldest`, and reports truncation at the selected limit of up to 200. Cursor pagination and the Control journal's product-status projection are still open.
 
+## Create a durable run record
+
+```sh
+dist/smithers-blood runs create RUN_ID --state /absolute/path/to/engine.sqlite --json < state.json
+```
+
+`runs create` inserts a pending record in an existing Smithers SQLite database and returns the committed timestamp and revision. The writer requires run-store migrations 1001 through 1003 and checks installed run-store and engine-store migration names against the pinned source. It preserves the admitted JSON text, checks depth, value counts and UTF-16 escape pairs, and caps standard input at 16 MiB. State admission checks the durable JSON representation. Workflow-specific state and execution admission are handled separately by the engine.
+
+Use `--parent ID` for ancestry and `--lineage ID --round N` for a lineage round. The writer serializes lineage admission, enables foreign keys, and checks the engine's revision record within the insert transaction. Missing revision publication rolls the insert back. All SQLite constraints use the Smithers `constraint` category with an extended SQLite code. If the process exits after committing and before printing its response, check the run ID with `runs get` before retrying.
+
 ## Verify
 
 ```sh
@@ -55,15 +65,19 @@ blood test -k 'budget agrees with checked addition' --fuzz 10000
 blood test -k 'frontmatter recognizes generated fence boundaries' --fuzz 10000
 blood test -k 'admission agrees with independent eligible-candidate selection' --fuzz 10000
 blood test -k 'run metadata validation follows the independent tuple and UTF-16 rules' --fuzz 10000
+blood test -k 'run create state budget matches independent flat-array counts' --fuzz 10000
+blood test -k 'run create accepts only paired surrogate escapes' --fuzz 10000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
 python3 test/scheduling_e2e.py dist/smithers-blood
 python3 test/run_store_e2e.py dist/smithers-blood
+python3 test/run_create_e2e.py dist/smithers-blood
 lean -DwarningAsError=true verify/CatalogBudget.lean
 lean -DwarningAsError=true verify/DiscoveryBounds.lean
 lean -DwarningAsError=true verify/Scheduling.lean
 lean -DwarningAsError=true verify/RunMetadata.lean
+lean -DwarningAsError=true verify/RunCreate.lean
 ```
 
 The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
@@ -74,6 +88,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunMetadata.lean` models `owner_tuple`, `owner_matches`, the identifier byte prefilter, and the page lookahead. It proves complete fencing tuples for running rows, absence of owners on other statuses, refusal of partial identities, and the 201-row lookahead bound. The model assumes a validated UTF-8 value and SQLite's typed column interface. Native fixtures exercise the pinned SQLite schema with an open WAL writer and offline copies, observe committed rows while excluding uncommitted writes, and check refusal of malformed metadata. The SQLite binding test releases the Blood arena before stepping the prepared statement, then verifies that SQLite retained its own text copy. On the development Mac, the system ASan runtime stalled before the test entry point. Running with `BLOOD_CC=/opt/homebrew/opt/llvm@23/bin/clang BLOOD_TEST_CC=clang` passed.
 
+`RunCreate.lean` proves properties of the source and revision guards in `revision_published`, the strictly increasing round check in `lineage_admitted`, and the escape range rules in `paired_json_escapes`. The rollback model assumes that the transaction commits only after publication, and that readers see committed transactions. The round model assumes a lineage without concurrent deletions. Native tests use hand-transcribed fixtures from the pinned migrations to exercise revision triggers, generated columns, a busy writer, rollback after publication failure, and competing lineage inserts. A fixture produced by the pinned JS migrator remains a separate verification step.
+
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, and read-only inspection of the Smithers engine database. Remote Control, workflow execution, durable writes, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, read-only inspection of the Smithers engine database, and durable pending-run creation. Remote Control, workflow execution, fenced ownership and recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)

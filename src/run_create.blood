@@ -1,0 +1,252 @@
+namespace smithers.run_store;
+
+pub const maximum_state_bytes: u64 = 16 * 1024 * 1024;
+const maximum_state_depth: u64 = 128;
+const maximum_state_values: u64 = 100000;
+
+priv fn validate_create(input: Create) fails { RunStoreError } {
+    if !durable_identifier(input.run_id) || input.run_id.starts_with("flows.companion/") {
+        fail RunStoreError.InvalidRun
+    }
+    if input.parent is .Some(id) && !durable_identifier(id) { fail RunStoreError.InvalidRun }
+    if input.lineage is .Some(id) && !durable_identifier(id) { fail RunStoreError.InvalidRun }
+    if input.lineage.is_some() != input.round.is_some() { fail RunStoreError.InvalidRun }
+    if input.round is .Some(round) && round > max_safe { fail RunStoreError.InvalidRun }
+    if input.state.is_empty() || input.state.len() > maximum_state_bytes || input.state.contains("\0") {
+        fail RunStoreError.InvalidRun
+    }
+    let value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(input.state), maximum_state_depth)?
+    } catch {
+        std.json.Bad { .. } => fail RunStoreError.InvalidRun,
+    }
+    if !paired_json_escapes(input.state) { fail RunStoreError.InvalidRun }
+    let remaining = maximum_state_values
+    charge_state(value, 0, mut remaining)?
+}
+
+priv fn escaped_unit(text: str, start: u64) -> Option<u64> {
+    if text.len() - start < 6 || text.byte(start) != '\\' || text.byte(start + 1) != 'u' { return .None }
+    let unit: u64 = 0
+    for i in start + 2..start + 6 {
+        let byte = text.byte(i)
+        let hex = if std.text.is_ascii_digit(byte) { byte - '0' } else {
+            let lower = byte | 0x20
+            if lower < 'a' || lower > 'f' { return .None }
+            lower - 'a' + 10
+        }
+        unit = unit * 16 + hex.to_u64()
+    }
+    .Some(unit)
+}
+
+// The JSON decoder accepts isolated UTF-16 escapes. Validate the original
+// spelling so durable text has the same surrogate rule as Smithers JS.
+priv fn paired_json_escapes(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '\\' { i += 1; continue }
+        if text.len() - i < 2 { return false }
+        if text.byte(i + 1) != 'u' { i += 2; continue }
+        let .Some(unit) = escaped_unit(text, i) else { return false }
+        i += 6
+        if unit < 0xd800 || unit > 0xdfff { continue }
+        if unit >= 0xdc00 { return false }
+        let .Some(low) = escaped_unit(text, i) else { return false }
+        if low < 0xdc00 || low > 0xdfff { return false }
+        i += 6
+    }
+    true
+}
+
+priv fn charge_state(value: std.json.Value, depth: u64, mut remaining: u64)
+    fails { RunStoreError } {
+    if depth > maximum_state_depth || remaining == 0 { fail RunStoreError.InvalidRun }
+    remaining -= 1
+    match value {
+        .Number { value: number } => {
+            let parsed = try { std.num.parse_f64(number.text)? } catch { _ => fail RunStoreError.InvalidRun }
+            if !std.f64.is_finite(parsed) { fail RunStoreError.InvalidRun }
+        },
+        .List { items } => {
+            if items.len() > remaining { fail RunStoreError.InvalidRun }
+            for item in std.buf.view_of(items) { charge_state(item, depth + 1, mut remaining)? }
+        },
+        .Object { values, .. } => {
+            if values.len() > remaining { fail RunStoreError.InvalidRun }
+            for item in std.buf.view_of(values) { charge_state(item, depth + 1, mut remaining)? }
+        },
+        _ => (),
+    }
+}
+
+priv struct Position { source: str, revision: u64 }
+
+priv fn location_failure() -> RunStoreError {
+    .PersistenceFailed { stage: .Schema, sqlite_code: .None }
+}
+
+priv fn check_write_schema(db: smithers.sqlite.Connection) needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena
+} fails { smithers.sqlite.Error, RunStoreError } {
+    if !has_lineage_columns(db)? { fail location_failure() }
+    let stmt = smithers.sqlite.prepare(db, """
+        WITH supported(id, name) AS (VALUES
+          (1001, 'run-store_initial'), (1002, 'run-store_lineage'),
+          (1003, 'run-store_execution_revisions'), (1004, 'run-store_waiting_request'),
+          (1005, 'run-store_run_progress'), (3001, 'engine-store_initial'),
+          (3002, 'engine-store_selection_store'), (3003, 'engine-store_plan_inputs'),
+          (3004, 'engine-store_plan_environment'), (3005, 'engine-store_plan_merges'),
+          (3006, 'engine-store_execution_listing'), (3007, 'engine-store_run_parent_sequence'),
+          (3008, 'engine-store_deferred_consumption'), (3009, 'engine-store_deferred_clock_facts'),
+          (3010, 'engine-store_pending_cancellation'), (3011, 'engine-store_parked_run_page')
+        ) SELECT
+          (SELECT count(*) FROM main.flows_migrations AS m JOIN supported AS s
+            ON m.migration_id = s.id AND m.name = s.name WHERE s.id BETWEEN 1001 AND 1003),
+          (SELECT count(*) FROM main.flows_migrations AS m
+            WHERE (m.migration_id BETWEEN 1000 AND 1999 OR m.migration_id BETWEEN 3000 AND 3999)
+              AND NOT EXISTS (SELECT 1 FROM supported AS s WHERE m.migration_id = s.id AND m.name = s.name))
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    if (smithers.sqlite.natural(stmt, 0)? ?? 0) != 3 { fail location_failure() }
+    if (smithers.sqlite.natural(stmt, 1)? ?? 1) != 0 { fail location_failure() }
+}
+
+priv fn read_position(db: smithers.sqlite.Connection) -> Position
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT source, revision FROM main.flows_run_source WHERE singleton = 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    let .Some(source) = smithers.sqlite.text(stmt, 0, 32)? else { fail location_failure() }
+    let .Some(revision) = smithers.sqlite.natural(stmt, 1)? else { fail location_failure() }
+    if source.len() != 32 { fail location_failure() }
+    for i in 0..source.len() {
+        let byte = source.byte(i)
+        if !std.text.is_ascii_digit(byte) && (byte < 'a' || byte > 'f') { fail location_failure() }
+    }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    Position { source: move source, revision }
+}
+
+priv fn lineage_admitted(db: smithers.sqlite.Connection, input: Create) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error } {
+    let .Some(root) = input.lineage else { return true }
+    if root == input.run_id { return true }
+    let sql = """
+        SELECT 1 FROM main.flows_runs
+         WHERE run_id = ?1 OR (
+           run_id = ?2 AND (lineage_id IS NULL OR lineage_id = ?2)
+           AND EXISTS (SELECT 1 FROM main.flows_runs WHERE run_id = ?3
+                AND (lineage_id = ?2 OR (run_id = ?2 AND lineage_id IS NULL)))
+           AND ?4 > (SELECT max(coalesce(round_ordinal,0)) FROM main.flows_runs
+                WHERE lineage_id = ?2 OR (run_id = ?2 AND lineage_id IS NULL))
+         ) LIMIT 1
+        """
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(input.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, input.lineage)?
+    smithers.sqlite.bind_text(stmt, 3, input.parent)?
+    smithers.sqlite.bind_natural(stmt, 4, input.round)?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn insert_run(db: smithers.sqlite.Connection, input: Create, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_runs
+          (run_id, status, created_at_ms, parent_run_id, lineage_id, round_ordinal, state_json)
+        VALUES (?, 'pending', ?, ?, ?, ?, ?)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(input.run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(now))?
+    smithers.sqlite.bind_text(stmt, 3, input.parent)?
+    smithers.sqlite.bind_text(stmt, 4, input.lineage)?
+    smithers.sqlite.bind_natural(stmt, 5, input.round)?
+    smithers.sqlite.bind_text(stmt, 6, .Some(input.state.clone()))?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn revision_published(db: smithers.sqlite.Connection, run_id: str, previous: Position) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let next = read_position(db)?
+    if next.source != previous.source || next.revision <= previous.revision {
+        fail location_failure()
+    }
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT revision, deleted FROM main.flows_run_changes WHERE run_id = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    if (smithers.sqlite.natural(stmt, 0)? ?? 0) != next.revision { fail location_failure() }
+    if (smithers.sqlite.natural(stmt, 1)? ?? 1) != 0 { fail location_failure() }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    next.revision
+}
+
+priv fn create_row(path: str, input: Create, now: u64) -> Created needs {
+    smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena
+} fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    // SQLite rolls an open transaction back when the last handle is closed.
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let previous = read_position(db)?
+    if previous.revision == max_safe { fail location_failure() }
+    if !lineage_admitted(db, input)? { fail RunStoreError.InvalidRun }
+    insert_run(db, input, now)?
+    let revision = revision_published(db, input.run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    Created { created_at_ms: now, revision }
+}
+
+test "durable state admits exactly the checked leaf budget" {
+    let value = try { std.json.Value.parse("[1,{\"v\":[true,null]},2]")? } catch { _ => fail RunStoreError.InvalidRun }
+    let full: u64 = 7
+    charge_state(value, 0, mut full)?
+    assert full == 0
+    let short: u64 = 6
+    assert (try charge_state(value, 0, mut short)) is .Err(RunStoreError.InvalidRun)
+}
+
+test "run create state budget matches independent flat-array counts" (seed: u64, mut tape: std.Tape) {
+    let size = tape.pick(30)
+    let budget = tape.pick(32)
+    let input = std.bytes.Bytes.new()
+    input.push_byte('[')
+    for i in 0..size {
+        if i != 0 { input.push_byte(',') }
+        input.push_byte('0')
+    }
+    input.push_byte(']')
+    let parsed = try { std.json.Value.parse_bytes(input.view_of())? } catch { _ => fail RunStoreError.InvalidRun }
+    let remaining = budget
+    let result = try charge_state(parsed, 0, mut remaining)
+    if budget > size {
+        assert result is .Ok
+        assert remaining == budget - size - 1
+    } else {
+        assert result is .Err(RunStoreError.InvalidRun)
+    }
+}
+
+test "run create accepts only paired surrogate escapes" (seed: u64, mut tape: std.Tape) {
+    let ordinary = ["a", "\\u0061", "\\\\uD800", "🚀"]
+    let high = ["\\uD800", "\\udbFF"]
+    let low = ["\\uDC00", "\\udfff"]
+    let first = tape.pick(3)
+    let second = tape.pick(3)
+    let pick1 = tape.pick(4)
+    let pick2 = tape.pick(4)
+    let left = if first == 1 { high[pick1 % 2] } else if first == 2 { low[pick1 % 2] } else { ordinary[pick1] }
+    let right = if second == 1 { high[pick2 % 2] } else if second == 2 { low[pick2 % 2] } else { ordinary[pick2] }
+    let accepted = (first == 0 && second == 0) || (first == 1 && second == 2)
+    assert paired_json_escapes("\"$left$right\"") == accepted
+}
