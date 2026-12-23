@@ -53,7 +53,7 @@ Use `--snapshot` for an offline, checkpointed single-file copy that will stay un
 dist/smithers-blood runs create RUN_ID --state /absolute/path/to/engine.sqlite --json < state.json
 ```
 
-`runs create` inserts a pending record in an existing Smithers SQLite database and returns the committed timestamp and revision. The writer requires run-store migrations 1001 through 1003 and checks installed run-store and engine-store migration names against the pinned source. It preserves the admitted JSON text, checks depth, value counts and UTF-16 escape pairs, and caps standard input at 16 MiB. State admission checks the durable JSON representation. Workflow-specific state and execution admission are handled separately by the engine.
+`runs create` inserts a pending record in an existing Smithers SQLite database and returns the committed timestamp and revision. The writer requires run-store migrations 1001 through 1003 and checks installed run-store and engine-store migration names against the pinned source. It preserves the admitted JSON text, checks depth, value counts and UTF-16 escape pairs, and caps standard input at 16 MiB. The checks include members shadowed by duplicate JSON keys. Workflow-specific state and execution admission are handled by the engine.
 
 Use `--parent ID` for ancestry and `--lineage ID --round N` for a lineage round. The writer serializes lineage admission, enables foreign keys, and checks the engine's revision record within the insert transaction. Missing revision publication rolls the insert back. All SQLite constraints use the Smithers `constraint` category with an extended SQLite code. If the process exits after committing and before printing its response, check the run ID with `runs get` before retrying.
 
@@ -88,7 +88,13 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunMetadata.lean` models `owner_tuple`, `owner_matches`, the identifier byte prefilter, and the page lookahead. It proves complete fencing tuples for running rows, absence of owners on other statuses, refusal of partial identities, and the 201-row lookahead bound. The model assumes a validated UTF-8 value and SQLite's typed column interface. Native fixtures exercise the pinned SQLite schema with an open WAL writer and offline copies, observe committed rows while excluding uncommitted writes, and check refusal of malformed metadata. The SQLite binding test releases the Blood arena before stepping the prepared statement, then verifies that SQLite retained its own text copy. On the development Mac, the system ASan runtime stalled before the test entry point. Running with `BLOOD_CC=/opt/homebrew/opt/llvm@23/bin/clang BLOOD_TEST_CC=clang` passed.
 
-`RunCreate.lean` proves properties of the source and revision guards in `revision_published`, the strictly increasing round check in `lineage_admitted`, and the escape range rules in `paired_json_escapes`. The rollback model assumes that the transaction commits only after publication, and that readers see committed transactions. The round model assumes a lineage without concurrent deletions. Native tests use hand-transcribed fixtures from the pinned migrations to exercise revision triggers, generated columns, a busy writer, rollback after publication failure, and competing lineage inserts. A fixture produced by the pinned JS migrator remains a separate verification step.
+`RunCreate.lean` proves properties of the source and revision guards in `revision_published`, the strictly increasing round check in `lineage_admitted`, and the escape range rules in `paired_json_escapes`. The rollback model assumes that the transaction commits only after publication, and that readers see committed transactions. The round model assumes a lineage without concurrent deletions. Native tests use hand-transcribed fixtures from the pinned migrations to exercise revision triggers, generated columns, a busy writer, rollback after publication failure, and competing lineage inserts.
+
+`test/run_create_upstream.ts` applies the pinned JavaScript journal and run-store migrations and the engine's execution-listing migration to a temporary database. The JavaScript RunStore reads a record Blood creates, and Blood reads the next round created by JavaScript. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+
+```sh
+bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
+```
 
 ## Switching from Smithers JS
 

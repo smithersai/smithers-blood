@@ -1,0 +1,85 @@
+// Run from the pinned Smithers checkout after installing its dependencies.
+import { Database } from "bun:sqlite"
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import assert from "node:assert/strict"
+
+const flows = resolve(process.cwd(), "packages/smithers/flows")
+const require = createRequire(join(flows, "run-store/package.json"))
+const Effect: typeof import("effect/Effect") = await import(pathToFileURL(require.resolve("effect/Effect")).href)
+const modules = {
+  migrations: await import(join(flows, "database/src/Migrations.ts")),
+  sqlite: await import(join(flows, "database/src/bun/BunDatabase.ts")),
+  writer: await import(join(flows, "database/src/DurableWriter.ts")),
+  journal: await import(join(flows, "journal/src/Migrations.ts")),
+  runMigrations: await import(join(flows, "run-store/src/Migrations.ts")),
+  runs: await import(join(flows, "run-store/src/RunStore.ts")),
+  listing: await import(join(flows, "engine-store/src/migrations/0006_execution_listing.ts")),
+}
+const binary = resolve(process.argv[2])
+const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-create-upstream-"))
+
+try {
+  const filename = join(scratch, "migrated.sqlite")
+  const sqlite = modules.sqlite.layer({ filename, settings: {} })
+  await Effect.runPromise(modules.migrations.run([
+    modules.journal.set,
+    modules.runMigrations.set,
+    {
+      namespace: "engine-store",
+      idOffset: modules.migrations.idBlock * 3,
+      migrations: { "0006_execution_listing": modules.listing.executionListing },
+    },
+  ]).pipe(Effect.provide(sqlite)))
+
+  const data = ' { "flowName": "blood-created", "payload": ["🚀",0,true] } '
+  const create = Bun.spawnSync([binary, "runs", "create", "blood-parent", "--state", filename, "--json"], {
+    stdin: Buffer.from(data),
+  })
+  assert.equal(create.exitCode, 0, create.stderr.toString())
+  const created = JSON.parse(create.stdout.toString())
+
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    const row = yield* store.get("blood-parent")
+    assert.equal(row.status, "pending")
+    assert.equal(row.stateJson, data)
+    assert.equal(row.createdAtMs, created.createdAtMs)
+    yield* store.create("js-round", '{"flowName":"js-created"}', {
+      parentRunId: "blood-parent",
+      lineageId: "blood-parent",
+      roundOrdinal: 1,
+    })
+  }).pipe(
+    Effect.provide(modules.runs.layer),
+    Effect.provide(modules.writer.layer()),
+    Effect.provide(sqlite),
+  ))
+
+  const read = Bun.spawnSync([binary, "runs", "get", "js-round", "--state", filename, "--json"])
+  assert.equal(read.exitCode, 0, read.stderr.toString())
+  const record = JSON.parse(read.stdout.toString())
+  assert.equal(record.status, "pending")
+  assert.equal(record.parentRunId, "blood-parent")
+  assert.equal(record.lineageId, "blood-parent")
+  assert.equal(record.roundOrdinal, 1)
+
+  const db = new Database(filename, { readonly: true })
+  try {
+    const rows = db.query<{ revision: number; deleted: number; execution_flow: string }, []>(`
+      SELECT c.revision, c.deleted, r.execution_flow FROM flows_run_changes AS c
+      JOIN flows_runs AS r ON r.run_id = c.run_id ORDER BY c.revision
+    `).all()
+    assert.equal(rows.length, 2)
+    assert.deepEqual(rows[0], { revision: created.revision, deleted: 0, execution_flow: "blood-created" })
+    assert.deepEqual(rows[1], { revision: created.revision + 2, deleted: 0, execution_flow: "js-created" })
+  } finally {
+    db.close()
+  }
+  console.log("Pinned Smithers migrator and RunStore interoperated with the Blood CLI in both directions.")
+} finally {
+  rmSync(scratch, { recursive: true })
+}
