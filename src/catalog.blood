@@ -1,0 +1,192 @@
+namespace smithers.catalog;
+
+@derive(std.Json)
+pub struct Row {
+    @std.Json(rename: "flowId")
+    pub flow_id: str,
+    pub description: str,
+    @std.Json(rename: "inputSchema", raw: true, omit_empty: true)
+    pub input_schema: str,
+}
+
+@derive(std.Json)
+pub struct Warning {
+    pub code: str,
+    pub path: str,
+    @std.Json(omit_empty: true)
+    pub name: Option<str>,
+    pub message: str,
+    @std.Json(raw: true, omit_empty: true)
+    pub cause: str,
+}
+
+@derive(std.Json)
+pub struct Page {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    pub items: Vec<Row>,
+    pub warnings: Vec<Warning> = [],
+    @std.Json(rename: "nextCursor", omit_empty: true)
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Catalog {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    pub items: Vec<Row>,
+    @std.Json(omit_empty: true)
+    pub warnings: Vec<Warning>,
+}
+
+@derive(Copy)
+pub enum ResourceUnit { Bytes, Events }
+
+@derive(Copy)
+pub struct ResourceLimitError {
+    pub limit: u64,
+    pub unit: ResourceUnit,
+}
+
+@derive(Copy)
+pub enum UnsupportedError { UnexpectedPage, RepeatedCursor }
+
+@derive(Copy)
+pub enum ControlError { Unauthorized, Unavailable, InvalidInput, TransportError, PersistenceError }
+
+pub service Control {
+    fn list(cursor: Option<str>, limit: u64) -> Page fails { ControlError };
+}
+
+@derive(Copy)
+pub struct Limits { pub events: u64, pub bytes: u64 }
+
+pub const max_page_size: u64 = 500;
+pub const default_limits: Limits = Limits { events: 50000, bytes: 16 * 1024 * 1024 };
+
+@derive(Copy)
+priv struct Budget { events: u64, bytes: u64 }
+
+priv fn reserve(mut budget: Budget, limits: Limits, size: u64) -> () fails { ResourceLimitError } {
+    // Compare before adding the newline to keep the check valid for every u64.
+    if budget.bytes > limits.bytes || size >= limits.bytes - budget.bytes {
+        fail ResourceLimitError { limit: limits.bytes, unit: .Bytes }
+    }
+    if budget.events >= limits.events {
+        fail ResourceLimitError { limit: limits.events, unit: .Events }
+    }
+    budget.bytes += size + 1
+    budget.events += 1
+}
+
+pub fn collect(limits: Limits) -> Catalog needs { Control, std.sys.Random } fails { ControlError, ResourceLimitError, UnsupportedError, std.sys.IoError } {
+    let items: Vec<Row> = []
+    let warnings: Vec<Warning> = []
+    let cursors: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let keys: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let cursor: Option<str> = .None
+    let budget = Budget { events: 0, bytes: 0 }
+    loop {
+        let page = Control.list(cursor, max_page_size)?
+        if page.tag != "flows" { fail UnsupportedError.UnexpectedPage }
+        for item in page.items {
+            reserve(mut budget, limits, std.json.encode(item).len())?
+            if !item.flow_id.starts_with("system/") { items.push(item.clone()) }
+        }
+        for warning in page.warnings {
+            let key = "${warning.code}\0${warning.path}\0${warning.message}"
+            if keys.contains(key) { continue }
+            reserve(mut budget, limits, std.json.encode(warning).len())?
+            keys.insert(move key, true)
+            warnings.push(Warning {
+                code: warning.code.clone(), path: warning.path.clone(), name: warning.name.clone(),
+                message: warning.message.clone(), cause: "",
+            })
+        }
+        let .Some(next) = page.next_cursor else { break }
+        if cursors.contains(next) { fail UnsupportedError.RepeatedCursor }
+        reserve(mut budget, limits, std.json.encode(next).len())?
+        let saved = next.clone()
+        cursors.insert(move saved, true)
+        cursor = .Some(move next)
+    }
+    Catalog { tag: "flows", items: move items, warnings: move warnings }
+}
+
+priv layer Control.Example: Control {
+    fn list(cursor: Option<str>, limit: u64) -> Page fails { ControlError } {
+        if limit != 500 { fail ControlError.InvalidInput }
+        if cursor is .None {
+            return Page {
+                tag: "flows", next_cursor: .Some(""),
+                items: [Row { flow_id: "system/internal", description: "hidden", input_schema: "" }],
+                warnings: [Warning { code: "retired_root", path: "/old", name: .Some("first"), message: "old", cause: "null" }],
+            }
+        }
+        if cursor is .Some(value) && value == "" {
+            return Page {
+                tag: "flows", next_cursor: .None,
+                items: [Row { flow_id: "ship", description: "Deploy", input_schema: "null" }],
+                warnings: [Warning { code: "retired_root", path: "/old", name: .None, message: "old", cause: "" }],
+            }
+        }
+        fail ControlError.InvalidInput
+    }
+}
+
+test "catalog charges hidden rows and cursors and retains the first safe warning" {
+    provide { Control.Example, std.sys.Random.Fixed } {
+        let refused = try {
+            let _ = collect(Limits { events: 3, bytes: 2048 })?
+            false
+        } catch {
+            ResourceLimitError { limit, unit: .Events } => limit == 3,
+            _ => ?,
+        }
+        assert refused
+        let ok = collect(Limits { events: 4, bytes: 2048 })?
+        assert ok.items.len() == 1
+        assert ok.items[0].flow_id == "ship"
+        assert ok.items[0].input_schema == "null"
+        assert ok.warnings.len() == 1
+        assert ok.warnings[0].name is .Some(name) && name == "first"
+        assert ok.warnings[0].cause == ""
+    }
+}
+
+test "budget agrees with checked addition" (seed: u64, mut tape: std.Tape) {
+    let small = tape.pick(2) == 0
+    let events = if small { tape.pick(12) } else { tape.draw<u64>() }
+    let bytes = if small { tape.pick(12) } else { tape.draw<u64>() }
+    let limits = if small {
+        Limits { events: tape.pick(12), bytes: tape.pick(26) }
+    } else {
+        Limits { events: tape.draw<u64>(), bytes: tape.draw<u64>() }
+    }
+    let size = if small { tape.pick(12) } else { tape.draw<u64>() }
+    let sum = try { std.u64.checked_add(std.u64.checked_add(bytes, size)?, 1)? }
+    let budget = Budget { events, bytes }
+    let result = try reserve(mut budget, limits, size)
+    if sum is .Err || (sum is .Ok(value) && value > limits.bytes) {
+        assert result is .Err(ResourceLimitError { limit, unit: .Bytes }) && limit == limits.bytes
+    } else if events >= limits.events {
+        assert result is .Err(ResourceLimitError { limit, unit: .Events }) && limit == limits.events
+    } else {
+        assert result is .Ok
+        assert budget.events == events + 1
+        assert sum is .Ok(value) && budget.bytes == value
+        return
+    }
+    assert budget.events == events && budget.bytes == bytes
+}
+
+
+test "budget accepts the exact byte ceiling and rejects one additional byte" {
+    let budget = Budget { events: 1, bytes: 4 }
+    let limits = Limits { events: 2, bytes: 7 }
+    reserve(mut budget, limits, 2)?
+    assert budget.events == 2 && budget.bytes == 7
+    let overflow = try reserve(mut budget, limits, 0)
+    assert overflow is .Err(ResourceLimitError { limit: 7, unit: .Bytes })
+    assert budget.events == 2 && budget.bytes == 7
+}
