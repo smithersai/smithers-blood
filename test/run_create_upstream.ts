@@ -67,6 +67,29 @@ try {
   assert.equal(record.lineageId, "blood-parent")
   assert.equal(record.roundOrdinal, 1)
 
+  const cancel = Bun.spawnSync([binary, "runs", "cancel", "js-round", "--state", filename, "--json"])
+  assert.equal(cancel.exitCode, 0, cancel.stderr.toString())
+  const requested = JSON.parse(cancel.stdout.toString())
+  assert.equal(requested._tag, "CancelRequested")
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    assert.deepEqual(yield* store.requestCancel("js-round", requested.requestedAtMs + 1), {
+      _tag: "AlreadyRequested", requestedAtMs: requested.requestedAtMs,
+    })
+    assert.deepEqual(yield* store.requestCancel("blood-parent", requested.requestedAtMs), {
+      _tag: "CancelRequested", requestedAtMs: requested.requestedAtMs,
+    })
+  }).pipe(
+    Effect.provide(modules.runs.layer),
+    Effect.provide(modules.writer.layer()),
+    Effect.provide(sqlite),
+  ))
+  const retry = Bun.spawnSync([binary, "runs", "cancel", "blood-parent", "--state", filename, "--json"])
+  assert.equal(retry.exitCode, 0, retry.stderr.toString())
+  assert.deepEqual(JSON.parse(retry.stdout.toString()), {
+    _tag: "AlreadyRequested", requestedAtMs: requested.requestedAtMs,
+  })
+
   const db = new Database(filename, { readonly: true })
   try {
     const rows = db.query<{ revision: number; deleted: number; execution_flow: string }, []>(`
@@ -74,8 +97,8 @@ try {
       JOIN flows_runs AS r ON r.run_id = c.run_id ORDER BY c.revision
     `).all()
     assert.equal(rows.length, 2)
-    assert.deepEqual(rows[0], { revision: created.revision, deleted: 0, execution_flow: "blood-created" })
-    assert.deepEqual(rows[1], { revision: created.revision + 2, deleted: 0, execution_flow: "js-created" })
+    assert.deepEqual(rows[0], { revision: created.revision + 3, deleted: 0, execution_flow: "js-created" })
+    assert.deepEqual(rows[1], { revision: created.revision + 4, deleted: 0, execution_flow: "blood-created" })
   } finally {
     db.close()
   }

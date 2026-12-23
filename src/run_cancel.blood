@@ -1,0 +1,92 @@
+namespace smithers.run_store;
+
+priv fn terminal_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled"
+}
+
+priv fn classify_request(status: str, requested_at: Option<u64>) -> RequestCancelOutcome
+    fails { RunStoreError } {
+    if !status_valid(status) { fail RunStoreError.DecodeFailed }
+    if terminal_status(status) { return .Terminal { status: status.clone() } }
+    let .Some(requested_at_ms) = requested_at else { fail location_failure() }
+    .AlreadyRequested { requested_at_ms }
+}
+
+priv fn cancel_miss(db: smithers.sqlite.Connection, run_id: str) -> RequestCancelOutcome
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT status, cancel_requested_at_ms FROM main.flows_runs WHERE run_id = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .NotFound }
+    let .Some(status) = smithers.sqlite.text(stmt, 0, 9)? else { fail RunStoreError.DecodeFailed }
+    let requested_at: Option<u64> = if terminal_status(status) { .None } else { smithers.sqlite.natural(stmt, 1)? }
+    if smithers.sqlite.next(stmt)? { fail RunStoreError.DecodeFailed }
+    classify_request(status, requested_at)?
+}
+
+test "cancellation misses report terminal state before an earlier request" {
+    assert (classify_request("completed", .Some(18))?) is .Terminal { status: "completed" }
+    assert (classify_request("running", .Some(18))?) is .AlreadyRequested { requested_at_ms: 18 }
+    assert (try classify_request("broken", .Some(18))) is .Err(RunStoreError.DecodeFailed)
+    assert (try classify_request("suspended", .None)) is .Err(RunStoreError.PersistenceFailed { .. })
+}
+
+test "cancellation miss classification preserves terminal status and request times" (seed: u64, mut tape: std.Tape) {
+    let codes = ["completed", "failed", "cancelled", "pending", "running", "suspended", "unknown"]
+    let index = tape.pick(codes.len())
+    let time = tape.draw<u64>() & max_safe
+    let present = tape.pick(2) == 1
+    let input: Option<u64> = if present { .Some(time) } else { .None }
+    let status = codes[index]
+    let outcome = try classify_request(status, input)
+    if index < 3 {
+        assert outcome is .Ok(.Terminal { status: terminal }) && terminal == status
+    } else if index == 6 {
+        assert outcome is .Err(RunStoreError.DecodeFailed)
+    } else if present {
+        assert outcome is .Ok(.AlreadyRequested { requested_at_ms }) && requested_at_ms == time
+    } else {
+        assert outcome is .Err(RunStoreError.PersistenceFailed { .. })
+    }
+}
+
+priv fn write_cancel(db: smithers.sqlite.Connection, run_id: str, now: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_runs SET cancel_requested_at_ms = ?1
+        WHERE run_id = ?2 AND cancel_requested_at_ms IS NULL
+          AND status NOT IN ('completed', 'failed', 'cancelled')
+        RETURNING cancel_requested_at_ms
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_natural(stmt, 1, .Some(now))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if !(smithers.sqlite.natural(stmt, 0)? is .Some(value) && value == now) { fail location_failure() }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    true
+}
+
+priv fn cancel_row(path: str, run_id: str, now: u64) -> RequestCancelOutcome needs {
+    smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena
+} fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let before = read_position(db)?
+    let updated = write_cancel(db, run_id, now)?
+    let outcome = cancel_miss(db, run_id)?
+    let result = if updated {
+        if !(outcome is .AlreadyRequested { requested_at_ms } && requested_at_ms == now) {
+            fail location_failure()
+        }
+        let _ = revision_published(db, run_id, before)?
+        RequestCancelOutcome.CancelRequested { requested_at_ms: now }
+    } else { move outcome }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move result
+}

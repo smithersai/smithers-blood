@@ -57,6 +57,14 @@ dist/smithers-blood runs create RUN_ID --state /absolute/path/to/engine.sqlite -
 
 Use `--parent ID` for ancestry and `--lineage ID --round N` for a lineage round. The writer serializes lineage admission, enables foreign keys, and checks the engine's revision record within the insert transaction. Missing revision publication rolls the insert back. All SQLite constraints use the Smithers `constraint` category with an extended SQLite code. If the process exits after committing and before printing its response, check the run ID with `runs get` before retrying.
 
+## Request cancellation of a run
+
+```sh
+dist/smithers-blood runs cancel RUN_ID --state /absolute/path/to/engine.sqlite --json
+```
+
+The command records a cancellation request for a single pending, running, or suspended run. It returns `CancelRequested`, `AlreadyRequested`, `Terminal`, or `NotFound`. An existing request retains its original timestamp. The engine observes the request and handles cancellation. Requests across an entire lineage and cancellation acknowledgements remain open.
+
 ## Verify
 
 ```sh
@@ -67,17 +75,20 @@ blood test -k 'admission agrees with independent eligible-candidate selection' -
 blood test -k 'run metadata validation follows the independent tuple and UTF-16 rules' --fuzz 10000
 blood test -k 'run create state budget matches independent flat-array counts' --fuzz 10000
 blood test -k 'run create accepts only paired surrogate escapes' --fuzz 10000
+blood test -k 'cancellation miss classification preserves terminal status and request times' --fuzz 10000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
 python3 test/scheduling_e2e.py dist/smithers-blood
 python3 test/run_store_e2e.py dist/smithers-blood
 python3 test/run_create_e2e.py dist/smithers-blood
+python3 test/run_cancel_e2e.py dist/smithers-blood
 lean -DwarningAsError=true verify/CatalogBudget.lean
 lean -DwarningAsError=true verify/DiscoveryBounds.lean
 lean -DwarningAsError=true verify/Scheduling.lean
 lean -DwarningAsError=true verify/RunMetadata.lean
 lean -DwarningAsError=true verify/RunCreate.lean
+lean -DwarningAsError=true verify/RunCancel.lean
 ```
 
 The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
@@ -90,7 +101,9 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunCreate.lean` proves properties of the source and revision guards in `revision_published`, the strictly increasing round check in `lineage_admitted`, and the escape range rules in `paired_json_escapes`. The rollback model assumes that the transaction commits only after publication, and that readers see committed transactions. The round model assumes a lineage without concurrent deletions. Native tests use hand-transcribed fixtures from the pinned migrations to exercise revision triggers, generated columns, a busy writer, rollback after publication failure, and competing lineage inserts.
 
-`test/run_create_upstream.ts` applies the pinned JavaScript journal and run-store migrations and the engine's execution-listing migration to a temporary database. The JavaScript RunStore reads a record Blood creates, and Blood reads the next round created by JavaScript. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`RunCancel.lean` models the guarded update in `write_cancel`. It proves that terminal runs and earlier requests are immutable under the operation, and that serially applying two requests leaves the first request in place. The model assumes that SQLite serializes the two writers. Native tests exercise status outcomes, competing CLI requests, preservation of a running owner's metadata, and rollback when revision publication fails.
+
+`test/run_create_upstream.ts` applies the pinned JavaScript journal and run-store migrations and the engine's execution-listing migration to a temporary database. The JavaScript RunStore reads a record Blood creates, Blood reads the next round created by JavaScript, and both observe cancellation requests written by the other. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
@@ -98,4 +111,4 @@ bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, read-only inspection of the Smithers engine database, and durable pending-run creation. Remote Control, workflow execution, fenced ownership and recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, engine database inspection, durable pending-run creation, and single-run cancellation requests. Remote Control, workflow execution, fenced ownership and recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
