@@ -312,7 +312,53 @@ try {
     assert.deepEqual(committed, {...expected, runId: left, edge: {...expected.edge, childRunId: left}})
     assert.deepEqual(receipts(left), receipts(right))
   }
-  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork publications, and cross-runtime fork reservations with seed ${seed}.`)
+  const carryParent = "carry-diff-parent"
+  const carrySource = "carry-diff-source"
+  {
+    using sql = new Database(blood)
+    const run = sql.query("INSERT INTO flows_runs (run_id,status,parent_run_id,created_at_ms,state_json) VALUES (?,'completed',?,0,?)")
+    run.run(carryParent, null, JSON.stringify(runState(16)))
+    run.run(carrySource, carryParent, JSON.stringify(runState(19)))
+    sql.query(`INSERT INTO flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached)
+      VALUES (?,2,?,'child',1)`).run(carryParent, carrySource)
+    const fact = sql.query(`INSERT INTO flows_journal_events
+      (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+      VALUES (?,?,?,'carry-test',?,0,?,?,?)`)
+    const record = (runId: string, seq: number, kind: string, body: unknown, lineageId?: string) =>
+      fact.run(runId, seq, `${runId}:${seq}`, seq, kind, JSON.stringify(body), JSON.stringify({lineageId}))
+    record(carryParent, 2, "example", {}, carryParent)
+    record(carrySource, 0, "flows.engine.run-decision", {state: runState(1)}, carrySource)
+    for (const [seq, key] of [[1, "edit"], [2, "later"], [4, "future"]] as const) {
+      sql.query(`INSERT INTO flows_attempts
+        (run_id,step_key_digest,attempt,state,started_at_ms,finished_at_ms,outcome_json,meta_json)
+        VALUES (?,?,0,'succeeded',0,0,?,'{}')`).run(carrySource, key, JSON.stringify({seq}))
+      record(carrySource, seq, "flows.engine.attempt-finished",
+        {stepKeyDigest: key, attempt: 0, state: "succeeded"}, seq === 2 ? undefined : carrySource)
+      sql.query("INSERT INTO flows_time_travel_snapshots (run_id,lineage_id,seq,change_id) VALUES (?,?,?,?)")
+        .run(carrySource, carrySource, seq, `carried-anchor:${seq}`)
+    }
+    record(carrySource, 3, "flows.engine.deferred-completed", {}, carrySource)
+  }
+  for (const edit of [false, true]) {
+    const parentFor = (runtime: string) => `carry-root:${runtime}:${edit}`
+    const childFor = (runtime: string) => `carry-child:${runtime}:${edit}`
+    const childrenFor = (runtime: string) => [{from: carrySource, to: childFor(runtime), payload: null}]
+    const frame = {lineageId: carryParent, seq: 2}
+    const override = edit ? {stepKeyDigest: "edit", result: {edited: true}} : undefined
+    const committed = native(blood, ["time-travel", "create-fork"], {
+      runId: carryParent, frame, childRunId: parentFor("blood"), override, rebinding: {children: childrenFor("blood")},
+    })
+    const expected = await store(store => store.createFork(
+      carryParent, frame, parentFor("js"), override, {children: childrenFor("js")}))
+    assert.deepEqual(committed, {...expected, runId: parentFor("blood"), edge: {...expected.edge, childRunId: parentFor("blood")}})
+    assert.deepEqual(receipts(parentFor("blood")), receipts(parentFor("js")))
+    const childReceipts = (runtime: string) => {
+      const child = receipts(childFor(runtime))
+      return JSON.parse(JSON.stringify(child, (_key, value) => value === parentFor(runtime) ? "<root>" : value))
+    }
+    assert.deepEqual(childReceipts("blood"), childReceipts("js"))
+  }
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

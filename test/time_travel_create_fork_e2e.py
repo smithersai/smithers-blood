@@ -187,5 +187,84 @@ with tempfile.TemporaryDirectory(prefix="blood-create-fork-") as directory:
         with sqlite3.connect(path) as sql:
             actual = sql.execute("SELECT step_key_digest,attempt FROM flows_attempts WHERE run_id=?", (child["runId"],)).fetchall()
             assert set(actual) == {(key, i) for seq, (key, i, _) in receipts.items() if seq <= cut}
+    carried_state = {**ready, "flowName": "CarriedFlow", "payload": {"original": True}}
+    with sqlite3.connect(path) as sql:
+        run(sql, "carrier")
+        run(sql, "carry-a", carried_state, parent="carrier")
+        run(sql, "carry-b", carried_state, parent="carrier")
+        run(sql, "carry-future", carried_state, parent="carrier")
+        run(sql, "carry-unsafe", carried_state, parent="carrier")
+        run(sql, "carry-zero", carried_state, parent="carrier")
+        record(sql, "carrier", 1, decision, {"state": ready})
+        record(sql, "carrier", 2, crossing, {"effect": {
+            "kind": "flows/engine-store/child-spawn", "status": "succeeded", "runId": "carrier",
+            "output": {"childRunId": "carry-a", "attached": True}}})
+        record(sql, "carrier", 4, "cut", {})
+        sql.executemany("""INSERT INTO flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached)
+            VALUES ('carrier',?,?,'child',?)""", [(3, "carry-b", 0), (3, "carry-unsafe", 1), (4, "carry-zero", 1), (5, "carry-future", 1)])
+        record(sql, "carry-a", 0, decision, {"state": carried_state}, "carry-a")
+        attempt(sql, "carry-a", "edit-child")
+        attempt(sql, "carry-a", "later-child")
+        record(sql, "carry-a", 1, finished, {"stepKeyDigest": "edit-child", "attempt": 0, "state": "succeeded"}, "carry-a")
+        record(sql, "carry-a", 2, finished, {"stepKeyDigest": "later-child", "attempt": 0, "state": "succeeded"}, "carry-a")
+        record(sql, "carry-a", 3, "flows.engine.deferred-completed", {}, "carry-a")
+        record(sql, "carry-a", 4, decision, {"state": {**carried_state, "payload": "after-input"}}, "carry-a")
+        record(sql, "carry-b", 0, decision, {"state": carried_state}, "carry-b")
+        record(sql, "carry-b", 1, decision, {"state": {**carried_state, "payload": "kept"}}, None)
+        record(sql, "carry-b", 2, decision, {"decision": "cancel-requested", "state": {**carried_state, "payload": "after-cut"}}, "carry-b")
+        attempt(sql, "carry-b", "edit-child")
+        record(sql, "carry-b", 3, finished, {"stepKeyDigest": "edit-child", "attempt": 0, "state": "succeeded"}, "carry-b")
+        record(sql, "carry-zero", 0, "flows.engine.deferred-completed", {}, "carry-zero")
+        attempt(sql, "carry-unsafe", "unresolved")
+        record(sql, "carry-unsafe", 1, crossing, {"effect": {"id": "carry-unsafe:unresolved:0",
+            "runId": "carry-unsafe", "tier": "irreversible"}}, "carry-unsafe")
+        for seq in [1, 2, 3, 4]:
+            sql.execute("INSERT INTO flows_time_travel_snapshots (run_id,lineage_id,seq,change_id) VALUES ('carry-a','carry-a',?,?)",
+                        (seq, f"anchor:{seq}"))
 
-print(f"Verified read and write fences, copied state and attempts, rollback, six writers, and seeded prefixes with seed {seed}.")
+    def full_fork(child, children, *, edit=None, error=None):
+        request = {**frame("carrier", 4), "childRunId": child, "rebinding": {"children": children}}
+        if edit is not None:
+            request["override"] = edit
+        return travel("create-fork", request, error=error)
+
+    assert full_fork("duplicate", [{"from": "carry-a", "to": "same"}, {"from": "carry-b", "to": "same"}],
+                     error="invalid") is None
+    assert full_fork("foreign-child", [{"from": "empty", "to": "foreign-bound"}], error="invalid") is None
+    assert full_fork("unsafe-root", [{"from": "carry-a", "to": "safe-a"}, {"from": "carry-unsafe", "to": "unsafe-bound"}],
+                     error="already_crossed") is None
+    with sqlite3.connect(path) as sql:
+        assert sql.execute("SELECT run_id FROM flows_runs WHERE run_id IN ('unsafe-root','safe-a','unsafe-bound')").fetchall() == []
+    carried = [{"from": "carry-a", "to": "bound-a", "payload": None},
+               {"from": "carry-b", "to": "bound-b"},
+               {"from": "carry-zero", "to": "bound-zero"},
+               {"from": "carry-future", "to": "not-bound"}]
+    edit = {"stepKeyDigest": "edit-child", "result": {"edit": 7}}
+    assert full_fork("bound-root", carried, edit=edit) == {"runId": "bound-root", "edge": edge("carrier", 4, "bound-root")}
+    with sqlite3.connect(path) as sql:
+        children = sql.execute("SELECT run_id,state_json FROM flows_runs WHERE parent_run_id='bound-root' ORDER BY run_id").fetchall()
+        assert [(name, json.loads(state)) for name, state in children] == [
+            ("bound-a", {**carried_state, "payload": None, "parentExecutionId": "bound-root", "forkKeyRunIds": ["carry-a"]}),
+            ("bound-b", {**carried_state, "payload": "kept", "parentExecutionId": "bound-root", "forkKeyRunIds": ["carry-b"]}),
+            ("bound-zero", {**carried_state, "parentExecutionId": "bound-root", "forkKeyRunIds": ["carry-zero"]})]
+        assert sql.execute("""SELECT child_run_id,parent_seq,attached FROM flows_time_travel_edges
+          WHERE parent_run_id='bound-root' ORDER BY child_run_id""").fetchall() == [("bound-a", 2, 1), ("bound-b", 3, 0), ("bound-zero", 4, 1)]
+        assert sql.execute("SELECT child_id FROM flows_run_parents WHERE parent_id='bound-root' ORDER BY seq").fetchall() == [
+            ("bound-a",), ("bound-b",), ("bound-zero",)]
+        assert sql.execute("SELECT seq FROM flows_time_travel_snapshots WHERE run_id='bound-a'").fetchall() == [(1,)]
+        edited = sql.execute("SELECT step_key_digest,outcome_json FROM flows_attempts WHERE run_id='bound-a'").fetchall()
+        assert [(name, json.loads(result)) for name, result in edited] == [("edit-child", {"edit": 7})]
+        assert sql.execute("SELECT COUNT(*) FROM flows_runs WHERE run_id='not-bound'").fetchone() == (0,)
+        assert sql.execute("SELECT COUNT(*) FROM flows_attempts WHERE run_id='bound-b'").fetchone() == (0,)
+        assert sql.execute("SELECT event_type,seq FROM flows_journal_events WHERE run_id='bound-zero'").fetchall() == [
+            ("flows.time-travel.fork-created", 1)]
+        markers = sql.execute("""SELECT run_id,seq,payload_json,meta_json FROM flows_journal_events
+            WHERE run_id IN ('bound-a','bound-b') AND event_type='flows.time-travel.fork-created'
+            ORDER BY run_id""").fetchall()
+        assert [(run_id, seq, json.loads(body), json.loads(meta)) for run_id, seq, body, meta in markers] == [
+            ("bound-a", 2, {"parentRunId": "bound-root", "forkJournalOffset": 1, "childRunId": "bound-a",
+                            "copiedFromRunId": "carry-a"}, {"lineageId": "carry-a"}),
+            ("bound-b", 2, {"parentRunId": "bound-root", "forkJournalOffset": 1, "childRunId": "bound-b",
+                            "copiedFromRunId": "carry-b"}, {})]
+
+print(f"Verified read and write fences, copied state and attempts, rollback, six writers, carried child cuts and seeded prefixes with seed {seed}.")

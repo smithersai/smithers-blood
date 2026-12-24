@@ -1,0 +1,172 @@
+namespace smithers.time_travel;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CarriedChild {
+    pub from: str,
+    pub to: str,
+    @std.Json(raw: true)
+    pub payload: str = "",
+}
+
+@derive(Copy)
+priv struct CarryCut {
+    seq: u64,
+    copy_history: bool,
+}
+
+priv fn carried_cut(last: Option<u64>, inbound: u64, edited: Option<u64>) -> CarryCut {
+    // An inbound event at genesis never enters the copied journal.
+    CarryCut { seq: edited ?? last ?? 0, copy_history: inbound != 0 }
+}
+
+priv fn child_cut(db: smithers.sqlite.Connection, child: str, edited: Option<str>) -> CarryCut
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        WITH first_input AS (
+          SELECT COALESCE(MIN(seq),9007199254740991) AS cut FROM main.flows_journal_events WHERE run_id=?1
+          AND (event_type='flows.engine.deferred-completed'
+            OR (event_type='flows.engine.run-decision' AND json_extract(payload_json,'$.decision')='cancel-requested'))
+        )
+        SELECT first_input.cut,
+          (SELECT MAX(seq) FROM main.flows_journal_events WHERE run_id=?1 AND seq<first_input.cut),
+          (SELECT MAX(seq) FROM main.flows_journal_events WHERE run_id=?1 AND seq<first_input.cut
+            AND event_type='flows.engine.attempt-finished'
+            AND json_extract(payload_json,'$.stepKeyDigest')=?2
+            AND json_extract(payload_json,'$.state')='succeeded')
+        FROM first_input
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, edited)?
+    if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.DecodeFailed }
+    let .Some(inbound) = smithers.sqlite.natural(stmt, 0)? else { fail SnapshotStoreError.DecodeFailed }
+    carried_cut(smithers.sqlite.natural(stmt, 1)?, inbound, smithers.sqlite.natural(stmt, 2)?)
+}
+
+priv fn carried_marker_meta(db: smithers.sqlite.Connection, from: str, seq: u64) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT meta_json FROM main.flows_journal_events WHERE run_id=?1 AND seq=?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(from.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(seq))?
+    if !smithers.sqlite.next(stmt)? { return lineage_meta(from)? }
+    let .Some(metadata) = smithers.sqlite.text(stmt, 0, smithers.canonical.max_input_bytes)? else {
+        fail SnapshotStoreError.DecodeFailed
+    }
+    let raw = parse_fork_json(metadata)?
+    let out = std.json.object()
+    if raw.get_view("lineageId") is .Some(value) { out.push("lineageId", value) }
+    encode_fork_json(out.finish())?
+}
+
+priv fn require_carried_destinations(db: smithers.sqlite.Connection, children: Vec<CarriedChild>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if children.len() > 256 { fail SnapshotStoreError.ResourceLimit }
+    let destinations: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 WHERE EXISTS (SELECT 1 FROM main.flows_time_travel_edges WHERE parent_run_id=?1 OR child_run_id=?1)
+          OR EXISTS (SELECT 1 FROM main.flows_time_travel_fork_intents WHERE child_run_id=?1)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    for child in children {
+        if !text_valid(child.from) || !text_valid(child.to) || destinations.contains_str(child.to) {
+            fail SnapshotStoreError.Invalid
+        }
+        require_new_fork(db, child.to)?
+        smithers.sqlite.bind_text(stmt, 1, .Some(child.to.clone()))?
+        if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.Invalid }
+        smithers.sqlite.reset(stmt)?
+        destinations.insert(child.to.clone(), true)
+    }
+}
+
+priv fn carried_spawn_edges(db: smithers.sqlite.Connection, original: str, children: Vec<CarriedChild>)
+    -> std.SecureMap<str, Edge>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    let selected: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for child in children { selected.insert(child.from.clone(), true) }
+    let edges: std.SecureMap<str, Edge> = std.SecureMap.new()?
+    let stmt = smithers.sqlite.prepare(db, edge_query)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(original.clone()))?
+    let scanned = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if scanned == max_edges { fail SnapshotStoreError.ResourceLimit }
+        scanned += 1
+        let edge = decode_edge(stmt, original)?
+        if edge.kind == "child" && selected.contains_str(edge.child) && !edges.contains_str(edge.child) {
+            edges.insert(edge.child.clone(), move edge)
+        }
+    }
+    move edges
+}
+
+priv fn record_carried_spawn(db: smithers.sqlite.Connection, parent: str, child: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_run_parents (child_id,parent_id,seq)
+        SELECT ?1,?2,COALESCE(MAX(seq),0)+1 FROM main.flows_run_parents RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(parent.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+}
+
+priv fn carry_fork_child(db: smithers.sqlite.Connection, root: str, appointed: CarriedChild, spawn: Edge,
+    key: Option<str>, add_spawn: bool, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    require_complete_fork_history(db, appointed.from)?
+    let cut = child_cut(db, appointed.from, key)?
+    let frame = Frame { lineage_id: appointed.from.clone(), seq: cut.seq }
+    stage_finished_attempts(db, appointed.from, cut.seq)?
+    require_resolved_crossings(db, appointed.from, cut.seq)?
+    let state = fork_source_state(db, appointed.from, frame, appointed.payload, .Some(root.clone()))?
+    insert_fork_run(db, root, appointed.to, state, now)?
+    if add_spawn { record_carried_spawn(db, root, appointed.to)? }
+    copy_fork_prefix(db, appointed.from, appointed.to, cut.seq, cut.copy_history)?
+    let edge = Edge { parent: root.clone(), child: appointed.to.clone(), seq: spawn.seq,
+        kind: "child", attached: spawn.attached }
+    publish_fork_edge(db, edge)?
+    let meta = carried_marker_meta(db, appointed.from, cut.seq)?
+    publish_fork_marker(db, root, appointed.to, cut.seq, meta, .Some(appointed.from.clone()), now)?
+}
+
+priv fn carry_children(db: smithers.sqlite.Connection, request: ForkRequest, root: str, children: Vec<CarriedChild>,
+    now: u64) -> Vec<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    require_carried_destinations(db, children)?
+    let edges = carried_spawn_edges(db, request.parent, children)?
+    let add_spawn = has_fork_spawn_table(db)?
+    let key: Option<str> = if request.edit is .Some(edit) { .Some(edit.key.clone()) } else { .None }
+    let copied: Vec<str> = []
+    for child in children {
+        let .Some(spawn) = edges.get_cloned_str(child.from) else { fail SnapshotStoreError.Invalid }
+        if spawn.seq > request.frame.seq { continue }
+        carry_fork_child(db, root, child, spawn, key, add_spawn, now)?
+        copied.push(child.to.clone())
+    }
+    move copied
+}
+
+test "carried child cuts never include the first inbound completion" (seed: u64, mut tape: std.Tape) {
+    let inbound = tape.pick(250)
+    let last: Option<u64> = if inbound == 0 { .None } else { .Some(tape.pick(inbound)) }
+    let stepped = tape.pick(2) == 0 && last.is_some()
+    let edited: Option<u64> = if stepped { .Some(tape.pick((last ?? 0) + 1)) } else { .None }
+    let cut = carried_cut(last, inbound, edited)
+    if inbound == 0 {
+        assert !cut.copy_history && cut.seq == 0
+    } else {
+        assert cut.copy_history && cut.seq < inbound
+    }
+    if stepped { assert Option.Some(cut.seq) == edited } else { assert cut.seq == last.unwrap_or(0) }
+}

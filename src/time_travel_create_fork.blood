@@ -13,7 +13,8 @@ pub struct ForkEdit {
 @std.Json(deny_unknown_fields: true)
 pub struct ForkRebinding {
     @std.Json(raw: true)
-    pub payload: str,
+    pub payload: str = "",
+    pub children: Option<Vec<CarriedChild>> = .None,
 }
 
 @derive(std.Json)
@@ -37,7 +38,7 @@ pub struct CreatedFork {
 }
 
 pub service Forks {
-    fn create_root(request: ForkRequest) -> CreatedFork fails { SnapshotStoreError };
+    fn create(request: ForkRequest) -> CreatedFork fails { SnapshotStoreError };
 }
 
 priv fn parse_fork_json(source: str) -> std.json.Value fails { SnapshotStoreError } {
@@ -51,13 +52,18 @@ priv fn encode_fork_json(value: std.json.Value) -> str fails { SnapshotStoreErro
     }
 }
 
-priv fn restartable_fork_state(parent: str, current: str, historical: str, rebinding: Option<ForkRebinding>) -> str
+priv struct ForkStateRows {
+    current: str,
+    historical: str,
+}
+
+priv fn restartable_fork_state(parent: str, rows: ForkStateRows, payload: str, parent_override: Option<str>) -> str
     fails { SnapshotStoreError } {
     let schema = parse_fork_json(run_state_schema)?
-    let .Some(pinned) = project_run_value(parse_fork_json(current)?, schema) else {
+    let .Some(pinned) = project_run_value(parse_fork_json(rows.current)?, schema) else {
         fail SnapshotStoreError.DecodeFailed
     }
-    let .Some(frame) = project_run_value(parse_fork_json(historical)?, schema) else {
+    let .Some(frame) = project_run_value(parse_fork_json(rows.historical)?, schema) else {
         fail SnapshotStoreError.DecodeFailed
     }
     let .Object { keys, values } = frame else { fail SnapshotStoreError.DecodeFailed }
@@ -66,36 +72,42 @@ priv fn restartable_fork_state(parent: str, current: str, historical: str, rebin
     if pinned.get_view("forkKeyRunIds") is .Some(.List { items }) {
         for origin in std.buf.view_of(items) { std.buf.push(mut origins, origin.clone()) }
     }
-    let rebound: Option<std.json.Value> = if rebinding is .Some(over) { .Some(parse_fork_json(over.payload)?) } else { .None }
+    let rebound: Option<std.json.Value> = if payload.is_empty() { .None } else { .Some(parse_fork_json(payload)?) }
     let out = std.json.object()
     for index in 0..keys.len() {
         let key = keys[index]
-        if key == "result" || key == "cancellation" || key == "forkKeyRunIds" { continue }
+        if key == "result" || key == "cancellation" || key == "forkKeyRunIds" ||
+            (key == "parentExecutionId" && parent_override.is_some()) { continue }
         if key == "payload" && rebound is .Some(content) {
             out.push(key, content)
         } else {
             out.push(key, values[index])
         }
     }
+    if parent_override is .Some(parent_id) {
+        out.push("parentExecutionId", std.json.Value.Str { value: parent_id.clone() })
+    }
     out.push("forkKeyRunIds", std.json.Value.List { items: move origins })
     encode_fork_json(out.finish())?
 }
 
-priv fn fork_source_state(db: smithers.sqlite.Connection, request: ForkRequest) -> str
+priv fn fork_source_state(db: smithers.sqlite.Connection, source: str, frame: Frame, payload: str,
+    parent_override: Option<str>) -> str
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, SnapshotStoreError } {
     let current = {
         let stmt = smithers.sqlite.prepare(db, "SELECT state_json FROM main.flows_runs WHERE run_id=?")?
         defer smithers.sqlite.finalize(move stmt)?
-        smithers.sqlite.bind_text(stmt, 1, .Some(request.parent.clone()))?
+        smithers.sqlite.bind_text(stmt, 1, .Some(source.clone()))?
         if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.NotFound }
         let .Some(json) = smithers.sqlite.text(stmt, 0, smithers.canonical.max_input_bytes)? else {
             fail SnapshotStoreError.DecodeFailed
         }
         move json
     }
-    let prior = state_in(db, request.parent, request.frame)?.unwrap_or(current.clone())
-    restartable_fork_state(request.parent, current, prior, request.rebinding)?
+    let prior = state_in(db, source, frame)?.unwrap_or(current.clone())
+    let rows = ForkStateRows { current: move current, historical: move prior }
+    restartable_fork_state(source, rows, payload, parent_override)?
 }
 
 priv fn insert_fork_run(db: smithers.sqlite.Connection, parent: str, child: str, state: str, now: u64)
@@ -113,7 +125,7 @@ priv fn insert_fork_run(db: smithers.sqlite.Connection, parent: str, child: str,
     if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
 }
 
-priv fn copy_fork_prefix(db: smithers.sqlite.Connection, parent: str, child: str, seq: u64)
+priv fn copy_fork_prefix(db: smithers.sqlite.Connection, parent: str, child: str, seq: u64, include_journal: bool)
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, SnapshotStoreError } {
     let copies = [
@@ -129,8 +141,9 @@ priv fn copy_fork_prefix(db: smithers.sqlite.Connection, parent: str, child: str
           FROM main.flows_time_travel_snapshots WHERE run_id=?2 AND seq<=?3
         """,
     ]
-    for sql in copies {
-        let stmt = smithers.sqlite.prepare(db, sql)?
+    for index in 0..copies.len() {
+        if index == 0 && !include_journal { continue }
+        let stmt = smithers.sqlite.prepare(db, copies[index])?
         defer smithers.sqlite.finalize(move stmt)?
         smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
         smithers.sqlite.bind_text(stmt, 2, .Some(parent.clone()))?
@@ -152,7 +165,7 @@ priv fn copy_fork_prefix(db: smithers.sqlite.Connection, parent: str, child: str
     if smithers.sqlite.next(attempts)? { fail SnapshotStoreError.PersistenceFailed }
 }
 
-priv fn apply_fork_override(db: smithers.sqlite.Connection, child: str, edit: ForkEdit)
+priv fn apply_fork_override(db: smithers.sqlite.Connection, runs: Vec<str>, edit: ForkEdit)
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, SnapshotStoreError } {
     let result = encode_fork_json(parse_fork_json(edit.result)?)?
@@ -161,53 +174,74 @@ priv fn apply_fork_override(db: smithers.sqlite.Connection, child: str, edit: Fo
         WHERE run_id=?1 AND step_key_digest=?2 AND state='succeeded' RETURNING 1
         """)?
     defer smithers.sqlite.finalize(move stmt)?
-    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
     smithers.sqlite.bind_text(stmt, 2, .Some(edit.key.clone()))?
     smithers.sqlite.bind_text(stmt, 3, .Some(result.clone()))?
-    if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.NotFound }
-    while smithers.sqlite.next(stmt)? {}
+    let found = false
+    for run in runs {
+        smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+        while smithers.sqlite.next(stmt)? { found = true }
+        smithers.sqlite.reset(stmt)?
+    }
+    if !found { fail SnapshotStoreError.NotFound }
 }
 
-priv fn seal_fork(db: smithers.sqlite.Connection, edge: Edge, frame: Frame, now: u64)
+priv fn publish_fork_edge(db: smithers.sqlite.Connection, edge: Edge)
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, SnapshotStoreError } {
-    {
-        let stmt = smithers.sqlite.prepare(db, """
-            INSERT INTO main.flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached)
-            VALUES (?1,?2,?3,'fork',0) RETURNING 1
-            """)?
-        defer smithers.sqlite.finalize(move stmt)?
-        smithers.sqlite.bind_text(stmt, 1, .Some(edge.parent.clone()))?
-        smithers.sqlite.bind_natural(stmt, 2, .Some(edge.seq))?
-        smithers.sqlite.bind_text(stmt, 3, .Some(edge.child.clone()))?
-        if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
-    }
-    {
-        let stmt = smithers.sqlite.prepare(db, """
-            DELETE FROM main.flows_time_travel_fork_intents WHERE child_run_id=?1
-            """)?
-        defer smithers.sqlite.finalize(move stmt)?
-        smithers.sqlite.bind_text(stmt, 1, .Some(edge.child.clone()))?
-        if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
-    }
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached)
+        VALUES (?1,?2,?3,?4,?5) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(edge.parent.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(edge.seq))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(edge.child.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(edge.kind.clone()))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(if edge.attached { 1 } else { 0 }))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+}
+
+priv fn consume_fork_intent(db: smithers.sqlite.Connection, child: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "DELETE FROM main.flows_time_travel_fork_intents WHERE child_run_id=?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+}
+
+priv fn lineage_meta(lineage: str) -> str fails { SnapshotStoreError } {
+    let object = std.json.object()
+    object.push("lineageId", std.json.Value.Str { value: lineage.clone() })
+    encode_fork_json(object.finish())?
+}
+
+priv fn publish_fork_marker(db: smithers.sqlite.Connection, parent: str, child: str,
+    seq: u64, metadata: str, copied: Option<str>, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
     let marker = smithers.sqlite.prepare(db, """
+        WITH body(payload) AS (
+          SELECT json_object('parentRunId',?4,'forkJournalOffset',?2-1,'childRunId',?1)
+        )
         INSERT INTO main.flows_journal_events
           (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
-        VALUES (?1,?2,'fork:' || ?1 || ':created','flows/time-travel/fork',?2,?3,'flows.time-travel.fork-created',
-          json_object('parentRunId',?4,'forkJournalOffset',?2-1,'childRunId',?1),
-          json_object('lineageId',?5)) RETURNING 1
+        SELECT ?1,?2,'fork:' || ?1 || ':created','flows/time-travel/fork',?2,?3,'flows.time-travel.fork-created',
+          CASE WHEN ?6 IS NULL THEN payload ELSE json_set(payload,'$.copiedFromRunId',?6) END, ?5
+        FROM body RETURNING 1
         """)?
     defer smithers.sqlite.finalize(move marker)?
-    smithers.sqlite.bind_text(marker, 1, .Some(edge.child.clone()))?
-    smithers.sqlite.bind_natural(marker, 2, .Some(frame.seq + 1))?
+    smithers.sqlite.bind_text(marker, 1, .Some(child.clone()))?
+    smithers.sqlite.bind_natural(marker, 2, .Some(seq + 1))?
     smithers.sqlite.bind_natural(marker, 3, .Some(now))?
-    smithers.sqlite.bind_text(marker, 4, .Some(edge.parent.clone()))?
-    smithers.sqlite.bind_text(marker, 5, .Some(frame.lineage_id.clone()))?
+    smithers.sqlite.bind_text(marker, 4, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(marker, 5, .Some(metadata.clone()))?
+    smithers.sqlite.bind_text(marker, 6, copied)?
     if !smithers.sqlite.next(marker)? || smithers.sqlite.next(marker)? { fail SnapshotStoreError.PersistenceFailed }
 }
 
-priv fn create_root_fork(path: str, request: ForkRequest) -> CreatedFork
-    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock }
+priv fn create_fork(path: str, request: ForkRequest) -> CreatedFork
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock, std.sys.Random }
     fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
     if !frame_valid(request.parent, request.frame) || !optional_valid(request.child) {
         fail SnapshotStoreError.InvalidFrame
@@ -236,21 +270,29 @@ priv fn create_root_fork(path: str, request: ForkRequest) -> CreatedFork
         mint_in(db, request.parent, request.frame.seq, now)?
     }
     require_new_fork(db, child)?
-    let state = fork_source_state(db, request)?
+    let payload = if request.rebinding is .Some(rebinding) { rebinding.payload.clone() } else { "" }
+    let state = fork_source_state(db, request.parent, request.frame, payload, .None)?
     insert_fork_run(db, request.parent, child, state, now)?
-    copy_fork_prefix(db, request.parent, child, request.frame.seq)?
-    if request.edit is .Some(change) { apply_fork_override(db, child, change)? }
+    copy_fork_prefix(db, request.parent, child, request.frame.seq, true)?
+    let copied: Vec<str> = [child.clone()]
+    if request.rebinding is .Some(rebinding) && rebinding.children is .Some(children) && !children.is_empty() {
+        for id in carry_children(db, request, child, children, now)? { copied.push(id.clone()) }
+    }
+    if request.edit is .Some(change) { apply_fork_override(db, copied, change)? }
     let edge = Edge { parent: request.parent.clone(), seq: request.frame.seq, child: child.clone(),
         kind: "fork", attached: false }
-    seal_fork(db, edge, request.frame, now)?
+    publish_fork_edge(db, edge)?
+    consume_fork_intent(db, child)?
+    let metadata = lineage_meta(request.frame.lineage_id)?
+    publish_fork_marker(db, request.parent, child, request.frame.seq, metadata, .None, now)?
     smithers.sqlite.execute(db, "COMMIT")?
     CreatedFork { run: move child, edge: move edge }
 }
 
 pub layer Forks.Sqlite(move path: str): Forks
-    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock } {
-    fn create_root(request: ForkRequest) -> CreatedFork fails { SnapshotStoreError } {
-        try { create_root_fork(path, request)? } catch {
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock, std.sys.Random } {
+    fn create(request: ForkRequest) -> CreatedFork fails { SnapshotStoreError } {
+        try { create_fork(path, request)? } catch {
             smithers.sqlite.Error { stage, .. } => fail store_error(stage),
             std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
             _ => ?,
@@ -263,8 +305,9 @@ test "restartable fork state removes settlement and extends immutable key origin
     let replace = tape.pick(2) == 0
     let current = "{\"version\":1,\"flowName\":\"flow\",\"payload\":false,\"forkKeyRunIds\":[\"ancestor\"]}"
     let frame = "{\"version\":1,\"flowName\":\"flow\",\"payload\":$cursor,\"result\":null,\"cancellation\":{\"interruptedAtMs\":1},\"forkKeyRunIds\":[\"old\"]}"
-    let rebinding: Option<ForkRebinding> = if replace { .Some(ForkRebinding { payload: "null" }) } else { .None }
-    let actual = restartable_fork_state("parent", current, frame, rebinding)?
+    let rebinding = if replace { "null" } else { "" }
+    let rows = ForkStateRows { current: move current, historical: move frame }
+    let actual = restartable_fork_state("parent", rows, rebinding, .None)?
     let payload = if replace { "null" } else { "$cursor" }
     assert actual == "{\"flowName\":\"flow\",\"forkKeyRunIds\":[\"parent\",\"ancestor\"],\"payload\":$payload,\"version\":1}"
 }
