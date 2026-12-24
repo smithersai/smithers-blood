@@ -521,7 +521,41 @@ try {
     }), { _tag: "Activated" })
     assert.deepEqual((yield* store.get(directRun)).owner, nextOwner)
   }).pipe(Effect.provide(runStore)))
-  console.log("Pinned Smithers migrations, ownership recovery, journal and step attempts interoperated with the Blood CLI.")
+  const workflowId = "build-summary-blood"
+  const definition = { name: "InteropSummary", steps: [
+    { node: { id: "count", kind: "step", priority: 0, dependsOn: [] }, action: "count-lines", input: "test\npackage" },
+    { node: { id: "summary", kind: "step", priority: 0, dependsOn: ["count"] }, action: "summarize" },
+  ] }
+  const observations = mkdtempSync(join(scratch, "workflow-"))
+  const summary = Bun.spawnSync([binary, "workflow-example", filename, observations], {
+    stdin: Buffer.from(JSON.stringify({ runId: workflowId, hostId: "interop-workflow", definition })),
+  })
+  assert.equal(summary.exitCode, 0, summary.stderr.toString())
+  const result = JSON.parse(summary.stdout.toString())
+  assert.deepEqual(result, { status: "completed", outputs: [
+    { id: "count", value: 2 }, { id: "summary", value: [{ id: "count", value: 2 }] },
+  ] })
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    const attempts = yield* modules.attempts.AttemptStore
+    const journal = yield* modules.journal.Journal
+    const row = yield* store.get(workflowId)
+    assert.equal(row.status, "completed")
+    assert.deepEqual(JSON.parse(row.stateJson).result, result)
+    const events = yield* journal.entries({ runId: workflowId, limit: 10 })
+    assert.deepEqual(events.entries.map((entry) => entry.eventType), [
+      "flows.engine.attempt-started", "flows.engine.attempt-finished",
+      "flows.engine.attempt-started", "flows.engine.attempt-finished",
+    ])
+    for (const index of [1, 3]) {
+      const payload = events.entries[index]!.payload as { runId: string; stepKeyDigest: string; attempt: number }
+      const attempt = yield* attempts.get({ runId: payload.runId, stepKeyDigest: payload.stepKeyDigest, attempt: payload.attempt })
+      assert.equal(attempt._tag, "Some")
+      assert.equal(attempt.value.state, "succeeded")
+      assert.deepEqual(JSON.parse(JSON.stringify(attempt.value.outcome)), result.outputs[(index - 1) / 2].value)
+    }
+  }).pipe(Effect.provide(runStore)))
+  console.log("Pinned Smithers migrations, ownership recovery, journal, step attempts, and workflow results interoperated with Blood.")
 } finally {
   rmSync(scratch, { recursive: true })
 }

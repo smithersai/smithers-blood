@@ -1,0 +1,367 @@
+namespace smithers.workflow;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Step {
+    pub node: smithers.scheduling.PlanNode,
+    pub action: str,
+    @std.Json(raw: true)
+    pub input: str = "null",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Definition {
+    pub name: str,
+    pub steps: Vec<Step>,
+}
+
+@derive(Copy)
+pub enum WorkflowError {
+    InvalidDefinition, PlanChanged, UnknownAction, Busy, FenceLost, UnresolvedAttempt,
+    InvalidResult, OutputLimit, PersistenceFailed, ClockUnavailable,
+}
+
+@derive(std.Json)
+pub struct ActionDeclaration {
+    pub version: str,
+    /// This handler may be repeated after an interrupted call, including overlap with a fenced worker.
+    pub replayable: bool,
+}
+
+@derive(std.Json)
+pub struct StepValue {
+    pub id: str,
+    @std.Json(raw: true)
+    pub value: str,
+}
+
+pub struct Call {
+    pub run_id: str,
+    pub step: str,
+    pub action: str,
+    pub input: str,
+    pub dependencies: Vec<StepValue>,
+}
+
+pub enum ActionResult { Succeeded { value: str }, Failed { error: str } }
+
+/// A compiled host binds its own action table and host effects.
+pub service Actions {
+    fn describe(action: str) -> Option<ActionDeclaration>;
+    fn invoke(call: Call) -> ActionResult fails { WorkflowError };
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RunRequest {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub owner: smithers.run_store.Owner,
+    pub evidence: Option<smithers.run_store.LivenessEvidence>,
+    pub definition: Definition,
+}
+
+@derive(std.Json)
+pub struct RunResult {
+    pub status: str,
+    pub outputs: Vec<StepValue>,
+    @std.Json(rename: "failedStep", omit_empty: true)
+    pub failed_step: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    pub cause: str = "",
+}
+
+@derive(std.Json)
+priv struct RunState {
+    @std.Json(rename: "flowName")
+    pub flow_name: str,
+    @std.Json(rename: "bloodWorkflow")
+    pub workflow_key: str,
+    pub definition: Definition,
+    @std.Json(omit_empty: true)
+    pub result: Option<RunResult> = .None,
+}
+
+@derive(std.Json)
+priv struct PlanMaterial {
+    pub kind: str = "blood-workflow/v1",
+    pub definition: Definition,
+    pub declarations: Vec<ActionDeclaration>,
+}
+
+priv struct Prepared {
+    graph: smithers.scheduling.Graph,
+    declarations: Vec<ActionDeclaration>,
+    inputs: Vec<str>,
+    key: str,
+    positions: std.SecureMap<str, u64>,
+}
+
+const result_budget: u64 = 2 * 1024 * 1024;
+
+priv fn prepare(definition: Definition) -> Prepared needs { Actions, smithers.keys.Digest, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError } {
+    if !smithers.run_store.durable_identifier(definition.name) || definition.steps.len() > smithers.scheduling.maximum_plan_nodes {
+        fail WorkflowError.InvalidDefinition
+    }
+    let nodes: Vec<smithers.scheduling.PlanNode> = []
+    let declarations: Vec<ActionDeclaration> = []
+    let inputs: Vec<str> = []
+    let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..definition.steps.len() {
+        let step = definition.steps[index]
+        if !smithers.run_store.durable_identifier(step.node.id) || !smithers.run_store.durable_identifier(step.action) {
+            fail WorkflowError.InvalidDefinition
+        }
+        let .Some(declaration) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
+        if !smithers.run_store.durable_identifier(declaration.version) { fail WorkflowError.InvalidDefinition }
+        let input = try { smithers.canonical.encode(smithers.canonical.parse(step.input)?)? } catch {
+            _ => fail WorkflowError.InvalidDefinition,
+        }
+        positions.insert(step.node.id.clone(), index)
+        nodes.push(step.node.clone())
+        declarations.push(move declaration)
+        inputs.push(move input)
+    }
+    let key = try { smithers.keys.derive_key(std.json.encode(PlanMaterial {
+        definition: definition.clone(), declarations: declarations.clone(),
+    }))? } catch { _ => fail WorkflowError.InvalidDefinition }
+    let plan = smithers.scheduling.Plan { plan_id: key.clone(), flow: definition.name.clone(), nodes: move nodes }
+    let graph = try { smithers.scheduling.Graph.make(plan)? } catch {
+        smithers.scheduling.PlanError { .. } => fail WorkflowError.InvalidDefinition,
+        _ => ?,
+    }
+    Prepared { graph: move graph, declarations: move declarations, inputs: move inputs, key: move key, positions: move positions }
+}
+
+priv fn load_or_create(run_id: str, state: RunState) -> smithers.run_store.RunDocument needs { smithers.run_store.RunStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    if smithers.run_store.RunStore.document(run_id)? is .Some(record) { return record }
+    try {
+        let _ = smithers.run_store.RunStore.create(smithers.run_store.Create {
+            run_id: run_id.clone(), state: std.json.encode(state), parent: .None, lineage: .None, round: .None,
+        })?
+    } catch {
+        smithers.run_store.RunStoreError.Constraint { .. } => {
+            if smithers.run_store.RunStore.document(run_id)? is .Some(record) { return record }
+            fail WorkflowError.PersistenceFailed
+        },
+        _ => ?,
+    }
+    let .Some(record) = smithers.run_store.RunStore.document(run_id)? else { fail WorkflowError.PersistenceFailed }
+    record
+}
+
+priv fn claim(request: RunRequest, row: smithers.run_store.Metadata) needs { smithers.run_store.RunStore, std.sys.Clock }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    if row.owner == .Some(request.owner.clone()) { fail WorkflowError.Busy }
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail WorkflowError.ClockUnavailable }
+    let now = if request.evidence is .Some(evidence) { evidence.checked_at_ms } else { ns.to_u64() / 1000000 }
+    let taken = smithers.run_store.RunStore.claim_and_own(smithers.run_store.Takeover {
+        run_id: request.run_id.clone(), claimant: request.owner.clone(), now_ms: now,
+        expected: smithers.run_store.Snapshot { status: row.status.clone(), owner: row.owner.clone(),
+            heartbeat_at_ms: row.heartbeat_at_ms },
+        evidence: request.evidence.clone(),
+    })?
+    if !(taken is .Activated) { fail WorkflowError.Busy }
+}
+
+pub fn run(request: RunRequest) -> RunResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, std.sys.Clock, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let prepared = prepare(request.definition)?
+    let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
+        definition: request.definition.clone() }
+    let record = load_or_create(request.run_id, state)?
+    let recorded = try { std.json.decode<RunState>(record.state)? } catch { _ => fail WorkflowError.PlanChanged }
+    if recorded.workflow_key != state.workflow_key || recorded.flow_name != state.flow_name { fail WorkflowError.PlanChanged }
+    if recorded.result is .Some(result) {
+        if result.status != record.metadata.status || !terminal(result.status) { fail WorkflowError.PersistenceFailed }
+        return result
+    }
+    if record.metadata.status == "cancelled" { return RunResult { status: "cancelled", outputs: [] } }
+    if terminal(record.metadata.status) { fail WorkflowError.PersistenceFailed }
+    claim(request, record.metadata)?
+    let .Some(owned) = smithers.run_store.RunStore.document(request.run_id)? else { fail WorkflowError.FenceLost }
+    if owned.metadata.owner != .Some(request.owner.clone()) || owned.metadata.status != "running" {
+        fail WorkflowError.FenceLost
+    }
+    if owned.state != record.state { fail WorkflowError.PlanChanged }
+    drive(request, state, move prepared)?
+}
+
+/// Re-open the previously submitted graph and payload with the current compiled host.
+pub fn saved_definition(run_id: str) -> Definition needs { smithers.run_store.RunStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let .Some(record) = smithers.run_store.RunStore.document(run_id)? else { fail smithers.run_store.RunStoreError.NotFoundRow }
+    let stored = try { std.json.decode<RunState>(record.state)? } catch { _ => fail WorkflowError.PlanChanged }
+    stored.definition.clone()
+}
+
+priv fn terminal(status: str) -> bool { status == "completed" || status == "failed" || status == "cancelled" }
+
+priv fn cancelled(request: RunRequest) -> bool needs { smithers.run_store.RunStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let row = smithers.run_store.RunStore.get(request.run_id)?
+    if row.owner != .Some(request.owner.clone()) || row.status != "running" { fail WorkflowError.FenceLost }
+    row.cancel_requested_at_ms.is_some()
+}
+
+priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> smithers.run_store.TransitionOutcome
+    needs { smithers.run_store.RunStore } fails { smithers.run_store.RunStoreError } {
+    let guard = smithers.run_store.TransitionGuard {
+        cancel_requested: .Some(if result.status == "cancelled" { "present" } else { "absent" }),
+    }
+    smithers.run_store.RunStore.transition_owned(request.run_id, smithers.run_store.Transition {
+        owner: request.owner.clone(), to_status: result.status.clone(),
+        state_json: .Some(std.json.encode(RunState { flow_name: state.flow_name.clone(),
+            workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), result: .Some(result.clone()) })),
+        guard: .Some(move guard),
+    })?
+}
+
+priv fn finish(request: RunRequest, state: RunState, move result: RunResult) -> RunResult
+    needs { smithers.run_store.RunStore } fails { smithers.run_store.RunStoreError, WorkflowError } {
+    let ended = transition(request, state, result)?
+    if ended is .Transitioned { return move result }
+    if ended is .GuardFailed && result.status != "cancelled" {
+        let cancelled_result = RunResult { status: "cancelled", outputs: move result.outputs }
+        if transition(request, state, cancelled_result)? is .Transitioned { return move cancelled_result }
+    }
+    fail WorkflowError.FenceLost
+}
+
+priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> RunResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let graph = prepared.graph
+    let policy = try { smithers.scheduling.make(smithers.scheduling.Concurrency { steps: .Some(1), agents: .Some(1) })? }
+        catch { _ => fail WorkflowError.InvalidDefinition }
+    let slots: Vec<Option<StepValue>> = []
+    for _ in request.definition.steps { slots.push(.None) }
+    let outputs: Vec<StepValue> = []
+    let bytes = 0u64
+    while !graph.complete() {
+        if cancelled(request)? { return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })? }
+        if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
+            fail WorkflowError.FenceLost
+        }
+        let batch = graph.admit(policy)
+        if batch.len() != 1 { fail WorkflowError.InvalidDefinition }
+        let order = batch[0].order
+        let step = request.definition.steps[order]
+        let dependencies: Vec<StepValue> = []
+        for name in step.node.depends_on {
+            let .Some(index) = prepared.positions.get_cloned_str(name) else { fail WorkflowError.InvalidDefinition }
+            let .Some(item) = slots[index] else { fail WorkflowError.InvalidDefinition }
+            dependencies.push(item.clone())
+        }
+        match dispatch(request, step, prepared.declarations[order], prepared.inputs[order], move dependencies, result_budget - bytes)? {
+            .Succeeded { value } => {
+                let artifact = StepValue { id: step.node.id.clone(), value: move value }
+                bytes += std.json.encode(artifact).len()
+                slots[order] = .Some(artifact.clone())
+                outputs.push(move artifact)
+            },
+            .Failed { error } => {
+                return finish(request, state, RunResult { status: "failed", failed_step: .Some(step.node.id.clone()),
+                    cause: move error, outputs: move outputs })?
+            },
+        }
+        try { graph.settle(order)? } catch { _ => fail WorkflowError.InvalidDefinition }
+    }
+    finish(request, state, RunResult { status: "completed", outputs: move outputs })?
+}
+
+priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration, input: str,
+    move dependencies: Vec<StepValue>, remaining: u64)
+    -> ActionResult needs { Actions, smithers.keys.Digest, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    let tier = if declaration.replayable { "compensable" } else { "irreversible" }
+    let key = try {
+        let scope = smithers.keys.allocation_scope(smithers.keys.AllocationIdentity { kind: "action", name: step.action.clone(),
+            site: std.json.encode(step.node.id) })?
+        let invocation = smithers.keys.invocation_key(smithers.keys.Invocation { run_id: request.run_id.clone(),
+            parent_scope: std.json.encode(scope), ordinal: "1", tier: tier.clone() })?
+        smithers.keys.sha256_hex(invocation)?
+    } catch { _ => fail WorkflowError.InvalidDefinition }
+    let id = smithers.run_store.AttemptId { run_id: request.run_id.clone(), step_key_digest: move key, attempt: 1 }
+    let admission = smithers.run_store.AttemptStart { owner: request.owner.clone(), source_id: "blood-workflow",
+        lineage_id: request.run_id.clone(), cache_key: .None, tier: move tier }
+    if smithers.run_store.AttemptStore.get(id)? is .Some(row) {
+        match route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), declaration.replayable) {
+            .ReplayValue => return .Succeeded { value: bounded_result(step.node.id, row.outcome, remaining)? },
+            .ReplayFailure => return .Failed { error: bounded_result(step.node.id, row.error, remaining)? },
+            .Refuse => fail WorkflowError.UnresolvedAttempt,
+            .Adopt => {
+                match smithers.run_store.AttemptAdmission.adopt_replayable(id, admission)? {
+                    .Adopted => (),
+                    .FenceLost => fail WorkflowError.FenceLost,
+                    _ => fail WorkflowError.UnresolvedAttempt,
+                }
+            },
+        }
+    } else {
+        match smithers.run_store.AttemptAdmission.start(id, admission)? {
+            .Started { .. } => (),
+            .FenceLost | .RunNotFound => fail WorkflowError.FenceLost,
+            _ => fail WorkflowError.UnresolvedAttempt,
+        }
+    }
+    let result = Actions.invoke(Call { run_id: request.run_id.clone(), step: step.node.id.clone(),
+        action: step.action.clone(), input: input.clone(), dependencies: move dependencies })?
+    let patch = match result {
+        .Succeeded { value } => smithers.run_store.AttemptSettlement {
+            admission: admission.clone(), outcome: bounded_result(step.node.id, value, remaining)?,
+        },
+        .Failed { error } => {
+            let encoded = bounded_result(step.node.id, error, remaining)?
+            let cause = smithers.run_store.typed_attempt_cause(encoded)
+            let _ = bounded_result(step.node.id, cause, remaining)?
+            smithers.run_store.AttemptSettlement { admission: admission.clone(), error: move encoded }
+        },
+    }
+    if !(smithers.run_store.AttemptAdmission.settle(id, patch)? is .Settled { .. }) { fail WorkflowError.FenceLost }
+    let .Some(committed) = smithers.run_store.AttemptStore.get(id)? else { fail WorkflowError.PersistenceFailed }
+    if committed.state == "failed" && !committed.error.is_empty() {
+        return .Failed { error: bounded_result(step.node.id, committed.error, remaining)? }
+    }
+    if committed.state == "succeeded" && !committed.outcome.is_empty() {
+        return .Succeeded { value: bounded_result(step.node.id, committed.outcome, remaining)? }
+    }
+    fail WorkflowError.PersistenceFailed
+}
+
+@derive(Copy, Eq)
+priv enum AttemptRoute { ReplayValue, ReplayFailure, Adopt, Refuse }
+
+priv fn route_attempt(state: str, value: bool, error: bool, replayable: bool) -> AttemptRoute {
+    if state == "succeeded" && value && !error { return .ReplayValue }
+    if state == "failed" && error && !value { return .ReplayFailure }
+    if state == "running" && !value && !error && replayable { return .Adopt }
+    .Refuse
+}
+
+test "workflow dispatch consults terminal evidence before permitting an action" (seed: u64, mut tape: std.Tape) {
+    let index = tape.pick(5)
+    let state = ["running", "succeeded", "failed", "suspended", "unknown"][index]
+    let mask = tape.pick(8)
+    let actual = route_attempt(state, mask & 1 != 0, mask & 2 != 0, mask & 4 != 0)
+    let expected: AttemptRoute = match index * 8 + mask {
+        4 => .Adopt,
+        9 | 13 => .ReplayValue,
+        18 | 22 => .ReplayFailure,
+        _ => .Refuse,
+    }
+    assert actual == expected
+}
+
+priv fn bounded_result(id: str, raw: str, remaining: u64) -> str fails { WorkflowError } {
+    if raw.len() > remaining { fail WorkflowError.OutputLimit }
+    let cooked = try { smithers.canonical.encode(smithers.canonical.parse(raw)?)? } catch { _ => fail WorkflowError.InvalidResult }
+    if std.json.encode(StepValue { id: id.clone(), value: cooked.clone() }).len() > remaining { fail WorkflowError.OutputLimit }
+    move cooked
+}

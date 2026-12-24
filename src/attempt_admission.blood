@@ -32,8 +32,13 @@ pub struct AttemptSettlement {
 @derive(Copy)
 pub enum AttemptSettlementOutcome { Settled { seq: u64 }, NotFound, StateChanged, FenceLost }
 
+@derive(Copy)
+pub enum AttemptAdoption { Adopted, NotFound, FenceLost, Unresolved }
+
 pub service AttemptAdmission {
     fn start(id: AttemptId, request: AttemptStart) -> AttemptAdmissionOutcome fails { AttemptStoreError };
+    /// The caller must establish that re-executing this handler is safe.
+    fn adopt_replayable(id: AttemptId, request: AttemptStart) -> AttemptAdoption fails { AttemptStoreError };
     fn settle(id: AttemptId, request: AttemptSettlement) -> AttemptSettlementOutcome fails { AttemptStoreError };
 }
 
@@ -73,16 +78,31 @@ pub layer AttemptAdmission.Sqlite(move path: str): AttemptAdmission needs {
             _ => ?,
         }
     }
+
+    fn adopt_replayable(id: AttemptId, request: AttemptStart) -> AttemptAdoption fails { AttemptStoreError } {
+        validate_admission(id, request)?
+        try { adopt_attempt(path, id, request)? } catch {
+            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+            std.sys.IoError { .. } => fail attempt_filesystem_error(),
+            RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
+            RunStoreError.Constraint { sqlite_code } => fail AttemptStoreError.Constraint { sqlite_code },
+            RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
+            _ => ?,
+        }
+    }
 }
 
 priv fn settlement_fields(outcome: str, error: str) -> AttemptPatch fails { AttemptStoreError } {
     if outcome.is_empty() == error.is_empty() { fail AttemptStoreError.InvalidAttempt }
     validate_body(outcome, attempt_payload_limit)?
     validate_body(error, attempt_payload_limit)?
-    let cause = if error.is_empty() { "" } else { "{\"reasons\":[{\"_tag\":\"Fail\",\"error\":$error}]}" }
+    let cause = if error.is_empty() { "" } else { typed_attempt_cause(error) }
     validate_body(cause, attempt_payload_limit)?
     AttemptPatch { outcome: outcome.clone(), error: move cause }
 }
+
+/// Wrap a single already encoded domain error in the persisted Cause envelope.
+pub fn typed_attempt_cause(error: str) -> str { "{\"reasons\":[{\"_tag\":\"Fail\",\"error\":$error}]}" }
 
 test "settlement preserves one encoded outcome or typed failure" (seed: u64, mut tape: std.Tape) {
     let fragments = ["雪", "🚀", "\"", "\\", "\0", "\n", "]:0:", ""]
@@ -186,4 +206,33 @@ priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move f
     }
     smithers.sqlite.execute(db, "COMMIT")?
     .Settled { seq }
+}
+
+priv fn adopt_attempt(path: str, id: AttemptId, request: AttemptStart) -> AttemptAdoption
+    needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, AttemptStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    if !(renewal_status(db, id.run_id, request.owner)? is .Updated) || !Consensus.holds(db, id.run_id, request.owner)? {
+        return .FenceLost
+    }
+    let .Some(row) = read_attempt(db, id)? else { return .NotFound }
+    if request.tier == "irreversible" || row.state != "running" || row.finished_at_ms.is_some() ||
+        !row.error.is_empty() || !row.outcome.is_empty() || !row.checkpoint.is_empty() { return .Unresolved }
+    let previous = try { std.json.decode<AdmittedAttempt>(row.meta)? } catch { std.json.Bad { .. } => return .Unresolved }
+    if previous.admitted_by == request.owner || previous.tier != request.tier || (previous.keyed ?? false) != request.keyed ||
+        !same_body(row.meta, std.json.encode(previous))? { return .Unresolved }
+    try { smithers.journal.AttemptJournal.verify_start(db, id, request)? } catch {
+        smithers.sqlite.Error { code, .. } => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+        _ => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+    }
+    let rebound = std.json.encode(AdmittedAttempt {
+        tier: request.tier.clone(), admitted_by: request.owner.clone(), keyed: previous.keyed,
+    })
+    write_attempt_edit(db, id, AttemptEdit { fields: AttemptPatch { meta: move rebound } })?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Adopted
 }

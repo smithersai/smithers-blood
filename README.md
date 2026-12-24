@@ -33,6 +33,20 @@ printf '%s\n' '{"plan":{"planId":"demo","flow":"demo","nodes":[{"id":"compile","
 
 `smithers-blood plan admit` accepts the ready candidates, active permit counts, and optional concurrency limits. It follows the pinned Smithers policy for exact priority plus age, plan-order ties, saturation, and the separate agent cap. The graph coordinator verifies dependencies and cycles before admitting any node. At the CLI boundary, malformed numeric fields fail JSON validation with `InvalidInput`.
 
+## Run a compiled Blood workflow
+
+A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
+
+The bundled example is a serial build-summary workflow. It uses an engine SQLite database with the pinned migrations and writes action observations to an existing directory.
+
+```sh
+mkdir -p observations
+printf '%s\n' '{"runId":"build-summary","hostId":"local-host","definition":{"name":"BuildSummary","steps":[{"node":{"id":"count","kind":"step","priority":0,"dependsOn":[]},"action":"count-lines","input":"compile\ntest"},{"node":{"id":"summary","kind":"step","priority":0,"dependsOn":["count"]},"action":"summarize"}]}}' \
+  | dist/smithers-blood workflow-example /absolute/path/to/engine.sqlite observations
+```
+
+Omit `definition` on a later call to load the submitted graph and input from the database. Takeover uses the existing lease and liveness-evidence checks. A replacement worker replays committed outcomes and can adopt an interrupted replay-safe attempt under the same attempt number. An unresolved non-repeatable action requires operator resolution. Cancellation takes effect at action boundaries. A continuous heartbeat during a handler, concurrent scheduling, automatic retries, and the full Smithers workflow interpreter remain open.
+
 ## Inspect engine runs
 
 ```sh
@@ -273,6 +287,8 @@ blood test -k 'settlement preserves one encoded outcome or typed failure' --fuzz
 blood test -k 'settlement preserves one encoded outcome or typed failure' --seeds 71143:1000
 blood test -k 'round advancement preserves safe ordinals and never opens the budget boundary' --fuzz 10000
 blood test -k 'round advancement preserves safe ordinals and never opens the budget boundary' --seeds 71411:1000
+blood test -k 'workflow dispatch consults terminal evidence before permitting an action' --fuzz 10000
+blood test -k 'workflow dispatch consults terminal evidence before permitting an action' --seeds 71713:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -291,6 +307,7 @@ python3 test/journal_compaction_e2e.py dist/smithers-blood
 python3 test/keys_e2e.py dist/smithers-blood
 python3 test/retry_e2e.py dist/smithers-blood
 python3 test/round_e2e.py dist/smithers-blood
+python3 test/workflow_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
@@ -338,6 +355,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `FlowRound.lean` models ordinal admission in `advance` and the strict budget check in `next`. It proves that an admitted handoff increments once within the safe ordinal range and stays below a supplied budget. The native fixture compares ID bytes against an independent serializer and digest and verifies that competing processes reopening the same handoff produce one persisted successor.
 
+`WorkflowReplay.lean` models the dispatch decision in `route_attempt` and the ownership rebind in `adopt_attempt`. It assumes SQLite enforces transaction isolation and verifies the start receipt. The native fixture kills a worker mid-action and starts a replacement with only the run ID, host ID, and liveness evidence. It checks adoption without another start event, replay of terminal results, refusal to repeat an uncertain non-repeatable action, dependency ordering, and cancellation.
+
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
@@ -348,4 +367,4 @@ bun /path/to/smithers-blood/test/retry_upstream.ts /path/to/smithers-blood/dist/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, plan rehearsal, run creation and owned transitions, cancellation, step attempt history, lease renewal, claim recovery and takeover, checkpoint publication, fenced journal writes and manual compaction, invocation keys, and retry decisions. Remote Control, workflow execution and resumption, automatic journal compaction, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, automatic journal compaction, and operating-system isolation for Blood Code Mode remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
