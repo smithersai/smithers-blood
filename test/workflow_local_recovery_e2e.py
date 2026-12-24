@@ -77,12 +77,16 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-recovery-") as directory
 
     try:
         live = launch("a-live")
+        live.send_signal(signal.SIGSTOP)
         dead = launch("b-dead")
         foreign = launch("c-foreign", host_id="other-pid-namespace")
         fresh = launch("d-fresh")
         uncertain = launch("e-irreversible", action="publish-external")
         for worker in (dead, foreign, fresh, uncertain):
             kill(worker)
+        # A pulse admitted before SIGSTOP or SIGKILL may still finish. Wait
+        # beyond its bounded child-process budget before publishing stale leases.
+        time.sleep(2.75)
         age("a-live", "b-dead", "c-foreign", "e-irreversible")
 
         with log.open("wb") as out, errors.open("wb") as err:
@@ -91,21 +95,24 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-recovery-") as directory
             children.append(watcher)
             watcher.stdin.write(json.dumps({"hostId": host, "limit": 1, "pollMillis": 50, "recoverLocal": True}).encode())
             watcher.stdin.close()
-            seen = wait_for(lambda: outcomes() if {"b-dead", "e-irreversible"} <= outcomes().keys() else None,
+            seen = wait_for(lambda: outcomes() if {"a-live", "b-dead", "e-irreversible"} <= outcomes().keys() else None,
                             "watcher did not visit both stale owners beyond the live head row")
             assert seen["b-dead"] == {"runId": "b-dead", "reason": "recovery", "status": "completed"}
             assert seen["e-irreversible"] == {
                 "runId": "e-irreversible", "reason": "recovery", "error": "unresolved_attempt",
             }
-            assert not {"a-live", "c-foreign", "d-fresh"} & seen.keys()
+            assert seen["a-live"] == {"runId": "a-live", "reason": "recovery", "error": "owner_alive"}
+            assert not {"c-foreign", "d-fresh"} & seen.keys()
             view = runs()
             assert view["b-dead"] == ("completed", None)
             assert view["a-live"] == ("running", live.pid)
             assert view["c-foreign"] == ("running", foreign.pid)
             assert view["d-fresh"] == ("running", fresh.pid)
+            assert view["e-irreversible"] == ("suspended", None)
             assert len(list(observations.glob("*-publish-external"))) == 1
             assert (observations / f"{watcher.pid}-1-summarize").read_text() == "b-dead"
             with sqlite3.connect(db) as sql:
+                assert sql.execute("SELECT waiting_reason FROM flows_runs WHERE run_id = 'e-irreversible'").fetchone() == ("quarantine",)
                 assert sql.execute("SELECT count(*) FROM flows_attempts WHERE run_id = 'b-dead' AND state = 'succeeded'").fetchone() == (1,)
                 assert sql.execute("SELECT count(*) FROM flows_attempts WHERE run_id = 'e-irreversible' AND state = 'running'").fetchone() == (1,)
             db.rename(home / "retired.sqlite")

@@ -24,6 +24,7 @@ pub enum WorkflowError {
     InvalidResult, OutputLimit, PersistenceFailed, ClockUnavailable,
     WaitForRequestInvalid { code: WaitFailure },
     SleepRequestInvalid { code: SleepFailure },
+    CleanupFailed { error: smithers.run_store.RunStoreError },
 }
 
 pub fn WorkflowError.diagnostic(error: WorkflowError) -> str {
@@ -38,6 +39,7 @@ pub fn WorkflowError.diagnostic(error: WorkflowError) -> str {
         .OutputLimit => "output_limit",
         .PersistenceFailed => "persistence_failed",
         .ClockUnavailable => "clock_unavailable",
+        .CleanupFailed { .. } => "cleanup_failed",
         .WaitForRequestInvalid { code } => "wait_for_request_invalid ${code.label()}",
         .SleepRequestInvalid { code } => "sleep_request_invalid ${code.label()}",
     }
@@ -98,6 +100,9 @@ pub struct RunRequest {
     pub owner: smithers.run_store.Owner,
     pub evidence: Option<smithers.run_store.LivenessEvidence>,
     pub definition: Definition,
+    @std.Json(omit_empty: true)
+    pub recovery: Option<smithers.run_store.Snapshot> = .None,
+    pub resume_existing: bool = false,
 }
 
 @derive(std.Json)
@@ -237,7 +242,15 @@ pub fn run(request: RunRequest) -> RunResult
     let prepared = prepare(request.definition, request.run_id)?
     let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
         definition: request.definition.clone() }
-    let record = load_or_create(request.run_id, state)?
+    let record = if request.resume_existing || request.recovery.is_some() {
+        let .Some(existing) = smithers.run_store.RunStore.document(request.run_id)? else {
+            fail smithers.run_store.RunStoreError.NotFoundRow
+        }
+        existing
+    } else { load_or_create(request.run_id, state)? }
+    if request.recovery is .Some(expected) &&
+        (record.metadata.status != expected.status || record.metadata.owner != expected.owner ||
+            record.metadata.heartbeat_at_ms != expected.heartbeat_at_ms) { fail WorkflowError.Busy }
     let recorded = try { std.json.decode<RunState>(record.state)? } catch { _ => fail WorkflowError.PlanChanged }
     if recorded.workflow_key != state.workflow_key || recorded.flow_name != state.flow_name { fail WorkflowError.PlanChanged }
     if recorded.result is .Some(result) {
@@ -247,12 +260,44 @@ pub fn run(request: RunRequest) -> RunResult
     if record.metadata.status == "cancelled" { return RunResult { status: "cancelled", outputs: [] } }
     if terminal(record.metadata.status) { fail WorkflowError.PersistenceFailed }
     claim(request, record.metadata)?
+    try { drive_owned(request, state, move prepared, record.state)? } catch {
+        WorkflowError.UnresolvedAttempt => {
+            release_failed_drive(request, true)?
+            fail WorkflowError.UnresolvedAttempt
+        },
+        error => {
+            release_failed_drive(request, false)?
+            fail error
+        },
+    }
+}
+
+priv fn drive_owned(request: RunRequest, state: RunState, move prepared: Prepared, original: str) -> RunResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        ActionLease, std.tasks.Tasks, std.sys.Clock }
+    fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let .Some(owned) = smithers.run_store.RunStore.document(request.run_id)? else { fail WorkflowError.FenceLost }
     if owned.metadata.owner != .Some(request.owner.clone()) || owned.metadata.status != "running" {
         fail WorkflowError.FenceLost
     }
-    if owned.state != record.state { fail WorkflowError.PlanChanged }
+    if owned.state != original { fail WorkflowError.PlanChanged }
     drive(request, state, move prepared)?
+}
+
+priv fn release_failed_drive(request: RunRequest, quarantine: bool) needs { smithers.run_store.RunStore }
+    fails { WorkflowError } {
+    let released = try {
+        smithers.run_store.RunStore.transition_owned(request.run_id, smithers.run_store.Transition {
+            owner: request.owner.clone(), to_status: "suspended",
+            abandoned_wait: .Some(if quarantine { "quarantine" } else { "released" }),
+        })?
+    } catch { error => fail WorkflowError.CleanupFailed { error } }
+    if released is .GuardFailed {
+        fail WorkflowError.CleanupFailed { error: smithers.run_store.RunStoreError.PersistenceFailed {
+            stage: .Execute, sqlite_code: .None,
+        } }
+    }
 }
 
 /// Re-open the previously submitted graph and payload with the current compiled host.
@@ -283,7 +328,7 @@ priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> s
             workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), result: .Some(result.clone()) })),
         guard: .Some(move guard),
         acknowledge_cancellation: result.status == "cancelled",
-        clear_waiting: if has_system_wait(state.definition) { .Some(true) } else { .None },
+        clear_waiting: .Some(true),
         close_timer: if has_timers(state.definition) { .Some(true) } else { .None },
     })?
 }

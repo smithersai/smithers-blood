@@ -116,12 +116,9 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-clock-") as tmp:
     read_deferred = [binary, "deferred", "get", "--state", db, "--json"]
     assert call(read_deferred, {"token": wait[-1]}) is None
     with sqlite3.connect(db) as sql:
-        owner = dict(zip(("hostId", "pid", "nonce"), sql.execute("""SELECT owner_host_id, owner_pid, owner_nonce
-            FROM flows_runs WHERE run_id = 'absolute'""").fetchone()))
+        assert sql.execute("SELECT waiting_reason,owner_pid FROM flows_runs WHERE run_id = 'absolute'").fetchone() == ("released", None)
         sql.execute("DROP TRIGGER refuse_clock_fire")
-    completed_run = resume("absolute", evidence={
-        "expectedOwner": owner, "checkedAtMs": now(), "kind": "same-host-pid-dead",
-    })
+    completed_run = resume("absolute")
     assert completed_run == {"status": "completed", "outputs": [
         {"id": "timer", "value": None}, {"id": "release", "value": [{"id": "timer", "value": None}]}]}
     assert resume("absolute") == completed_run
@@ -173,13 +170,12 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-clock-") as tmp:
             BEGIN SELECT RAISE(ABORT, 'clock journal fault'); END""")
     call(workflow, request("fault", [sleep_step("timer", {"millis": 30_000})]), error="persistence_failed journal")
     with sqlite3.connect(db) as sql:
-        persisted = sql.execute("""SELECT status, waiting_reason, owner_host_id, owner_pid, owner_nonce
+        persisted = sql.execute("""SELECT status, waiting_reason, owner_pid
             FROM flows_runs WHERE run_id = 'fault'""").fetchone()
-        assert persisted[:2] == ("running", None)
-        owner = dict(zip(("hostId", "pid", "nonce"), persisted[2:]))
+        assert persisted == ("suspended", "released", None)
         sql.execute("DROP TRIGGER refuse_clock_schedule")
     assert not rows("fault") and not facts("fault")
-    recovered = resume("fault", evidence={"expectedOwner": owner, "checkedAtMs": now(), "kind": "same-host-pid-dead"})
+    recovered = resume("fault")
     assert recovered["status"] == "suspended" and len(facts("fault")) == 1
 
 print("Workflow timers passed fractional and immediate deadlines, cold re-drive, durable firing, cancellation, and schedule and firing rollback.")

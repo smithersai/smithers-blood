@@ -140,13 +140,10 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-wait-") as scratch:
     call(workflow, {"runId": "abort", "hostId": host}, error="persistence_failed journal")
     with sqlite3.connect(db) as reader:
         assert reader.execute("SELECT consumed_at_ms FROM flows_deferred_completions WHERE execution_id = 'abort'").fetchone() == (None,)
-        assert reader.execute("SELECT waiting_token FROM flows_runs WHERE run_id = 'abort'").fetchone() == (abort["waitingToken"],)
-        owner = dict(zip(("hostId", "pid", "nonce"), reader.execute("""SELECT owner_host_id,owner_pid,owner_nonce
-            FROM flows_runs WHERE run_id = 'abort'""").fetchone()))
+        assert reader.execute("SELECT waiting_reason,owner_pid FROM flows_runs WHERE run_id = 'abort'").fetchone() == ("released", None)
         reader.execute("DROP TRIGGER fail_consumption")
     assert not completion_events("abort")
-    recovered = resume("abort", evidence={"expectedOwner": owner, "checkedAtMs": time.time_ns() // 1_000_000,
-                                          "kind": "same-host-pid-dead"})
+    recovered = resume("abort")
     assert recovered["status"] == "completed" and recovered["outputs"][1]["value"] == 17
     assert len(completion_events("abort")) == 1
 

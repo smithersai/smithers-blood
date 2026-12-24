@@ -54,11 +54,16 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-watch-") as scratch:
     waiting = call(workflow, run("b-event", "system/wait-for", {"name": "confirm"}))
     timer = call(workflow, run("c-timer", "system/sleep", {"millis": 250}))
     failing = call(workflow, run("a-failing", "system/wait-for", {"name": "reject"}))
+    transient = call(workflow, run("d-transient", "system/wait-for", {"name": "retry"}))
+    assert call(signal, {"token": transient["waitingToken"], "value": 17})["_tag"] == "Completed"
     assert all(row["status"] == "suspended" for row in (waiting, timer, failing))
     assert call(signal, {"token": failing["waitingToken"], "value": "readable"})["_tag"] == "Completed"
     with sqlite3.connect(db) as sql:
         sql.execute("""UPDATE flows_runs SET state_json = json_set(state_json,'$.bloodWorkflow','incorrect')
             WHERE run_id = 'a-failing'""")
+        sql.execute("""CREATE TRIGGER fail_transient BEFORE INSERT ON flows_journal_events
+            WHEN NEW.run_id = 'd-transient' AND NEW.event_type = 'flows.engine.deferred-consumed'
+            BEGIN SELECT RAISE(ABORT, 'transient consumption fault'); END""")
 
     log, errors = home / "out.log", home / "errors.log"
 
@@ -99,16 +104,37 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-watch-") as scratch:
                      "watch did not dispatch the deferred and clock")
             wait_for(lambda: {row["runId"] for row in records() if row.get("status") == "completed"} == {"b-event", "c-timer"},
                      "watch did not report both resumed runs")
+            wait_for(lambda: any(row["runId"] == "d-transient" and row.get("error") == "persistence_failed"
+                                 for row in records()),
+                     "watch did not report the transient consumption error")
+            with sqlite3.connect(db) as sql:
+                assert sql.execute("SELECT status,waiting_reason,owner_pid FROM flows_runs WHERE run_id = 'd-transient'").fetchone() == (
+                    "suspended", "released", None)
+                sql.execute("DROP TRIGGER fail_transient")
+            wait_for(lambda: any(row["runId"] == "d-transient" and row.get("status") == "completed"
+                                 for row in records()),
+                     "the same watcher did not re-drive its released run")
             seen = [row for row in records() if row["runId"] == "a-failing"]
             assert seen and all(row["error"] == "plan_changed" for row in seen)
             assert proc.poll() is None
 
-            # Removing the fixture path exercises clean error exit and lets
-            # sanitizers check allocations from every completed polling pass.
-            db.rename(home / "closed.sqlite")
+            # If both the drive and its lease release fail, the watcher must
+            # exit. This ensures the retained owner PID becomes recoverable.
+            fatal = call(workflow, run("z-fatal", "system/wait-for", {"name": "fatal"}))
+            with sqlite3.connect(db) as sql:
+                sql.execute("""CREATE TRIGGER fail_fatal_drive BEFORE INSERT ON flows_journal_events
+                    WHEN NEW.run_id = 'z-fatal' AND NEW.event_type = 'flows.engine.deferred-consumed'
+                    BEGIN SELECT RAISE(ABORT, 'drive failure'); END""")
+                sql.execute("""CREATE TRIGGER fail_fatal_release BEFORE UPDATE ON flows_runs
+                    WHEN NEW.run_id = 'z-fatal' AND NEW.waiting_reason = 'released'
+                    BEGIN SELECT RAISE(ABORT, 'lease release failure'); END""")
+            assert call(signal, {"token": fatal["waitingToken"], "value": True})["_tag"] == "Completed"
             assert proc.wait(12) == 1
+            assert any(row["runId"] == "z-fatal" and row.get("error") == "cleanup_failed" for row in records())
+            with sqlite3.connect(db) as sql:
+                assert sql.execute("SELECT status,owner_pid FROM flows_runs WHERE run_id = 'z-fatal'").fetchone() == ("running", proc.pid)
             final = [json.loads(line) for line in errors.read_text().splitlines()]
-            assert final[-1]["error"] == "persistence_failed" and final[-1]["stage"] == "filesystem"
+            assert final[-1]["error"] == "persistence_failed" and final[-1]["stage"] == "execute"
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -118,4 +144,4 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-watch-") as scratch:
                     proc.kill()
                     proc.wait(3)
 
-print("Workflow watch survived SQLite contention and resumed ready timers and signals without manual re-drive.")
+print("Workflow watch recovered from SQLite contention, re-drove released work, and exited after a lease cleanup failure.")

@@ -46,15 +46,65 @@ theorem an_unknown_process_never_yields_death_evidence (admitted : Bool) :
 
 theorem a_missing_admitted_pid_yields_death_evidence : evidence true .missing = true := rfl
 
-/--
-The claim transaction already checks exact owner and lease state. Even a
-genuine absence witness may apply only to the owner tuple it was minted for.
--/
-def admittedClaim (witnessed sameOwner observedSnapshot : Bool) : Bool :=
-  witnessed && sameOwner && observedSnapshot
+structure StaleSnapshot where
+  owner : Nat
+  heartbeat : Nat
+  running : Bool
+  deriving DecidableEq
 
-theorem a_changed_owner_cannot_use_prior_evidence (witnessed snapshot : Bool) :
-    admittedClaim witnessed false snapshot = false := by
-  simp [admittedClaim]
+/--
+`workflow.run` compares the recovery candidate's snapshot with the newly
+read row before decoding a terminal result or entering the ordinary claim.
+The claim transaction then independently compares against that same snapshot.
+-/
+def recoveryDrive (expected readNow atCommit : StaleSnapshot) (witnessed : Bool) : Bool :=
+  witnessed && expected.running && decide (expected = readNow) && decide (readNow = atCommit)
+
+theorem new_heartbeat_invalidates_prior_liveness (owner heartbeat : Nat) (witnessed : Bool) :
+    recoveryDrive ⟨owner, heartbeat, true⟩ ⟨owner, heartbeat + 1, true⟩ ⟨owner, heartbeat + 1, true⟩ witnessed = false := by
+  simp [recoveryDrive, StaleSnapshot.mk.injEq]
+
+theorem a_released_run_cannot_be_driven_as_recovery (owner heartbeat : Nat) (witnessed : Bool) :
+    recoveryDrive ⟨owner, heartbeat, true⟩ ⟨owner, heartbeat, false⟩ ⟨owner, heartbeat, false⟩ witnessed = false := by
+  simp [recoveryDrive]
+
+theorem a_race_after_the_new_read_still_loses_the_claim (owner heartbeat : Nat) (witnessed : Bool) :
+    recoveryDrive ⟨owner, heartbeat, true⟩ ⟨owner, heartbeat, true⟩ ⟨owner + 1, heartbeat, true⟩ witnessed = false := by
+  simp [recoveryDrive, StaleSnapshot.mk.injEq]
+
+inductive FailedDrive where
+  | released
+  | quarantined
+  | relinquishedElsewhere
+  | cleanupFailed
+  deriving DecidableEq
+
+/--
+`release_failed_drive` writes an abandonment marker and releases its lease
+in one SQL transaction. A concurrent transfer makes that cleanup unnecessary.
+`ensure_released` stops the watcher when its cleanup did not commit.
+-/
+def afterDriveError (stillOwned releaseCommitted unresolved : Bool) : FailedDrive :=
+  if !stillOwned then .relinquishedElsewhere
+  else if !releaseCommitted then .cleanupFailed
+  else if unresolved then .quarantined
+  else .released
+
+def mayKeepWatching (failed : FailedDrive) : Bool :=
+  match failed with
+  | .cleanupFailed => false
+  | .released | .quarantined | .relinquishedElsewhere => true
+
+theorem an_unresolved_drive_leaves_a_quarantined_wait :
+    afterDriveError true true true = .quarantined := rfl
+
+theorem a_retryable_drive_releases_the_round :
+    afterDriveError true true false = .released := rfl
+
+theorem failed_cleanup_of_an_owned_round_stops_the_watcher (unresolved : Bool) :
+    mayKeepWatching (afterDriveError true false unresolved) = false := rfl
+
+theorem cleanup_cannot_claim_the_successors_lease (committed unresolved : Bool) :
+    afterDriveError false committed unresolved = .relinquishedElsewhere := rfl
 
 end Smithers.WorkflowLocalRecovery

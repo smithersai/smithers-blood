@@ -22,16 +22,26 @@ priv fn may_probe_local(owner: run_store.Owner, host: str, observer_pid: u64, he
         heartbeat < now && now - heartbeat > reclaim_stale_ms
 }
 
-priv fn local_evidence(candidate: run_store.RecoveryCandidate, host: str) -> Option<run_store.LivenessEvidence>
+priv enum LocalEvidence {
+    Eligible { evidence: run_store.LivenessEvidence },
+    Refused { reason: str },
+}
+
+priv fn local_evidence(candidate: run_store.RecoveryCandidate, host: str) -> LocalEvidence
     needs { std.sys.Process, std.sys.Clock } {
     let wall = std.sys.Clock.wall().ns
-    if wall < 0 { return .None }
+    if wall < 0 { return .Refused { reason: "clock_unavailable" } }
     let at = wall.to_u64() / 1000000
     let own_pid = std.sys.Process.pid().to_u64()
-    if !may_probe_local(candidate.owner, host, own_pid, candidate.cursor.heartbeat, at) { return .None }
-    if absent_process(candidate.owner.pid) != .Missing { return .None }
-    .Some(run_store.LivenessEvidence { expected_owner: candidate.owner.clone(), checked_at_ms: at,
-        kind: "same-host-pid-dead" })
+    if !may_probe_local(candidate.owner, host, own_pid, candidate.cursor.heartbeat, at) {
+        return .Refused { reason: "recovery_precondition_changed" }
+    }
+    match absent_process(candidate.owner.pid) {
+        .Missing => .Eligible { evidence: run_store.LivenessEvidence { expected_owner: candidate.owner.clone(),
+            checked_at_ms: at, kind: "same-host-pid-dead" } },
+        .Present => .Refused { reason: "owner_alive" },
+        .Unknown => .Refused { reason: "liveness_unconfirmed" },
+    }
 }
 
 priv fn read_recovery_page(path: str, request: run_store.RecoveryPageRequest) -> run_store.RecoveryPage
@@ -51,17 +61,20 @@ priv fn recover_watched_page(path: str, executable: str, config: WatchRequest, p
         let run_id = candidate.cursor.run_id
         let now = std.sys.Clock.now()
         if retry_slot(retries, run_id) is .Some(index) && retries[index].eligible_ns > now { continue }
-        let .Some(evidence) = local_evidence(candidate, config.host_id) else {
-            record_watch_attempt(mut retries, run_id, true, std.sys.Clock.now(), config.poll_ms)?
-            continue
-        }
-        let result = provide { std.mem.Arena } {
-            drive_candidate(path, executable, config.host_id, run_store.WakeCandidate {
-                run_id: run_id.clone(), reason: "recovery",
-            }, .Some(evidence))
+        let result = match local_evidence(candidate, config.host_id) {
+            .Refused { reason } => DrainOutcome { run_id: run_id.clone(), reason: "recovery", error: .Some(move reason) },
+            .Eligible { evidence } => provide { std.mem.Arena } {
+                let expected = run_store.Snapshot { status: "running", owner: .Some(candidate.owner.clone()),
+                    heartbeat_at_ms: .Some(candidate.cursor.heartbeat) }
+                drive_candidate(path, executable, config.host_id, run_store.WakeCandidate {
+                    run_id: run_id.clone(), reason: "recovery",
+                }, .Some(move evidence), .Some(move expected))
+            },
         }
         record_watch_attempt(mut retries, run_id, result.error.is_some(), std.sys.Clock.now(), config.poll_ms)?
+        let critical = cleanup_failed(result)
         outcomes.push(move result)
+        if critical { break }
     }
     DrainPage { runs: move outcomes, scanned: page.runs.len() }
 }
@@ -92,6 +105,7 @@ priv fn recover_watch_tick(path: str, executable: str, config: WatchRequest, mut
     cycle.retrying = false
     let outcome = recover_watched_page(path, executable, config, page, mut cycle.retries)?
     if !outcome.runs.is_empty() { write_document(outcome)? }
+    ensure_released(outcome)?
 }
 
 test "local recovery probes only a stale owner on the same host with a safe distinct pid" (seed: u64, mut tape: std.Tape) {
