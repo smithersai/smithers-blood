@@ -9,6 +9,10 @@ pub struct Step {
     pub input: str = "null",
     @std.Json(omit_empty: true)
     pub retry: Option<smithers.retry.RetryPolicy> = .None,
+    @std.Json(rename: "when", omit_empty: true)
+    pub condition: Option<BranchGuard> = .None,
+    @std.Json(rename: "allowSkippedDependencies", omit_empty: true)
+    pub allow_skipped_dependencies: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -27,6 +31,7 @@ pub enum WorkflowError {
     WaitForRequestInvalid { code: WaitFailure },
     SleepRequestInvalid { code: SleepFailure },
     HumanTaskRequestInvalid { code: smithers.human_task.TaskError },
+    BranchRequestInvalid { code: BranchFailure },
     CleanupFailed { error: smithers.run_store.RunStoreError },
 }
 
@@ -46,6 +51,7 @@ pub fn WorkflowError.diagnostic(error: WorkflowError) -> str {
         .WaitForRequestInvalid { code } => "wait_for_request_invalid ${code.label()}",
         .SleepRequestInvalid { code } => "sleep_request_invalid ${code.label()}",
         .HumanTaskRequestInvalid { code } => "human_task_request_invalid ${code.label()}",
+        .BranchRequestInvalid { code } => "branch_request_invalid ${code.label()}",
     }
 }
 
@@ -122,6 +128,8 @@ pub struct RunResult {
     pub waiting_token: Option<str> = .None,
     @std.Json(rename: "wakeAt", omit_empty: true)
     pub wake_at: Option<u64> = .None,
+    @std.Json(rename: "skippedSteps", omit_empty: true)
+    pub skipped: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -148,6 +156,8 @@ priv struct Prepared {
     declarations: Vec<ActionDeclaration>,
     inputs: Vec<str>,
     waits: Vec<Option<Suspension>>,
+    branches: Vec<Option<BranchCondition>>,
+    conditional: bool,
     key: str,
     positions: std.SecureMap<str, u64>,
 }
@@ -207,6 +217,13 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
         inputs.push(move input)
     }
     if review_event_conflict(waits.view_of(), reviews) { fail WorkflowError.HumanTaskRequestInvalid { code: .AddressConflict } }
+    let branches: Vec<Option<BranchCondition>> = []
+    let conditional = false
+    for step in definition.steps {
+        let branch = compile_branch(step, positions)?
+        if branch.is_some() { conditional = true }
+        branches.push(move branch)
+    }
     let key = try { smithers.keys.derive_key(std.json.encode(PlanMaterial {
         definition: definition.clone(), declarations: declarations.clone(),
     }))? } catch { _ => fail WorkflowError.InvalidDefinition }
@@ -215,7 +232,8 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
         smithers.scheduling.PlanError { .. } => fail WorkflowError.InvalidDefinition,
         _ => ?,
     }
-    Prepared { graph: move graph, policy, declarations: move declarations, inputs: move inputs, waits: move waits, key: move key, positions: move positions }
+    Prepared { graph: move graph, policy, declarations: move declarations, inputs: move inputs, waits: move waits,
+        branches: move branches, conditional, key: move key, positions: move positions }
 }
 
 priv fn load_or_create(run_id: str, state: RunState) -> smithers.run_store.RunDocument needs { smithers.run_store.RunStore }
@@ -363,7 +381,7 @@ priv fn finish(request: RunRequest, state: RunState, move result: RunResult) -> 
     let ended = transition(request, state, result)?
     if ended is .Transitioned { return move result }
     if ended is .GuardFailed && result.status != "cancelled" {
-        let cancelled_result = RunResult { status: "cancelled", outputs: move result.outputs }
+        let cancelled_result = RunResult { status: "cancelled", outputs: move result.outputs, skipped: move result.skipped }
         if transition(request, state, cancelled_result)? is .Transitioned { return move cancelled_result }
     }
     fail WorkflowError.FenceLost
@@ -376,22 +394,26 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
         smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
         smithers.run_store.ReviewWait, ActionLease, std.tasks.Tasks, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
-    if stream_eligible(request.definition, prepared.declarations, prepared.policy) {
+    if !prepared.conditional && stream_eligible(request.definition, prepared.declarations, prepared.policy) {
         let result = drive_stream(request, move prepared)?
         return finish(request, state, move result)?
     }
     let slots: Vec<Option<StepValue>> = []
     for _ in request.definition.steps { slots.push(.None) }
     let outputs: Vec<StepValue> = []
+    let skipped: Vec<str> = []
     let bytes = 0u64
     while !prepared.graph.complete() {
-        if cancelled(request)? { return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })? }
+        if cancelled(request)? {
+            return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })?
+        }
         if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
             fail WorkflowError.FenceLost
         }
         let batch = prepared.graph.admit(prepared.policy)
         if batch.is_empty() { fail WorkflowError.InvalidDefinition }
-        let parallel: Option<Vec<DispatchResult>> = if batch.len() > 1 && can_parallelize(request.definition, prepared.declarations, batch) {
+        let parallel: Option<Vec<DispatchResult>> = if !prepared.conditional && batch.len() > 1 &&
+            can_parallelize(request.definition, prepared.declarations, batch) {
             .Some(dispatch_parallel(request, prepared, slots, batch, result_budget - bytes)?)
         } else { .None }
         let wave_failure: Option<StepFailure> = .None
@@ -416,7 +438,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
                     if error.len() > remaining { fail WorkflowError.OutputLimit }
                     if parallel.is_none() {
                         return finish(request, state, RunResult { status: "failed", failed_step: .Some(step.node.id.clone()),
-                            cause: move error, outputs: move outputs })?
+                            cause: move error, outputs: move outputs, skipped: move skipped })?
                     }
                     if wave_failure.is_none() {
                         wave_failure = .Some(StepFailure { step: step.node.id.clone(), cause: move error })
@@ -424,38 +446,45 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
                     continue
                 },
                 .Parked { token } => {
-                    return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token) }
+                    return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token), skipped: move skipped }
                 },
                 .Sleeping { wake_at } => {
-                    return RunResult { status: "suspended", outputs: move outputs, wake_at: .Some(wake_at) }
+                    return RunResult { status: "suspended", outputs: move outputs, wake_at: .Some(wake_at), skipped: move skipped }
                 },
                 .ReviewParked { token, due } => {
-                    return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token), wake_at: due }
+                    return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token),
+                        wake_at: due, skipped: move skipped }
                 },
                 .Cancelled => {
                     if parallel.is_none() {
-                        return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })?
+                        return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })?
                     }
                     wave_cancelled = true
                     continue
                 },
                 .Skipped => continue,
+                .NotSelected => {
+                    let size = smithers.canonical.encoded_text_bytes(step.node.id) + 1
+                    if size > remaining { fail WorkflowError.OutputLimit }
+                    bytes += size
+                    skipped.push(step.node.id.clone())
+                },
             }
             try { prepared.graph.settle(order)? } catch { _ => fail WorkflowError.InvalidDefinition }
         }
-        if wave_cancelled { return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })? }
+        if wave_cancelled { return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })? }
         if wave_failure is .Some(failure) {
             if failure.cause.len() > result_budget - bytes { fail WorkflowError.OutputLimit }
             return finish(request, state, RunResult { status: "failed", failed_step: .Some(failure.step.clone()),
-                cause: failure.cause.clone(), outputs: move outputs })?
+                cause: failure.cause.clone(), outputs: move outputs, skipped: move skipped })?
         }
     }
-    finish(request, state, RunResult { status: "completed", outputs: move outputs })?
+    finish(request, state, RunResult { status: "completed", outputs: move outputs, skipped: move skipped })?
 }
 
 priv enum DispatchResult {
     Succeeded { value: str }, Failed { error: str }, Parked { token: str }, Sleeping { wake_at: u64 },
-    ReviewParked { token: str, due: Option<u64> }, Cancelled, Skipped,
+    ReviewParked { token: str, due: Option<u64> }, Cancelled, Skipped, NotSelected,
 }
 
 priv struct AttemptBinding {
