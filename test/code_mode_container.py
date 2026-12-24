@@ -202,6 +202,31 @@ sys.stdout.buffer.flush()
     assert replay.returncode == 0 and replay.stdout == drove.stdout and not replay.stderr, replay
     assert counter.read_bytes() == b"provider called\n" * 2
 
+    rejected_source = "```blood\nnamespace cell; pub fn main() -> u8 { compiler fixture invalid }\n```"
+    rejected = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + b"".join(
+        b"data: " + json.dumps(event).encode() + b"\n\n" for event in [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": rejected_source}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ])
+    original = provider.read_text()
+    provider.write_text(original.replace(f"sys.stdout.buffer.write({response!r})",
+        f"sys.stdout.buffer.write({response!r} if 'Compiler diagnostics' in body['messages'][-1]['content'][-1]['text'] else {rejected!r})"))
+    correction_args = [prefix[0], "agent-session", "drive", ledger, "repair-gvisor", "2", "1", docker, socket, image, provider]
+    env["ANTHROPIC_API_KEY"] = "fixture-agent-key"
+    corrected = subprocess.run(correction_args, input=request, env=env, capture_output=True, timeout=55)
+    assert corrected.returncode == 0 and not corrected.stderr, corrected
+    assert json.loads(corrected.stdout) == {"session": "repair-gvisor", "modelTurns": 2, "nextFrame": 1, "phase": "completed",
+        "frame": {"session": "repair-gvisor", "frame": 0, "phase": "completed", "execution": json.loads(frame.stdout)}}
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT attempt, valid FROM code_agent_model_compiles WHERE session='repair-gvisor' ORDER BY attempt").fetchall() == [
+            (0, 0), (1, 1)]
+    env.pop("ANTHROPIC_API_KEY")
+    corrected_replay = subprocess.run(correction_args, input=request, env=env, capture_output=True, timeout=20)
+    assert corrected_replay.returncode == 0 and corrected_replay.stdout == corrected.stdout and not corrected_replay.stderr, corrected_replay
+    assert counter.read_bytes() == b"provider called\n" * 4
+
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"
     opts = ["--system-tools", "--journal", ledger, "--chain", "real-system-tools", "--link", "0"]

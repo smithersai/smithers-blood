@@ -40,7 +40,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 
 | Package | Native behavior exercised | Work needed for switching |
 | --- | --- | --- |
-| `@smthrs/agent` | Claim authorization preview, durable Anthropic and sandbox receipts, budgeted session execution with bounded conversation replay and in-frame correction, and operator wakes | General model routing, semantic context compaction, recovery after guest compilation failures, Control-driven wake routing, and typed workflow adapter |
+| `@smthrs/agent` | Claim authorization preview, durable Anthropic and sandbox receipts, budgeted session execution with bounded conversation replay and compile-error correction, and operator wakes | General model routing, semantic context compaction, Control-driven wake routing, and typed workflow adapter |
 | `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay across budgeted agent session frames | General chain schedule, model attempt recovery, and compaction |
 | `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |

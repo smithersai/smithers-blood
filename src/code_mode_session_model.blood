@@ -3,6 +3,7 @@ namespace smithers.code_mode;
 priv const model_attempt_limit: u64 = 8;
 priv const model_lease_ms: u64 = 360000;
 priv const model_answer_limit: u64 = 1024 * 1024;
+priv const compile_diagnostic_limit: u64 = 8192;
 
 pub struct SessionModelRequest { pub target: SessionRequest, pub attempt: u64 }
 
@@ -10,6 +11,7 @@ pub struct SessionModelRequest { pub target: SessionRequest, pub attempt: u64 }
 pub struct SessionModelResult {
     pub attempt: u64,
     @std.Json(omit_empty) pub error: Option<str> = .None,
+    @std.Json(omit_empty) pub diagnostics: Option<str> = .None,
     @std.Json(omit_empty) pub frame: Option<SessionFrame> = .None,
 }
 
@@ -23,7 +25,11 @@ pub struct ModelObservation {
 pub service SessionModelLedger {
     fn issue(request: SessionModelRequest, fingerprint: str) -> Option<ModelObservation> fails { AgentSessionError };
     fn record(request: SessionModelRequest, fingerprint: str, observation: ModelObservation) fails { AgentSessionError };
+    fn compilation(request: SessionModelRequest, digest: str, proposal: Option<ModelCompilation>) -> CompilationRoute fails { AgentSessionError };
 }
+
+pub struct ModelCompilation { pub valid: bool, pub diagnostics: str = "" }
+pub enum CompilationRoute { Legacy, Pending, Checked(ModelCompilation) }
 
 priv fn fingerprint_model_request(body: smithers.model.AnthropicRequestBody) -> str
     needs { smithers.keys.Digest } fails { AgentSessionError, SandboxError } {
@@ -60,6 +66,28 @@ pub fn step_session_model(request: SessionModelRequest, input: smithers.model.Mo
 
 priv struct SessionModelTurn { result: SessionModelResult, answer: Option<smithers.model.AssistantMessage> }
 
+priv fn author_compilation(request: SessionModelRequest, cell: smithers.agent.ExtractedCell, digest: str) -> ModelCompilation
+    needs { SessionModelLedger, Sandbox } fails { AgentSessionError, SandboxError } {
+    let route = SessionModelLedger.compilation(request, digest, .None)?
+    match route {
+        .Legacy => return ModelCompilation { valid: true },
+        .Checked(receipt) => return receipt.clone(),
+        .Pending => (),
+    }
+    let checked = validate_agent_cell(cell.source)?
+    let evidence = match checked.status {
+        "validated" => ModelCompilation { valid: true },
+        "compile_failed" => {
+            let boundary = checked.output.floor_char_boundary(std.num.min(compile_diagnostic_limit, checked.output.len()))
+            ModelCompilation { valid: false, diagnostics: checked.output[..boundary].clone() }
+        },
+        _ => fail SandboxError.RuntimeFailed { stage: .Transport },
+    }
+    let result = SessionModelLedger.compilation(request, digest, .Some(move evidence))?
+    let .Checked(recorded) = move result else { fail AgentSessionError.InvalidJournal }
+    move recorded
+}
+
 priv fn session_model_turn(request: SessionModelRequest, input: smithers.model.ModelRequest) -> SessionModelTurn
     needs { SessionModelLedger, SessionLedger, Sandbox, smithers.model.AnthropicTransport, smithers.keys.Digest, std.sys.Random }
     fails { AgentSessionError, SandboxError, smithers.model.ModelError } {
@@ -81,7 +109,13 @@ priv fn session_model_turn(request: SessionModelRequest, input: smithers.model.M
     }
     let .Some(reply) = observation.settlement else { fail AgentSessionError.InvalidJournal }
     let cell = try { smithers.agent.cell_from_model(reply.message)? } catch { _ => fail AgentSessionError.ReplayDivergence }
-    if observation.source_digest != .Some(digest_tool_fact(cell.source)?) { fail AgentSessionError.ReplayDivergence }
+    let digest = digest_tool_fact(cell.source)?
+    if observation.source_digest != .Some(digest.clone()) { fail AgentSessionError.ReplayDivergence }
+    let compiled = author_compilation(request, cell, digest)?
+    if !compiled.valid {
+        return SessionModelTurn { result: SessionModelResult { attempt: request.attempt,
+            error: .Some("compile_failed"), diagnostics: .Some(compiled.diagnostics.clone()) }, answer: .Some(reply.message.clone()) }
+    }
     let frame = step_session(request.target, cell.source)?
     SessionModelTurn { result: SessionModelResult { attempt: request.attempt, frame: .Some(move frame) }, answer: .Some(reply.message.clone()) }
 }
@@ -91,11 +125,17 @@ priv fn session_model_turn(request: SessionModelRequest, input: smithers.model.M
 pub enum ModelAttemptPhase { Issued, Rejected, Accepted }
 
 @derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ModelCompileStatus { Validated, CompileFailed }
+
+@derive(Copy, std.Json)
 pub struct SessionModelStatus {
     pub attempt: u64,
     pub phase: ModelAttemptPhase,
     @std.Json(rename: "retryAfterMsSinceEpoch", omit_empty)
     pub deadline: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub compilation: Option<ModelCompileStatus> = .None,
 }
 
 priv fn can_issue_model_attempt(next: u64, prior: u64, phase: ModelAttemptPhase, now: u64, deadline: u64)
@@ -103,6 +143,20 @@ priv fn can_issue_model_attempt(next: u64, prior: u64, phase: ModelAttemptPhase,
     if phase == .Accepted { fail AgentSessionError.ModelAttemptClosed }
     if next != prior + 1 { fail AgentSessionError.ModelAttemptOutOfOrder }
     if phase == .Issued && now < deadline { fail AgentSessionError.ModelAttemptPending }
+}
+
+priv fn retry_model_phase(phase: ModelAttemptPhase, compilation: Option<ModelCompilation>) -> ModelAttemptPhase {
+    if phase == .Accepted && compilation is .Some(ModelCompilation { valid: false, .. }) { return .Rejected }
+    phase
+}
+
+test "agent compiler rejection alone permits replacing a settled model cell" (seed: u64, mut tape: std.Tape) {
+    let compile = tape.pick(3)
+    let phase = [ModelAttemptPhase.Issued, ModelAttemptPhase.Rejected, ModelAttemptPhase.Accepted][tape.pick(3)]
+    let recorded: Option<ModelCompilation> = if compile == 0 { .None } else { .Some(ModelCompilation { valid: compile == 1 }) }
+    let eligible = retry_model_phase(phase, recorded)
+    assert (eligible != phase) == (phase == .Accepted && compile == 2)
+    assert (eligible == .Rejected) == (phase == .Rejected || (phase == .Accepted && compile == 2))
 }
 
 test "model attempts admit the next number after rejection or the expired lease" (seed: u64, mut tape: std.Tape) {

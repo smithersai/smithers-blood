@@ -65,7 +65,7 @@ elif args[0] == "run":
             return json.loads(sys.stdin.buffer.readline())
 
         if args[-2] == "--validate":
-            if source == b"validate-invalid":
+            if source in (b"validate-invalid", b"agent-bad-syntax"):
                 send(b"@smithers.code/1 compile_failed")
                 send(b"fixture compiler rejected the cell")
                 sys.exit(40)
@@ -80,7 +80,7 @@ elif args[0] == "run":
                 send(b"@smithers.code/1 validated")
                 send(b"unexpected program output")
             else:
-                assert source == b"validate-good"
+                assert source in (b"validate-good", b"agent-frame", b"agent-continue", b"agent-park")
                 send(b"@smithers.code/1 validated")
         elif source == b"tools-no-header":
             send(b"not a trusted start")
@@ -804,6 +804,13 @@ if mode == "drive":
         output = "no fenced cell on the first try"
 if mode == "refusal":
     reason = "refusal"
+if mode == "compiler-retry":
+    last = request["messages"][-1]["content"][-1]["text"]
+    if "compiler rejected the Blood source" in last:
+        assert "fixture compiler rejected the cell" in last
+        output = "```blood\nagent-frame\n```"
+    else:
+        output = "```blood\nagent-bad-syntax\n```"
 sys.stdout.buffer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
 for e in [
     {"type": "message_start", "message": {"id": "test-reply", "usage": {"input_tokens": 11}}},
@@ -866,7 +873,7 @@ sys.stdout.buffer.flush()
             (root / "agent-exit").touch()
             assert model_step("author-race", 0, 1, "complete")["frame"]["execution"]["status"] == "program_failed"
             assert session_status("author-race") == {**session_view("author-race", 0, "ready", pending=True),
-                "modelAttempt": {"attempt": 1, "phase": "accepted"}}
+                "modelAttempt": {"attempt": 1, "phase": "accepted", "compilation": "validated"}}
         finally:
             (root / "provider-release").touch()
         pending.result(timeout=10)
@@ -926,6 +933,31 @@ sys.stdout.buffer.flush()
     (root / "agent-exit").unlink()
     assert drive("drive-interrupted", "complete")["phase"] == "completed"
     assert (root / "provider-calls").read_bytes() == calls_after_model
+
+    repaired = drive("compiled-drive", "compiler-retry")
+    assert repaired == {"session": "compiled-drive", "phase": "completed", "nextFrame": 1, "modelTurns": 2,
+                        "frame": frame_for("compiled-drive", 0, "completed", frame)}
+    assert drive("compiled-drive", "compiler-retry") == repaired
+    with sqlite3.connect(ledger) as reader:
+        assert reader.execute("SELECT attempt, valid FROM code_agent_model_compiles WHERE session='compiled-drive' ORDER BY attempt").fetchall() == [
+            (0, 0), (1, 1)]
+        assert reader.execute("SELECT count(*) FROM code_agent_frames WHERE session='compiled-drive'").fetchone() == (1,)
+    assert (root / "provider-calls").read_text().splitlines()[-2:] == ["compiler-retry", "compiler-retry"]
+
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("""CREATE TRIGGER fail_compile_receipt BEFORE INSERT ON code_agent_model_compiles
+            WHEN NEW.session = 'compile-rollback' BEGIN SELECT RAISE(ABORT, 'compiler rollback fixture'); END""")
+    before_compile = len((root / "calls").read_text().splitlines())
+    model_step("compile-rollback", 0, 0, "complete", error="agent_session_journal_unavailable")
+    launched = [json.loads(line) for line in (root / "calls").read_text().splitlines()[before_compile:]]
+    assert [args[-2] for args in launched if args[1] == "run"] == ["--validate"]
+    assert session_status("compile-rollback")["modelAttempt"] == {"attempt": 0, "phase": "accepted"}
+    with sqlite3.connect(ledger) as writer:
+        assert writer.execute("SELECT count(*) FROM code_agent_frames WHERE session='compile-rollback'").fetchone() == (0,)
+        writer.execute("DROP TRIGGER fail_compile_receipt")
+    before_retry = (root / "provider-calls").read_bytes()
+    assert model_step("compile-rollback", 0, 0, "complete")["frame"]["phase"] == "completed"
+    assert (root / "provider-calls").read_bytes() == before_retry
 
     for variant in ("tool-short", "tool-long"):
         marker = root / variant

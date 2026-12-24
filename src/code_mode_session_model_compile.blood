@@ -1,0 +1,100 @@
+namespace smithers.code_mode;
+
+priv fn init_model_compile_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.code_agent_model_compiles (
+          session TEXT NOT NULL,
+          frame INTEGER NOT NULL,
+          attempt INTEGER NOT NULL,
+          source_digest TEXT NOT NULL CHECK (length(source_digest) = 64),
+          valid INTEGER NOT NULL CHECK (valid IN (0, 1)),
+          diagnostics TEXT NOT NULL,
+          PRIMARY KEY (session, frame, attempt),
+          FOREIGN KEY (session, frame, attempt) REFERENCES code_agent_model_attempts(session, frame, attempt)
+        ) STRICT, WITHOUT ROWID
+        """)?
+}
+
+priv fn bind_compile_attempt(stmt: smithers.sqlite.Statement, target: SessionRequest, attempt: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    bind_session_frame(stmt, target)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(attempt))?
+}
+
+priv fn read_compile_evidence(db: smithers.sqlite.Connection, target: SessionRequest, attempt: u64, expected: Option<str>)
+    -> Option<ModelCompilation> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT source_digest, valid, diagnostics FROM main.code_agent_model_compiles
+        WHERE session = ?1 AND frame = ?2 AND attempt = ?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_compile_attempt(stmt, target, attempt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(digest) = smithers.sqlite.text(stmt, 0, 64)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(valid) = smithers.sqlite.natural(stmt, 1)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(wire) = smithers.sqlite.text(stmt, 2, 6 * compile_diagnostic_limit + 2)? else { fail AgentSessionError.InvalidJournal }
+    if valid > 1 || !smithers.keys.is_sha256_hex(digest) { fail AgentSessionError.InvalidJournal }
+    if expected.is_some() && expected != .Some(digest.clone()) { fail AgentSessionError.ReplayDivergence }
+    let diagnostics = try { std.json.decode<str>(wire)? } catch { _ => fail AgentSessionError.InvalidJournal }
+    if diagnostics.len() > compile_diagnostic_limit || (valid == 1 && !diagnostics.is_empty()) { fail AgentSessionError.InvalidJournal }
+    .Some(ModelCompilation { valid: valid == 1, diagnostics: move diagnostics })
+}
+
+priv fn read_compile_status(db: smithers.sqlite.Connection, view: SessionView, attempt: u64) -> Option<ModelCompileStatus>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ToolJournalError, AgentSessionError } {
+    if journal_number(db, "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = 'code_agent_model_compiles'")? == 0 {
+        return .None
+    }
+    let target = SessionRequest { session: view.session.clone(), frame: view.next_frame, max_frames: view.max_frames }
+    let .Some(checked) = read_compile_evidence(db, target, attempt, .None)? else { return .None }
+    .Some(if checked.valid { .Validated } else { .CompileFailed })
+}
+
+priv fn insert_compile_evidence(db: smithers.sqlite.Connection, request: SessionModelRequest, digest: str, proposal: ModelCompilation)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    if proposal.diagnostics.len() > compile_diagnostic_limit || (proposal.valid && !proposal.diagnostics.is_empty()) {
+        fail AgentSessionError.InvalidJournal
+    }
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_agent_model_compiles VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_compile_attempt(stmt, request.target, request.attempt)?
+    smithers.sqlite.bind_text(stmt, 4, .Some(digest.clone()))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(if proposal.valid { 1u64 } else { 0u64 }))?
+    smithers.sqlite.bind_text(stmt, 6, .Some(std.json.encode(proposal.diagnostics)))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn compile_evidence_in(path: str, request: SessionModelRequest, digest: str, proposal: Option<ModelCompilation>) -> CompilationRoute
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    ensure_journal_file(path, false)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    prepare_session_write_limit(db, 2 * 1024 * 1024)?
+    init_model_compile_schema(db)?
+    let target = request.target
+    let .Some(view) = read_session(db, target.session)? else { fail AgentSessionError.InvalidJournal }
+    if view.max_frames != target.max_frames { fail AgentSessionError.BudgetChanged }
+    let .Some(current) = read_model_attempt(db, target, .Some(request.attempt))? else { fail AgentSessionError.InvalidJournal }
+    if current.phase != .Accepted { fail AgentSessionError.ModelAttemptClosed }
+    let .Some(observation) = current.observation else { fail AgentSessionError.InvalidJournal }
+    if observation.source_digest != .Some(digest.clone()) { fail AgentSessionError.ReplayDivergence }
+    let existing = read_compile_evidence(db, target, request.attempt, .Some(digest.clone()))?
+    if move existing is .Some(value) {
+        if proposal is .Some(fresh) && fresh.valid != value.valid { fail AgentSessionError.ReplayDivergence }
+        return .Checked(move value)
+    }
+    let .Some(last) = read_model_attempt(db, target, .None)? else { fail AgentSessionError.InvalidJournal }
+    if last.attempt != request.attempt { fail AgentSessionError.ModelAttemptClosed }
+    if model_frame_pinned(db, target)? { return .Legacy }
+    require_session_cursor(view, target)?
+    let .Some(value) = proposal else { return .Pending }
+    insert_compile_evidence(db, request, digest, value)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Checked(value.clone())
+}
