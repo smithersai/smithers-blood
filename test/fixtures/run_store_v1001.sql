@@ -52,6 +52,10 @@ CREATE TABLE flows_runs (
     FOREIGN KEY (parent_run_id) REFERENCES flows_runs (run_id)
   );
 
+CREATE INDEX flows_runs_parent_run_id_idx ON flows_runs (parent_run_id);
+CREATE INDEX flows_runs_cancel_requested_idx ON flows_runs (cancel_requested_at_ms) WHERE cancel_requested_at_ms IS NOT NULL;
+CREATE INDEX flows_runs_waiting_reason_wake_at_idx ON flows_runs (waiting_reason, waiting_wake_at_ms) WHERE waiting_reason IS NOT NULL;
+
 CREATE TABLE flows_attempts (
     run_id TEXT NOT NULL CHECK (length(run_id) > 0),
     step_key_digest TEXT NOT NULL CHECK (length(step_key_digest) > 0),

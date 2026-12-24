@@ -1,13 +1,98 @@
 namespace smithers.run_store;
 
 priv fn attempt_json(raw: str, limit: u64, error: AttemptStoreError) -> std.json.Value fails { AttemptStoreError } {
-    if raw.is_empty() || raw.len() > limit || raw.contains("\0") || !paired_json_escapes(raw) { fail error }
-    let value = try { std.json.decode_value_bytes(std.bytes.of_str(raw), maximum_state_depth)? } catch {
+    if raw.is_empty() || raw.len() > limit || raw.contains("\0") ||
+        !attempt_json_budget(raw, maximum_state_values) || !paired_json_escapes(raw) { fail error }
+    let value = try { std.json.decode_value_bytes(std.bytes.of_str(raw), maximum_state_depth + 1)? } catch {
         std.json.Bad { .. } => fail error,
     }
     let remaining = maximum_state_values
     try { charge_state(value, 0, mut remaining)? } catch { _ => fail error }
+    let bytes = limit
+    count_encoded(value, mut bytes, error)?
     move value
+}
+
+priv fn json_whitespace(byte: u8) -> bool {
+    byte == ' ' || byte == '\r' || byte == '\t' || byte == '\n'
+}
+
+// Count value starts before the JSON parser can allocate a tree. Syntax
+// validation remains with the parser. Quoted keys consume no value slot.
+priv fn attempt_json_budget(raw: str, limit: u64) -> bool {
+    let at = 0u64
+    let count = 0u64
+    while at < raw.len() {
+        let byte = raw.byte(at)
+        at += 1
+        if json_whitespace(byte) || byte == ',' || byte == ':' || byte == '}' || byte == ']' { continue }
+        if byte == '"' {
+            while at < raw.len() {
+                let item = raw.byte(at)
+                at += 1
+                if item == '\\' && at < raw.len() { at += 1; continue }
+                if item == '"' { break }
+            }
+            while at < raw.len() && json_whitespace(raw.byte(at)) { at += 1 }
+            if at < raw.len() && raw.byte(at) == ':' { continue }
+        } else if byte != '{' && byte != '[' {
+            while at < raw.len() {
+                let next = raw.byte(at)
+                if json_whitespace(next) || next == ',' || next == '}' || next == ']' ||
+                    next == '"' || next == '[' || next == '{' || next == ':' { break }
+                at += 1
+            }
+        }
+        count += 1
+        if count > limit { return false }
+    }
+    true
+}
+
+pub fn attempt_request_valid(raw: str) -> bool {
+    attempt_json_budget(raw, 4 * maximum_state_values + 64) && paired_json_escapes(raw)
+}
+
+priv fn encoded_text_bytes(value: str) -> u64 {
+    let bytes = value.len() + 2
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte == '"' || byte == '\\' || byte == 8 || byte == 9 || byte == 10 || byte == 12 || byte == 13 {
+            bytes += 1
+        } else if byte < 32 {
+            bytes += 5
+        }
+    }
+    bytes
+}
+
+priv fn debit_attempt_json(bytes: u64, mut remaining: u64, error: AttemptStoreError) fails { AttemptStoreError } {
+    if bytes > remaining { fail error }
+    remaining -= bytes
+}
+
+priv fn count_encoded(value: std.json.Value, mut remaining: u64, error: AttemptStoreError) fails { AttemptStoreError } {
+    match value {
+        .Null => { debit_attempt_json(4, mut remaining, error)? },
+        .Bool { value: flag } => { debit_attempt_json(if flag { 4 } else { 5 }, mut remaining, error)? },
+        .Str { value: text } => { debit_attempt_json(encoded_text_bytes(text), mut remaining, error)? },
+        .Number { value: number } => {
+            let text = try { smithers.json_decimal(number.text)? } catch { _ => fail error }
+            debit_attempt_json(text.len(), mut remaining, error)?
+        },
+        .List { items } => {
+            debit_attempt_json(if items.len() == 0 { 2 } else { items.len() + 1 }, mut remaining, error)?
+            for item in std.buf.view_of(items) { count_encoded(item, mut remaining, error)? }
+        },
+        .Object { keys, values } => {
+            let members = unique_members(std.buf.view_of(keys))
+            debit_attempt_json(if members.is_empty() { 2 } else { 2 * members.len() + 1 }, mut remaining, error)?
+            for member in members {
+                debit_attempt_json(encoded_text_bytes(member.name), mut remaining, error)?
+                count_encoded(values[member.index], mut remaining, error)?
+            }
+        },
+    }
 }
 
 priv fn validate_body(raw: str, limit: u64) fails { AttemptStoreError } {
@@ -114,4 +199,19 @@ test "attempt JSON comparison preserves array order and optional null under reor
         _ => "{\"雪\":[$a,$b],\"nil\":false}",
     }
     assert (same_body(left, right)?) == (variant < 2 || (variant == 2 && a == b))
+}
+
+test "attempt JSON rejects structural and encoded expansion before persistence" {
+    let leaves = std.text.repeat("0,", maximum_state_values - 2)
+    assert attempt_json_budget("[${leaves}0]", maximum_state_values)
+    assert !attempt_json_budget("[${leaves}0,0]", maximum_state_values)
+    let .Err(AttemptStoreError.InvalidAttempt) = try attempt_json("1e20", 20, .InvalidAttempt) else { assert false }
+    let _ = attempt_json("1e20", 21, .InvalidAttempt)?
+    let _ = attempt_json("{\"x\":1e20,\"x\":0}", 20, .InvalidAttempt)?
+    let _ = attempt_json("{\"\\u0000\":\"\\t雪\"}", 21, .InvalidAttempt)?
+    let open = std.text.repeat("[", maximum_state_depth + 1)
+    let close = std.text.repeat("]", maximum_state_depth + 1)
+    let _ = attempt_json("$open$close", 512, .InvalidAttempt)?
+    let deeper = try attempt_json("[$open$close]", 512, .InvalidAttempt)
+    assert deeper is .Err(AttemptStoreError.InvalidAttempt)
 }

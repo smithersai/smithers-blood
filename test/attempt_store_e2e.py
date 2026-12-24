@@ -60,6 +60,9 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempts-") as directory:
         assert attempt("put", body={**created, "outcome": None}) == {"_tag": "Conflict"}
         assert attempt("put", body={**created, "owner": stale}) == {"_tag": "FenceLost"}
         assert attempt("patch", body={"owner": stale, "patch": {"meta": {"bad": True}}}) == {"_tag": "FenceLost"}
+        assert attempt("heartbeat", body={"owner": stale, "nowMs": 57}) == {"_tag": "FenceLost"}
+        assert attempt("finish", body={"owner": stale, "state": "passed", "finishedAtMs": 57}) == {"_tag": "FenceLost"}
+        attempt("put", "explicit-null-time", body={**created, "finishedAtMs": None}, code="invalid_attempt")
         assert attempt("heartbeat", body={"owner": owner, "nowMs": 58}) == {"_tag": "Updated"}
         assert attempt("heartbeat", body={"owner": owner, "nowMs": 7, "checkpoint": None}) == {"_tag": "Updated"}
         row = attempt("get")["attempt"]
@@ -75,12 +78,19 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempts-") as directory:
                code="invalid_attempt")
         attempt("heartbeat", body={"owner": owner, "nowMs": 60, "checkpoint": "three"},
                 args=("--checkpoint-bytes", "6"), code="invalid_attempt")
+        attempt("heartbeat", body={"owner": owner, "nowMs": 60, "checkpoint": 1e20},
+                args=("--checkpoint-bytes", "20"), code="invalid_attempt")
         attempt("finish", body={"owner": owner, "state": "running", "finishedAtMs": 81}, code="invalid_attempt")
+        attempt("finish", body={"owner": owner, "state": "passed", "finishedAtMs": 81, "checkpoint": None},
+                code="invalid_attempt")
+        attempt("patch", body={"owner": owner, "patch": {"state": "passed"}}, code="invalid_attempt")
         assert attempt("get")["attempt"] == row
         assert attempt("finish", body={"owner": owner, "state": "failed", "finishedAtMs": 81, "error": None}) == {"_tag": "Finished"}
         assert attempt("put", args=("--put-mode", "upsert"), body=created) == {"_tag": "Conflict"}
         assert attempt("finish", body={"owner": owner, "state": "passed", "finishedAtMs": 90}) == {"_tag": "StateChanged"}
         assert attempt("heartbeat", body={"owner": owner, "nowMs": 98}) == {"_tag": "StateChanged"}
+        assert attempt("heartbeat", body={"owner": stale, "nowMs": 99}) == {"_tag": "FenceLost"}
+        assert attempt("finish", body={"owner": stale, "state": "passed", "finishedAtMs": 99}) == {"_tag": "FenceLost"}
         assert attempt("patch", body={"owner": owner, "patch": {"outcome": [42, None]}}) == {"_tag": "Patched"}
         row = attempt("get")["attempt"]
         assert row["state"] == "failed" and row["finishedAtMs"] == 81 and row["startedAtMs"] == 11
@@ -112,12 +122,31 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempts-") as directory:
         attempt("patch", "race", body={"owner": owner, "patch": {"outcome": 999}}, code="constraint")
         assert attempt("get", "race")["attempt"] == winner
         peer.execute("DROP TRIGGER reject_update")
+        peer.executescript("""
+            CREATE TRIGGER reject_insert AFTER INSERT ON flows_attempts WHEN NEW.step_key_digest = 'rollback'
+            BEGIN SELECT RAISE(ABORT, 'fixture denies the attempt insert'); END;
+        """)
+        attempt("put", "rollback", body=created, code="constraint")
+        assert attempt("get", "rollback") == {"attempt": None}
+        peer.execute("DROP TRIGGER reject_insert")
+        peer.commit()
+        assert attempt("put", "rollback", body=created) == {"_tag": "Inserted"}
+        peer.executescript("""
+            CREATE TRIGGER reject_edit AFTER UPDATE ON flows_attempts WHEN NEW.step_key_digest = 'rollback'
+            BEGIN SELECT RAISE(ABORT, 'fixture denies the attempt update'); END;
+        """)
+        unchanged = attempt("get", "rollback")
+        attempt("put", "rollback", args=("--put-mode", "upsert"), body={**created, "checkpoint": None}, code="constraint")
+        attempt("finish", "rollback", body={"owner": owner, "state": "passed", "finishedAtMs": 80},
+                code="constraint")
+        assert attempt("get", "rollback") == unchanged
+        peer.execute("DROP TRIGGER reject_edit")
         rng = Random(seed)
         cases = {(rng.choice(["build", "build-🚀", "build-ﬀ", "pack", "test"]), rng.randrange(60)) for _ in range(128)}
         peer.executemany("INSERT INTO flows_attempts VALUES (?, ?, ?, 'running', 12, NULL, NULL, NULL, NULL, NULL, 'null')",
                          [(run, step, number) for step, number in cases])
         peer.commit()
-        want = sorted(cases | {("compile", 0), ("policy", 0), ("race", 0)}, key=lambda k: (k[0].encode(), k[1]))
+        want = sorted(cases | {("compile", 0), ("policy", 0), ("race", 0), ("rollback", 0)}, key=lambda k: (k[0].encode(), k[1]))
         got = []
         after = ()
         while True:
@@ -146,6 +175,9 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempts-") as directory:
         peer.execute("UPDATE flows_attempts SET meta_json = '1e999' WHERE step_key_digest = 'policy'")
         peer.commit()
         attempt("get", "policy", code="decode_failed")
+        attempt("put", "policy", body=created, code="decode_failed")
+        invoke("attempts", "list", run, args=("--after-step", "policy", "--after-attempt", "-1", "--limit", "1"),
+               code="decode_failed")
         assert invoke("runs", "transition-owned", run, body={"owner": owner, "toStatus": "failed"}) == {
             "_tag": "Transitioned",
         }

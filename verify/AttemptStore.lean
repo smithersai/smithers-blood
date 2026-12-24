@@ -38,6 +38,38 @@ theorem terminal_attempt_cannot_be_replaced_by_put (upsert : Bool) :
     mayReplace upsert false = false := by
   simp [mayReplace]
 
+inductive PutResult where
+  | runNotFound
+  | fenceLost
+  | inserted
+  | upserted
+  | existingSame
+  | conflict
+  deriving DecidableEq
+
+/-- The presence of an attempt carries its persisted in-progress membership. -/
+def put (runExists owned upsert same : Bool) (existing : Option Bool) : PutResult :=
+  if !runExists then .runNotFound
+  else if !owned then .fenceLost
+  else match existing with
+    | none => .inserted
+    | some inProgress => if mayReplace upsert inProgress then .upserted
+                         else if same then .existingSame else .conflict
+
+theorem missing_run_cannot_observe_retry_comparison (owned upsert same : Bool) (existing : Option Bool) :
+    put false owned upsert same existing = .runNotFound := rfl
+
+theorem stale_owner_cannot_observe_retry_comparison (upsert same : Bool) (existing : Option Bool) :
+    put true false upsert same existing = .fenceLost := rfl
+
+theorem retry_of_same_terminal_attempt_reuses_committed_row (upsert : Bool) :
+    put true true upsert true (some false) = .existingSame := by
+  simp [put, mayReplace]
+
+theorem retry_of_different_terminal_attempt_reports_conflict (upsert : Bool) :
+    put true true upsert false (some false) = .conflict := by
+  simp [put, mayReplace]
+
 /-- The same maximum as heartbeat_at_ms in write_attempt_edit. -/
 def advance (previous : Option Nat) (now : Nat) : Nat := max (previous.getD now) now
 
@@ -83,5 +115,14 @@ theorem lookahead_checks_at_most_one_extra (rows : List Nat) (cursor limit : Nat
     (replayPage rows cursor (limit + 1)).length ≤ limit + 1 := by
   simp only [replayPage, List.length_take]
   exact Nat.min_le_left _ _
+
+theorem next_page_cannot_repeat_a_key_at_or_before_cursor (rows : List Nat)
+    (cursor limit key : Nat) (seen : key ≤ cursor) : key ∉ replayPage rows cursor limit := by
+  intro present
+  exact (Nat.not_lt_of_ge seen) (page_keys_are_strictly_after_cursor rows cursor limit key present)
+
+theorem admitted_payload_debits_budget_exactly (bytes remaining : Nat) (fits : bytes ≤ remaining) :
+    remaining - bytes + bytes = remaining := by
+  exact Nat.sub_add_cancel fits
 
 end Smithers.AttemptStore
