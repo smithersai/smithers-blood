@@ -1,0 +1,125 @@
+namespace smithers.model;
+
+const max_open_tools: u64 = 4096;
+
+priv struct OpenToolCall {
+    id: str,
+    name: str,
+    text: std.bytes.Bytes,
+}
+
+pub struct ToolStream {
+    calls: Vec<OpenToolCall> = [],
+    retained: u64 = 0,
+}
+
+pub struct CompletedToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+pub struct InterruptedToolCall {
+    pub id: str,
+    pub arguments: str,
+}
+
+priv fn ToolStream.index(stream: ToolStream, id: str) -> Option<u64> {
+    for at in 0..stream.calls.len() {
+        if stream.calls[at].id == id { return .Some(at) }
+    }
+    .None
+}
+
+priv fn ToolStream.take(mut stream: ToolStream, at: u64) -> OpenToolCall fails { ModelError } {
+    let removed = try { stream.calls.remove(at)? } catch {
+        std.NotFound { .. } => fail ModelError.InvalidProviderOutput,
+    }
+    stream.retained -= removed.text.len()
+    move removed
+}
+
+pub fn ToolStream.start(mut stream: ToolStream, id: str, name: str) fails { ModelError } {
+    if stream.index(id) is .Some(at) { let _ = stream.take(at)? }
+    if stream.calls.len() >= max_open_tools { fail ModelError.InvalidProviderOutput }
+    stream.calls.push(OpenToolCall { id: id.clone(), name: name.clone(), text: std.bytes.Bytes.new() })
+}
+
+pub fn ToolStream.delta(mut stream: ToolStream, id: str, fragment: str) fails { ModelError } {
+    let .Some(at) = stream.index(id) else { return }
+    if fragment.len() > default_max_response_bytes - stream.retained { fail ModelError.InvalidProviderOutput }
+    stream.calls[at].text.push_str(fragment)
+    stream.retained += fragment.len()
+}
+
+priv fn argument_text(call: OpenToolCall) -> str {
+    std.text.from_utf8_lossy(call.text.view_of())
+}
+
+priv fn finite_arguments(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => {
+            let parsed = try { std.num.parse_f64(number.text)? } catch { std.Malformed { .. } => return false }
+            return std.f64.is_finite(parsed)
+        },
+        .List { items } => {
+            for item in std.buf.view_of(items) { if !finite_arguments(item) { return false } }
+        },
+        .Object { values, .. } => {
+            for item in std.buf.view_of(values) { if !finite_arguments(item) { return false } }
+        },
+        _ => (),
+    }
+    true
+}
+
+/// A live call may be closed only when its exact accumulated argument text
+/// decodes to a JSON object. Failed validation leaves that call open.
+pub fn ToolStream.end(mut stream: ToolStream, id: str) -> CompletedToolCall fails { ModelError } {
+    let .Some(at) = stream.index(id) else { fail ModelError.InvalidProviderOutput }
+    let text = argument_text(stream.calls[at])
+    if text.is_empty() { text = "{}" }
+    let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(text), 128)? } catch {
+        std.json.Bad { .. } => fail ModelError.InvalidProviderOutput,
+    }
+    if !(parsed is .Object { .. }) || !finite_arguments(parsed) { fail ModelError.InvalidProviderOutput }
+    let call = stream.take(at)?
+    CompletedToolCall { id: call.id.clone(), name: call.name.clone(), arguments: move text }
+}
+
+pub fn ToolStream.id_at(stream: ToolStream, at: u64) -> Option<str> {
+    if at >= stream.calls.len() { .None } else { .Some(stream.calls[at].id.clone()) }
+}
+
+/// Interrupted calls keep the original fragments as evidence for the transcript.
+pub fn ToolStream.interrupt(mut stream: ToolStream) -> Vec<InterruptedToolCall> {
+    let pending: Vec<InterruptedToolCall> = []
+    for call in stream.calls { pending.push(InterruptedToolCall { id: call.id.clone(), arguments: argument_text(call) }) }
+    stream.calls.clear()
+    stream.retained = 0
+    move pending
+}
+
+test "streamed tool arguments preserve fragments and complete only finite objects" (seed: u64, mut tape: std.Tape) {
+    let choice = tape.pick(5)
+    let value = tape.pick(4096)
+    let candidates = ["{\"n\":$value,\"nested\":[null,{\"k\":\"雪🚀\"}]}", "{\"n\":", "[1,2]", "{\"n\":[1e999]}", ""]
+    let text = candidates[choice]
+    let split = text.floor_char_boundary(tape.pick(text.len() + 1))
+    let stream = ToolStream {}
+    stream.start("call", "fixture")?
+    stream.delta("not-open", "ignored")?
+    stream.delta("call", text[..split])?
+    stream.delta("call", text[split..])?
+    let result = try stream.end("call")
+    if choice == 0 || choice == 4 {
+        assert result is .Ok(call) && call.id == "call" && call.name == "fixture" &&
+            call.arguments == (if choice == 4 { "{}" } else { text })
+        assert stream.interrupt().is_empty()
+    } else {
+        assert result is .Err(ModelError.InvalidProviderOutput)
+        let history = stream.interrupt()
+        assert history.len() == 1 && history[0].id == "call" && history[0].arguments == text
+        assert stream.interrupt().is_empty()
+    }
+}

@@ -1,0 +1,144 @@
+namespace smithers.model;
+
+@derive(std.Json)
+priv struct AnthropicUsage {
+    @std.Json(omit_empty) pub input_tokens: Option<f64> = .None,
+    @std.Json(omit_empty) pub output_tokens: Option<f64> = .None,
+    @std.Json(omit_empty) pub cache_creation_input_tokens: Option<f64> = .None,
+    @std.Json(omit_empty) pub cache_read_input_tokens: Option<f64> = .None,
+    @std.Json(omit_empty) pub service_tier: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AnthropicMessage {
+    @std.Json(omit_empty) pub id: Option<str> = .None,
+    @std.Json(omit_empty) pub usage: Option<AnthropicUsage> = .None,
+}
+
+@derive(std.Json)
+priv struct AnthropicContent {
+    @std.Json(rename: "type") pub kind: str,
+    @std.Json(omit_empty) pub id: Option<str> = .None,
+    @std.Json(omit_empty) pub name: Option<str> = .None,
+    @std.Json(omit_empty) pub text: Option<str> = .None,
+    @std.Json(omit_empty) pub thinking: Option<str> = .None,
+    @std.Json(omit_empty) pub signature: Option<str> = .None,
+    @std.Json(omit_empty) pub data: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AnthropicDelta {
+    @std.Json(rename: "type", omit_empty) pub kind: Option<str> = .None,
+    @std.Json(omit_empty) pub text: Option<str> = .None,
+    @std.Json(omit_empty) pub thinking: Option<str> = .None,
+    @std.Json(omit_empty) pub partial_json: Option<str> = .None,
+    @std.Json(omit_empty) pub signature: Option<str> = .None,
+    @std.Json(raw: true, omit_empty) pub stop_reason: str = "",
+    @std.Json(omit_empty) pub stop_sequence: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AnthropicFault {
+    @std.Json(rename: "type", omit_empty) pub kind: Option<str> = .None,
+    @std.Json(omit_empty) pub message: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AnthropicWire {
+    @std.Json(rename: "type") pub kind: str,
+    @std.Json(omit_empty) pub index: Option<f64> = .None,
+    @std.Json(omit_empty) pub message: Option<AnthropicMessage> = .None,
+    @std.Json(omit_empty) pub content_block: Option<AnthropicContent> = .None,
+    @std.Json(omit_empty) pub delta: Option<AnthropicDelta> = .None,
+    @std.Json(omit_empty) pub usage: Option<AnthropicUsage> = .None,
+    @std.Json(omit_empty) pub error: Option<AnthropicFault> = .None,
+}
+
+priv fn anthropic_stop(raw: str) -> Option<StopReason> fails { ModelError } {
+    if raw.is_empty() { return .None }
+    if raw == "null" { return .Some(.Unknown) }
+    let reason = try { std.json.decode<str>(raw)? } catch {
+        std.json.Bad { .. } => fail ModelError.InvalidProviderOutput,
+    }
+    .Some(match reason {
+        "end_turn" | "stop_sequence" | "pause_turn" => .Stop,
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        "tool_use" => .ToolCalls,
+        "refusal" => .ContentFilter,
+        _ => .Unknown,
+    })
+}
+
+priv fn decode_anthropic(frame: str) -> AnthropicWire fails { ModelError } {
+    try {
+        let event = std.json.decode<AnthropicWire>(frame)?
+        let raw = std.json.decode_value_bytes(std.bytes.of_str(frame), 128)?
+        reject_null_fields(raw, ["index", "message", "content_block", "delta", "usage", "error"])?
+        if raw.get_view("message") is .Some(message) {
+            reject_null_fields(message.to_owned(), ["id", "usage"])?
+            if message.get_view("usage") is .Some(usage) {
+                reject_null_fields(usage.to_owned(), ["input_tokens", "output_tokens"])?
+            }
+        }
+        if raw.get_view("content_block") is .Some(content) {
+            reject_null_fields(content.to_owned(), ["id", "name", "text", "thinking", "signature", "data"])?
+        }
+        if raw.get_view("delta") is .Some(delta) {
+            reject_null_fields(delta.to_owned(), ["type", "text", "thinking", "partial_json", "signature"])?
+        }
+        if event.delta is .Some(delta) { let _ = anthropic_stop(delta.stop_reason)? }
+        if raw.get_view("usage") is .Some(usage) {
+            reject_null_fields(usage.to_owned(), ["input_tokens", "output_tokens"])?
+        }
+        if raw.get_view("error") is .Some(fault) {
+            reject_null_fields(fault.to_owned(), ["type", "message"])?
+        }
+        move event
+    } catch { std.json.Bad { .. } => fail ModelError.InvalidProviderOutput, _ => ? }
+}
+
+priv fn anthropic_usage(prior: Usage, next: AnthropicUsage) -> Usage {
+    let reads = next.cache_read_input_tokens
+    let writes = next.cache_creation_input_tokens
+    let has_input = next.input_tokens.is_some() || reads.is_some() || writes.is_some()
+    let total_input = (next.input_tokens ?? 0.0) + (reads ?? 0.0) + (writes ?? 0.0)
+    let counts = Usage { input_tokens: if has_input { .Some(total_input) } else { .None },
+        output_tokens: next.output_tokens, cached_input_tokens: reads, cache_write_tokens: writes }
+    let usage = prior.merge(counts)
+    if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+        usage.total_tokens = .Some((usage.input_tokens ?? 0.0) + (usage.output_tokens ?? 0.0))
+    }
+    move usage
+}
+
+priv fn has_any(text: str, phrases: [str]) -> bool {
+    for phrase in phrases { if text.contains(phrase) { return true } }
+    false
+}
+
+priv fn anthropic_fault(reported: Option<AnthropicFault>) -> ModelError {
+    let .Some(fault) = reported else { return .Unknown }
+    let code = fault.kind ?? ""
+    let message = fault.message ?? ""
+    let words = std.text.ascii_lower_str("$code $message").replace("-", " ").replace("_", " ")
+    if has_any(words, ["insufficient quota", "insufficientquota", "quota exceeded", "quotaexceeded",
+        "billing hard limit", "credit balance", "purchase credits", "no credits", "payment required"]) { return .QuotaExceeded }
+    if has_any(words, ["authentication", "invalid api key", "invalidapikey", "incorrect api key", "permission denied"]) {
+        return .Authentication
+    }
+    if has_any(words, ["rate limit", "ratelimit", "usage limit", "usagelimit", "too many requests", "overloaded"]) {
+        return .RateLimited
+    }
+    if has_any(words, ["content policy", "contentpolicy", "content filter", "contentfilter",
+        "safety", "cybersecurity", "cyber security", "cyber policy", "content was flagged"]) { return .ContentPolicy }
+    if has_any(words, ["context exceeded", "context overflow", "context length exceeded", "context length overflow",
+        "context window exceeded", "context window overflow", "maximum context length", "prompt is too long",
+        "prompt too long", "too many tokens", "too many input tokens", "reduce the length of the messages"]) {
+        return .ContextOverflow
+    }
+    if has_any(words, ["invalid request", "invalidrequest"]) { return .InvalidRequest }
+    if has_any(words, ["server error", "servererror", "internal error", "internalerror", "service unavailable", "api error"]) {
+        return .ProviderInternal
+    }
+    .Unknown
+}

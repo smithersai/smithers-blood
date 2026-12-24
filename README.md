@@ -106,6 +106,8 @@ Use `recovery-plan` to read pending audits and the evidence for completing or ro
 
 `model transcript` reads normalized model events as NDJSON and returns the assistant message and usage. It preserves the first settlement after the most recent retry and merges later usage. A stream that closes before settlement returns an `aborted` message with its partial text and argument evidence.
 
+`model anthropic` decodes Anthropic Messages SSE into normalized event objects. Pipe its output to `model transcript` to inspect the resulting assistant message and usage. A normally completed tool call requires a finite JSON object. Interrupted and truncated turns preserve the supplied fragments as transcript evidence. The decoder stops reading at the provider's terminal message and bounds normalized output to 128 MiB.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -655,6 +657,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `ModelFraming.lean` models the raw byte and record counters in `charge_chunk`, CRLF normalization, emission after chunk admission, and the SSE completion sentinel. Seed 80513 varies chunk boundaries around complete events and UTF-8 code points. Native tests cover live delivery, cutoff, malformed UTF-8, and typed failures. The pinned Smithers and Effect stream fixture compares 136 framing cases.
 
 `ModelTranscript.lean` models the first-settlement rule, retry reset, partial usage updates, type-consistent deltas, and preservation of incomplete argument text. Seed 80587 exercises retry histories and settlement conflicts. The native CLI checks bounded admission, and the pinned Effect fixture compares 98 message folds and seven invalid events.
+
+`ModelToolStream.lean` models finite-object admission in `ToolStream.end`, preservation through `ToolStream.interrupt`, and the truncation policy in `settle_anthropic`. Seed 80641 exercises fragmented tools and malformed, empty, and non-finite inputs. Native tests pipe Anthropic events through `model transcript`; the pinned Effect fixture compares 85 provider streams.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

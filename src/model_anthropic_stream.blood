@@ -1,0 +1,236 @@
+namespace smithers.model;
+
+const max_anthropic_blocks: u64 = 4096;
+
+@derive(Copy, Eq)
+priv enum AnthropicBlockKind { Text, Thinking, Tool }
+
+priv struct AnthropicBlock {
+    kind: AnthropicBlockKind,
+    index: f64,
+    id: str,
+    signature: Option<str> = .None,
+    fragments: Vec<str> = [],
+}
+
+pub struct AnthropicStream {
+    blocks: Vec<AnthropicBlock> = [],
+    tools: ToolStream = ToolStream {},
+    usage: Usage = Usage {},
+    stop_reason: StopReason = .Unknown,
+    response_id: Option<str> = .None,
+    served_tier: Option<str> = .None,
+    settled: bool = false,
+    failed: bool = false,
+}
+
+pub fn AnthropicStream.finished(stream: AnthropicStream) -> bool { stream.settled }
+
+priv fn AnthropicStream.position(stream: AnthropicStream, index: f64) -> Option<u64> {
+    for pos in 0..stream.blocks.len() {
+        if stream.blocks[pos].index == index { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn AnthropicStream.remove(mut stream: AnthropicStream, pos: u64) -> AnthropicBlock fails { ModelError } {
+    try { stream.blocks.remove(pos)? } catch { std.NotFound { .. } => fail ModelError.InvalidProviderOutput }
+}
+
+priv fn insert_block(mut stream: AnthropicStream, move block: AnthropicBlock) fails { ModelError } {
+    if stream.position(block.index) is .Some(pos) { let _ = stream.remove(pos)? }
+    if stream.blocks.len() >= max_anthropic_blocks { fail ModelError.InvalidProviderOutput }
+    stream.blocks.push(move block)
+}
+
+priv fn block_id(index: f64, kind: str) -> str fails { ModelError } {
+    if !std.f64.is_finite(index) { fail ModelError.InvalidProviderOutput }
+    let suffix = try { smithers.json_decimal(std.json.encode(index))? } catch { _ => fail ModelError.InvalidProviderOutput }
+    "$kind-$suffix"
+}
+
+priv fn start_content(mut stream: AnthropicStream, index: f64, content: AnthropicContent) -> Vec<ModelEvent>
+    fails { ModelError } {
+    let events: Vec<ModelEvent> = []
+    match content.kind {
+        "text" => {
+            let id = block_id(index, "text")?
+            insert_block(mut stream, AnthropicBlock { kind: .Text, index, id: id.clone() })?
+            events.push(.TextStart { id: id.clone() })
+            if content.text is .Some(text) && !text.is_empty() { events.push(.TextDelta { id: move id, text: text.clone() }) }
+        },
+        "thinking" | "redacted_thinking" => {
+            let id = block_id(index, "thinking")?
+            let signature: Option<str> = if content.kind == "redacted_thinking" { .Some("redacted:${content.data ?? ""}") }
+                else if content.signature is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+            let block = AnthropicBlock { kind: .Thinking, index, id: id.clone(), signature: signature.clone() }
+            if signature.is_some() { events.push(.ThinkingStart { id: id.clone(), signature: signature.clone() }) }
+            if content.kind == "thinking" && content.thinking is .Some(text) && !text.is_empty() {
+                if signature.is_some() { events.push(.ThinkingDelta { id: move id, text: text.clone() }) }
+                else { block.fragments.push(text.clone()) }
+            }
+            insert_block(mut stream, move block)?
+        },
+        "tool_use" => {
+            let .Some(id) = content.id else { fail ModelError.InvalidProviderOutput }
+            let .Some(name) = content.name else { fail ModelError.InvalidProviderOutput }
+            stream.tools.start(id, name)?
+            insert_block(mut stream, AnthropicBlock { kind: .Tool, index, id: id.clone() })?
+            events.push(.ToolCallStart { id: id.clone(), name: name.clone() })
+        },
+        _ => (),
+    }
+    move events
+}
+
+priv fn release_thinking(block: AnthropicBlock, mut events: Vec<ModelEvent>) {
+    events.push(.ThinkingStart { id: block.id.clone(), signature: block.signature.clone() })
+    for fragment in block.fragments { events.push(.ThinkingDelta { id: block.id.clone(), text: fragment.clone() }) }
+}
+
+priv fn content_delta(mut stream: AnthropicStream, pos: u64, delta: AnthropicDelta) -> Vec<ModelEvent>
+    fails { ModelError } {
+    let id = stream.blocks[pos].id.clone()
+    let kind = stream.blocks[pos].kind
+    if kind == .Text && delta.kind == .Some("text_delta") && delta.text is .Some(text) {
+        return [.TextDelta { id: move id, text: text.clone() }]
+    }
+    if kind == .Thinking && delta.kind == .Some("thinking_delta") && delta.thinking is .Some(text) {
+        if stream.blocks[pos].signature.is_some() { return [.ThinkingDelta { id: move id, text: text.clone() }] }
+        let block = stream.remove(pos)?
+        block.fragments.push(text.clone())
+        stream.blocks.push(move block)
+    }
+    if kind == .Thinking && delta.kind == .Some("signature_delta") && delta.signature is .Some(text) && !text.is_empty() {
+        let block = stream.remove(pos)?
+        let prior = block.signature ?? ""
+        if prior.len() > default_max_record_bytes - text.len() { fail ModelError.InvalidProviderOutput }
+        block.signature = .Some("$prior$text")
+        let events: Vec<ModelEvent> = []
+        release_thinking(block, mut events)
+        block.fragments.clear()
+        stream.blocks.push(move block)
+        return move events
+    }
+    if kind == .Tool && delta.kind == .Some("input_json_delta") && delta.partial_json is .Some(text) {
+        stream.tools.delta(id, text)?
+        return [.ToolCallDelta { id: move id, arguments: text.clone() }]
+    }
+    []
+}
+
+priv fn close_visible_block(block: AnthropicBlock, mut events: Vec<ModelEvent>) {
+    match block.kind {
+        .Text => events.push(.TextEnd { id: block.id.clone() }),
+        .Thinking => {
+            if block.signature.is_none() { release_thinking(block, mut events) }
+            events.push(.ThinkingEnd { id: block.id.clone() })
+        },
+        .Tool => (),
+    }
+}
+
+priv fn content_stop(mut stream: AnthropicStream, pos: u64) -> Vec<ModelEvent> fails { ModelError } {
+    let block = stream.remove(pos)?
+    let events: Vec<ModelEvent> = []
+    if block.kind == .Tool {
+        let tool = try { stream.tools.end(block.id)? } catch {
+            // A later length or refusal settlement can explain a partial
+            // argument. Keep the call open until that terminal policy is known.
+            ModelError.InvalidProviderOutput => return [],
+            _ => ?,
+        }
+        events.push(.ToolCallEnd { id: tool.id.clone(), arguments: .Some(tool.arguments.clone()) })
+    } else { close_visible_block(block, mut events) }
+    move events
+}
+
+priv fn update_anthropic_usage(mut stream: AnthropicStream, usage: AnthropicUsage) -> ModelEvent {
+    stream.usage = anthropic_usage(stream.usage, usage)
+    if usage.service_tier.is_some() { stream.served_tier = usage.service_tier.clone() }
+    .Usage { counters: stream.usage.clone() }
+}
+
+priv fn settle_anthropic(mut stream: AnthropicStream) -> Vec<ModelEvent> fails { ModelError } {
+    let events: Vec<ModelEvent> = []
+    if stream.stop_reason is .Length || stream.stop_reason is .ContentFilter {
+        for tool in stream.tools.interrupt() {
+            events.push(.ToolCallEnd { id: tool.id.clone(), arguments: .Some(tool.arguments.clone()) })
+        }
+    } else {
+        while stream.tools.id_at(0) is .Some(id) {
+            let tool = stream.tools.end(id)?
+            events.push(.ToolCallEnd { id: tool.id.clone(), arguments: .Some(tool.arguments.clone()) })
+        }
+    }
+    for block in stream.blocks { close_visible_block(block, mut events) }
+    stream.blocks.clear()
+    stream.settled = true
+    events.push(.Settle { stop_reason: stream.stop_reason, response_id: stream.response_id.clone(),
+        served_tier: stream.served_tier.clone() })
+    move events
+}
+
+priv fn step_anthropic(mut stream: AnthropicStream, event: AnthropicWire) -> Vec<ModelEvent> fails { ModelError } {
+    match event.kind {
+        "message_start" => {
+            if event.message is .Some(message) {
+                if message.id.is_some() { stream.response_id = message.id.clone() }
+                if message.usage is .Some(usage) { return [update_anthropic_usage(mut stream, usage)] }
+            }
+        },
+        "message_delta" => {
+            if event.delta is .Some(delta) && anthropic_stop(delta.stop_reason)? is .Some(stop) { stream.stop_reason = stop }
+            if event.usage is .Some(usage) { return [update_anthropic_usage(mut stream, usage)] }
+        },
+        "content_block_start" => {
+            if event.index is .Some(index) && event.content_block is .Some(content) {
+                return start_content(mut stream, index, content)?
+            }
+        },
+        "content_block_delta" => {
+            if event.index is .Some(index) && event.delta is .Some(delta) && stream.position(index) is .Some(pos) {
+                return content_delta(mut stream, pos, delta)?
+            }
+        },
+        "content_block_stop" => {
+            if event.index is .Some(index) && stream.position(index) is .Some(pos) {
+                return content_stop(mut stream, pos)?
+            }
+        },
+        "message_stop" => return settle_anthropic(mut stream)?,
+        "error" => fail anthropic_fault(event.error),
+        _ => (),
+    }
+    []
+}
+
+pub fn AnthropicStream.accept(mut stream: AnthropicStream, frame: str) -> Vec<ModelEvent> fails { ModelError } {
+    if stream.failed { fail ModelError.InvalidProviderOutput }
+    if stream.settled { return [] }
+    if frame.len() > default_max_record_bytes {
+        stream.failed = true
+        fail ModelError.InvalidProviderOutput
+    }
+    try { step_anthropic(mut stream, decode_anthropic(frame)?)? } catch {
+        error => { stream.failed = true; fail error },
+    }
+}
+
+pub fn AnthropicStream.halt(mut stream: AnthropicStream) -> Vec<ModelEvent> {
+    if stream.settled || stream.failed { return [] }
+    let pending = stream.tools.interrupt()
+    let events: Vec<ModelEvent> = []
+    for block in stream.blocks {
+        if block.kind == .Tool {
+            for tool in pending {
+                if tool.id == block.id {
+                    events.push(.ToolCallEnd { id: tool.id.clone(), arguments: .Some(tool.arguments.clone()) })
+                    break
+                }
+            }
+        } else { close_visible_block(block, mut events) }
+    }
+    stream.blocks.clear()
+    move events
+}
