@@ -1,0 +1,184 @@
+namespace smithers.registry;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum EffectTier { Sealed, Compensable, Irreversible }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EffectDeclaration {
+    pub reads: Vec<str>,
+    pub writes: Vec<str>,
+    pub mode: str,
+    pub on_conflict: str,
+    pub tier: EffectTier,
+}
+
+@derive(std.Json)
+pub struct EffectProblem {
+    @std.Json(rename: "_tag") pub tag: str,
+    @std.Json(omit_empty) pub member: Option<str> = .None,
+    @std.Json(omit_empty) pub declared: Option<EffectTier> = .None,
+    @std.Json(omit_empty) pub projected: Option<EffectTier> = .None,
+}
+
+@derive(std.Json)
+pub struct EffectProjection { pub effects: EffectDeclaration, pub problems: Vec<EffectProblem> }
+
+priv const sealed_actions: [str; 5] = ["fs:read", "net:get", "model:call", "jj:status", "jj:diff"];
+
+pub fn narrow_delegation(grant: Vec<str>, declared: Vec<str>) -> Vec<str> {
+    let ceiling = std.Set.new<str>()
+    for capability in grant { let _ = ceiling.insert(capability.clone()) }
+    let wildcard = ceiling.contains_str("*")
+    let seen = std.Set.new<str>()
+    let effective: Vec<str> = []
+    for item in declared {
+        if (wildcard || ceiling.contains_str(item)) && seen.insert(item.clone()) { effective.push(item.clone()) }
+    }
+    move effective
+}
+
+priv fn has_scheme(resource: str) -> bool {
+    if resource.is_empty() || !std.text.is_ascii_alpha(resource.byte(0)) { return false }
+    for at in 1..resource.len() {
+        let byte = resource.byte(at)
+        if byte == ':' { return true }
+        if !std.text.is_ascii_alnum(byte) && byte != '+' && byte != '.' && byte != '-' { return false }
+    }
+    false
+}
+
+priv fn relative_write(resource: str) -> bool {
+    let trimmed = smithers.errors.ecma_trim_view(resource, true)
+    let path = std.text.replace_ascii_byte(trimmed.to_owned(), '\\', '/')
+    if path.is_empty() || path.starts_with("/") || has_scheme(path) || path.contains("$") { return false }
+    let depth = 0u64
+    let checked_first = false
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if !checked_first {
+            if segment.starts_with("~") { return false }
+            checked_first = true
+        }
+        if segment.contains("%") {
+            let tokens = segment.split("%")
+            for at in 1..tokens.len() - 1 { if !tokens[at].is_empty() { return false } }
+        }
+        if segment == ".." {
+            if depth == 0 { return false }
+            depth -= 1
+        } else { depth += 1 }
+    }
+    true
+}
+
+priv fn capability_tier(capability: str) -> EffectTier {
+    let normalized = std.text.ascii_lower_str(capability)
+    if normalized == "read" || normalized == "grep" || normalized == "glob" || normalized == "ls" { return .Sealed }
+    for action in sealed_actions {
+        if normalized == action || normalized.starts_with("$action:") { return .Sealed }
+    }
+    if normalized.starts_with("fs:write:") && relative_write(capability[9..]) { return .Compensable }
+    .Irreversible
+}
+
+priv fn max_tier(left: EffectTier, right: EffectTier) -> EffectTier {
+    if left == .Irreversible || right == .Irreversible { .Irreversible }
+    else if left == .Compensable || right == .Compensable { .Compensable }
+    else { .Sealed }
+}
+
+pub fn infer_effect_tier(capabilities: Vec<str>) -> EffectTier {
+    let tier = EffectTier.Sealed
+    for item in capabilities {
+        tier = max_tier(tier, capability_tier(item))
+        if tier == .Irreversible { break }
+    }
+    tier
+}
+
+priv fn text_member(object: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = object.get_view(key) else { return .None }
+    if value is .Str { value: text } { .Some(text.clone()) } else { .Some("unreadable") }
+}
+
+priv fn text_array(value: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = value else { return .None }
+    let result: Vec<str> = []
+    for at in 0..items.len() {
+        let .Str { value: item } = items[at] else { return .None }
+        result.push(item.clone())
+    }
+    .Some(move result)
+}
+
+priv fn declared_paths(object: std.json.Value, member: str, mut problems: Vec<EffectProblem>, mut conservative: bool) -> Vec<str> {
+    let .Some(value) = object.get_view(member) else { return [] }
+    if text_array(value) is .Some(paths) { return paths.clone() }
+    conservative = true
+    problems.push(EffectProblem { tag: "unreadableMember", member: .Some(member.clone()) })
+    []
+}
+
+pub fn project_effects(capabilities: Vec<str>, declaration: Option<std.json.Value>) -> EffectProjection {
+    let problems: Vec<EffectProblem> = []
+    let conservative = capabilities.contains("*")
+    let object: std.json.Value = if declaration is .Some(value) {
+        if value is .Object { .. } { value.clone() }
+        else {
+            conservative = true
+            problems.push(EffectProblem { tag: "unreadableDeclaration" })
+            .Null
+        }
+    } else { .Null }
+    let reads = declared_paths(object, "reads", mut problems, mut conservative)
+    let writes = declared_paths(object, "writes", mut problems, mut conservative)
+    let inferred = infer_effect_tier(capabilities)
+    let tier = inferred
+    if text_member(object, "tier") is .Some(text) {
+        let declared: Option<EffectTier> = match text {
+            "sealed" => .Some(EffectTier.Sealed),
+            "compensable" => .Some(EffectTier.Compensable),
+            "irreversible" => .Some(EffectTier.Irreversible),
+            _ => .None,
+        }
+        if declared is .Some(value) {
+            tier = max_tier(value, inferred)
+            if tier != value {
+                problems.push(EffectProblem { tag: "underClassifiedTier", declared: .Some(value), projected: .Some(tier) })
+            }
+        } else {
+            tier = .Irreversible
+            problems.push(EffectProblem { tag: "invalidTier" })
+        }
+    }
+    let mode = text_member(object, "mode").unwrap_or("hermetic")
+    if mode != "hermetic" && mode != "expected" {
+        conservative = true
+        problems.push(EffectProblem { tag: "invalidMode" })
+    }
+    let conflict = text_member(object, "onConflict").unwrap_or("serialize")
+    if conflict != "serialize" && conflict != "lane" && conflict != "fail" {
+        conservative = true
+        problems.push(EffectProblem { tag: "invalidOnConflict" })
+    }
+    EffectProjection { effects: EffectDeclaration {
+        reads: if conservative { ["**"] } else { reads.clone() },
+        writes: if conservative { ["**"] } else { writes.clone() },
+        mode: if conservative || mode == "expected" { "expected" } else { "hermetic" },
+        on_conflict: if conflict == "lane" || conflict == "fail" { conflict.clone() } else { "serialize" },
+        tier: if conservative { .Irreversible } else { tier },
+    }, problems: move problems }
+}
+
+test "registry authority tiers recognize only confined relative writes as compensable" (seed: u64, mut tape: std.Tape) {
+    let leaf = "input-{tape.pick(32)}"
+    assert infer_effect_tier(["fs:read:/absolute", "model:call"]) == .Sealed
+    assert infer_effect_tier(["fs:read:/absolute", "FS:WRITE:dir/../$leaf"]) == .Compensable
+    assert infer_effect_tier(["fs:write:../$leaf"]) == .Irreversible
+    assert infer_effect_tier(["fs:write:out%home%/$leaf"]) == .Irreversible
+    assert infer_effect_tier(["fs:write:file:$leaf"]) == .Irreversible
+    assert infer_effect_tier(["fs:write:./~$leaf"]) == .Irreversible
+    assert narrow_delegation(["read", "write"], ["write", "shell", "read", "write"]) == ["write", "read"]
+}

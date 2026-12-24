@@ -142,6 +142,8 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `registry parse-skill < SKILL.md` validates an Agent Skills document and returns its name, description, tool names, extra metadata, and Markdown body. The parser uses failsafe YAML scalar semantics and bounds alias expansion before returning metadata.
 
+`registry project-effects` projects an authored capability list and effect declaration into the registry's effect tier, path envelope, and conflict policy. An optional delegate grant narrows the capability list before projection.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -727,6 +729,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `MarkdownBody.lean` models body admission, resource directory binding, frontmatter line endings, and argument rendering. Seed 81803 checks the frontmatter boundary and drives 96 comparisons with the pinned registry. The native fixture checks stale source references, nonregular files, bounded reads, and exact prompt text.
 
 `SkillDocument.lean` models the skill name grammar, expanded YAML accounting, and reserved-key admission. Seed 81877 tests skill names and Unicode tool separators and generates 132 pinned Smithers comparisons. The native fixture covers failsafe scalars, recursive aliases, duplicate keys, and typed metadata validation.
+
+`RegistryAuthority.lean` models delegation narrowing, monotone effect tiers, and lexical relative-path admission. Seed 81929 covers write path classification and delegation and generates 240 comparisons with the pinned registry. The native fixture checks that malformed declarations and broader capabilities retain conservative effects.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
