@@ -14,7 +14,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/database` | Native SQLite, serialization and transaction behavior against the migrated JavaScript database | Compose the migrations in Blood, validate upgrades, and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
 | `@smthrs/engine-store` | Attempts, durable waits, timers, approvals, and crossing evidence | Full engine-store boundary validation and compatibility across versions and backends |
-| `@smthrs/flow` | Compiled actions, typed payloads, branches, child workflows, filtered recovery, and races | Authored graph compiler, dynamic data references, schema operations, inline calls, and full flow result semantics |
+| `@smthrs/flow` | Compiled actions, typed payloads, reference projection, branches, child workflows, filtered recovery, and races | Authored graph compiler, nested input bindings, schema operations, inline calls, and full flow result semantics |
 | `@smthrs/flows` | Native compiled host services | Stable host and authoring APIs, exported together with platform conformance |
 | `@smthrs/jj` | Existing workspace pointers are read for effect preflight | Injectable Jujutsu service, isolated workspaces, change and bookmark operations |
 | `@smthrs/journal` | Fenced writes, retry receipts, compaction, and live NDJSON following | Complete event and redaction parity, in-process subscriptions, and all built-in projections |

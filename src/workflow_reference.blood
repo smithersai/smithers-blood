@@ -1,0 +1,94 @@
+namespace smithers.workflow;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct InputReference {
+    pub from: str,
+    pub path: Vec<str> = [],
+}
+
+priv struct PreparedReference { source: u64, path: Vec<str> }
+
+priv fn prepare_reference(step: Step, input: str, positions: std.SecureMap<str, u64>) -> Option<PreparedReference>
+    fails { WorkflowError } {
+    let .Some(reference) = step.input_from else { return .None }
+    if system_action(step.action) || input != "null" || reference.path.len() > 128 {
+        fail WorkflowError.InvalidDefinition
+    }
+    for dependency in step.node.depends_on {
+        if dependency == reference.from {
+            let .Some(source) = positions.get_cloned_str(dependency) else { fail WorkflowError.UnresolvedReference }
+            return .Some(PreparedReference { source, path: reference.path.clone() })
+        }
+    }
+    fail WorkflowError.UnresolvedReference
+}
+
+priv fn array_index(key: str, count: u64) -> Option<u64> {
+    if key.is_empty() || (key.len() > 1 && key.byte(0) == '0') { return .None }
+    let index = 0u64
+    for offset in 0..key.len() {
+        let byte = key.byte(offset)
+        if !std.text.is_ascii_digit(byte) || index > count / 10 { return .None }
+        index = index * 10 + (byte - '0').to_u64()
+    }
+    if index < count { .Some(index) } else { .None }
+}
+
+priv fn own_value(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let names = std.buf.view_of(keys)
+            let values = std.buf.view_of(values)
+            let index = names.len()
+            while index > 0 {
+                index -= 1
+                if names[index] == key { return .Some(values[index].clone()) }
+            }
+            .None
+        },
+        .List { items } => {
+            let .Some(index) = array_index(key, items.len()) else { return .None }
+            .Some(std.buf.view_of(items)[index].clone())
+        },
+        _ => .None,
+    }
+}
+
+priv fn project_result(raw: str, path: Vec<str>) -> Option<str> fails { WorkflowError } {
+    let current = try { smithers.canonical.parse(raw)? } catch { _ => fail WorkflowError.InvalidResult }
+    for index in 0..path.len() {
+        let key = path[index]
+        // Array length is an own data property, even when there are no elements.
+        if key == "length" && current is .List { items } {
+            if index + 1 == path.len() { return .Some(std.json.encode(items.len())) }
+            return .None
+        }
+        let .Some(next) = own_value(current, key) else { return .None }
+        current = move next
+    }
+    let projected = try { smithers.canonical.encode(current)? } catch { _ => fail WorkflowError.InvalidResult }
+    .Some(move projected)
+}
+
+priv fn resolve_action_input(prepared: Prepared, slots: Vec<Option<StepValue>>, order: u64) -> str
+    fails { WorkflowError } {
+    let .Some(reference) = prepared.references[order] else { return prepared.inputs[order].clone() }
+    let .Some(source) = slots[reference.source] else { fail WorkflowError.UnresolvedReference }
+    let .Some(value) = project_result(source.value, reference.path)? else { fail WorkflowError.UnresolvedReference }
+    move value
+}
+
+test "workflow reference projection selects own JSON properties and preserves null" (seed: u64, mut tape: std.Tape) {
+    let value = tape.pick(1000)
+    let index = tape.pick(12)
+    let raw = "{\"items\":[null,{\"name\":$value}],\"__proto__\":{\"own\":true},\"01\":1,\"id\":0,\"id\":$value}"
+    let cases: Vec<Vec<str>> = [
+        ["items", "0"], ["items", "1", "name"], ["items", "2"], ["items", "01"], ["items", "1.0"],
+        ["items", "length"], ["items", "length", "x"], ["__proto__", "own"],
+        ["constructor"], ["01"], ["id"], ["items", "18446744073709551615"],
+    ]
+    let expected: Vec<Option<str>> = [.Some("null"), .Some("$value"), .None, .None, .None, .Some("2"),
+        .None, .Some("true"), .None, .Some("1"), .Some("$value"), .None]
+    assert project_result(raw, cases[index])? == expected[index]
+}
