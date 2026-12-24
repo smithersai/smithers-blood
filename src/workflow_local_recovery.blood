@@ -33,7 +33,7 @@ priv fn local_evidence(candidate: run_store.RecoveryCandidate, host: str) -> Loc
     if wall < 0 { return .Refused { reason: "clock_unavailable" } }
     let at = wall.to_u64() / 1000000
     let own_pid = std.sys.Process.pid().to_u64()
-    if !may_probe_local(candidate.owner, host, own_pid, candidate.cursor.heartbeat, at) {
+    if !may_probe_local(candidate.owner, host, own_pid, candidate.cursor.lease_at_ms, at) {
         return .Refused { reason: "recovery_precondition_changed" }
     }
     match absent_process(candidate.owner.pid) {
@@ -42,6 +42,43 @@ priv fn local_evidence(candidate: run_store.RecoveryCandidate, host: str) -> Loc
         .Present => .Refused { reason: "owner_alive" },
         .Unknown => .Refused { reason: "liveness_unconfirmed" },
     }
+}
+
+priv fn recover_unactivated_claim(path: str, config: WatchRequest, candidate: run_store.RecoveryCandidate,
+    evidence: run_store.LivenessEvidence) -> DrainOutcome needs {
+    sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let report = DrainOutcome { run_id: candidate.cursor.run_id.clone(), reason: "claim-recovery" }
+    let pid = std.sys.Process.pid().to_u64()
+    let observer = run_store.Owner { host_id: config.host_id.clone(), pid, nonce: "workflow-watch" }
+    try {
+        let result = provide { run_store.Consensus.Sqlite, journal.Redaction.Durable } {
+            provide { journal.OwnershipJournal.Sqlite, journal.ClockJournal.Sqlite } {
+                provide { run_store.RunStore.Sqlite(path.clone(), .Writer) } {
+                    run_store.RunStore.recover_claim(run_store.ClaimRecovery {
+                        run_id: candidate.cursor.run_id.clone(), stale_claimant: candidate.owner.clone(),
+                        claimed_at_ms: candidate.cursor.lease_at_ms, observer: move observer,
+                        now_ms: evidence.checked_at_ms, evidence: evidence.clone(), unactivated_status: .Some(candidate.status.clone()),
+                    })?
+                }
+            }
+        }
+        match result {
+            .Recovered => { report.status = .Some("released") },
+            .NotFound => { report.error = .Some("run_not_found") },
+            .ClaimFresh => { report.error = .Some("claim_fresh") },
+            .ClaimChanged => { report.error = .Some("claim_changed") },
+            .LivenessUnconfirmed => { report.error = .Some("liveness_unconfirmed") },
+        }
+    } catch {
+        run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } => {
+            report.error = .Some("persistence_failed")
+            report.stage = .Some(stage.label())
+            report.sqlite_code = sqlite_code
+        },
+        error => { report.error = .Some(error.label()) },
+    }
+    move report
 }
 
 priv fn read_recovery_page(path: str, request: run_store.RecoveryPageRequest) -> run_store.RecoveryPage
@@ -61,14 +98,20 @@ priv fn recover_watched_page(path: str, executable: str, config: WatchRequest, p
         let run_id = candidate.cursor.run_id
         let now = std.sys.Clock.now()
         if retry_slot(retries, run_id) is .Some(index) && retries[index].eligible_ns > now { continue }
+        let running = candidate.status == "running"
+        let label = if running { "recovery" } else { "claim-recovery" }
         let result = match local_evidence(candidate, config.host_id) {
-            .Refused { reason } => DrainOutcome { run_id: run_id.clone(), reason: "recovery", error: .Some(move reason) },
+            .Refused { reason } => DrainOutcome { run_id: run_id.clone(), reason: label.clone(), error: .Some(move reason) },
             .Eligible { evidence } => provide { std.mem.Arena } {
-                let expected = run_store.Snapshot { status: "running", owner: .Some(candidate.owner.clone()),
-                    heartbeat_at_ms: .Some(candidate.cursor.heartbeat) }
-                drive_candidate(path, executable, config.host_id, run_store.WakeCandidate {
-                    run_id: run_id.clone(), reason: "recovery",
-                }, .Some(move evidence), .Some(move expected))
+                if running {
+                    let expected = run_store.Snapshot { status: candidate.status.clone(), owner: .Some(candidate.owner.clone()),
+                        heartbeat_at_ms: .Some(candidate.cursor.lease_at_ms) }
+                    drive_candidate(path, executable, config.host_id, run_store.WakeCandidate {
+                        run_id: run_id.clone(), reason: label.clone(),
+                    }, .Some(move evidence), .Some(move expected))
+                } else {
+                    recover_unactivated_claim(path, config, candidate, evidence)
+                }
             },
         }
         record_watch_attempt(mut retries, run_id, result.error.is_some(), std.sys.Clock.now(), config.poll_ms)?

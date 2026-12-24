@@ -1,7 +1,7 @@
 namespace smithers.run_store;
 
 pub struct RecoveryCursor {
-    pub heartbeat: u64,
+    pub lease_at_ms: u64,
     pub run_id: str,
 }
 
@@ -14,6 +14,7 @@ pub struct RecoveryPageRequest {
 pub struct RecoveryCandidate {
     pub owner: Owner,
     pub cursor: RecoveryCursor,
+    pub status: str,
 }
 
 pub struct RecoveryPage {
@@ -21,7 +22,7 @@ pub struct RecoveryPage {
     pub next: Option<RecoveryCursor> = .None,
 }
 
-/// Reads stale local owners in heartbeat order. This service makes no liveness determination.
+/// Reads stale local owners and unactivated claims in timestamp order.
 pub service RecoveryInventory {
     fn local_page(request: RecoveryPageRequest) -> RecoveryPage fails { RunStoreError };
 }
@@ -33,7 +34,7 @@ pub layer RecoveryInventory.Sqlite(move path: str): RecoveryInventory needs {
         if !durable_identifier(request.host) || request.limit == 0 || request.limit > max_page_size {
             fail RunStoreError.InvalidRun
         }
-        if request.after is .Some(after) && (!durable_identifier(after.run_id) || after.heartbeat > max_safe) {
+        if request.after is .Some(after) && (!durable_identifier(after.run_id) || after.lease_at_ms > max_safe) {
             fail RunStoreError.InvalidRun
         }
         let now = timestamp()?
@@ -52,18 +53,24 @@ priv fn page_stale_runs(path: str, request: RecoveryPageRequest, cutoff: u64) ->
     let db = smithers.sqlite.open(path, .Live)?
     defer smithers.sqlite.close(move db)?
     let stmt = smithers.sqlite.prepare(db, """
-        SELECT run_id, heartbeat_at_ms, owner_host_id, owner_pid, owner_nonce
+        SELECT run_id, heartbeat_at_ms AS lease_at_ms, owner_host_id, owner_pid, owner_nonce, status
         FROM main.flows_runs
         WHERE status = 'running' AND claim_host_id IS NULL AND owner_host_id = ?1 COLLATE BINARY
           AND heartbeat_at_ms < ?2 AND (heartbeat_at_ms, run_id COLLATE BINARY) > (?3, ?4)
           AND json_type(state_json, '$.bloodWorkflow') = 'text'
-        ORDER BY heartbeat_at_ms, run_id COLLATE BINARY LIMIT ?5
+        UNION ALL
+        SELECT run_id, claimed_at_ms AS lease_at_ms, claim_host_id, claim_pid, claim_nonce, status
+        FROM main.flows_runs
+        WHERE status IN ('pending','suspended') AND owner_host_id IS NULL AND claim_host_id = ?1 COLLATE BINARY
+          AND claimed_at_ms < ?2 AND (claimed_at_ms, run_id COLLATE BINARY) > (?3, ?4)
+          AND json_type(state_json, '$.bloodWorkflow') = 'text'
+        ORDER BY lease_at_ms, run_id COLLATE BINARY LIMIT ?5
         """)?
     defer smithers.sqlite.finalize(move stmt)?
-    let after = request.after ?? RecoveryCursor { heartbeat: 0, run_id: "" }
+    let after = request.after ?? RecoveryCursor { lease_at_ms: 0, run_id: "" }
     smithers.sqlite.bind_text(stmt, 1, .Some(request.host.clone()))?
     smithers.sqlite.bind_natural(stmt, 2, .Some(cutoff))?
-    smithers.sqlite.bind_natural(stmt, 3, .Some(after.heartbeat))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(after.lease_at_ms))?
     smithers.sqlite.bind_text(stmt, 4, .Some(after.run_id.clone()))?
     smithers.sqlite.bind_natural(stmt, 5, .Some(request.limit + 1))?
     let result: Vec<RecoveryCandidate> = []
@@ -80,12 +87,13 @@ priv fn page_stale_runs(path: str, request: RecoveryPageRequest, cutoff: u64) ->
 priv fn stale_candidate(stmt: smithers.sqlite.Statement) -> RecoveryCandidate
     needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, RunStoreError } {
     let .Some(run) = smithers.sqlite.text(stmt, 0, 3072)? else { fail RunStoreError.DecodeFailed }
-    let .Some(heartbeat) = smithers.sqlite.natural(stmt, 1)? else { fail RunStoreError.DecodeFailed }
+    let .Some(lease_at_ms) = smithers.sqlite.natural(stmt, 1)? else { fail RunStoreError.DecodeFailed }
     let .Some(host) = smithers.sqlite.text(stmt, 2, 3072)? else { fail RunStoreError.DecodeFailed }
     let .Some(pid) = smithers.sqlite.natural(stmt, 3)? else { fail RunStoreError.DecodeFailed }
     let .Some(nonce) = smithers.sqlite.text(stmt, 4, 3072)? else { fail RunStoreError.DecodeFailed }
-    if !durable_identifier(run) || heartbeat > max_safe { fail RunStoreError.DecodeFailed }
+    let .Some(status) = smithers.sqlite.text(stmt, 5, 16)? else { fail RunStoreError.DecodeFailed }
+    if !durable_identifier(run) || lease_at_ms > max_safe { fail RunStoreError.DecodeFailed }
     let owner = Owner { host_id: move host, pid, nonce: move nonce }
     try { validate_owner(owner)? } catch { _ => fail RunStoreError.DecodeFailed }
-    RecoveryCandidate { owner: move owner, cursor: RecoveryCursor { heartbeat, run_id: move run } }
+    RecoveryCandidate { owner: move owner, cursor: RecoveryCursor { lease_at_ms, run_id: move run }, status: move status }
 }

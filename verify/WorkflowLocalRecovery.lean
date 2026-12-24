@@ -121,4 +121,34 @@ theorem failed_cleanup_of_an_owned_round_stops_the_watcher (cause : DriveCause) 
 theorem cleanup_cannot_claim_the_successors_lease (committed : Bool) (cause : DriveCause) :
     afterDriveError false committed cause = .relinquishedElsewhere := rfl
 
+/-- Automatic recovery supplies an expected suspended or pending status in
+`recover_run_claim`, in addition to the exact claimant and grant timestamp
+checked by the existing lease transition. -/
+inductive ClaimStatus where
+  | pending
+  | suspended
+  | running
+  | terminal
+  deriving DecidableEq
+
+def recoverUnactivated (current expected : ClaimStatus) (isOwned claimMatches stale missing : Bool) : Bool :=
+  decide (current = expected) && decide (current = .pending ∨ current = .suspended) &&
+    !isOwned && claimMatches && stale && missing
+
+theorem a_claim_that_activated_cannot_be_cleared (expected : ClaimStatus) (matchClaim stale missing : Bool) :
+    recoverUnactivated .running expected true matchClaim stale missing = false := by
+  simp [recoverUnactivated]
+
+theorem moving_to_a_different_parked_state_invalidates_the_probe (owned matchClaim stale missing : Bool) :
+    recoverUnactivated .suspended .pending owned matchClaim stale missing = false := by
+  simp [recoverUnactivated]
+
+theorem a_live_claimant_keeps_the_grant (status expected : ClaimStatus) (owned matchClaim stale : Bool) :
+    recoverUnactivated status expected owned matchClaim stale false = false := by
+  simp [recoverUnactivated]
+
+theorem a_missing_stale_pending_claim_can_be_released :
+    recoverUnactivated .pending .pending false true true true = true := by
+  decide
+
 end Smithers.WorkflowLocalRecovery
