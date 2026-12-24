@@ -1,0 +1,233 @@
+namespace smithers.migrations;
+
+@derive(Copy)
+pub enum MigrationError {
+    BadState,
+    UnsupportedDatabase,
+    IdentityMismatch { id: u64 },
+    BlockUnproven { id: u64 },
+    Skipped { id: u64 },
+}
+
+priv struct Migration {
+    id: u64,
+    name: str,
+    previous_names: Vec<str>,
+    statements: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub id: u64,
+    pub name: str,
+}
+
+const block_size: u64 = 1000;
+const ledger_max_id: u64 = 2147483647;
+const ledger_row_budget: u64 = 100000;
+
+@derive(Copy, Eq)
+priv enum Route { Installed, BlockUnproven, Skipped, ForwardAppend, New }
+
+priv fn route(id: u64, recorded: bool, high_water: u64, block_head: Option<u64>, owned: bool) -> Route {
+    if recorded { return .Installed }
+    if block_head.is_some() && !owned { return .BlockUnproven }
+    if id > high_water { return .New }
+    if block_head is .Some(head) && id > head { return .ForwardAppend }
+    .Skipped
+}
+
+priv fn pending(plan: Vec<Migration>, recorded: Vec<Entry>) -> Vec<u64> fails { MigrationError } {
+    // The engine owns the five fixed blocks. The global cursor still includes
+    // every recorded package, including callers outside the engine.
+    let known: Vec<bool> = [false, false, false, false, false]
+    let heads: Vec<Option<u64>> = [.None, .None, .None, .None, .None]
+    let installed: Vec<bool> = []
+    for _ in plan { installed.push(false) }
+    let high_water = 0u64
+    for row in recorded {
+        if row.id > ledger_max_id { fail MigrationError.BadState }
+        high_water = std.num.max(high_water, row.id)
+        let block = row.id / block_size
+        if block >= heads.len() { continue }
+        heads[block] = .Some(std.num.max(heads[block].unwrap_or(0), row.id))
+        for index in 0..plan.len() {
+            let migration = plan[index]
+            if row.id != migration.id { continue }
+            if installed[index] { fail MigrationError.BadState }
+            if row.name != migration.name && !migration.previous_names.contains(row.name) {
+                fail MigrationError.IdentityMismatch { id: row.id }
+            }
+            known[block] = true
+            installed[index] = true
+            break
+        }
+    }
+    let appends: Vec<u64> = []
+    let fresh: Vec<u64> = []
+    for index in 0..plan.len() {
+        let id = plan[index].id
+        let block = id / block_size
+        match route(id, installed[index], high_water, heads[block], known[block]) {
+            .Installed => {},
+            .BlockUnproven => fail MigrationError.BlockUnproven { id },
+            .Skipped => fail MigrationError.Skipped { id },
+            .ForwardAppend => appends.push(index),
+            .New => fresh.push(index),
+        }
+    }
+    for index in fresh { appends.push(index) }
+    move appends
+}
+
+priv fn table_exists(db: smithers.sqlite.Connection, name: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(name.clone()))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn install_ledger(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, MigrationError } {
+    if !table_exists(db, "flows_migrations")? {
+        let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' LIMIT 1")?
+        defer smithers.sqlite.finalize(move stmt)?
+        if smithers.sqlite.next(stmt)? { fail MigrationError.UnsupportedDatabase }
+    }
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS "flows_migrations" (
+          migration_id integer PRIMARY KEY NOT NULL,
+          created_at datetime NOT NULL DEFAULT current_timestamp,
+          name VARCHAR(255) NOT NULL
+        )
+        """)?
+}
+
+priv fn read_ledger(db: smithers.sqlite.Connection) -> Vec<Entry>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, MigrationError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT migration_id, name FROM main.flows_migrations ORDER BY migration_id")?
+    defer smithers.sqlite.finalize(move stmt)?
+    let rows: Vec<Entry> = []
+    while smithers.sqlite.next(stmt)? {
+        if rows.len() == ledger_row_budget { fail MigrationError.BadState }
+        let .Some(id) = smithers.sqlite.natural(stmt, 0)? else { fail MigrationError.BadState }
+        if !rows.is_empty() && rows[rows.len() - 1].id >= id { fail MigrationError.BadState }
+        let .Some(name) = smithers.sqlite.text(stmt, 1, 4096)? else { fail MigrationError.BadState }
+        rows.push(Entry { id, name: move name })
+    }
+    move rows
+}
+
+priv fn migrate_consensus_leases(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error } {
+    if !table_exists(db, "flows_runs")? { return }
+    smithers.sqlite.execute(db, """
+        INSERT INTO flows_consensus_leases (
+          run_id, owner_host_id, owner_pid, owner_nonce, granted_at_ms, heartbeat_at_ms,
+          claim_host_id, claim_pid, claim_nonce, claimed_at_ms
+        )
+        SELECT run_id, owner_host_id, owner_pid, owner_nonce,
+          CASE WHEN status = 'running' THEN heartbeat_at_ms ELSE NULL END,
+          CASE WHEN status = 'running' THEN heartbeat_at_ms ELSE NULL END,
+          claim_host_id, claim_pid, claim_nonce, claimed_at_ms
+        FROM flows_runs
+        WHERE status = 'running' OR claim_host_id IS NOT NULL
+        ON CONFLICT (run_id) DO NOTHING
+        """)?
+}
+
+priv fn write_ledger(db: smithers.sqlite.Connection, migration: Migration)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, MigrationError } {
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.flows_migrations (migration_id, name) VALUES (?, ?) RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_natural(stmt, 1, .Some(migration.id))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(migration.name.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail MigrationError.BadState }
+}
+
+priv fn create_database(path: str) needs { std.sys.Fs } fails { std.sys.IoError, MigrationError } {
+    if path.is_empty() || path.contains("\0") { fail MigrationError.UnsupportedDatabase }
+    let directory = try { std.path.parent(path)? } catch { _ => fail MigrationError.UnsupportedDatabase }
+    let file: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?)
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => .None,
+        _ => ?,
+    }
+    if move file is .Some(opened) {
+        std.sys.Fs.close(move opened)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if directory.is_empty() { "." } else { move directory }))?
+    }
+}
+
+pub fn run(path: str) -> Vec<Entry>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, MigrationError, smithers.keys.Sha256Error } {
+    create_database(path)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    install_ledger(db)?
+    let plan = engine_migrations()
+    let additions = pending(plan, read_ledger(db)?)?
+    let applied: Vec<Entry> = []
+    for index in additions {
+        let entry = plan[index]
+        for sql in entry.statements { smithers.sqlite.execute(db, sql)? }
+        if entry.id == 6 { migrate_consensus_leases(db)? }
+        if entry.id == 3009 { smithers.journal.backfill_deferred_clock_facts(db)? }
+        write_ledger(db, entry)?
+        applied.push(Entry { id: entry.id, name: entry.name.clone() })
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move applied
+}
+
+test "engine migration routing never backfills holes or unowned blocks" (seed: u64, mut tape: std.Tape) {
+    let block = tape.pick(5)
+    let id = block * block_size + tape.pick(1000)
+    let size = tape.pick(30)
+    let recorded = tape.pick(2) == 0
+    let ledger: Vec<u64> = []
+    let owned = false
+    let other_max = 0u64
+    for _ in 0..size {
+        let row = tape.pick(6000)
+        ledger.push(row)
+        if row / block_size == block && row % 2 == 0 { owned = true }
+        other_max = std.num.max(other_max, row)
+    }
+    if recorded { ledger.push(id) }
+    let head: Option<u64> = .None
+    for row in ledger {
+        if row / block_size == block { head = .Some(std.num.max(head.unwrap_or(0), row)) }
+    }
+    let in_block = 0u64
+    let at_or_after = 0u64
+    let at_or_after_in_block = 0u64
+    for row in ledger {
+        if row >= id { at_or_after += 1 }
+        if row / block_size == block {
+            in_block += 1
+            if row >= id { at_or_after_in_block += 1 }
+        }
+    }
+    let expected = if recorded { Route.Installed } else if in_block > 0 && !owned {
+        Route.BlockUnproven
+    } else if at_or_after_in_block > 0 {
+        Route.Skipped
+    } else if at_or_after == 0 && id > 0 {
+        Route.New
+    } else if in_block > 0 {
+        Route.ForwardAppend
+    } else {
+        Route.Skipped
+    }
+    assert route(id, recorded, std.num.max(other_max, if recorded { id } else { 0 }), head, owned) == expected
+}

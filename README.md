@@ -53,11 +53,21 @@ These commands normalize workspace paths, layer names, and capability names with
 
 `plan diff` reads `{"previous":{...},"next":{...}}` and verifies both plans for the same flow. It pairs exact identities first, then moved content keys in earlier-plan order, then remaining matches by node ID. The report lists added, removed, rekeyed, and unchanged nodes. A rekeyed node includes the material fields that changed, including inputs whose referenced node acquired a different key.
 
+## Initialize or upgrade an engine database
+
+```sh
+smithers-blood database migrate --state state.sqlite --json
+```
+
+The command installs the pinned SQLite schema for the journal, run store, step cache, engine, and plan store. It creates a new file with owner-only permissions and returns the migrations applied by the call. An up-to-date database returns `[]`. Existing databases keep their migration names, including the recognized step-cache alias, and their SQLite journal mode. Upgrades can append to an installed package block after a later block has advanced the ledger. Missing earlier migrations, unrecognized names at known IDs, and legacy databases without a ledger are refused. Schema changes, data backfills, and new receipts commit together. The legacy journal backfill inspects up to 100,000 rows per source.
+
+The SQLite definitions in `src/engine_schema.blood` come from the pinned Smithers migration sets run through the Effect Bun SQLite driver. From that checkout, regenerate the file with `bun --preload vibelang/bun /path/to/smithers-blood/verify/schema/generate.ts`. The runtime uses Blood and SQLite directly.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
 
-The bundled example is a serial build-summary workflow. It uses an engine SQLite database with the pinned migrations and writes action observations to an existing directory.
+The bundled example is a serial build-summary workflow. Run `database migrate` to initialize its SQLite database. Action observations go to an existing directory.
 
 ```sh
 mkdir -p observations
@@ -580,6 +590,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`EngineMigrations.lean` models the recorded-name boundary, package ownership and cursor rules in `route` and `pending`, atomic publication in `run`, and sequence reservation in `append_legacy_fact`. It assumes SQLite serializes writers and commits or rolls back the schema, journal, and ledger together. The native fixture covers eight concurrent installers, normal workflow and plan calls, an older schema, and a failed last receipt after staged schema and backfill writes. Seed 79601 exercises the package cursor rules. `test/engine_migrations_upstream.ts` compares the complete SQLite schema, ledger, copied leases, and journal bytes on fresh and populated databases with the pinned Smithers migrator.
 
 `PersistedPlanDiff.lean` models exact reservations, same-key FIFO selection, and same-ID fallback in `pair_ordinals`. It assumes unique IDs and one ordered group per earlier key. It also models the upstream-ID comparison in `attribution`. The native fixture covers duplicate keys, exchanged IDs, approval-only changes, and tampered plans. Seed 79571 compares pairing against an independent scan, and the pinned JavaScript fixture compares 33 reports.
 

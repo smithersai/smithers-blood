@@ -1,0 +1,185 @@
+namespace smithers.journal;
+
+const legacy_fact_budget: u64 = 100000;
+const clock_scheduled_type: str = "flows.engine.clock-scheduled";
+const clock_completed_type: str = "flows.engine.clock-completed";
+const deferred_completed_type: str = "flows.engine.deferred-completed";
+const deferred_consumed_type: str = "flows.engine.deferred-consumed";
+
+priv struct LegacyFacts {
+    recorded: std.SecureMap<str, bool>,
+    next: std.SecureMap<str, u64>,
+}
+
+priv fn legacy_text(stmt: smithers.sqlite.Statement, col: i32, limit: u64) -> str
+    needs { smithers.sqlite.Native, std.Unsafe }
+    fails { smithers.sqlite.Error, smithers.migrations.MigrationError } {
+    let .Some(value) = smithers.sqlite.text(stmt, col, limit)? else { fail smithers.migrations.MigrationError.BadState }
+    move value
+}
+
+priv fn legacy_time(stmt: smithers.sqlite.Statement, col: i32) -> u64
+    needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, smithers.migrations.MigrationError } {
+    let .Some(value) = smithers.sqlite.natural(stmt, col)? else { fail smithers.migrations.MigrationError.BadState }
+    value
+}
+
+priv fn legacy_identity(kind: str, flow: Option<str>, execution: Option<str>, name: Option<str>) -> str {
+    let fields: Vec<Option<str>> = [.Some(kind.clone()), flow.clone(), execution.clone(), name.clone()]
+    std.json.encode(fields)
+}
+
+priv fn payload_string(value: std.json.Value, name: str) -> Option<str> {
+    if value is .Object { keys, values } {
+        let fields = std.buf.view_of(values)
+        let names = std.buf.view_of(keys)
+        // JSON.parse keeps the final occurrence of a repeated member.
+        for offset in 0..names.len() {
+            let index = names.len() - offset - 1
+            if names[index] != name { continue }
+            if fields[index] is .Str { value: text } { return .Some(text.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn existing_legacy_facts(db: smithers.sqlite.Connection) -> std.SecureMap<str, bool>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.migrations.MigrationError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT event_type, payload_json FROM flows_journal_events
+        WHERE event_type IN ('flows.engine.clock-scheduled', 'flows.engine.clock-completed',
+          'flows.engine.deferred-completed', 'flows.engine.deferred-consumed')
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    let found: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let inspected = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if inspected == legacy_fact_budget { fail smithers.migrations.MigrationError.BadState }
+        inspected += 1
+        let kind = legacy_text(stmt, 0, 128)?
+        let raw = legacy_text(stmt, 1, max_entry_text)?
+        let value = try { smithers.canonical.parse(raw)? } catch {
+            _ => fail smithers.migrations.MigrationError.BadState,
+        }
+        if value is .Null { fail smithers.migrations.MigrationError.BadState }
+        let field = if kind == clock_scheduled_type || kind == clock_completed_type { "clockName" } else { "deferredName" }
+        found.insert(legacy_identity(kind, payload_string(value, "flowName"), payload_string(value, "executionId"),
+            payload_string(value, field)), true)
+    }
+    move found
+}
+
+priv fn next_legacy_sequence(db: smithers.sqlite.Connection, execution: str) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, smithers.migrations.MigrationError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT COALESCE(MAX(seq) + 1, 0) FROM flows_journal_events WHERE run_id=?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(execution.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail smithers.migrations.MigrationError.BadState }
+    let seq = legacy_time(stmt, 0)?
+    if seq >= max_seq { fail smithers.migrations.MigrationError.BadState }
+    seq
+}
+
+priv fn append_legacy_fact(db: smithers.sqlite.Connection, mut facts: LegacyFacts,
+    address: smithers.deferred.Address, kind: str, at: u64, body: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, smithers.migrations.MigrationError, smithers.keys.Sha256Error } {
+    let identity = legacy_identity(kind, .Some(address.flow.clone()), .Some(address.run_id.clone()), .Some(address.name.clone()))
+    if facts.recorded.contains_str(identity) { return }
+    let seq = if facts.next.get_cloned_str(address.run_id) is .Some(next) { next }
+        else { next_legacy_sequence(db, address.run_id)? }
+    if seq >= max_seq { fail smithers.migrations.MigrationError.BadState }
+    let source = "flows.engine.backfill:${smithers.keys.sha256_hex(identity)?}"
+    let lineage: Vec<str> = [address.run_id.clone()]
+    let meta = DeferredMeta { lineage: "smithers-journal-lineage/v1:${std.json.encode(lineage)}" }
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO flows_journal_events
+          (run_id, seq, event_id, source_id, source_seq, emitted_at_ms, event_type, payload_json, meta_json)
+        VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(address.run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(seq))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(event_id(address.run_id, source, 0)))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(move source))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(at))?
+    smithers.sqlite.bind_text(stmt, 6, .Some(kind.clone()))?
+    smithers.sqlite.bind_text(stmt, 7, .Some(body.clone()))?
+    smithers.sqlite.bind_text(stmt, 8, .Some(std.json.encode(meta)))?
+    if smithers.sqlite.next(stmt)? { fail smithers.migrations.MigrationError.BadState }
+    // The upstream pass allocates this position even if the old dedup trigger
+    // ignores the insert. Compaction must not let the next fact reuse it.
+    facts.next.insert(address.run_id.clone(), seq + 1)
+    facts.recorded.insert(move identity, true)
+}
+
+priv fn migrate_legacy_clocks(db: smithers.sqlite.Connection, mut facts: LegacyFacts)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, smithers.migrations.MigrationError, smithers.keys.Sha256Error } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT flow_name, execution_id, clock_name, deferred_name, due_at_ms, completed_at_ms
+        FROM flows_clock_deadlines ORDER BY execution_id, flow_name, clock_name
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    let inspected = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if inspected == legacy_fact_budget { fail smithers.migrations.MigrationError.BadState }
+        inspected += 1
+        let address = smithers.deferred.Address { flow: legacy_text(stmt, 0, 8192)?,
+            run_id: legacy_text(stmt, 1, 8192)?, name: legacy_text(stmt, 2, 8192)? }
+        let deferred = legacy_text(stmt, 3, 8192)?
+        let due = legacy_time(stmt, 4)?
+        let completed = smithers.sqlite.natural(stmt, 5)?
+        let scheduled = ClockPayload { flow: address.flow.clone(), run_id: address.run_id.clone(),
+            clock: address.name.clone(), deferred: .Some(move deferred), due: .Some(due) }
+        append_legacy_fact(db, mut facts, address, clock_scheduled_type, completed ?? due, std.json.encode(scheduled))?
+        if completed is .Some(at) {
+            let payload = ClockPayload { flow: address.flow.clone(), run_id: address.run_id.clone(),
+                clock: address.name.clone(), at: .Some(at) }
+            append_legacy_fact(db, mut facts, address, clock_completed_type, at, std.json.encode(payload))?
+        }
+    }
+}
+
+priv fn migrate_legacy_deferred(db: smithers.sqlite.Connection, mut facts: LegacyFacts)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, smithers.migrations.MigrationError, smithers.keys.Sha256Error } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT flow_name, execution_id, deferred_name, exit_json, metadata_json, completed_at_ms, consumed_at_ms
+        FROM flows_deferred_completions ORDER BY execution_id, flow_name, deferred_name
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    let inspected = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if inspected == legacy_fact_budget { fail smithers.migrations.MigrationError.BadState }
+        inspected += 1
+        let address = smithers.deferred.Address { flow: legacy_text(stmt, 0, 8192)?,
+            run_id: legacy_text(stmt, 1, 8192)?, name: legacy_text(stmt, 2, 8192)? }
+        let exit = legacy_text(stmt, 3, max_entry_text)?
+        let metadata = smithers.sqlite.text(stmt, 4, max_entry_text)?
+        let completed = legacy_time(stmt, 5)?
+        let consumed = smithers.sqlite.natural(stmt, 6)?
+        let metadata_digest: Option<str> = if metadata is .Some(text) { .Some(smithers.keys.sha256_hex(text)?) } else { .None }
+        let payload = DeferredPayload { flow: address.flow.clone(), execution: address.run_id.clone(),
+            name: address.name.clone(), at: completed, exit_digest: smithers.keys.sha256_hex(exit)?, metadata_digest }
+        append_legacy_fact(db, mut facts, address, deferred_completed_type, completed, std.json.encode(payload))?
+        if consumed is .Some(at) {
+            let payload = ConsumedPayload { flow: address.flow.clone(), execution: address.run_id.clone(),
+                name: address.name.clone(), at }
+            append_legacy_fact(db, mut facts, address, deferred_consumed_type, at, std.json.encode(payload))?
+        }
+    }
+}
+
+/// The 3009 migration appends the facts used by DeferredClockFold. The
+/// caller holds the transaction that also publishes the migration receipt.
+pub fn backfill_deferred_clock_facts(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, smithers.keys.Digest, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.migrations.MigrationError, smithers.keys.Sha256Error } {
+    let facts = LegacyFacts { recorded: existing_legacy_facts(db)?, next: std.SecureMap.new()? }
+    migrate_legacy_clocks(db, mut facts)?
+    migrate_legacy_deferred(db, mut facts)?
+}

@@ -11,7 +11,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/capability` | Claim parsing, normalization, bounded glob matching, permission and authorization previews | Apply grants and ceilings at every production dispatch boundary |
 | `@smthrs/core` | Bounded Markdown flow discovery | Metadata parity, Markdown lowering, placement, and callable declaration discovery |
 | `@smthrs/crypto` | Injected native digest and compatible key format | Full digest service contract and platform conformance |
-| `@smthrs/database` | Native SQLite, serialization and transaction behavior against the migrated JavaScript database | Compose the migrations in Blood, validate upgrades, and implement supported remote backends |
+| `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
 | `@smthrs/engine-store` | Attempts, durable waits, timers, approvals, and crossing evidence | Full engine-store boundary validation and compatibility across versions and backends |
 | `@smthrs/flow` | Compiled actions, typed payloads, reference projection, branches, child workflows, filtered recovery, and races | Authored graph compiler, nested input bindings, schema operations, inline calls, and full flow result semantics |
@@ -24,7 +24,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/observability` | Typed CLI errors and journal evidence | Service-level tracing, metrics, redaction, and OTLP export |
 | `@smthrs/patterns` | | Higher-order flow combinators and rollback orchestration over the native interpreter |
 | `@smthrs/plan` | Bounded graph scheduling and round projections, plus compilation, elaboration, and verification with Unicode names, structured effects, and keyed plan diff | Authored graph construction and complete runtime reference resolution |
-| `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for verified plans in the pinned SQLite store | Native migration composition and broader host conformance |
+| `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for verified plans in the pinned SQLite store, plus native initialization | Broader host conformance |
 | `@smthrs/platform-browser` | | Browser-host compatibility for headless workflow operations and host conformance |
 | `@smthrs/platform-bun` | Pinned Bun engine interoperability fixtures | Native host replacement and all Bun-backed host behaviors exercised |
 | `@smthrs/platform-cloudflare` | | Worker host, Postgres, durable object alarms, and deployment tests |
@@ -70,7 +70,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/control` | Local catalog, run summaries, health, and cancellation | Remote Control, flow registration, authentication, and live projections |
 | `@smthrs/gateway` | | Workspace gateway, supervision, authentication, and compiled clients |
 | `@smthrs/mcp` | | Client transport, catalog projection, capability checks, and integration tests |
-| `@smthrs/migrate` | Pinned JS migrations used for interoperability | Upgrade utility, reversible project migration, and an auditable rehearsal |
+| `@smthrs/migrate` | Native SQLite initialization and pinned engine upgrades with JS interoperability | Reversible project migration, remaining packages, and an auditable rehearsal |
 | `@smthrs/notifications` | | Durable queue, admission, channel integration, and journal projection |
 | `@smthrs/effect-code-storage` | | Code Storage service and established-authentication integration |
 | `@smthrs/effect-electric`, `@smthrs/effect-tanstack-db` | | Headless synchronization, shape validation, and mutation and query interoperability |
