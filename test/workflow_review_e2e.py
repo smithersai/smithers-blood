@@ -80,6 +80,16 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
                 (flow_name,execution_id,deferred_name,exit_json,completed_at_ms) VALUES (?,?,?,?,?)""",
                        (addressed_flow, run_id, name, json.dumps(exit_), time.time_ns() // 1_000_000 if at is None else at))
 
+    sibling = run("sibling", [question("wait-for-review"), step("scan", "count-lines", "one\ntwo"),
+                              step("scanned", "summarize", None, ("scan",))])
+    assert sibling["status"] == "suspended"
+    assert sibling["outputs"] == [{"id": "scan", "value": 2},
+                                   {"id": "scanned", "value": [{"id": "scan", "value": 2}]}]
+    assert run("sibling") == sibling
+    assert answer(sibling["waitingToken"], True) == "Completed"
+    assert run("sibling")["status"] == "completed"
+    assert sum(file.read_text() == "scan" for file in observations.iterdir()) == 1
+
     for code, body in [
         ("options", question(kind="rank", options=["stable", "stable"])),
         ("schema", question(kind="json", schema={"type": "object", "maxProperties": 1})),

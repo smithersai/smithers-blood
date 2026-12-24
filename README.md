@@ -69,7 +69,7 @@ Both commands accept a page `limit` and an optional `after` cursor. Continue wit
 
 A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
 
-`workflow-next-wake` reads the run, pending completions, and pending clocks from one SQLite snapshot. It prints an epoch millisecond value when the host should check again or JSON `null` when it should wait for an external change. Active claim and lease deadlines take precedence over pending work. A later execution still claims the run and checks its exact waiting evidence.
+`workflow-next-wake` reads the run, pending completions, and pending clocks from one SQLite snapshot. It prints an epoch millisecond value when the host should check again or JSON `null` when it should wait for an external change. Active claim and lease deadlines take precedence over pending work. A later execution still claims the run and checks its exact waiting evidence. Workflows configured with several step permits settle runnable independent ordinary actions before parking the run on a durable wait.
 
 ## Validate HumanTask answers
 
