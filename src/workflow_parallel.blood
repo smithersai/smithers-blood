@@ -1,0 +1,190 @@
+namespace smithers.workflow;
+
+priv const workflow_worker_limit: u64 = 64;
+
+priv fn workflow_policy(config: Option<smithers.scheduling.Concurrency>) -> smithers.scheduling.Policy fails { WorkflowError } {
+    let requested = config ?? smithers.scheduling.Concurrency { steps: .Some(1), agents: .Some(1) }
+    let steps = requested.steps ?? workflow_worker_limit
+    let agents = requested.agents ?? steps
+    if steps > workflow_worker_limit || agents > workflow_worker_limit { fail WorkflowError.InvalidDefinition }
+    try { smithers.scheduling.make(smithers.scheduling.Concurrency { steps: .Some(steps), agents: .Some(agents) })? } catch {
+        _ => fail WorkflowError.InvalidDefinition,
+    }
+}
+
+priv fn parallel_step(replayable: bool, retries: bool, suspension: bool) -> bool {
+    replayable && !retries && !suspension
+}
+
+priv fn can_parallelize(definition: Definition, declarations: Vec<ActionDeclaration>, batch: Vec<smithers.scheduling.Candidate>) -> bool {
+    for node in batch {
+        let step = definition.steps[node.order]
+        if !parallel_step(declarations[node.order].replayable, step.retry.is_some(), system_wait(step.action)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dependency_values(prepared: Prepared, step: Step, slots: Vec<Option<StepValue>>) -> Vec<StepValue> fails { WorkflowError } {
+    let dependencies: Vec<StepValue> = []
+    for name in step.node.depends_on {
+        let .Some(position) = prepared.positions.get_cloned_str(name) else { fail WorkflowError.InvalidDefinition }
+        let .Some(value) = slots[position] else { fail WorkflowError.InvalidDefinition }
+        dependencies.push(value.clone())
+    }
+    move dependencies
+}
+
+priv fn dispatch_one(request: RunRequest, prepared: Prepared, slots: Vec<Option<StepValue>>, order: u64,
+    remaining: u64) -> DispatchResult needs {
+        Actions, smithers.keys.Digest, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore,
+        smithers.run_store.RunStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, ActionLease,
+        std.tasks.Tasks, std.sys.Clock
+    } fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
+    let step = request.definition.steps[order]
+    match prepared.waits[order] {
+        .Some(wait) => match wait {
+            .Event { address } => await_workflow_event(request.owner, address, step.node.id, remaining)?,
+            .Timer { timer } => await_workflow_timer(request.owner, timer, step.node.id, remaining)?,
+        },
+        .None => dispatch(request, step, prepared.declarations[order], prepared.inputs[order],
+            dependency_values(prepared, step, slots)?, remaining)?,
+    }
+}
+
+priv struct ParallelCall {
+    call: Call,
+    owner: smithers.run_store.Owner,
+}
+
+priv struct Job {
+    order: u64,
+    segment: u64,
+    binding: AttemptBinding,
+    adopt: bool,
+}
+
+priv enum Observation {
+    Returned { result: Option<ActionResult> },
+    WorkflowFailed { error: WorkflowError },
+    LeaseFailed { error: smithers.run_store.RunStoreError },
+}
+
+priv fn observe_parallel(input: ParallelCall) -> Observation needs { Actions, ActionLease, std.tasks.Tasks, std.sys.Clock } {
+    try { .Returned { result: invoke_with_lease(input.call.clone(), input.owner)? } } catch {
+        smithers.run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } =>
+            .LeaseFailed { error: smithers.run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } },
+        smithers.run_store.RunStoreError.Constraint { sqlite_code } =>
+            .LeaseFailed { error: smithers.run_store.RunStoreError.Constraint { sqlite_code } },
+        smithers.run_store.RunStoreError.InvalidRun => .LeaseFailed { error: smithers.run_store.RunStoreError.InvalidRun },
+        smithers.run_store.RunStoreError.NotFoundRow => .LeaseFailed { error: smithers.run_store.RunStoreError.NotFoundRow },
+        smithers.run_store.RunStoreError.DecodeFailed => .LeaseFailed { error: smithers.run_store.RunStoreError.DecodeFailed },
+        error => .WorkflowFailed { error },
+    }
+}
+
+priv enum ParallelRoute { Replayed { result: DispatchResult }, Execute { adopt: bool } }
+
+priv fn inspect_parallel(binding: AttemptBinding, step: Step, remaining: u64) -> ParallelRoute
+    needs { smithers.run_store.AttemptStore } fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    let .Some(row) = smithers.run_store.AttemptStore.get(binding.id)? else { return .Execute { adopt: false } }
+    match route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), true) {
+        .ReplayValue => .Replayed { result: .Succeeded { value: bounded_result(step.node.id, row.outcome, remaining)? } },
+        .ReplayFailure => .Replayed { result: .Failed { error: bounded_result(step.node.id, row.error, remaining)? } },
+        .Adopt => .Execute { adopt: true },
+        .Refuse => fail WorkflowError.UnresolvedAttempt,
+    }
+}
+
+priv fn admit_parallel(job: Job) needs { smithers.run_store.AttemptAdmission }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    if job.adopt {
+        match smithers.run_store.AttemptAdmission.adopt_replayable(job.binding.id, job.binding.admission)? {
+            .Adopted => return,
+            .FenceLost => fail WorkflowError.FenceLost,
+            _ => fail WorkflowError.UnresolvedAttempt,
+        }
+    }
+    match smithers.run_store.AttemptAdmission.start(job.binding.id, job.binding.admission)? {
+        .Started { .. } => (),
+        .FenceLost | .RunNotFound => fail WorkflowError.FenceLost,
+        _ => fail WorkflowError.UnresolvedAttempt,
+    }
+}
+
+priv fn settle_parallel(job: Job, step: Step, observation: Observation, remaining: u64) -> DispatchResult
+    needs { smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
+    let result = match observation {
+        .Returned { result } => result.clone(),
+        .WorkflowFailed { error } => fail error,
+        .LeaseFailed { error } => fail error,
+    }
+    if !settle_invoked(job.binding.id, step, job.binding.admission, move result, remaining)? { return .Cancelled }
+    let .Some(row) = smithers.run_store.AttemptStore.get(job.binding.id)? else { fail WorkflowError.PersistenceFailed }
+    match route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), true) {
+        .ReplayValue => .Succeeded { value: bounded_result(step.node.id, row.outcome, remaining)? },
+        .ReplayFailure => .Failed { error: bounded_result(step.node.id, row.error, remaining)? },
+        _ => fail WorkflowError.PersistenceFailed,
+    }
+}
+
+priv fn dispatch_parallel(request: RunRequest, prepared: Prepared, slots: Vec<Option<StepValue>>,
+    batch: Vec<smithers.scheduling.Candidate>, remaining: u64) -> Vec<DispatchResult>
+    needs { Actions, ActionLease, std.tasks.Tasks, smithers.keys.Digest, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.RunStore, std.sys.Clock }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
+    let jobs: Vec<Job> = []
+    let calls: Vec<ParallelCall> = []
+    let outputs: Vec<DispatchResult> = []
+    let has_failure = false
+    for index in 0..batch.len() {
+        let order = batch[index].order
+        let step = request.definition.steps[order]
+        let dependencies = dependency_values(prepared, step, slots)?
+        if cancelled(request)? { return all_cancelled(batch.len()) }
+        let binding = bind_attempt(request.run_id, request.owner, step, prepared.declarations[order])?
+        match inspect_parallel(binding, step, remaining)? {
+            .Replayed { result } => {
+                if result is .Failed { has_failure = true }
+                outputs.push(result.clone())
+            },
+            .Execute { adopt } => {
+                let call = Call { run_id: request.run_id.clone(), step: step.node.id.clone(),
+                    action: step.action.clone(), attempt: binding.id.attempt, input: prepared.inputs[order].clone(),
+                    dependencies: move dependencies }
+                calls.push(ParallelCall { call: move call, owner: request.owner.clone() })
+                jobs.push(Job { order, segment: index, binding: move binding, adopt })
+                outputs.push(.Skipped)
+            },
+        }
+    }
+    if has_failure || calls.is_empty() { return move outputs }
+    for job in jobs {
+        if cancelled(request)? { return all_cancelled(batch.len()) }
+        admit_parallel(job)?
+    }
+    if cancelled(request)? { return all_cancelled(batch.len()) }
+    if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
+        fail WorkflowError.FenceLost
+    }
+    let observations = std.tasks.par_map(std.buf.view_of(calls.items), observe_parallel)
+    for index in 0..jobs.len() {
+        let job = jobs[index]
+        let step = request.definition.steps[job.order]
+        outputs[job.segment] = settle_parallel(job, step, observations[index], remaining)?
+    }
+    move outputs
+}
+
+priv fn all_cancelled(total: u64) -> Vec<DispatchResult> {
+    let outcomes: Vec<DispatchResult> = []
+    for _ in 0..total { outcomes.push(.Cancelled) }
+    move outcomes
+}
+
+test "parallel workflow admission only groups replayable ordinary steps without retry state" (seed: u64, mut tape: std.Tape) {
+    let flags = tape.pick(8)
+    assert parallel_step(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0) == (flags == 1)
+}
