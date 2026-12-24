@@ -1,0 +1,110 @@
+"""Verify atomic fresh attempt admission against the pinned SQLite layout."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+binary = Path(sys.argv[1]).resolve()
+fixtures = Path(__file__).with_name("fixtures")
+run = "run-admission-🚀"
+owner = {"hostId": "admitter-雪", "pid": 19, "nonce": "admission"}
+request = {"owner": owner, "sourceId": "fixture-admission-雪", "lineageId": "test-lineage", "tier": "compensable"}
+
+
+def call(family, verb, run_id, *, args=(), body=None, error=None):
+    result = subprocess.run([binary, family, verb, run_id, "--state", database, "--json", *args],
+                            input=json.dumps(body).encode() if body is not None else b"", capture_output=True, timeout=20)
+    if error:
+        assert result.returncode == 1 and not result.stdout and json.loads(result.stderr)["error"] == error, result
+        return json.loads(result.stderr)
+    assert result.returncode == 0 and not result.stderr, result
+    return json.loads(result.stdout)
+
+
+def admit(step, *, attempt=1, body=request, run_id=run, error=None):
+    return call("attempts", "admit", run_id, args=("--step", step, "--attempt", str(attempt)), body=body, error=error)
+
+
+def digest(text):
+    return sha256(text.encode()).hexdigest()
+
+
+with tempfile.TemporaryDirectory(prefix="smithers-attempt-admission-") as directory:
+    database = Path(directory).resolve() / "engine.sqlite"
+    with closing(sqlite3.connect(database)) as peer:
+        for fixture in ("run_store_v1001.sql", "run_store_v1003.sql", "journal_consensus_v6.sql", "journal_writer.sql"):
+            peer.executescript((fixtures / fixture).read_text())
+        peer.execute("PRAGMA journal_mode=WAL")
+        step = digest("step-雪")
+        assert admit(step, run_id="missing") == {"_tag": "RunNotFound"}
+        call("runs", "create", run, body={})
+        assert admit(step) == {"_tag": "FenceLost"}
+        assert call("runs", "claim-and-own", run, body={
+            "owner": owner, "expected": {"status": "pending", "owner": None, "heartbeatAtMs": None}, "nowMs": 10,
+        }) == {"_tag": "Activated"}
+        assert admit(step, body={**request, "owner": {**owner, "nonce": "foreign"}}) == {"_tag": "FenceLost"}
+        peer.execute("UPDATE flows_consensus_leases SET owner_nonce = 'drift' WHERE run_id = ?", (run,))
+        peer.commit()
+        assert admit(step) == {"_tag": "FenceLost"}
+        peer.execute("UPDATE flows_consensus_leases SET owner_nonce = ? WHERE run_id = ?", (owner["nonce"], run))
+        peer.commit()
+        assert admit(step, attempt=2, body={**request, "tier": "irreversible"}) == {
+            "_tag": "IrreversibleRetryRequiresIdempotencyKey",
+        }
+        admit(step.upper(), error="invalid_attempt")
+        admit(step, attempt=0, error="invalid_attempt")
+        admit(step, body={**request, "tier": "sealed"}, error="invalid_attempt")
+        assert peer.execute("SELECT count(*) FROM flows_attempts").fetchone() == (0,)
+
+        peer.execute("BEGIN")
+        assert peer.execute("SELECT count(*) FROM flows_attempts").fetchone() == (0,)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(lambda _: admit(step), range(16)))
+        assert replies.count({"_tag": "Started", "seq": 0}) == 1
+        assert replies.count({"_tag": "AlreadyRecorded"}) == 15
+        assert peer.execute("SELECT count(*) FROM flows_attempts").fetchone() == (0,)
+        assert peer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (run,)).fetchone() == (0,)
+        peer.rollback()
+        row = call("attempts", "get", run, args=("--step", step, "--attempt", "1"))["attempt"]
+        assert row["state"] == "running" and row["meta"] == {"tier": "compensable", "admittedBy": owner}
+        stored = peer.execute("""
+            SELECT source_id, source_seq, event_type, payload_json, meta_json, emitted_at_ms
+            FROM flows_journal_events WHERE run_id = ? AND seq = 0
+        """, (run,)).fetchone()
+        assert stored[:3] == (f'{request["sourceId"]}:attempt:{step}:1:started', 0, "flows.engine.attempt-started")
+        assert json.loads(stored[3]) == {"runId": run, "stepKeyDigest": step, "attempt": 1, "tier": "compensable"}
+        assert json.loads(stored[4]) == {"lineageId": request["lineageId"]}
+        assert stored[5] == row["startedAtMs"]
+
+        rejected = digest("journal-reject")
+        peer.executescript("""
+            CREATE TRIGGER refuse_attempt_start BEFORE INSERT ON flows_journal_events
+            WHEN NEW.event_type = 'flows.engine.attempt-started'
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects the journal entry'); END;
+        """)
+        failure = admit(rejected, error="persistence_failed")
+        assert failure["stage"] == "journal" and failure["sqliteCode"] & 255 == 19
+        assert peer.execute("SELECT count(*) FROM flows_attempts WHERE step_key_digest = ?", (rejected,)).fetchone() == (0,)
+        peer.execute("DROP TRIGGER refuse_attempt_start")
+        peer.commit()
+        assert admit(rejected, attempt=2, body={**request, "tier": "irreversible", "keyed": True}) == {"_tag": "Started", "seq": 1}
+
+        duplicate = digest("existing-journal-receipt")
+        call("journal", "append", run, body={"owner": owner, "event": {
+            "sourceId": f'{request["sourceId"]}:attempt:{duplicate}:1:started', "sourceSeq": 0,
+            "eventType": "flows.engine.attempt-started", "payload": {
+                "runId": run, "stepKeyDigest": duplicate, "attempt": 1, "tier": "compensable",
+            }, "meta": {"lineageId": request["lineageId"]},
+        }})
+        conflict = admit(duplicate, error="persistence_failed")
+        assert conflict["stage"] == "journal"
+        assert peer.execute("SELECT count(*) FROM flows_attempts WHERE step_key_digest = ?", (duplicate,)).fetchone() == (0,)
+        assert peer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (run,)).fetchone() == (3,)
+
+print("Fresh attempt admission passed ownership, contention, WAL visibility, and journal rollback checks.")

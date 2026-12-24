@@ -1,0 +1,94 @@
+namespace smithers.run_store;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AttemptStart {
+    pub owner: Owner,
+    @std.Json(rename: "sourceId")
+    pub source_id: str,
+    @std.Json(rename: "lineageId")
+    pub lineage_id: str,
+    @std.Json(rename: "cacheKey")
+    pub cache_key: Option<str>,
+    pub tier: str,
+    pub keyed: bool = false,
+}
+
+@derive(Copy)
+pub enum AttemptAdmissionOutcome {
+    Started { seq: u64 }, AlreadyRecorded, RunNotFound, FenceLost, IrreversibleRetryRequiresIdempotencyKey,
+}
+
+pub service AttemptAdmission {
+    fn start(id: AttemptId, request: AttemptStart) -> AttemptAdmissionOutcome fails { AttemptStoreError };
+}
+
+@derive(std.Json)
+priv struct AdmittedAttempt {
+    pub tier: str,
+    @std.Json(rename: "admittedBy")
+    pub admitted_by: Owner,
+    @std.Json(omit_empty: true)
+    pub keyed: Option<bool>,
+}
+
+pub layer AttemptAdmission.Sqlite(move path: str): AttemptAdmission needs {
+    smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn start(id: AttemptId, request: AttemptStart) -> AttemptAdmissionOutcome fails { AttemptStoreError } {
+        if !attempt_id_valid(id) || id.attempt == 0 || !smithers.keys.is_sha256_hex(id.step_key_digest) ||
+            !attempt_owner_valid(request.owner) ||
+            !durable_identifier(request.source_id) || !durable_identifier(request.lineage_id) ||
+            (request.tier != "sealed" && request.tier != "compensable" && request.tier != "irreversible") {
+            fail AttemptStoreError.InvalidAttempt
+        }
+        if request.cache_key.is_some() != (request.tier == "sealed") { fail AttemptStoreError.InvalidAttempt }
+        if request.cache_key is .Some(key) && !smithers.keys.is_sha256_hex(key) { fail AttemptStoreError.InvalidAttempt }
+        let instant = std.sys.Clock.wall().ns
+        if instant < 0 { fail AttemptStoreError.InvalidAttempt }
+        try { start_attempt(path, id, request, instant.to_u64() / 1000000)? } catch {
+            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+            std.sys.IoError { .. } => fail attempt_filesystem_error(),
+            RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
+            RunStoreError.Constraint { sqlite_code } => fail AttemptStoreError.Constraint { sqlite_code },
+            RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
+            _ => ?,
+        }
+    }
+}
+
+priv fn start_attempt(path: str, id: AttemptId, request: AttemptStart, now: u64) -> AttemptAdmissionOutcome
+    needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, AttemptStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    match renewal_status(db, id.run_id, request.owner)? {
+        .NotFound => { return .RunNotFound },
+        .FenceLost => { return .FenceLost },
+        .Updated => (),
+    }
+    if !Consensus.holds(db, id.run_id, request.owner)? { return .FenceLost }
+    if request.tier == "irreversible" && id.attempt > 1 && !request.keyed {
+        return .IrreversibleRetryRequiresIdempotencyKey
+    }
+    let policy = AttemptPolicy {}
+    if attempt_progress(db, id, policy)?.is_some() { return .AlreadyRecorded }
+    let meta = std.json.encode(AdmittedAttempt {
+        tier: request.tier.clone(), admitted_by: request.owner.clone(),
+        keyed: if request.keyed { .Some(true) } else { .None },
+    })
+    write_attempt(db, id, Attempt {
+        run_id: id.run_id.clone(), step_key_digest: id.step_key_digest.clone(), attempt: id.attempt,
+        state: "running", started_at_ms: now, meta: move meta,
+    }, false)?
+    let seq = try { smithers.journal.AttemptJournal.started(db, id, request, now)? } catch {
+        smithers.sqlite.Error { code, .. } => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+        smithers.journal.JournalError.SinkFailed { code, .. } => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: code },
+        _ => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Started { seq }
+}

@@ -120,6 +120,7 @@ dist/smithers-blood attempts put RUN_ID --step STEP_DIGEST --attempt 0 --state e
 dist/smithers-blood attempts get RUN_ID --step STEP_DIGEST --attempt 0 --state engine.sqlite --json
 dist/smithers-blood attempts list RUN_ID --state engine.sqlite --json --limit 100
 dist/smithers-blood attempts survivors RUN_ID --step STEP_DIGEST --state engine.sqlite --json
+dist/smithers-blood attempts admit RUN_ID --step STEP_DIGEST --attempt 1 --state engine.sqlite --json < admission.json
 ```
 
 ```json
@@ -133,6 +134,14 @@ Use the same command options for `heartbeat`, `finish`, and `patch`. A heartbeat
 The read cursor uses the last returned `stepKeyDigest` and `attempt` as `--after-step` and `--after-attempt`. Follow `hasMore`, including after a short page. A page holds up to 256 rows and 128 MiB of JSON text. The read commands accept `--snapshot`. Rows above the native size ceiling return an error.
 
 `attempts survivors` reports the earliest remaining attempt, its original start time, and the last attempt before the first gap. It reads one SQLite snapshot, so retry timing and numbering come from the same history. When no attempt survives within Smithers' cutoff of 32, it returns `{"survivors":null}`.
+
+`attempts admit` creates a fresh running attempt and its `flows.engine.attempt-started` event in one write transaction. It requires both persisted ownership checks, a positive attempt number, and a lowercase SHA-256 step digest. A successful call reports `Started` with the journal sequence. A competing call returns `AlreadyRecorded`. An irreversible retry requires an idempotency key. This command records admission only. It does not run the action body or adopt an interrupted attempt.
+
+```json
+{"owner":{"hostId":"worker","pid":123,"nonce":"incarnation"},"sourceId":"worker","lineageId":"lineage","tier":"compensable"}
+```
+
+Pass `keyed: true` when the action declaration supplies an idempotency key. A sealed action also supplies its lowercase SHA-256 `cacheKey` digest.
 
 ## Replay committed journal entries
 
@@ -246,6 +255,8 @@ blood test -k 'canonical object order follows UTF-16 with last duplicate member 
 blood test -k 'canonical object order follows UTF-16 with last duplicate member retained' --seeds 70477:1000
 blood test -k 'retry hints and jitter stay within the persisted expiration window' --fuzz 10000
 blood test -k 'retry hints and jitter stay within the persisted expiration window' --seeds 70783:1000
+blood test -k 'attempt digests have exactly 64 lowercase hexadecimal bytes' --fuzz 10000
+blood test -k 'attempt digests have exactly 64 lowercase hexadecimal bytes' --seeds 70919:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -257,6 +268,7 @@ python3 test/run_ownership_e2e.py dist/smithers-blood
 python3 test/run_claim_e2e.py dist/smithers-blood
 python3 test/run_recovery_e2e.py dist/smithers-blood
 python3 test/attempt_store_e2e.py dist/smithers-blood
+python3 test/attempt_admission_e2e.py dist/smithers-blood
 python3 test/journal_e2e.py dist/smithers-blood
 python3 test/journal_append_e2e.py dist/smithers-blood
 python3 test/journal_compaction_e2e.py dist/smithers-blood
@@ -290,6 +302,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `AttemptStore.lean` models the owner and state checks in `put_attempt_in` and `edit_attempt_in`, monotonic heartbeat and field preservation in `write_attempt_edit`, and the exclusive cursor and lookahead in `read_attempts`. The model assumes SQLite's write isolation, atomic commit, and the strict order of the composite attempt key. The native fixture exercises competing writers, rollback, stored JSON null, and generated pages checked against an independent sorted-key oracle.
 
 `AttemptSurvivors.lean` models the prefix cutoff and contiguous scan in `read_attempt_survivors`. It assumes SQLite supplies attempts in their stored numeric order from one snapshot. Native tests compare the scan with a first-missing-attempt oracle and exercise uncommitted updates and a long contiguous history. The interop fixture compares the result with the pinned JavaScript point-probe fallback for positive attempt numbers.
+
+`AttemptAdmission.lean` models the ownership checks, irreversible retry guard, and atomic publication in `start_attempt`. It assumes one SQLite write transaction covers both stores and that the journal writer accepts only a fresh receipt. Native tests exercise readers with an open WAL snapshot, competing admissions, a stale consensus lease, and rollback when the journal rejects publication or already has that producer identity. The pinned JavaScript attempt store reads the resulting attempt and its journal recognizes a re-emission as a duplicate.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 

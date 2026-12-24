@@ -363,6 +363,7 @@ try {
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* modules.runs.RunStore
     const attempts = yield* modules.attempts.AttemptStore
+    const journal = yield* modules.journal.Journal
     const runId = "peer-attempt-🚀"
     const owner = { hostId: "attempt-host", pid: 27, nonce: "attempt-incarnation" }
     const expected = { status: "pending", owner: null, heartbeatAtMs: null } as const
@@ -423,6 +424,21 @@ try {
     assert.deepEqual(JSON.parse(nativePage.stdout.toString()), {
       attempts: JSON.parse(JSON.stringify(jsPage)), hasMore: true,
     })
+    const attemptId = { runId, stepKeyDigest: "e".repeat(64), attempt: 1 }
+    const admission = { owner, sourceId: "worker-peer-雪", lineageId: "interop-lineage", tier: "sealed",
+      cacheKey: "f".repeat(64), keyed: true }
+    const admitted = invoke("admit", attemptId, admission)
+    assert.equal(admitted._tag, "Started")
+    const admittedRow = yield* attempts.get(attemptId)
+    assert.equal(admittedRow._tag, "Some")
+    assert.equal(admittedRow.value.state, "running")
+    assert.deepEqual(JSON.parse(JSON.stringify(admittedRow.value.meta)), { tier: "sealed", admittedBy: owner, keyed: true })
+    const reused = yield* journal.emitDurable(new modules.journalEvent.Input({
+      runId, sourceId: `${admission.sourceId}:attempt:${attemptId.stepKeyDigest}:1:started`, sourceSeq: 0,
+      eventType: "flows.engine.attempt-started", payload: { ...attemptId, tier: admission.tier },
+      meta: { lineageId: admission.lineageId, cacheKey: admission.cacheKey },
+    }), owner)
+    assert.deepEqual(reused, { _tag: "Duplicate", seq: admitted.seq, sourceSeq: 0, status: "committed" })
     for (const [stepKeyDigest, numbers] of [
       ["fresh-survivor", []], ["gapped-survivor", [2, 3, 9]], ["retained-survivor", [32, 33]],
       ["pruned-survivor", [33, 34]],
