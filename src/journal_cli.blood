@@ -68,6 +68,18 @@ priv struct CheckpointReply { pub checkpoint: Option<journal.Checkpoint> }
 priv struct AppendRequest {
     pub owner: run_store.Owner,
     pub event: journal.EventInput,
+    pub compaction: Option<AppendCompaction> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct AppendCompaction {
+    @std.Json(rename: "entryThreshold")
+    pub entry_threshold: u64,
+    @std.Json(rename: "captureSeq")
+    pub capture_seq: u64,
+    @std.Json(raw: true)
+    pub state: str,
 }
 
 @derive(std.Json)
@@ -102,9 +114,10 @@ priv fn journal_failure(reply: JournalFailure) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb, target: time_travel.RewindTarget) -> u8
+priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb, target: time_travel.RewindTarget, path: str) -> u8
     needs { journal.Journal, journal.Appender, journal.Checkpointer, journal.Compactor, std.sys.Stdio, std.sys.Random,
-        time_travel.CompensationHandlers, step_cache.CacheStore } {
+        time_travel.CompensationHandlers, step_cache.CacheStore, journal.CompactionReaders, run_store.Consensus,
+        sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } {
     try {
         match verb {
             .Checkpoint => {
@@ -118,11 +131,21 @@ priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb, target
                 write_document(time_travel.assess(move effects, target)?)?
             },
             .Append => {
-                let bytes = read_input(4 * 1024 * 1024)?
+                let bytes = read_input(journal.checkpoint_byte_limit + 4 * 1024 * 1024)?
                 let raw = try { bytes.into_str()? } catch { std.Malformed { .. } => fail journal.JournalError.InvalidEvent }
                 if !run_store.paired_json_escapes(raw) { fail journal.JournalError.InvalidEvent }
                 let record = try { std.json.decode<AppendRequest>(raw)? } catch { std.json.Bad { .. } => fail journal.JournalError.InvalidEvent }
-                write_document(journal.Appender.emit_durable(options.run_id, record.owner, record.event)?)?
+                if record.compaction is .Some(compaction) {
+                    if compaction.capture_seq >= 9007199254740991 { fail journal.JournalError.InvalidEvent }
+                    let result = provide { journal.CompactionCapture.Exact(compaction.capture_seq, compaction.state.clone()) } {
+                        provide { journal.AutomaticCompactor.Sqlite(path.clone()) } {
+                            journal.emit_and_maintain(options.run_id, record.owner, record.event, compaction.entry_threshold)?
+                        }
+                    }
+                    write_document(result)?
+                } else {
+                    write_document(journal.Appender.emit_durable(options.run_id, record.owner, record.event)?)?
+                }
             },
             .SaveCheckpoint => {
                 let bytes = read_input(journal.checkpoint_byte_limit + 32768)?

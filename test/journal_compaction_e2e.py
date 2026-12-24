@@ -38,6 +38,14 @@ def append(source, payload, source_seq=None, *, run_id=run, error=None):
     return journal("append", input={"owner": owner, "event": event}, run_id=run_id, error=error)
 
 
+def auto(run_id, source_seq, threshold, capture_seq, error=None):
+    return journal("append", run_id=run_id, input={
+        "owner": owner,
+        "event": {"sourceId": "auto-fixture", "sourceSeq": source_seq, "eventType": "fixture.auto", "payload": source_seq},
+        "compaction": {"entryThreshold": threshold, "captureSeq": capture_seq, "state": {"at": capture_seq}},
+    }, error=error)
+
+
 def compact(up_to=None, *, error=None, who=owner):
     request = {"owner": who}
     if up_to is not None:
@@ -124,4 +132,44 @@ with tempfile.TemporaryDirectory(prefix="smithers-compaction-") as directory:
         assert new == {"_tag": "Accepted", "seq": 309, "sourceSeq": 951}
         assert compact() == {"runId": run, "checkpointSeq": 306, "deleted": 0}
 
-print("Journal compaction passed WAL isolation, competing compactors, rollback and 306 retry fingerprints.")
+        automatic = "automatic-snow-雪"
+        peer.execute("""INSERT INTO flows_consensus_leases
+            (run_id, owner_host_id, owner_pid, owner_nonce, granted_at_ms, heartbeat_at_ms)
+            VALUES (?, ?, ?, ?, 10, 10)""", (automatic, *owner.values()))
+        peer.commit()
+        auto(automatic, 0, 0, 0, error="invalid_event")
+        assert peer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (automatic,)).fetchone() == (0,)
+        initial = auto(automatic, 0, 2, 0)
+        assert initial["receipt"] == {"_tag": "Accepted", "seq": 0, "sourceSeq": 0}
+        assert initial["maintenance"] == {"status": "skipped", "reason": "threshold_or_floor"}
+        deferred = auto(automatic, 1, 2, 0)
+        assert deferred["maintenance"] == {"status": "deferred", "reason": "capture_not_available", "checkpointSeq": 1}
+        assert journal("checkpoint", run_id=automatic) == {"checkpoint": None}
+
+        peer.executescript("""
+            CREATE TRIGGER refuse_automatic_floor AFTER UPDATE OF compacted_at_ms ON flows_journal_checkpoints
+            WHEN NEW.run_id = 'automatic-snow-雪' BEGIN SELECT RAISE(ABORT, 'fixture refuses automatic floor'); END;
+        """)
+        refused = auto(automatic, 2, 2, 2)
+        assert refused["receipt"]["_tag"] == "Accepted" and refused["maintenance"]["reason"] == "sink_failed"
+        assert refused["maintenance"]["sqliteCode"] & 255 == 19
+        assert [entry["seq"] for entry in journal("entries", run_id=automatic)["entries"]] == [0, 1, 2]
+        assert journal("checkpoint", run_id=automatic) == {"checkpoint": None}
+        assert peer.execute("SELECT count(*) FROM flows_journal_dedup WHERE run_id = ?", (automatic,)).fetchone() == (0,)
+        peer.execute("DROP TRIGGER refuse_automatic_floor")
+        peer.commit()
+
+        duplicate = auto(automatic, 2, 2, 2)
+        assert duplicate["receipt"]["_tag"] == "Duplicate"
+        assert duplicate["maintenance"] == {"status": "skipped", "reason": "duplicate"}
+        advanced = auto(automatic, 3, 2, 3)
+        assert advanced["maintenance"] == {"status": "compacted",
+            "compacted": {"runId": automatic, "checkpointSeq": 3, "deleted": 3}}
+        stored = journal("checkpoint", run_id=automatic)["checkpoint"]
+        assert stored["state"] == {"at": 3} and stored["compactedAtMs"] is not None
+        assert journal("entries", run_id=automatic, error="compacted")["checkpointSeq"] == 3
+        assert auto(automatic, 0, 1, 3)["maintenance"] == {"status": "skipped", "reason": "duplicate"}
+        assert [entry["seq"] for entry in journal("entries", run_id=automatic, args=("--after", "2"))["entries"]] == [3]
+
+
+print("Journal compaction passed WAL isolation, competing compactors, rollback, 306 retry fingerprints, and post-commit automatic maintenance.")
