@@ -1,7 +1,7 @@
 namespace smithers.workflow;
 
 pub shareable service ActionLease {
-    fn pulse(run_id: str, owner: smithers.run_store.Owner, reconfirm: bool, timeout_ns: u64) -> smithers.run_store.HeartbeatOutcome
+    fn pulse(run_id: str, owner: smithers.run_store.Owner, reconfirm: bool, timeout_ns: u64) -> smithers.run_store.LeaseObservation
         fails { smithers.run_store.RunStoreError };
 }
 
@@ -15,10 +15,10 @@ pub struct LeaseRequest {
 }
 
 @derive(Copy, std.Json)
-pub enum LeaseReply { Updated, FenceLost, NotFound, Failed { error: smithers.run_store.RunStoreError } }
+pub enum LeaseReply { Updated { cancel_requested: bool }, FenceLost, NotFound, Failed { error: smithers.run_store.RunStoreError } }
 
 pub layer ActionLease.Process(move executable: str, move path: str): ActionLease needs { std.sys.Process } {
-    fn pulse(run_id: str, owner: smithers.run_store.Owner, reconfirm: bool, timeout_ns: u64) -> smithers.run_store.HeartbeatOutcome
+    fn pulse(run_id: str, owner: smithers.run_store.Owner, reconfirm: bool, timeout_ns: u64) -> smithers.run_store.LeaseObservation
         fails { smithers.run_store.RunStoreError } {
         try {
             process_pulse(executable, LeaseRequest {
@@ -36,7 +36,7 @@ priv fn lease_error(stage: smithers.sqlite.Stage) -> smithers.run_store.RunStore
     .PersistenceFailed { stage, sqlite_code: .None }
 }
 
-priv fn process_pulse(executable: str, input: LeaseRequest, timeout_ns: u64) -> smithers.run_store.HeartbeatOutcome
+priv fn process_pulse(executable: str, input: LeaseRequest, timeout_ns: u64) -> smithers.run_store.LeaseObservation
     needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad, smithers.run_store.RunStoreError } {
     let command = std.sys.command(executable)
     std.sys.arg(mut command, "workflow-pulse")
@@ -54,7 +54,7 @@ priv fn process_pulse(executable: str, input: LeaseRequest, timeout_ns: u64) -> 
     if !(output.status is .Code { code: 0 }) { fail lease_error(.Execute) }
     let reply = std.json.decode<LeaseReply>(output.stdout)?
     match reply {
-        .Updated => .Updated,
+        .Updated { cancel_requested } => .Updated { cancel_requested },
         .FenceLost => .FenceLost,
         .NotFound => .NotFound,
         .Failed { error } => fail error,
@@ -82,44 +82,62 @@ priv fn pulse_budget(confirmed: u64, now: u64) -> PulseBudget {
 priv fn should_pulse(stopping: bool, budget: PulseBudget) -> bool { !stopping || budget.reconfirm }
 
 @derive(Copy)
-priv enum PulseExit { Stopped, FenceLost, StoreFailed { error: smithers.run_store.RunStoreError } }
+priv enum PulseExit { Stopped, Cancelled, FenceLost, StoreFailed { error: smithers.run_store.RunStoreError } }
 
-priv fn pulse_until_stopped(run_id: str, owner: smithers.run_store.Owner, stop: std.tasks.CancelToken, anchor: u64)
+priv fn pulse_until_stopped(run_id: str, owner: smithers.run_store.Owner, stop: std.tasks.CancelToken,
+    interrupt: std.tasks.CancelToken, anchor: u64)
     -> PulseExit needs { ActionLease, std.tasks.Tasks, std.sys.Clock } {
     let confirmed = anchor
     let interval = pulse_ns
+    let cancelled = false
     loop {
         let stopping = stop.is_cancelled() || (interval > 0 && stop.wait_timeout(interval))
         let sent = std.sys.Clock.now()
         let budget = pulse_budget(confirmed, sent)
-        if !should_pulse(stopping, budget) { return .Stopped }
+        if !should_pulse(stopping, budget) { return if cancelled { .Cancelled } else { .Stopped } }
         try {
             let result = ActionLease.pulse(run_id, owner, budget.reconfirm, budget.timeout_ns)?
-            if !(result is .Updated) { return .FenceLost }
+            let .Updated { cancel_requested } = result else {
+                interrupt.cancel()
+                return .FenceLost
+            }
+            if cancel_requested && !cancelled {
+                cancelled = true
+                interrupt.cancel()
+            }
             // Start the next budget from when the pulse left this process.
             confirmed = std.num.max(confirmed, sent)
         } catch {
-            error => { if budget.reconfirm { return .StoreFailed { error } } },
+            error => {
+                if budget.reconfirm {
+                    interrupt.cancel()
+                    return .StoreFailed { error }
+                }
+            },
         }
-        if stopping { return .Stopped }
+        if stopping { return if cancelled { .Cancelled } else { .Stopped } }
         interval = std.num.min(pulse_ns, remaining_time(confirmed, std.sys.Clock.now()))
     }
 }
 
-priv fn invoke_with_lease(call: Call, owner: smithers.run_store.Owner) -> ActionResult
+priv fn invoke_with_lease(move call: Call, owner: smithers.run_store.Owner) -> Option<ActionResult>
     needs { Actions, ActionLease, std.tasks.Tasks, std.sys.Clock } fails { WorkflowError, smithers.run_store.RunStoreError } {
     scope {
         let stop = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move stop)
+        let interrupt = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move interrupt)
         let run_id = call.run_id.clone()
         let anchor = std.sys.Clock.now()
-        let pulse = fork { pulse_until_stopped(run_id, owner, stop.token(), anchor) }
+        let pulse = fork { pulse_until_stopped(run_id, owner, stop.token(), interrupt.token(), anchor) }
+        call.interruption = .Some(interrupt.token())
         let result: Result<ActionResult, WorkflowError> = try { .Ok(Actions.invoke(call)?) } catch {
             error => .Err(error),
         }
         stop.cancel()
         match pulse.join_ok() {
-            .Stopped => result?,
+            .Stopped => .Some(result?),
+            .Cancelled => .None,
             .FenceLost => fail WorkflowError.FenceLost,
             .StoreFailed { error } => fail error,
         }

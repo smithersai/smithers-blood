@@ -212,10 +212,29 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
         result = subprocess.run([binary, "runs", "cancel", "cancelled-workflow", "--state", db, "--json"],
                                 capture_output=True, timeout=10)
         assert result.returncode == 0, result
+        assert proc.wait(12) == 0, (proc.returncode, proc.stderr.read() if proc.poll() else b"")
+        result = json.loads(proc.stdout.read())
+        assert proc.stderr.read() == b""
+        assert result == {"status": "cancelled", "outputs": [{"id": "input", "value": 3}]}
+        with sqlite3.connect(db) as reader:
+            requested, receipt = reader.execute(
+                "SELECT cancel_requested_at_ms, cancel_acknowledgement_json FROM flows_runs WHERE run_id = ?",
+                (cancelled["runId"],),
+            ).fetchone()
+            assert json.loads(receipt)["owner"] == owner
+            assert json.loads(receipt)["observedAtMs"] >= requested
+            assert reader.execute(
+                "SELECT count(*) FROM flows_journal_events WHERE run_id = ? AND event_type = 'flows.engine.attempt-finished'",
+                (cancelled["runId"],),
+            ).fetchone() == (1,)
+        assert [row[0] for row in attempts(db, cancelled["runId"])] == ["running", "succeeded"]
     finally:
-        kill(proc)
-    assert call(db, observations, {**cancelled, "evidence": evidence(owner)}) == {"status": "cancelled", "outputs": []}
-    assert call(db, observations, cancelled) == {"status": "cancelled", "outputs": []}
+        if proc.poll() is None:
+            kill(proc)
+        else:
+            proc.stdout.close()
+            proc.stderr.close()
+    assert call(db, observations, cancelled) == result
 
     diamond = {
         **document("diamond"),
@@ -265,8 +284,6 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
             original, _ = lease_stamps(db, "fenced-action")
             for table in ("flows_runs", "flows_consensus_leases"):
                 writer.execute(f"UPDATE {table} SET owner_nonce = 'successor' WHERE run_id = 'fenced-action'")
-        time.sleep(1.4)
-        (observations / f"{proc.pid}-release").touch()
         assert proc.wait(12) == 1
         assert proc.stdout.read() == b"" and proc.stderr.read() == b"fence_lost\n"
         assert lease_stamps(db, "fenced-action") == (original, original)

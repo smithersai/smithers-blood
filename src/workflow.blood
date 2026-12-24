@@ -45,6 +45,19 @@ pub struct Call {
     pub attempt: u64,
     pub input: str,
     pub dependencies: Vec<StepValue>,
+    priv interruption: Option<std.tasks.CancelToken> = .None,
+}
+
+/// Lets a compiled action stop at its own safe boundaries.
+pub fn Call.interrupted(call: Call) -> bool needs { std.tasks.Tasks } {
+    if call.interruption is .Some(token) { return token.is_cancelled() }
+    false
+}
+
+/// Waits for an interruption or for the requested interval to pass.
+pub fn Call.wait_interrupted(call: Call, timeout_ns: u64) -> bool needs { std.tasks.Tasks } {
+    if call.interruption is .Some(token) { return token.wait_timeout(timeout_ns) }
+    false
 }
 
 pub enum ActionResult { Succeeded { value: str }, Failed { error: str } }
@@ -226,6 +239,7 @@ priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> s
         state_json: .Some(std.json.encode(RunState { flow_name: state.flow_name.clone(),
             workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), result: .Some(result.clone()) })),
         guard: .Some(move guard),
+        acknowledge_cancellation: result.status == "cancelled",
     })?
 }
 
@@ -356,28 +370,33 @@ priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration
         if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
             fail WorkflowError.FenceLost
         }
-        invoke_and_settle(id, step, admission, input, dependencies, remaining)?
+        if !invoke_and_settle(id, step, admission, input, dependencies, remaining)? { return .Cancelled }
     }
 }
 
 priv fn invoke_and_settle(id: smithers.run_store.AttemptId, step: Step, admission: smithers.run_store.AttemptStart,
-    input: str, dependencies: Vec<StepValue>, remaining: u64)
+    input: str, dependencies: Vec<StepValue>, remaining: u64) -> bool
     needs { Actions, ActionLease, std.tasks.Tasks, smithers.run_store.AttemptAdmission, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
-    let result = invoke_with_lease(Call { run_id: id.run_id.clone(), step: step.node.id.clone(),
+    let .Some(result) = invoke_with_lease(Call { run_id: id.run_id.clone(), step: step.node.id.clone(),
         action: step.action.clone(), attempt: id.attempt, input: input.clone(), dependencies: dependencies.clone() }, admission.owner)?
+        else { return false }
     let patch = match result {
         .Succeeded { value } => smithers.run_store.AttemptSettlement {
-            admission: admission.clone(), outcome: bounded_result(step.node.id, value, remaining)?,
+            admission: admission.clone(), require_no_cancellation: true, outcome: bounded_result(step.node.id, value, remaining)?,
         },
         .Failed { error } => {
             let encoded = bounded_result(step.node.id, error, remaining)?
             let cause = smithers.run_store.typed_attempt_cause(encoded)
             let _ = bounded_result(step.node.id, cause, remaining)?
-            smithers.run_store.AttemptSettlement { admission: admission.clone(), error: move encoded }
+            smithers.run_store.AttemptSettlement { admission: admission.clone(), require_no_cancellation: true, error: move encoded }
         },
     }
-    if !(smithers.run_store.AttemptAdmission.settle(id, patch)? is .Settled { .. }) { fail WorkflowError.FenceLost }
+    match smithers.run_store.AttemptAdmission.settle(id, patch)? {
+        .Settled { .. } => true,
+        .CancelRequested => false,
+        _ => fail WorkflowError.FenceLost,
+    }
 }
 
 @derive(Copy, Eq)

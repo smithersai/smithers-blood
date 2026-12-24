@@ -25,6 +25,8 @@ pub enum AttemptAdmissionOutcome {
 @std.Json(deny_unknown_fields: true)
 pub struct AttemptSettlement {
     pub admission: AttemptStart,
+    @std.Json(rename: "requireNoCancellation")
+    pub require_no_cancellation: bool = false,
     @std.Json(raw: true)
     pub outcome: str = "",
     @std.Json(raw: true)
@@ -32,7 +34,7 @@ pub struct AttemptSettlement {
 }
 
 @derive(Copy)
-pub enum AttemptSettlementOutcome { Settled { seq: u64 }, NotFound, StateChanged, FenceLost }
+pub enum AttemptSettlementOutcome { Settled { seq: u64 }, NotFound, StateChanged, FenceLost, CancelRequested }
 
 @derive(Copy)
 pub enum AttemptAdoption { Adopted, NotFound, FenceLost, Unresolved }
@@ -71,7 +73,7 @@ pub layer AttemptAdmission.Sqlite(move path: str): AttemptAdmission needs {
     fn settle(id: AttemptId, request: AttemptSettlement) -> AttemptSettlementOutcome fails { AttemptStoreError } {
         validate_admission(id, request.admission)?
         let fields = settlement_fields(request.outcome, request.error)?
-        try { settle_attempt(path, id, request.admission, move fields, attempt_clock()?)? } catch {
+        try { settle_attempt(path, id, request.admission, move fields, attempt_clock()?, request.require_no_cancellation)? } catch {
             smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
             std.sys.IoError { .. } => fail attempt_filesystem_error(),
             RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
@@ -182,7 +184,7 @@ priv fn start_attempt(path: str, id: AttemptId, request: AttemptStart) -> Attemp
     .Started { seq }
 }
 
-priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move fields: AttemptPatch, now: u64)
+priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move fields: AttemptPatch, now: u64, require_no_cancellation: bool)
     -> AttemptSettlementOutcome needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal,
         std.Unsafe, std.mem.Arena, std.sys.Fs }
     fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, AttemptStoreError } {
@@ -192,7 +194,8 @@ priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move f
     smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
     check_write_schema(db)?
     let .Some(row) = read_attempt(db, id)? else { return .NotFound }
-    if !(renewal_status(db, id.run_id, admission.owner)? is .Updated) || !Consensus.holds(db, id.run_id, admission.owner)? {
+    let observation = owned_lease(db, id.run_id, admission.owner)?
+    if !(observation is .Updated { .. }) || !Consensus.holds(db, id.run_id, admission.owner)? {
         return .FenceLost
     }
     if row.state != "running" || !row.outcome.is_empty() || !row.error.is_empty() { return .StateChanged }
@@ -203,6 +206,7 @@ priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move f
     if previous.tier != admission.tier || (previous.keyed ?? false) != admission.keyed {
         fail AttemptStoreError.InvalidAttempt
     }
+    if cancellation_blocks_settlement(require_no_cancellation, observation) { return .CancelRequested }
     let state = if fields.error.is_empty() { "succeeded" } else { "failed" }
     write_attempt_edit(db, id, AttemptEdit { finished_at_ms: .Some(now), state: .Some(state.clone()), fields: move fields })?
     let seq = try { smithers.journal.AttemptJournal.finished(db, id, admission, state, now)? } catch {
@@ -212,6 +216,28 @@ priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move f
     }
     smithers.sqlite.execute(db, "COMMIT")?
     .Settled { seq }
+}
+
+priv fn cancellation_blocks_settlement(required: bool, observed: LeaseObservation) -> bool {
+    required && (observed is .Updated { cancel_requested: true })
+}
+
+test "guarded attempt settlement refuses only an observed cancellation" (seed: u64, mut tape: std.Tape) {
+    let required = tape.pick(2) == 1
+    let lookup = tape.pick(3)
+    let request_at: Option<u64> = match tape.pick(3) {
+        0 => .None, 1 => .Some(0), _ => .Some(tape.draw<u64>() & max_safe),
+    }
+    let observation: LeaseObservation = match lookup {
+        0 => .Updated { cancel_requested: request_at.is_some() },
+        1 => .FenceLost,
+        _ => .NotFound,
+    }
+    let refusal = match (required, lookup, request_at) {
+        (true, 0, .Some(_)) => true,
+        _ => false,
+    }
+    assert cancellation_blocks_settlement(required, observation) == refusal
 }
 
 priv fn adopt_attempt(path: str, id: AttemptId, request: AttemptStart) -> AttemptAdoption

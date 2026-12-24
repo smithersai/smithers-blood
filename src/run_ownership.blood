@@ -48,17 +48,27 @@ priv fn check_consensus_schema(db: smithers.sqlite.Connection)
 
 priv const owned_run: str = "run_id = ?1 AND owner_host_id = ?2 AND owner_pid = ?3 AND owner_nonce = ?4 AND status = 'running'";
 
-priv fn renewal_status(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> HeartbeatOutcome
+priv fn owned_lease(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> LeaseObservation
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, RunStoreError } {
     let stmt = smithers.sqlite.prepare(db,
-        "SELECT coalesce(($owned_run), 0) FROM main.flows_runs WHERE run_id = ?1")?
+        "SELECT coalesce(($owned_run), 0), cancel_requested_at_ms IS NOT NULL FROM main.flows_runs WHERE run_id = ?1")?
     defer smithers.sqlite.finalize(move stmt)?
     bind_fence(stmt, run_id, owner)?
     if !smithers.sqlite.next(stmt)? { return .NotFound }
     let held = smithers.sqlite.natural(stmt, 0)? == .Some(1)
+    let cancel_requested = smithers.sqlite.natural(stmt, 1)? == .Some(1)
     if smithers.sqlite.next(stmt)? { fail location_failure() }
-    if held { .Updated } else { .FenceLost }
+    if held { .Updated { cancel_requested } } else { .FenceLost }
+}
+
+priv fn lease_status(observed: LeaseObservation) -> HeartbeatOutcome {
+    match observed { .Updated { .. } => .Updated, .NotFound => .NotFound, .FenceLost => .FenceLost }
+}
+
+priv fn renewal_status(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> HeartbeatOutcome
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    lease_status(owned_lease(db, run_id, owner)?)
 }
 
 priv fn mirror_heartbeat(db: smithers.sqlite.Connection, run_id: str, owner: Owner, stamp: u64)
@@ -75,32 +85,39 @@ priv fn mirror_heartbeat(db: smithers.sqlite.Connection, run_id: str, owner: Own
     if smithers.sqlite.next(stmt)? { fail location_failure() }
 }
 
-priv fn renew_ownership(path: str, run_id: str, owner: Owner, now: u64, kind: LeaseRenewal)
-    -> HeartbeatOutcome needs { Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+priv fn renew_ownership(path: str, run_id: str, owner: Owner, now: u64, kind: LeaseRenewal, acknowledge: bool)
+    -> LeaseObservation needs { Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock }
     fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
     let db = smithers.sqlite.open(path, .Writer)?
     defer smithers.sqlite.close(move db)?
     smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
     check_write_schema(db)?
     check_consensus_schema(db)?
-    let guard = renewal_status(db, run_id, owner)?
-    if !(guard is .Updated) { return guard }
+    let guard = owned_lease(db, run_id, owner)?
+    let .Updated { cancel_requested } = guard else { return guard }
     let previous = read_position(db)?
     let .Some(stamp) = Consensus.renew(db, run_id, owner, now, kind)? else { return .FenceLost }
     mirror_heartbeat(db, run_id, owner, stamp)?
+    if acknowledge && cancel_requested && !write_acknowledgement(db, run_id, owner, timestamp()?)? { fail location_failure() }
     let _ = revision_published(db, run_id, previous)?
     smithers.sqlite.execute(db, "COMMIT")?
-    .Updated
+    guard
 }
 
 pub fn renew_sqlite_lease(path: str, run_id: str, owner: Owner, at: Option<u64>, kind: LeaseRenewal)
     -> HeartbeatOutcome needs { Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock }
     fails { RunStoreError } {
+    lease_status(observe_sqlite_lease(path, run_id, owner, at, kind, false)?)
+}
+
+pub fn observe_sqlite_lease(path: str, run_id: str, owner: Owner, at: Option<u64>, kind: LeaseRenewal, acknowledge: bool)
+    -> LeaseObservation needs { Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock }
+    fails { RunStoreError } {
     validate_fence(run_id, owner)?
     let wall = timestamp()?
     let now = at ?? wall
     if !lease_time_valid(now, wall) { fail RunStoreError.InvalidRun }
-    try { renew_ownership(path, run_id, owner, now, kind)? } catch {
+    try { renew_ownership(path, run_id, owner, now, kind, acknowledge)? } catch {
         smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
         std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
         _ => ?,

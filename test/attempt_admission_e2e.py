@@ -180,4 +180,18 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempt-admission-") as direct
         }) == {"_tag": "Activated"}
         assert settle(unadopted, admission={**request, "owner": successor}, outcome=None) == {"_tag": "FenceLost"}
 
-print("Attempt admission and settlement passed ownership, contention, WAL, archived receipts, and rollback checks.")
+        guarded = digest("cancel-before-commit")
+        carried = {**request, "owner": successor}
+        assert admit(guarded, body=carried)["_tag"] == "Started"
+        peer.execute("BEGIN IMMEDIATE")
+        peer.execute("UPDATE flows_runs SET cancel_requested_at_ms = 0 WHERE run_id = ?", (run,))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(settle, guarded, admission=carried, outcome=None, requireNoCancellation=True)
+            time.sleep(0.15)
+            peer.commit()
+            assert pending.result() == {"_tag": "CancelRequested"}
+        guarded_row = call("attempts", "get", run, args=("--step", guarded, "--attempt", "1"))["attempt"]
+        assert guarded_row["state"] == "running" and "outcome" not in guarded_row
+        assert settle(guarded, admission=carried, outcome=None)["_tag"] == "Settled"
+
+print("Attempt admission and settlement passed ownership, cancellation races, WAL, archived receipts, and rollback checks.")

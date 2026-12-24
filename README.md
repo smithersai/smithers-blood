@@ -45,11 +45,13 @@ printf '%s\n' '{"runId":"build-summary","hostId":"local-host","definition":{"nam
   | dist/smithers-blood workflow-example /absolute/path/to/engine.sqlite observations
 ```
 
-Omit `definition` on a later call to load the submitted graph and input from the database. Takeover uses the existing lease and liveness-evidence checks. A replacement worker replays committed outcomes and can adopt an interrupted replay-safe attempt under the same attempt number. An unresolved non-repeatable action requires operator resolution. Cancellation takes effect at action boundaries and during retry waits. Concurrent scheduling and the full Smithers workflow interpreter remain open.
+Omit `definition` on a later call to load the submitted graph and input from the database. Takeover uses the existing lease and liveness-evidence checks. A replacement worker replays committed outcomes and can adopt an interrupted replay-safe attempt under the same attempt number. An unresolved non-repeatable action requires operator resolution. Concurrent scheduling and the full Smithers workflow interpreter remain open.
 
 Replay-safe steps can declare a `retry` policy using the same fields as `retry decide`. The runner restores the retry origin from the attempt history and derives the wake time from the recorded failure. A restart retains that wake time and its expiration window, including the stable jitter sample for that attempt. Admission checks the deadline again after SQLite grants the write transaction. Each permitted retry starts the next attempt number.
 
-The SQLite worker renews the run's lease during a compiled action. A scoped task invokes its own executable with a bounded stdin request so each pulse owns its SQLite connection and C-string arena. The task tolerates transient writes within the 19-second lease budget and reserves one second for reconfirmation. It joins before the handler result can settle. The settlement transaction checks both owner fences again. A compiled handler may keep running until it returns, so outside effects that require exclusive ownership need their own fence.
+The SQLite worker renews the run's lease during a compiled action. A scoped task invokes its own executable with a bounded stdin request so each pulse owns its SQLite connection and C-string arena. The task tolerates transient writes within the 19-second lease budget and reserves one second for reconfirmation. It joins before the handler result can settle.
+
+Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to stop at a safe boundary after cancellation or lost ownership. The worker records a cancellation acknowledgement and retains previously completed outputs. An interrupted attempt remains in its last recorded state. The settlement transaction checks cancellation and both owner fences before writing a new result or completion entry. Outside effects that require exclusive ownership need their own fence.
 
 ## Inspect engine runs
 
@@ -295,6 +297,8 @@ blood test -k 'workflow dispatch consults terminal evidence before permitting an
 blood test -k 'workflow dispatch consults terminal evidence before permitting an action' --seeds 71713:1000
 blood test -k 'action lease budgets reserve a bounded reconfirmation at the tolerance cutoff' --fuzz 10000
 blood test -k 'action lease budgets reserve a bounded reconfirmation at the tolerance cutoff' --seeds 72139:1000
+blood test -k 'guarded attempt settlement refuses only an observed cancellation' --fuzz 10000
+blood test -k 'guarded attempt settlement refuses only an observed cancellation' --seeds 72361:1000
 blood test -k 'retry wake is derived from the recorded finish and respects expiration' --fuzz 10000
 blood test -k 'retry wake is derived from the recorded finish and respects expiration' --seeds 71979:1000
 blood test --asan -k 'SQLite transient binding owns text'
@@ -368,6 +372,10 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowRetry.lean` checks the integer-millisecond schedule in `retry_window`, wake classification in `await_retry`, and expiration admission in `start_attempt`. The fixture kills a worker during backoff, then checks that the replacement keeps the original schedule and the retry expires if the replacement starts too late. A separate SQLite lock fixture checks that a blocked admission cannot use a timestamp sampled before acquiring its write lock.
 
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
+
+`WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
+
+The Linux workflow sanitizer test suppresses three Blood 0.0.19 runtime allocation sites in the scheduler and telemetry. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
 
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
