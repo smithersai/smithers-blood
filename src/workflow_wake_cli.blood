@@ -1,0 +1,112 @@
+namespace smithers;
+
+priv fn workflow_ready_command(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    if args.len() != 4 || args[1] != "--state" || args[2].is_empty() || args[3] != "--json" {
+        std.sys.Stdio.eprintln("Usage: smithers-blood workflow-ready --state PATH --json < page.json")
+        return 2
+    }
+    try {
+        let request = read_run_request<run_store.WakeRequest>()?
+        provide { run_store.WakeInventory.Sqlite(args[2].clone()) } {
+            write_document(run_store.WakeInventory.ready(request)?)?
+        }
+        0
+    } catch {
+        InputTooLarge {} => journal_failure(JournalFailure { error: "invalid_input" }),
+        std.sys.IoError { .. } => journal_failure(JournalFailure { error: "io_error" }),
+        error => workflow_inventory_failure(error),
+    }
+}
+
+priv fn workflow_inventory_failure(error: run_store.RunStoreError) -> u8 needs { std.sys.Stdio } {
+    if error is .PersistenceFailed { stage, sqlite_code } {
+        return journal_failure(JournalFailure { error: error.label(), stage: .Some(stage.label()), sqlite_code })
+    }
+    let label = if error is .InvalidRun { "invalid_input" } else { error.label() }
+    journal_failure(JournalFailure { error: label })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DrainRequest {
+    @std.Json(rename: "hostId")
+    pub host_id: str,
+    pub limit: u64 = 32,
+    pub after: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DrainOutcome {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub reason: str,
+    @std.Json(omit_empty: true)
+    pub status: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub stage: Option<str> = .None,
+    @std.Json(rename: "sqliteCode", omit_empty: true)
+    pub sqlite_code: Option<i32> = .None,
+}
+
+@derive(std.Json)
+priv struct DrainPage {
+    pub runs: Vec<DrainOutcome>,
+    pub scanned: u64,
+    @std.Json(omit_empty: true)
+    pub next: Option<str> = .None,
+}
+
+pub fn workflow_drain_command(path: str) -> u8 needs { workflow.Actions, std.sys.Stdio,
+    std.sys.Random, std.sys.Process, sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let input = read_run_request<DrainRequest>()?
+        if !run_store.durable_identifier(input.host_id) { fail run_store.RunStoreError.InvalidRun }
+        let executable = std.sys.Process.self_path()?
+        let page = provide { run_store.WakeInventory.Sqlite(path.clone()) } {
+            run_store.WakeInventory.ready(run_store.WakeRequest { limit: input.limit, after: input.after.clone() })?
+        }
+        let outcomes: Vec<DrainOutcome> = []
+        for candidate in page.runs {
+            let result = provide { std.mem.Arena } { drive_candidate(path, executable, input.host_id, candidate) }
+            outcomes.push(move result)
+        }
+        write_document(DrainPage { runs: move outcomes, scanned: page.scanned, next: page.next.clone() })?
+        0
+    } catch {
+        InputTooLarge {} => journal_failure(JournalFailure { error: "invalid_input" }),
+        std.sys.IoError { .. } => journal_failure(JournalFailure { error: "io_error" }),
+        error => workflow_inventory_failure(error),
+    }
+}
+
+priv fn drive_candidate(path: str, executable: str, host: str, candidate: run_store.WakeCandidate) -> DrainOutcome
+    needs { workflow.Actions, std.sys.Random, std.sys.Process, sqlite.Native, std.Unsafe, std.mem.Arena,
+        std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let reply = DrainOutcome { run_id: candidate.run_id.clone(), reason: candidate.reason.clone() }
+    try {
+        let result = drive_workflow_sqlite(path, executable, HostRequest {
+            run_id: candidate.run_id.clone(), host_id: host.clone(), evidence: .None, definition: .None,
+        })?
+        reply.status = .Some(result.status.clone())
+    } catch {
+        run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } |
+        run_store.AttemptStoreError.PersistenceFailed { stage, sqlite_code } => {
+            reply.error = .Some("persistence_failed")
+            reply.stage = .Some(stage.label())
+            reply.sqlite_code = sqlite_code
+        },
+        run_store.RunStoreError.DecodeFailed | run_store.AttemptStoreError.DecodeFailed => { reply.error = .Some("decode_failed") },
+        run_store.RunStoreError.Constraint { .. } | run_store.AttemptStoreError.Constraint { .. } => { reply.error = .Some("constraint") },
+        run_store.RunStoreError.InvalidRun | run_store.AttemptStoreError.InvalidAttempt => { reply.error = .Some("invalid_run") },
+        run_store.RunStoreError.NotFoundRow => { reply.error = .Some("run_not_found") },
+        keys.Sha256Error.DigestFailed | keys.Sha256Error.InvalidDigest => { reply.error = .Some("digest_failed") },
+        std.os.Errno { .. } => { reply.error = .Some("random_unavailable") },
+        std.sys.IoError { .. } => { reply.error = .Some("io_error") },
+        error => { reply.error = .Some(workflow.WorkflowError.diagnostic(error)) },
+    }
+    move reply
+}

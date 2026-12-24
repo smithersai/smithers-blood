@@ -55,7 +55,14 @@ Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to s
 
 A step with action `system/wait-for` accepts input `{"name":"review"}` or an absolute `{"token":"…"}` addressed to the same flow and execution. At an unresolved wait, the worker commits the waiting token and releases its lease in the same transaction. The workflow command returns `status: "suspended"` and `waitingToken`. Submit that token with `deferred signal`, then call the workflow command again with the same run ID and host ID to resume. The first recorded value feeds dependent steps, including after a restart. A stored failure ends the workflow with its cause. This path requires the pinned engine migrations that include deferred consumption.
 
-A `system/sleep` step accepts a relative `{"millis":1000}` or absolute `{"until":1798090366354}` deadline. A future deadline parks the run and returns `wakeAt` in epoch milliseconds. A later workflow invocation retains the first deadline and completes the timer once when it is due. Clock scheduling, firing, and cancellation record their state and journal facts together. The CLI re-drives timers on invocation. Automatic wake dispatch remains open.
+A `system/sleep` step accepts a relative `{"millis":1000}` or absolute `{"until":1798090366354}` deadline. A future deadline parks the run and returns `wakeAt` in epoch milliseconds. A later workflow invocation retains the first deadline and completes the timer once when it is due. Clock scheduling, firing, and cancellation record their state and journal facts together. The CLI re-drives timers on invocation or through a drain pass.
+
+```sh
+printf '{}\n' | smithers-blood workflow-ready --state state.sqlite --json
+printf '{"hostId":"local-host"}\n' | smithers-blood workflow-drain state.sqlite observations
+```
+
+Both commands accept a page `limit` and an optional `after` cursor. Continue with the returned `next` while present. The readiness query finds unclaimed native work with an exact recorded event, a due timer, pending admission, or a cancellation request. Drain uses the normal claim path for each candidate and reports each run's status or error. Concurrent drain processes can race a claim without executing the same attempt twice. A supervised polling loop and automatic lost-worker recovery remain open.
 
 A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
 
@@ -457,6 +464,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowRetry.lean` checks the integer-millisecond schedule in `retry_window`, wake classification in `await_retry`, and expiration admission in `start_attempt`. The fixture kills a worker during backoff, then checks that the replacement keeps the original schedule and the retry expires if the replacement starts too late. A separate SQLite lock fixture checks that a blocked admission cannot use a timestamp sampled before acquiring its write lock.
 
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
+
+`WorkflowWake.lean` models candidate classification in `wake_reason` and progression by the last scanned key in `ready_in`. It assumes the SQL page is strictly ordered after its supplied cursor. The native test pages through an unready row, drives pending admissions and ready waits, races two drain processes, and confirms that one plan error does not stop other candidates.
 
 `WorkflowTimer.lean` models the original-deadline rule in `await_timer`, the transactional clock completion and consumption in `fire_clock`, and closure without a wake in `close_run_timer`. It assumes a serialized and atomic SQLite writer. The native tests verify fractional deadlines, independent timers on identical payloads, and rollback on errors at both scheduling and firing. The pinned JavaScript clock fold reproduces the native deadline, completion, and consumption facts.
 

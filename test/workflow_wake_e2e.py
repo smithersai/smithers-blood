@@ -1,0 +1,131 @@
+"""Enumerate exact durable wake candidates and drive them through the normal host."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+
+binary = Path(sys.argv[1]).resolve()
+fixtures = Path(__file__).with_name("fixtures")
+host = "workflow-drain-fixture"
+flow = "WakeInventory"
+
+
+def now():
+    return time.time_ns() // 1_000_000
+
+
+def step(id_, action, payload):
+    return {"node": {"id": id_, "kind": "step", "priority": 0, "dependsOn": []}, "action": action, "input": payload}
+
+
+def run(id_, action, payload):
+    return {"runId": id_, "hostId": host, "definition": {"name": flow, "steps": [step(id_, action, payload)]}}
+
+
+def call(args, payload=None, error=None):
+    result = subprocess.run(args, input=None if payload is None else json.dumps(payload).encode(),
+                            capture_output=True, timeout=20)
+    if error is not None:
+        assert result.returncode == 1 and not result.stdout, result
+        assert json.loads(result.stderr)["error"] == error, result
+        return
+    assert result.returncode == 0 and not result.stderr, result
+    return json.loads(result.stdout)
+
+
+with tempfile.TemporaryDirectory(prefix="blood-workflow-wake-") as scratch:
+    home = Path(scratch).resolve()
+    db, observations = home / "state.sqlite", home / "observations"
+    observations.mkdir()
+    with sqlite3.connect(db) as sql:
+        for fixture in ("run_store_v1001.sql", "run_store_v1003.sql", "journal_writer.sql",
+                        "journal_consensus_v6.sql", "deferred_store.sql"):
+            sql.executescript((fixtures / fixture).read_text())
+    workflow = [binary, "workflow-example", db, observations]
+    signal = [binary, "deferred", "signal", "--state", db, "--json"]
+    ready = [binary, "workflow-ready", "--state", db, "--json"]
+    drain = [binary, "workflow-drain", db, observations]
+    call(ready, {"limit": 0}, "invalid_input")
+    call(ready, {"limit": 201}, "invalid_input")
+    call(drain, {"hostId": ""}, "invalid_input")
+    assert call(ready, {}) == {"runs": [], "scanned": 0}
+
+    blocked = call(workflow, run("a-blocked", "system/wait-for", {"name": "review"}))
+    event = call(workflow, run("b-ready", "system/wait-for", {"name": "release"}))
+    clock = call(workflow, run("c-timer", "system/sleep", {"millis": 200.25}))
+    call(workflow, run("d-cancel", "system/wait-for", {"name": "cancel"}))
+    broken = call(workflow, run("e-invalid-plan", "system/wait-for", {"name": "broken"}))
+    later = call(workflow, run("f-healthy", "system/wait-for", {"name": "continue"}))
+    event_waits = [(event["waitingToken"], "deployed"), (broken["waitingToken"], 0), (later["waitingToken"], None)]
+    for token, value in event_waits:
+        assert call(signal, {"token": token, "value": value})["_tag"] == "Completed"
+    assert call([binary, "runs", "cancel", "d-cancel", "--state", db, "--json"])["_tag"] == "CancelRequested"
+    with sqlite3.connect(db) as sql:
+        sql.execute("""INSERT INTO flows_deferred_completions
+            (flow_name, execution_id, deferred_name, exit_json, completed_at_ms)
+            VALUES (?, 'a-blocked', 'WaitFor/other', '{"_id":"Exit","_tag":"Success","value":0}', 1)""", (flow,))
+        sql.execute("UPDATE flows_runs SET state_json = json_set(state_json,'$.bloodWorkflow','wrong') WHERE run_id = 'e-invalid-plan'")
+        sql.execute("""INSERT INTO flows_runs (run_id, status, created_at_ms, state_json)
+            VALUES ('external-js', 'pending', 0, '{"flowName":"Other"}')""")
+        sql.execute("""INSERT INTO flows_runs (run_id, status, created_at_ms, state_json)
+            VALUES ('z-pending', 'pending', 0, '{}')""")
+        sql.execute("""INSERT INTO flows_runs (run_id, status, created_at_ms, state_json)
+            VALUES ('y-race', 'pending', 0, '{}')""")
+
+    # Create two real Blood plans, then use the exact submitted state to
+    # represent a process that exited after durable admission but before claim.
+    for id_ in ("z-pending", "y-race"):
+        with sqlite3.connect(db) as sql:
+            sql.execute("DELETE FROM flows_runs WHERE run_id = ?", (id_,))
+        call(workflow, run(id_, "system/wait-for", {"name": "pending"}))
+        with sqlite3.connect(db) as sql:
+            sql.execute("""UPDATE flows_runs SET status = 'pending', waiting_reason = NULL, waiting_token = NULL
+                WHERE run_id = ?""", (id_,))
+
+    while now() < clock["wakeAt"]:
+        time.sleep(0.025)
+
+    page = call(ready, {"limit": 1})
+    assert page == {"runs": [], "scanned": 1, "next": "a-blocked"}
+    page = call(ready, {"limit": 2, "after": page["next"]})
+    assert page == {"runs": [{"runId": "b-ready", "reason": "event"}, {"runId": "c-timer", "reason": "timer"}],
+                    "scanned": 2, "next": "c-timer"}
+    inventory = {item["runId"]: item["reason"] for item in call(ready, {})["runs"]}
+    assert inventory == {"b-ready": "event", "c-timer": "timer", "d-cancel": "cancel",
+                         "e-invalid-plan": "event", "f-healthy": "event", "y-race": "pending", "z-pending": "pending"}
+
+    drained = call(drain, {"hostId": host, "limit": 6})
+    assert drained == {"runs": [
+        {"runId": "b-ready", "reason": "event", "status": "completed"},
+        {"runId": "c-timer", "reason": "timer", "status": "completed"},
+        {"runId": "d-cancel", "reason": "cancel", "status": "cancelled"},
+        {"runId": "e-invalid-plan", "reason": "event", "error": "plan_changed"},
+        {"runId": "f-healthy", "reason": "event", "status": "completed"},
+    ], "scanned": 6, "next": "f-healthy"}
+    end = call(drain, {"hostId": host, "after": drained["next"]})
+    assert end == {"runs": [
+        {"runId": "y-race", "reason": "pending", "status": "suspended"},
+        {"runId": "z-pending", "reason": "pending", "status": "suspended"},
+    ], "scanned": 2}
+
+    with sqlite3.connect(db) as sql:
+        state, token = sql.execute("SELECT status,waiting_token FROM flows_runs WHERE run_id = 'a-blocked'").fetchone()
+        assert (state, token) == ("suspended", blocked["waitingToken"])
+        winner = sql.execute("SELECT waiting_token FROM flows_runs WHERE run_id = 'y-race'").fetchone()[0]
+    assert call(signal, {"token": winner, "value": "raced"})["_tag"] == "Completed"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sweep = {"hostId": host, "after": "x-before-race"}
+        replies = list(pool.map(lambda _: call(drain, sweep), range(2)))
+    assert any(any(row.get("status") == "completed" for row in result["runs"]) for result in replies)
+    with sqlite3.connect(db) as sql:
+        assert sql.execute("""SELECT count(*) FROM flows_journal_events WHERE run_id = 'y-race'
+            AND event_type = 'flows.engine.deferred-consumed'""").fetchone() == (1,)
+    assert call(ready, {"after": "x-before-race"}) == {"runs": [], "scanned": 0}
+
+print("Workflow wake paging and drain passed cursor gaps, owner claims, durable timers and signals, cancellation, and per-run failures.")
