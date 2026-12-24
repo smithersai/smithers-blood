@@ -1,6 +1,6 @@
 namespace smithers.code_mode;
 
-pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.sys.Process, std.sys.Clock, std.sys.Random, smithers.keys.Digest, ReadOnlyTools } {
+pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.sys.Process, std.sys.Clock, std.sys.Random, smithers.keys.Digest, ReadOnlyTools, ToolJournal } {
     fn evaluate(program: Program) -> Execution fails { SandboxError } {
         if !valid_config(config) { fail SandboxError.Unsupported }
         check_engine(config)?
@@ -9,7 +9,10 @@ pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.s
             let digest = smithers.keys.sha256_hex(nonce)?
             "smithers-code-$digest"
         } catch { _ => fail SandboxError.Unavailable { stage: .Prepare } }
-        launch_guest(config, name, program)?
+        let prefix = if program.journal is .Some(link) {
+            try { ToolJournal.pin(link)? } catch { error => fail SandboxError.ToolJournalFailed { error } }
+        } else { 0u64 }
+        launch_guest(config, name, program, prefix)?
     }
 }
 
@@ -93,7 +96,7 @@ priv fn cleanup(config: ContainerConfig, name: str) needs { std.sys.Process, std
 }
 
 @derive(Copy)
-priv enum GuestError { OutputLimit, TimedOut, Transport, Protocol, CallLimit }
+priv enum GuestError { OutputLimit, TimedOut, Transport, Protocol, CallLimit, Journal { error: ToolJournalError } }
 
 priv fn remaining(started: u64) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -114,7 +117,7 @@ priv fn write_guest(mut child: std.sys.IoChild, bytes: [u8], started: u64)
     }
 }
 
-priv struct GuestOutput { output: str, protocol: ToolStreamState }
+priv struct GuestOutput { output: str, protocol: ToolStreamState, calls: u64 }
 
 @derive(Copy)
 priv struct ToolStream {
@@ -123,7 +126,8 @@ priv struct ToolStream {
 }
 
 priv fn process_guest_line(mut child: std.sys.IoChild, mut stream: ToolStream, line: std.bytes.Bytes, mut output: std.bytes.Bytes,
-    catalog: Vec<str>, started: u64, complete: bool) needs { std.sys.Clock, ReadOnlyTools } fails { GuestError } {
+    program: Program, started: u64, complete: bool)
+    needs { std.sys.Clock, ReadOnlyTools, ToolJournal, smithers.keys.Digest } fails { GuestError } {
     let text = std.text.from_utf8_lossy(line.view_of())
     if stream.header == .Header && complete {
         stream.header = startup_line(text)
@@ -135,7 +139,10 @@ priv fn process_guest_line(mut child: std.sys.IoChild, mut stream: ToolStream, l
         if !tool_slot(stream.calls, budget) { fail GuestError.CallLimit }
         let frame = try { line.clone().into_str()? } catch { _ => fail GuestError.Protocol }
         let request = decode_tool_line(frame)?
-        let response = invoke_tool(request, catalog, stream.calls, budget)
+        let .Some(catalog) = program.tools else { fail GuestError.Protocol }
+        let response = if program.journal is .Some(link) {
+            durable_tool_reply(link, request, catalog, stream.calls, started)?
+        } else { invoke_tool(request, catalog, stream.calls, budget) }
         stream.calls += 1
         write_guest(mut child, std.bytes.of_str(response), started)?
         return
@@ -145,7 +152,7 @@ priv fn process_guest_line(mut child: std.sys.IoChild, mut stream: ToolStream, l
 }
 
 priv fn stream_guest(mut child: std.sys.IoChild, program: Program, started: u64) -> GuestOutput
-    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools } fails { GuestError } {
+    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools, ToolJournal, smithers.keys.Digest } fails { GuestError } {
     write_guest(mut child, std.bytes.of_str(program.source), started)?
     if program.tools.is_none() { child.close_stdin() }
     let output = std.bytes.Bytes.new()
@@ -165,10 +172,10 @@ priv fn stream_guest(mut child: std.sys.IoChild, program: Program, started: u64)
         if read == 0 { break }
         if !room_for(total, chunk.len()) { fail GuestError.OutputLimit }
         total += chunk.len()
-        if program.tools is .Some(catalog) {
+        if program.tools.is_some() {
             for byte in chunk.view_of() {
                 if byte == 10u8 {
-                    process_guest_line(mut child, mut stream, line, mut output, catalog, started, true)?
+                    process_guest_line(mut child, mut stream, line, mut output, program, started, true)?
                     line = std.bytes.Bytes.new()
                 } else {
                     line.push_byte(byte)
@@ -178,16 +185,16 @@ priv fn stream_guest(mut child: std.sys.IoChild, program: Program, started: u64)
             output.push_bytes(chunk.view_of())
         }
     }
-    if program.tools is .Some(catalog) && line.len() > 0 {
-        process_guest_line(mut child, mut stream, line, mut output, catalog, started, false)?
+    if program.tools.is_some() && line.len() > 0 {
+        process_guest_line(mut child, mut stream, line, mut output, program, started, false)?
     }
-    GuestOutput { output: std.text.from_utf8_lossy(output.view_of()), protocol: stream.header }
+    GuestOutput { output: std.text.from_utf8_lossy(output.view_of()), protocol: stream.header, calls: stream.calls }
 }
 
-priv fn launch_guest(config: ContainerConfig, name: str, program: Program) -> Execution
-    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools } fails { SandboxError } {
+priv fn launch_guest(config: ContainerConfig, name: str, program: Program, prefix: u64) -> Execution
+    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools, ToolJournal, smithers.keys.Digest } fails { SandboxError } {
     let watch = start_watch(config, name)?
-    let answer: Result<Execution, SandboxError> = try { .Ok(execute_guest(config, name, program)?) } catch {
+    let answer: Result<Execution, SandboxError> = try { .Ok(execute_guest(config, name, program, prefix)?) } catch {
         error => .Err(error),
     }
     let cleaned: Result<(), SandboxError> = try { cleanup(config, name)?; .Ok(()) } catch { error => .Err(error) }
@@ -195,8 +202,8 @@ priv fn launch_guest(config: ContainerConfig, name: str, program: Program) -> Ex
     answer?
 }
 
-priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> Execution
-    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools } fails { SandboxError } {
+priv fn execute_guest(config: ContainerConfig, name: str, program: Program, prefix: u64) -> Execution
+    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools, ToolJournal, smithers.keys.Digest } fails { SandboxError } {
     let started = std.sys.Clock.now()
     let framed = program.tools.is_some()
     let source_size: Option<u64> = if framed { .Some(program.source.len()) } else { .None }
@@ -213,6 +220,7 @@ priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> E
                 .TimedOut => Execution { status: "timed_out" },
                 .Protocol => Execution { status: "protocol_failed" },
                 .CallLimit => Execution { status: "call_limit" },
+                .Journal { error } => fail SandboxError.ToolJournalFailed { error },
                 .Transport => fail SandboxError.RuntimeFailed { stage: .Transport },
             }
         },
@@ -232,6 +240,12 @@ priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> E
         .Code { code: 124 } | .Code { code: 137 } | .Signal { number: 9 } => "terminated",
         .Code { code: 125 } | .Code { code: 126 } | .Code { code: 127 } | .Unknown => fail SandboxError.Unavailable { stage: .Launch },
         _ => "program_failed",
+    }
+    if program.journal is .Some(link) && output.protocol == .Ready {
+        if output.calls < prefix { fail SandboxError.ToolJournalFailed { error: .ReplayDivergence } }
+        if status == "completed" {
+            try { ToolJournal.finish(link, output.calls)? } catch { error => fail SandboxError.ToolJournalFailed { error } }
+        }
     }
     Execution { status, output: move output.output }
 }

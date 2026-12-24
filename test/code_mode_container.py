@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -29,6 +30,16 @@ assert hello == {"status": "completed", "output": "from Blood Code Mode\n"}, hel
 tool_fixture = Path(__file__).with_name("fixtures") / "code_mode_tools.blood.fixture"
 called = run(tool_fixture.read_text(), tools=True)
 assert called == {"status": "completed", "output": "three Blood tool replies verified\n"}, called
+
+with tempfile.TemporaryDirectory(prefix="real-code-replay-") as scratch:
+    ledger = Path(scratch).resolve() / "calls.sqlite"
+    opts = ["--tools", "--journal", ledger, "--chain", "real-gvisor", "--link", "0"]
+    for _ in range(2):
+        durable = subprocess.run(prefix + opts, input=tool_fixture.read_bytes(), capture_output=True, timeout=50)
+        assert durable.returncode == 0 and not durable.stderr, durable
+        assert json.loads(durable.stdout) == called
+    changed = subprocess.run(prefix + opts, input=tool_fixture.read_bytes() + b"\n", capture_output=True, timeout=20)
+    assert changed.returncode == 1 and json.loads(changed.stderr) == {"error": "replay_divergence"}, changed
 
 malformed = run("namespace cell; pub fn main() -> u8 { this is not Blood }")
 assert malformed["status"] == "compile_failed" and malformed["output"], malformed

@@ -1,0 +1,318 @@
+namespace smithers.code_mode;
+
+@derive(Copy)
+pub enum ToolJournalError { ReplayDivergence, InvalidJournal, Unavailable { stage: smithers.sqlite.Stage, code: Option<i32> } }
+
+pub struct LinkAddress {
+    pub chain: str,
+    pub index: u64,
+}
+
+pub struct LinkIdentity {
+    priv address: LinkAddress,
+    priv script_digest: str,
+    priv catalog_digest: str,
+}
+
+pub service ToolJournal {
+    fn pin(link: LinkIdentity) -> u64 fails { ToolJournalError };
+    fn lookup(link: LinkIdentity, ordinal: u64, identity: str) -> Option<str> fails { ToolJournalError };
+    fn settle(link: LinkIdentity, ordinal: u64, identity: str, reply: str) -> str fails { ToolJournalError };
+    fn finish(link: LinkIdentity, count: u64) fails { ToolJournalError };
+}
+
+pub layer ToolJournal.Unavailable: ToolJournal {
+    fn pin(_link: LinkIdentity) -> u64 fails { ToolJournalError } { fail ToolJournalError.InvalidJournal }
+    fn lookup(_link: LinkIdentity, _ordinal: u64, _identity: str) -> Option<str> fails { ToolJournalError } {
+        fail ToolJournalError.InvalidJournal
+    }
+    fn settle(_link: LinkIdentity, _ordinal: u64, _identity: str, _reply: str) -> str fails { ToolJournalError } {
+        fail ToolJournalError.InvalidJournal
+    }
+    fn finish(_link: LinkIdentity, _count: u64) fails { ToolJournalError } { fail ToolJournalError.InvalidJournal }
+}
+
+pub layer ToolJournal.Sqlite(move path: str): ToolJournal
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn pin(link: LinkIdentity) -> u64 fails { ToolJournalError } {
+        try { pin_link(path, link)? } catch {
+            smithers.sqlite.Error { stage, code } => fail unavailable(stage, code),
+            std.sys.IoError { .. } => fail ToolJournalError.Unavailable { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn lookup(link: LinkIdentity, ordinal: u64, identity: str) -> Option<str> fails { ToolJournalError } {
+        try { lookup_call(path, link, ordinal, identity)? } catch {
+            smithers.sqlite.Error { stage, code } => fail unavailable(stage, code),
+            std.sys.IoError { .. } => fail ToolJournalError.Unavailable { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn settle(link: LinkIdentity, ordinal: u64, identity: str, reply: str) -> str fails { ToolJournalError } {
+        try { settle_call(path, link, ordinal, identity, reply)? } catch {
+            smithers.sqlite.Error { stage, code } => fail unavailable(stage, code),
+            std.sys.IoError { .. } => fail ToolJournalError.Unavailable { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn finish(link: LinkIdentity, count: u64) fails { ToolJournalError } {
+        try { finish_link(path, link, count)? } catch {
+            smithers.sqlite.Error { stage, code } => fail unavailable(stage, code),
+            std.sys.IoError { .. } => fail ToolJournalError.Unavailable { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn unavailable(stage: smithers.sqlite.Stage, code: i32) -> ToolJournalError {
+    .Unavailable { stage, code: .Some(code) }
+}
+
+priv fn ensure_journal_file(path: str, create: bool) needs { std.sys.Fs } fails { std.sys.IoError, ToolJournalError } {
+    if path.is_empty() || path.contains("\0") { fail ToolJournalError.InvalidJournal }
+    if create {
+        let exclusive: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?)
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => .None,
+            _ => ?,
+        }
+        if move exclusive is .Some(file) { std.sys.Fs.close(move file)? }
+    }
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.mode & 63u16 != 0 { fail ToolJournalError.InvalidJournal }
+}
+
+priv fn journal_number(db: smithers.sqlite.Connection, query: str) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    let stmt = smithers.sqlite.prepare(db, query)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail ToolJournalError.InvalidJournal }
+    let .Some(value) = smithers.sqlite.natural(stmt, 0)? else { fail ToolJournalError.InvalidJournal }
+    value
+}
+
+priv fn require_journal_schema(db: smithers.sqlite.Connection, initialize: bool)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    let app = journal_number(db, "PRAGMA application_id")?
+    let version = journal_number(db, "PRAGMA user_version")?
+    if app == 1397572170 && version == 1 { return }
+    if !initialize || app != 0 || version != 0 ||
+        journal_number(db, "SELECT count(*) FROM main.sqlite_schema")? != 0 { fail ToolJournalError.InvalidJournal }
+    smithers.sqlite.execute(db, """
+        CREATE TABLE main.code_links (
+          chain TEXT NOT NULL,
+          link INTEGER NOT NULL CHECK (link >= 0 AND link <= 9007199254740991),
+          script_digest TEXT NOT NULL CHECK (length(script_digest) = 64),
+          catalog_digest TEXT NOT NULL CHECK (length(catalog_digest) = 64),
+          completed INTEGER CHECK (completed BETWEEN 0 AND 16),
+          PRIMARY KEY (chain, link)
+        ) STRICT, WITHOUT ROWID
+        """)?
+    smithers.sqlite.execute(db, """
+        CREATE TABLE main.code_calls (
+          chain TEXT NOT NULL,
+          link INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 0 AND 15),
+          identity TEXT NOT NULL CHECK (length(identity) = 64),
+          reply TEXT NOT NULL CHECK (length(reply) <= 8192),
+          PRIMARY KEY (chain, link, ordinal),
+          FOREIGN KEY (chain, link) REFERENCES code_links (chain, link)
+        ) STRICT, WITHOUT ROWID
+        """)?
+    smithers.sqlite.execute(db, "PRAGMA application_id=1397572170")?
+    smithers.sqlite.execute(db, "PRAGMA user_version=1")?
+}
+
+priv fn bind_link(stmt: smithers.sqlite.Statement, link: LinkAddress)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(link.chain.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(link.index))?
+}
+
+@derive(Copy)
+priv struct LinkEvidence { count: u64, completed: bool }
+
+priv fn link_evidence(db: smithers.sqlite.Connection, link: LinkIdentity) -> Option<LinkEvidence>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT script_digest, catalog_digest, completed,
+            (SELECT count(*) FROM main.code_calls WHERE chain = ?1 AND link = ?2),
+            (SELECT max(ordinal) FROM main.code_calls WHERE chain = ?1 AND link = ?2)
+        FROM main.code_links WHERE chain = ?1 AND link = ?2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_link(stmt, link.address)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let script = smithers.sqlite.text(stmt, 0, 64)?
+    let catalog = smithers.sqlite.text(stmt, 1, 64)?
+    if script != .Some(link.script_digest.clone()) || catalog != .Some(link.catalog_digest.clone()) {
+        fail ToolJournalError.ReplayDivergence
+    }
+    let completed = smithers.sqlite.natural(stmt, 2)?
+    let .Some(count) = smithers.sqlite.natural(stmt, 3)? else { fail ToolJournalError.InvalidJournal }
+    let last = smithers.sqlite.natural(stmt, 4)?
+    if count > max_tool_calls || (count == 0 && last.is_some()) || (count != 0 && last != .Some(count - 1)) ||
+        (completed.is_some() && completed != .Some(count)) {
+        fail ToolJournalError.InvalidJournal
+    }
+    .Some(LinkEvidence { count, completed: completed.is_some() })
+}
+
+priv fn pin_link(path: str, link: LinkIdentity) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError } {
+    ensure_journal_file(path, true)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 131072)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_journal_schema(db, true)?
+    let found = link_evidence(db, link)?
+    if found is .Some(evidence) { return evidence.count }
+    insert_link(db, link)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    0
+}
+
+priv fn validate_reply(ordinal: u64, reply: str) fails { ToolJournalError } {
+    if reply.len() > max_tool_frame || !reply.ends_with("\n") || reply[..reply.len() - 1].contains("\n") {
+        fail ToolJournalError.InvalidJournal
+    }
+    let decoded = try { std.json.decode<ToolReply>(reply)? } catch { _ => fail ToolJournalError.InvalidJournal }
+    if decoded.ordinal != ordinal || decoded.ok != !decoded.value.is_empty() || decoded.ok == decoded.error.is_some() {
+        fail ToolJournalError.InvalidJournal
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CallRoute { Replay, Append, Diverged }
+
+priv fn route_call(ordinal: u64, evidence: LinkEvidence) -> CallRoute {
+    if ordinal < evidence.count { return .Replay }
+    if ordinal == evidence.count && !evidence.completed { return .Append }
+    .Diverged
+}
+
+priv fn read_call(db: smithers.sqlite.Connection, link: LinkIdentity, ordinal: u64, identity: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    if ordinal >= max_tool_calls || !smithers.keys.is_sha256_hex(identity) { fail ToolJournalError.InvalidJournal }
+    let .Some(evidence) = link_evidence(db, link)? else { fail ToolJournalError.InvalidJournal }
+    match route_call(ordinal, evidence) {
+        .Append => return .None,
+        .Diverged => fail ToolJournalError.ReplayDivergence,
+        .Replay => (),
+    }
+
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT identity, reply FROM main.code_calls WHERE chain = ?1 AND link = ?2 AND ordinal = ?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_link(stmt, link.address)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(ordinal))?
+    if !smithers.sqlite.next(stmt)? { fail ToolJournalError.InvalidJournal }
+    let recorded = smithers.sqlite.text(stmt, 0, 64)?
+    if recorded != .Some(identity.clone()) { fail ToolJournalError.ReplayDivergence }
+    let .Some(reply) = smithers.sqlite.text(stmt, 1, max_tool_frame)? else { fail ToolJournalError.InvalidJournal }
+    validate_reply(ordinal, reply)?
+    .Some(move reply)
+}
+
+priv fn lookup_call(path: str, link: LinkIdentity, ordinal: u64, identity: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError } {
+    ensure_journal_file(path, false)?
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 131072)
+    smithers.sqlite.execute(db, "BEGIN")?
+    require_journal_schema(db, false)?
+    read_call(db, link, ordinal, identity)?
+}
+
+priv fn settle_call(path: str, link: LinkIdentity, ordinal: u64, identity: str, reply: str) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError } {
+    validate_reply(ordinal, reply)?
+    ensure_journal_file(path, false)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 131072)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_journal_schema(db, false)?
+    if read_call(db, link, ordinal, identity)? is .Some(existing) { return existing.clone() }
+    insert_call(db, link, ordinal, identity, reply)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    reply.clone()
+}
+
+priv fn finish_link(path: str, link: LinkIdentity, count: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError } {
+    ensure_journal_file(path, false)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 131072)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_journal_schema(db, false)?
+    let .Some(evidence) = link_evidence(db, link)? else { fail ToolJournalError.InvalidJournal }
+    if evidence.count != count { fail ToolJournalError.ReplayDivergence }
+    if evidence.completed { return }
+    mark_link_complete(db, link, count)?
+    smithers.sqlite.execute(db, "COMMIT")?
+}
+
+
+priv fn insert_link(db: smithers.sqlite.Connection, link: LinkIdentity)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_links (chain, link, script_digest, catalog_digest) VALUES (?1, ?2, ?3, ?4)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_link(stmt, link.address)?
+    smithers.sqlite.bind_text(stmt, 3, .Some(link.script_digest.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(link.catalog_digest.clone()))?
+    if smithers.sqlite.next(stmt)? { fail ToolJournalError.InvalidJournal }
+}
+
+
+priv fn insert_call(db: smithers.sqlite.Connection, link: LinkIdentity, ordinal: u64, identity: str, reply: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_calls (chain, link, ordinal, identity, reply) VALUES (?1, ?2, ?3, ?4, ?5)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_link(stmt, link.address)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(ordinal))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(identity.clone()))?
+    smithers.sqlite.bind_text(stmt, 5, .Some(reply.clone()))?
+    if smithers.sqlite.next(stmt)? { fail ToolJournalError.InvalidJournal }
+}
+
+
+priv fn mark_link_complete(db: smithers.sqlite.Connection, link: LinkIdentity, count: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.code_links SET completed = ?3 WHERE chain = ?1 AND link = ?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_link(stmt, link.address)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(count))?
+    if smithers.sqlite.next(stmt)? { fail ToolJournalError.InvalidJournal }
+}
+
+
+test "Code Mode journal replays its dense prefix and refuses appending to closed links" (seed: u64, mut tape: std.Tape) {
+    let count = tape.pick(max_tool_calls + 1)
+    let ordinal = tape.pick(max_tool_calls + 1)
+    let closed = tape.pick(2) != 0
+    let visited = false
+    for prior in 0..count { if prior == ordinal { visited = true } }
+    let expected: CallRoute = match (visited, closed, ordinal == count) {
+        (true, _, _) => .Replay,
+        (false, false, true) => .Append,
+        _ => .Diverged,
+    }
+    assert route_call(ordinal, LinkEvidence { count, completed: closed }) == expected
+}

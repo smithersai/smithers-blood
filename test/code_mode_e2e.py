@@ -1,7 +1,9 @@
 """Drive the host CLI with a recorded container transport, without executing guest source."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import sqlite3
 from pathlib import Path
 import re
 import subprocess
@@ -79,6 +81,18 @@ elif args[0] == "run":
                 assert missing["ordinal"] == 2 and not missing["ok"] and missing["error"]["code"] == "invalid_input"
                 assert request("count-lines", "first\nsecond") == {"ordinal": 3, "ok": True, "value": 2}
                 os.write(1, b"returned only guest logs")
+            elif source in (b"tools-durable", b"tools-durable-changed"):
+                tag = "changed" if (root / "tool-variant").exists() else "initial"
+                assert request("echo", tag) == {"ordinal": 0, "ok": True, "value": tag}
+                if (root / "tool-pause").exists():
+                    name = next(arg[7:] for arg in args if arg.startswith("--name="))
+                    (root / name).write_text(str(os.getpid()))
+                    time.sleep(60)
+                if not (root / "tool-short").exists():
+                    assert request("count-lines", "first\nsecond") == {"ordinal": 1, "ok": True, "value": 2}
+                if (root / "tool-long").exists():
+                    request("echo", None)
+                send(b"persistent replies")
             elif source == b"tools-budget":
                 for ordinal in range(16):
                     assert request("echo", None) == {"ordinal": ordinal, "ok": True, "value": None}
@@ -232,4 +246,98 @@ else:
                      b"tools-ordinal", b"tools-unterminated"):
         tool_status(scenario, "protocol_failed", "")
 
-print("Code Mode passed host admission, engine arguments, tool framing and grants, output limits, and cleanup.")
+
+    ledger = root / "calls.sqlite"
+
+    def durable_args(file=ledger, chain="demo", link=0):
+        return [binary, "code-mode", driver, socket, image, "--tools",
+                "--journal", file, "--chain", chain, "--link", str(link)]
+
+    def durable(source=b"tools-durable", error=None, file=ledger, chain="demo", link=0):
+        result = subprocess.run(durable_args(file, chain, link), input=source, capture_output=True, timeout=14)
+        if error is not None:
+            assert result.returncode == 1 and not result.stdout, result
+            assert json.loads(result.stderr)["error"] == error, result
+            return json.loads(result.stderr)
+        assert result.returncode == 0 and not result.stderr, result
+        return json.loads(result.stdout)
+
+    def journal_rows(chain="demo", link=0, file=ledger):
+        with sqlite3.connect(file) as reader:
+            records = reader.execute(
+                "SELECT ordinal, reply FROM code_calls WHERE chain = ? AND link = ? ORDER BY ordinal", (chain, link)
+            ).fetchall()
+            stamp = reader.execute("SELECT completed FROM code_links WHERE chain = ? AND link = ?", (chain, link)).fetchone()
+        return [(ordinal, json.loads(reply)) for ordinal, reply in records], stamp
+
+    (root / "tool-pause").touch()
+    proc = subprocess.Popen(durable_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc.stdin.write(b"tools-durable")
+        proc.stdin.close()
+        deadline = time.monotonic() + 8
+        while not (live := list(root.glob("smithers-code-*"))):
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(0.025)
+        assert ledger.stat().st_mode & 0o777 == 0o600
+        rows, stamp = journal_rows()
+        assert rows == [(0, {"ordinal": 0, "ok": True, "value": "initial"})] and stamp == (None,)
+        proc.kill()
+        proc.wait(5)
+        deadline = time.monotonic() + 8
+        while live[0].exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.025)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(5)
+        proc.stdout.close()
+        proc.stderr.close()
+    (root / "tool-pause").unlink()
+    (root / "tool-variant").touch()
+    durable(error="replay_divergence")
+    assert journal_rows() == (rows, (None,))
+    (root / "tool-variant").unlink()
+
+    with sqlite3.connect(ledger) as writer:
+        writer.executescript("""
+            CREATE TRIGGER abort_reply BEFORE INSERT ON code_calls WHEN NEW.ordinal = 1
+            BEGIN SELECT RAISE(ABORT, 'fixture refuses durable reply'); END
+        """)
+    result = durable(error="tool_journal_unavailable")
+    assert result["stage"] == "step" and result["sqliteCode"] & 255 == 19
+    assert journal_rows() == (rows, (None,))
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("DROP TRIGGER abort_reply")
+    recovered = durable()
+    assert recovered == {"status": "completed", "output": "persistent replies\n"}
+    completed = journal_rows()
+    assert completed == (rows + [(1, {"ordinal": 1, "ok": True, "value": 2})], (2,))
+    assert durable() == recovered and journal_rows() == completed
+    durable(b"tools-durable-changed", error="replay_divergence")
+    for variant in ("tool-short", "tool-long"):
+        marker = root / variant
+        marker.touch()
+        durable(error="replay_divergence")
+        marker.unlink()
+        assert journal_rows() == completed
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(lambda _: durable(chain="concurrent"), range(6)))
+    assert outcomes == [recovered] * 6 and journal_rows("concurrent") == completed
+    wrong = root / "outside.sqlite"
+    with sqlite3.connect(wrong) as db:
+        db.execute("CREATE TABLE outside (value INTEGER)")
+    wrong.chmod(0o600)
+    durable(file=wrong, error="invalid_tool_journal")
+    with sqlite3.connect(wrong) as db:
+        assert db.execute("SELECT name FROM sqlite_schema").fetchall() == [("outside",)]
+    ledger.chmod(0o644)
+    durable(error="invalid_tool_journal")
+    ledger.chmod(0o600)
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("UPDATE code_calls SET reply = 'malformed' WHERE chain = 'demo' AND ordinal = 0")
+    durable(error="invalid_tool_journal")
+
+print("Code Mode passed host admission, engine arguments, tool framing and grants, durable replay, output limits, and cleanup.")
