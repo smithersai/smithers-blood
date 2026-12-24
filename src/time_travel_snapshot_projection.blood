@@ -1,0 +1,200 @@
+namespace smithers.time_travel;
+
+priv const snapshot_event: str = "flows.engine.snapshot-identified";
+priv const plan_event: str = "flows.engine.plan-recorded";
+priv const subgraph_event: str = "flows.engine.subgraph-appended";
+priv const max_projection_entries: u64 = 32768;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SnapshotProjectRequest {
+    pub run_id: str,
+    pub page_size: u64 = 200,
+    pub up_to: Option<u64> = .None,
+    pub max_entries: u64 = 4096,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SnapshotProjectError { InvalidInput, InvalidEvidence, Compacted, ResourceLimit, PersistenceFailed }
+
+@derive(std.Json)
+pub struct SnapshotProjectResult { pub anchors: u64 }
+
+pub service SnapshotProjector {
+    fn refresh(request: SnapshotProjectRequest) -> SnapshotProjectResult fails { SnapshotProjectError };
+}
+
+priv struct ProjectionLineage {
+    pointer: Option<str> = .None,
+    operation: Option<str> = .None,
+    plan: Option<str> = .None,
+}
+
+priv fn evidence_document(json: str) -> std.json.Value fails { SnapshotProjectError } {
+    if json.len() > 65536 { fail SnapshotProjectError.ResourceLimit }
+    let value = try { std.json.decode<std.json.Value>(json)? } catch {
+        std.json.Bad { .. } => fail SnapshotProjectError.InvalidEvidence,
+    }
+    if !(value is .Object { .. }) { fail SnapshotProjectError.InvalidEvidence }
+    move value
+}
+
+priv fn evidence_text(obj: std.json.Value, key: str) -> Option<str> fails { SnapshotProjectError } {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    let .Str { value } = field else { fail SnapshotProjectError.InvalidEvidence }
+    if !text_valid(value) { fail SnapshotProjectError.InvalidEvidence }
+    .Some(value.clone())
+}
+
+priv fn evidence_version(obj: std.json.Value) fails { SnapshotProjectError } {
+    let .Some(field) = obj.get_view("version") else { return }
+    let .Number { value } = field else { fail SnapshotProjectError.InvalidEvidence }
+    let n = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => fail SnapshotProjectError.InvalidEvidence }
+    if n != 1.0 { fail SnapshotProjectError.InvalidEvidence }
+}
+
+priv fn step_projection(mut lineages: std.Map<str, ProjectionLineage>, entry: smithers.journal.Entry)
+    -> Option<Snapshot> fails { SnapshotProjectError } {
+    let is_plan = entry.event_type == plan_event || entry.event_type == subgraph_event
+    if !is_plan && entry.event_type != snapshot_event { return .None }
+    let meta = evidence_document(entry.meta)?
+    let .Some(id) = evidence_text(meta, "lineageId")? else { fail SnapshotProjectError.InvalidEvidence }
+    let body = evidence_document(entry.payload)?
+    evidence_version(body)?
+    let state = lineages.get_cloned_str(id).unwrap_or(ProjectionLineage {})
+    if is_plan {
+        if evidence_text(body, "digest")? is .Some(digest) {
+            state.plan = .Some(digest.clone())
+            lineages.insert(id.clone(), move state)
+        }
+        return .None
+    }
+    if body.get_view("carried") is .Some(carried) && !(carried is .Bool { .. }) { fail SnapshotProjectError.InvalidEvidence }
+    let operation = evidence_text(body, "operationId")?
+    if evidence_text(body, "snapshotId")? is .Some(pointer) {
+        state.pointer = .Some(pointer.clone())
+        state.operation = move operation
+    }
+    let .Some(pointer) = state.pointer else { return .None }
+    let anchor = Snapshot { run_id: entry.run_id.clone(), frame: Frame { lineage_id: id.clone(), seq: entry.seq },
+        change_id: pointer.clone(), operation_id: state.operation.clone(), plan_digest: state.plan.clone() }
+    lineages.insert(move id, move state)
+    .Some(move anchor)
+}
+
+priv fn scan_projection(db: smithers.sqlite.Connection, request: SnapshotProjectRequest, mut lineages: std.Map<str, ProjectionLineage>,
+    after: Option<u64>, up_to: u64, plans_only: bool) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, smithers.journal.JournalError, SnapshotStoreError, SnapshotProjectError } {
+    let cursor = after
+    let visited = 0u64
+    let written = 0u64
+    let limit = if plans_only { max_projection_entries } else { request.max_entries }
+    let types: Vec<str> = if plans_only { [plan_event, subgraph_event] } else { [] }
+    loop {
+        if cursor is .Some(seq) && (seq >= up_to || seq >= max_seq - 1) { break }
+        let page = smithers.journal.read_entries_in(db, smithers.journal.EntriesOptions {
+            run_id: request.run_id.clone(), after: cursor, event_types: types.clone(), limit: request.page_size,
+        })?
+        let batch: Vec<Snapshot> = []
+        for row in page.entries {
+            if row.seq > up_to { return written + store_projection_batch(db, batch)? }
+            if visited == limit { fail SnapshotProjectError.ResourceLimit }
+            visited += 1
+            cursor = .Some(row.seq)
+            if step_projection(mut lineages, row)? is .Some(anchor) { batch.push(anchor.clone()) }
+        }
+        written += store_projection_batch(db, batch)?
+        if page.entries.is_empty() || !page.has_more { break }
+    }
+    written
+}
+
+priv fn store_projection_batch(db: smithers.sqlite.Connection, batch: Vec<Snapshot>) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, SnapshotStoreError } {
+    if batch.is_empty() { return 0 }
+    record_snapshots_in(db, batch)?
+    batch.len()
+}
+
+priv fn refresh_projection(path: str, request: SnapshotProjectRequest) -> SnapshotProjectResult
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.journal.JournalError, SnapshotStoreError, SnapshotProjectError } {
+    if !smithers.run_store.durable_identifier(request.run_id) || request.page_size == 0 || request.page_size > 200 ||
+        request.max_entries == 0 || request.max_entries > max_projection_entries ||
+        (request.up_to ?? 0) > max_seq { fail SnapshotProjectError.InvalidInput }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let latest = latest_per_lineage_in(db, request.run_id)?
+    let lineages = std.Map.new<str, ProjectionLineage>()
+    let high_water: Option<u64> = .None
+    for anchor in latest {
+        high_water = .Some(std.num.max(high_water ?? 0, anchor.frame.seq))
+        lineages.insert(anchor.frame.lineage_id.clone(), ProjectionLineage { pointer: .Some(anchor.change_id.clone()),
+            operation: anchor.operation_id.clone(), plan: anchor.plan_digest.clone() })
+    }
+    if high_water is .Some(mark) {
+        let _ = scan_projection(db, request, mut lineages, .None, mark, true)?
+    }
+    let anchors = scan_projection(db, request, mut lineages, high_water, request.up_to ?? (max_seq - 1), false)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    SnapshotProjectResult { anchors }
+}
+
+test "snapshot projection carries only its own lineage pointer and operation across interleaved plans" (seed: u64, mut tape: std.Tape) {
+    let ids = ["a", "b", "c", "d"]
+    let expected: Vec<ProjectionLineage> = std.Vec.filled(4, ProjectionLineage {})
+    let lineages = std.Map.new<str, ProjectionLineage>()
+    for seq in 0..24u64 {
+        let slot = tape.pick(ids.len())
+        let id = ids[slot]
+        let choice = tape.pick(5)
+        let pointer = "capture-$seq"
+        let op = "operation-$seq"
+        let digest = "plan-$seq"
+        let kind = if choice == 0 || choice == 1 { plan_event } else { snapshot_event }
+        let body = match choice {
+            0 => "{\"version\":1,\"digest\":\"$digest\"}",
+            1 => "{}",
+            2 => "{\"version\":1,\"snapshotId\":\"$pointer\",\"operationId\":\"$op\"}",
+            3 => "{\"snapshotId\":\"$pointer\"}",
+            _ => "{\"carried\":true,\"operationId\":\"ignored\"}",
+        }
+        if choice == 0 { expected[slot].plan = .Some(digest.clone()) }
+        if choice == 2 || choice == 3 {
+            expected[slot].pointer = .Some(pointer.clone())
+            expected[slot].operation = if choice == 2 { .Some(op.clone()) } else { .None }
+        }
+        let row = smithers.journal.Entry { run_id: "run", seq, event_id: "id-$seq", source_id: "source",
+            source_seq: seq, emitted_at_ms: seq, event_type: kind, payload: body, meta: "{\"lineageId\":\"$id\"}" }
+        let anchor = step_projection(mut lineages, row)?
+        let predicted = expected[slot].clone()
+        if choice < 2 || predicted.pointer.is_none() {
+            assert anchor.is_none()
+        } else {
+            let .Some(actual) = anchor else { assert false; return }
+            assert actual.frame.lineage_id == id && actual.frame.seq == seq
+            assert actual.change_id == predicted.pointer.unwrap_or("")
+            assert actual.operation_id == predicted.operation && actual.plan_digest == predicted.plan
+        }
+    }
+}
+
+pub layer SnapshotProjector.Sqlite(move path: str): SnapshotProjector
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn refresh(request: SnapshotProjectRequest) -> SnapshotProjectResult fails { SnapshotProjectError } {
+        try { refresh_projection(path, request)? } catch {
+            smithers.journal.JournalError.Compacted { .. } => fail SnapshotProjectError.Compacted,
+            smithers.journal.JournalError.InvalidEvent | smithers.journal.JournalError.DecodeFailed |
+            SnapshotStoreError.DecodeFailed | SnapshotStoreError.InvalidSnapshot => fail SnapshotProjectError.InvalidEvidence,
+            smithers.journal.JournalError.EntryLimit | smithers.journal.JournalError.PageLimit |
+            SnapshotStoreError.ResourceLimit => fail SnapshotProjectError.ResourceLimit,
+            SnapshotProjectError.InvalidInput => fail SnapshotProjectError.InvalidInput,
+            SnapshotProjectError.InvalidEvidence => fail SnapshotProjectError.InvalidEvidence,
+            SnapshotProjectError.ResourceLimit => fail SnapshotProjectError.ResourceLimit,
+            _ => fail SnapshotProjectError.PersistenceFailed,
+        }
+    }
+}
