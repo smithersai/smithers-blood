@@ -1,0 +1,63 @@
+namespace smithers.time_travel;
+
+@derive(std.Json)
+pub struct TerminalRecovery {
+    @std.Json(rename: "auditId")
+    pub audit: str,
+    pub outcome: str,
+}
+
+priv fn receipt_present(db: smithers.sqlite.Connection, id: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.flows_time_travel_receipts WHERE audit_id=?1 LIMIT 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(id.clone()))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn resolved_detail(audit: RewindAudit, committed: bool) -> str fails { SnapshotStoreError } {
+    let raw = parse_fork_json(audit.detail)?
+    let .Object { keys, values } = raw else { fail SnapshotStoreError.DecodeFailed }
+    let fields = std.json.object()
+    for index in 0..keys.len() {
+        let key = keys[index]
+        if key == "phase" || (!committed && key == "failure") { continue }
+        fields.push(key, values[index])
+    }
+    let phase = if committed { "completed" } else { "rolled_back" }
+    fields.push("phase", std.json.Value.Str { value: move phase })
+    if !committed {
+        fields.push("failure", std.json.Value.Str { value: "startup recovery rolled back an uncommitted rewind" })
+    }
+    encode_fork_json(fields.finish())?
+}
+
+priv fn resolve_terminal_rewind(path: str, id: str) -> TerminalRecovery
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !text_valid(id) { fail SnapshotStoreError.Invalid }
+    let schema = recovery_schema()?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let .Some(prior) = read_rewind_audit_in(db, id)? else { fail SnapshotStoreError.NotFound }
+    if prior.status != "in_progress" {
+        return TerminalRecovery { audit: id.clone(), outcome: "already_resolved" }
+    }
+    let .Some(status) = recovery_run_status(db, prior.run)? else { fail SnapshotStoreError.NotFound }
+    if status != "completed" && status != "failed" && status != "cancelled" { fail SnapshotStoreError.Busy }
+    let plan = build_recovery_plan(db, prior, schema)?
+    let .Some(committed) = plan.committed else {
+        if plan.route == "history_unavailable" { fail SnapshotStoreError.Busy }
+        fail SnapshotStoreError.DecodeFailed
+    }
+    if plan.children != 0 || (!committed && (plan.compensation || receipt_present(db, id)?)) {
+        return TerminalRecovery { audit: id.clone(), outcome: "needs_external_recovery" }
+    }
+    let status = if committed { "\"completed\"" } else { "\"failed\"" }
+    let patch = AuditPatch { status: move status, detail: resolved_detail(prior, committed)? }
+    update_rewind_audit_in(db, prior, patch)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    let outcome = if committed { "completed" } else { "rolled_back" }
+    TerminalRecovery { audit: id.clone(), outcome: move outcome }
+}

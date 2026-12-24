@@ -1,0 +1,194 @@
+namespace smithers.time_travel;
+
+@derive(std.Json)
+pub struct RecoveryPlan {
+    @std.Json(rename: "auditId")
+    pub audit: str,
+    @std.Json(rename: "runId")
+    pub run: str,
+    pub route: str,
+    @std.Json(omit_empty: true)
+    pub phase: Option<str> = .None,
+    @std.Json(rename: "archiveCommitted", omit_empty: true)
+    pub committed: Option<bool> = .None,
+    @std.Json(rename: "liveSuffix", omit_empty: true)
+    pub live_suffix: Option<bool> = .None,
+    @std.Json(rename: "pendingChildren")
+    pub children: u64 = 0,
+    @std.Json(rename: "hasCompensation")
+    pub compensation: bool = false,
+}
+
+pub service RecoveryPlans {
+    fn pending() -> Vec<RecoveryPlan> fails { SnapshotStoreError };
+    fn resolve_terminal(id: str) -> TerminalRecovery fails { SnapshotStoreError };
+}
+
+@derive(Copy)
+priv enum ArchiveEvidence {
+    Phase,
+    Empty,
+    Exact { seq: u64, generation: u64 },
+    Legacy { seq: Option<u64> },
+}
+
+priv fn recovery_archive_evidence(phase: str, suffix_count: u64, tail: Option<u64>, generation: Option<u64>) -> ArchiveEvidence {
+    if phase == "archive_committed" || phase == "completed" { return .Phase }
+    if suffix_count == 0 { return .Empty }
+    if tail is .Some(seq) && generation is .Some(old) { return .Exact { seq, generation: old } }
+    .Legacy { seq: tail }
+}
+
+priv fn recovery_quantity(detail: std.json.Value, field: str) -> Option<u64> {
+    let .Some(.Number { value }) = detail.get_view(field) else { return .None }
+    try {
+        let decimal = smithers.json_decimal(value.text)?
+        .Some(std.json.decode<u64>(decimal)?)
+    } catch {
+        smithers.JsonNumberError {} | std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn recovery_run_status(db: smithers.sqlite.Connection, run_id: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT status FROM main.flows_runs WHERE run_id=?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    smithers.sqlite.text(stmt, 0, 16)?
+}
+
+priv fn recovery_live_suffix(db: smithers.sqlite.Connection, audit: RewindAudit) -> Option<bool>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT EXISTS (SELECT 1 FROM main.flows_journal_events WHERE run_id=?1 AND seq>?2),
+          (SELECT max(seq) FROM main.flows_journal_checkpoints WHERE run_id=?1 AND compacted_at_ms IS NOT NULL)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(audit.run.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(audit.frame.seq))?
+    if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.DecodeFailed }
+    if smithers.sqlite.natural(stmt, 1)? is .Some(floor) && floor > 1 && audit.frame.seq < floor - 1 { return .None }
+    let .Some(present) = smithers.sqlite.natural(stmt, 0)? else { fail SnapshotStoreError.DecodeFailed }
+    .Some(present == 1)
+}
+
+priv fn recovery_committed(db: smithers.sqlite.Connection, run: str, expected: ArchiveEvidence, live: Option<bool>)
+    -> Option<bool>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    match expected {
+        .Phase => .Some(true),
+        .Empty => .Some(false),
+        .Exact { seq, generation } => .Some(archive_has_in(db,
+            ArchivePosition { run_id: run.clone(), seq, generation: .Some(generation) })?),
+        .Legacy { seq } => {
+            let .Some(suffix) = live else { return .None }
+            if suffix { return .Some(false) }
+            if seq is .Some(tail) {
+                return .Some(archive_has_in(db, ArchivePosition { run_id: run.clone(), seq: tail })?)
+            }
+            .Some(false)
+        },
+    }
+}
+
+priv fn recovery_route(terminal: bool, committed: Option<bool>, live: Option<bool>) -> str {
+    let .Some(done) = committed else { return "history_unavailable" }
+    if !done { return "roll_back" }
+    if terminal { return "complete" }
+    let .Some(suffix) = live else { return "history_unavailable" }
+    if suffix { "advanced" } else { "complete" }
+}
+
+priv fn build_recovery_plan(db: smithers.sqlite.Connection, audit: RewindAudit, schema: std.json.Value) -> RecoveryPlan
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let result = RecoveryPlan { audit: audit.id.clone(), run: audit.run.clone(), route: "invalid_detail" }
+    if audit.detail.is_empty() { return move result }
+    let detail = try { smithers.canonical.parse(audit.detail)? } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail SnapshotStoreError.ResourceLimit,
+        smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+        smithers.canonical.CanonicalError.NonFinite => return move result,
+    }
+    let .Some(projected) = project_effect_value(detail, schema) else { return move result }
+    let .Some(.Str { value: phase }) = projected.get_view("phase") else { return move result }
+    let .Some(suffix_count) = recovery_quantity(projected, "suffixCount") else { return move result }
+    result.phase = .Some(phase.clone())
+    if projected.get_view("pendingChildren") is .Some(.List { items }) {
+        result.children = std.buf.view_of(items).len()
+    }
+    result.compensation = projected.get_view("compensation").is_some()
+    let .Some(status) = recovery_run_status(db, audit.run)? else {
+        result.route = "missing_run"
+        return move result
+    }
+    let terminal = status == "completed" || status == "failed" || status == "cancelled"
+    let expected = recovery_archive_evidence(phase, suffix_count,
+        recovery_quantity(projected, "suffixTailSeq"), recovery_quantity(projected, "generation"))
+    let live = recovery_live_suffix(db, audit)?
+    let committed = recovery_committed(db, audit.run, expected, live)?
+    result.live_suffix = live
+    result.committed = committed
+    result.route = recovery_route(terminal, committed, live)
+    move result
+}
+
+priv fn recovery_schema() -> std.json.Value fails { SnapshotStoreError } {
+    try { smithers.canonical.parse(recovery_detail_schema)? } catch { _ => fail SnapshotStoreError.DecodeFailed }
+}
+
+priv fn pending_recovery_plans(path: str) -> Vec<RecoveryPlan>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    let schema = recovery_schema()?
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let audits = pending_audits_in(db)?
+    let output: Vec<RecoveryPlan> = []
+    let available = smithers.canonical.max_input_bytes - 2
+    for audit in audits {
+        let plan = build_recovery_plan(db, audit, schema)?
+        let cost = std.json.encode(plan).len() + 1
+        if cost > available { fail SnapshotStoreError.ResourceLimit }
+        available -= cost
+        output.push(move plan)
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move output
+}
+
+pub layer RecoveryPlans.Sqlite(move path: str): RecoveryPlans
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn resolve_terminal(id: str) -> TerminalRecovery fails { SnapshotStoreError } {
+        try { resolve_terminal_rewind(path, id)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+
+    fn pending() -> Vec<RecoveryPlan> fails { SnapshotStoreError } {
+        try { pending_recovery_plans(path)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+}
+
+test "rewind recovery selects generation evidence before consulting a live suffix" (seed: u64, mut tape: std.Tape) {
+    let mask = tape.pick(16)
+    let phase = if mask & 8 != 0 { "archive_committed" } else { "compensated" }
+    let count = if mask & 4 == 0 { 1u64 } else { 0u64 }
+    let tail: Option<u64> = if mask & 2 == 0 { .Some(tape.pick(30)) } else { .None }
+    let generation: Option<u64> = if mask & 1 == 0 { .Some(tape.pick(3)) } else { .None }
+    let evidence = recovery_archive_evidence(phase, count, tail, generation)
+    if mask >= 8 { assert evidence is .Phase }
+    else if mask >= 4 { assert evidence is .Empty }
+    else if mask == 0 { assert evidence is .Exact { seq, generation: g } && seq == tail.unwrap_or(0) && g == generation.unwrap_or(0) }
+    else { assert evidence is .Legacy { seq } && seq == tail }
+    assert recovery_route(false, .Some(true), .Some(true)) == "advanced"
+    assert recovery_route(true, .Some(true), .Some(true)) == "complete"
+}

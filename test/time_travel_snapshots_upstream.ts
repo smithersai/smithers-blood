@@ -16,6 +16,9 @@ const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
 const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
 const Travel = await import(join(flows, "time-travel/src/Migrations.ts"))
 const SqlStore = await import(join(flows, "time-travel/src/SqlTimeTravelStore.ts"))
+const Recovery = await import(join(flows, "time-travel/src/internal/Recovery.ts"))
+const RunStore = await import(join(flows, "run-store/src/RunStore.ts"))
+const SqlJournal = await import(join(flows, "journal/src/SqlJournal.ts"))
 const binary = resolve(process.argv[2])
 const scratch = mkdtempSync(join(realpathSync(tmpdir()), "blood-travel-upstream-"))
 
@@ -458,7 +461,48 @@ try {
     assert.deepEqual(answer, await expectedTruncation(frame, receipts))
     assert.deepEqual(currentRewind(blood), currentRewind(js))
   }
-  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations, rewind audits and two archive generations with seed ${seed}.`)
+  const recoveryCases = [
+    {id: "recover-generation-0", archived: 0, generation: 0, expected: "completed"},
+    {id: "recover-generation-1", archived: 0, generation: 1, expected: "rolled_back"},
+    {id: "recover-legacy", archived: 0, generation: undefined, expected: "completed"},
+    {id: "recover-no-suffix", archived: undefined, generation: undefined, expected: "rolled_back"},
+  ]
+  for (const path of [js, blood]) {
+    using sql = new Database(path)
+    for (const item of recoveryCases) {
+      const runId = `${item.id}:terminal`
+      const detail = {version: 1, phase: "compensated", originalStatus: "suspended", suffixCount: 1,
+        suffixTailSeq: 7, generation: item.generation, warnings: [], cancelledChildren: []}
+      sql.query("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES (?,'completed',0,?)")
+        .run(runId, JSON.stringify(runState(1)))
+      sql.query(`INSERT INTO flows_time_travel_audits (id,run_id,lineage_id,seq,status,detail_json)
+        VALUES (?,?,'lineage',3,'in_progress',?)`).run(item.id, runId, JSON.stringify(detail))
+      if (item.archived !== undefined) sql.query(`INSERT INTO flows_time_travel_archive
+        (run_id,generation,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json,archived_at_ms)
+        VALUES (?,?,7,?,'seed',0,0,'example','null','{}',8)`).run(runId, item.archived, `${item.id}:archived`)
+    }
+  }
+  const recoveredByJs = await Effect.runPromise(Recovery.recover({
+    owner: {hostId: "interop", pid: 39, nonce: "recovery-fixture"},
+    livenessEvidence: () => Effect.succeed(undefined),
+  }).pipe(Effect.provide(SqlStore.layer), Effect.provide(RunStore.layer),
+    Effect.provide(SqlJournal.layer({capacity: 16, overflow: "reject"})),
+    Effect.provide(DurableWriter.layer()), Effect.provide(database(js))))
+  const jsClassification = new Map(recoveredByJs.map(row => [
+    row.auditId, row._tag === "Completed" ? "completed" : row._tag === "RolledBack" ? "rolled_back" : row._tag,
+  ]))
+  for (const item of recoveryCases) {
+    assert.equal(jsClassification.get(item.id), item.expected)
+    assert.deepEqual(native(blood, ["time-travel", "recover-terminal"], {id: item.id}),
+      {auditId: item.id, outcome: item.expected})
+  }
+  const settledAudits = (path: string) => {
+    using sql = new Database(path)
+    return sql.query("SELECT id,status,detail_json FROM flows_time_travel_audits WHERE id LIKE 'recover-%' ORDER BY id")
+      .all().map(row => ({...row, detail_json: JSON.parse(row.detail_json)}))
+  }
+  assert.deepEqual(settledAudits(blood), settledAudits(js))
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations, rewind audits, terminal recovery and two archive generations with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
