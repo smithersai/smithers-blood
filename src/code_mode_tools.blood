@@ -16,10 +16,12 @@ pub struct Invocation {
 pub enum ToolResult {
     Succeeded { value: str },
     Refused { code: str, message: str },
+    Retryable { code: str, message: str },
 }
 
 /// This scope is bound by the trusted host. Implementations accept read-only work
 /// and must respect the invocation deadline before returning data to the cell.
+/// Durable mode retains complete replies, so it accepts only data safe to persist.
 pub service ReadOnlyTools {
     fn invoke(call: Invocation) -> ToolResult;
 }
@@ -103,31 +105,39 @@ priv fn refusal(ordinal: u64, code: str, message: str) -> str {
     "$encoded\n"
 }
 
-priv fn invoke_tool(request: ToolInput, catalog: Vec<str>, ordinal: u64, limit: u64) -> str needs { ReadOnlyTools } {
+priv struct ToolResponse { wire: str, retryable: bool = false }
+
+priv fn bounded_refusal(ordinal: u64, code: str, message: str) -> str {
+    if code.len() > max_tool_frame || message.len() > max_tool_frame - code.len() {
+        return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.")
+    }
+    let wire = refusal(ordinal, code, message)
+    if wire.len() > max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
+    move wire
+}
+
+priv fn invoke_tool(request: ToolInput, catalog: Vec<str>, ordinal: u64, limit: u64) -> ToolResponse needs { ReadOnlyTools } {
     if !is_allowed(catalog, request.flow) {
-        return refusal(ordinal, "tool_unavailable", "The cell has no grant for that tool.")
+        return ToolResponse { wire: refusal(ordinal, "tool_unavailable", "The cell has no grant for that tool.") }
     }
-    let response = match ReadOnlyTools.invoke(Invocation { ordinal, flow: request.flow.clone(),
+    match ReadOnlyTools.invoke(Invocation { ordinal, flow: request.flow.clone(),
         input: request.input.clone(), remaining_ns: limit }) {
-        .Succeeded { value } => {
-            if value.len() > max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
-            let canonical = try { smithers.canonical.encode(smithers.canonical.parse(value)?)? } catch {
-                smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
-                smithers.canonical.CanonicalError.NonFinite | smithers.canonical.CanonicalError.ResourceLimit =>
-                    return refusal(ordinal, "invalid_result", "The tool returned invalid JSON."),
-            }
-            let encoded = std.json.encode(ToolReply { ordinal, ok: true, value: move canonical })
-            "$encoded\n"
-        },
-        .Refused { code, message } => {
-            if code.len() > max_tool_frame || message.len() > max_tool_frame - code.len() {
-                return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.")
-            }
-            refusal(ordinal, code, message)
-        },
+        .Succeeded { value } => ToolResponse { wire: bounded_tool_value(ordinal, value) },
+        .Refused { code, message } => ToolResponse { wire: bounded_refusal(ordinal, code, message) },
+        .Retryable { code, message } => ToolResponse { wire: bounded_refusal(ordinal, code, message), retryable: true },
     }
-    if response.len() > max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
-    move response
+}
+
+priv fn bounded_tool_value(ordinal: u64, value: str) -> str {
+    if value.len() > max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
+    let canonical = try { smithers.canonical.encode(smithers.canonical.parse(value)?)? } catch {
+        smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+        smithers.canonical.CanonicalError.NonFinite | smithers.canonical.CanonicalError.ResourceLimit =>
+            return refusal(ordinal, "invalid_result", "The tool returned invalid JSON."),
+    }
+    let encoded = std.json.encode(ToolReply { ordinal, ok: true, value: move canonical })
+    if encoded.len() >= max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
+    "$encoded\n"
 }
 
 @derive(std.Json)
@@ -149,7 +159,8 @@ priv fn durable_tool_reply(link: LinkIdentity, request: ToolInput, catalog: Vec<
     let budget = remaining(started)
     if budget == 0 { fail GuestError.TimedOut }
     let response = invoke_tool(request, catalog, ordinal, budget)
-    try { ToolJournal.settle(link, ordinal, id, response)? } catch { error => fail GuestError.Journal { error } }
+    if response.retryable { fail GuestError.ToolRetry }
+    try { ToolJournal.settle(link, ordinal, id, response.wire)? } catch { error => fail GuestError.Journal { error } }
 }
 
 @derive(Copy, Eq)
@@ -173,4 +184,26 @@ test "Code Mode tool admission requires an exact grant and a bounded ordinal" (s
     let names: Vec<str> = ["read", "read-file"]
     let expected = (index == 0 || index == 2) && calls <= 15 && remaining != 0
     assert (is_allowed(names, cases[index]) && tool_slot(calls, remaining)) == expected
+}
+
+
+priv layer ReadOnlyTools.TransientForTest: ReadOnlyTools {
+    fn invoke(_call: Invocation) -> ToolResult { .Retryable { code: "timeout", message: "Wait and retry." } }
+}
+
+priv layer ToolJournal.UnsettledForTest: ToolJournal {
+    fn pin(_link: LinkIdentity) fails { ToolJournalError } {}
+    fn lookup(_link: LinkIdentity, _ordinal: u64, _identity: str) -> Option<str> fails { ToolJournalError } { .None }
+    fn settle(_link: LinkIdentity, _ordinal: u64, _identity: str, _reply: str) -> str fails { ToolJournalError } {
+        fail ToolJournalError.InvalidJournal
+    }
+    fn finish(_link: LinkIdentity, _count: u64) fails { ToolJournalError } { fail ToolJournalError.InvalidJournal }
+}
+
+test "a transient tool failure leaves its durable slot open" {
+    provide { std.sys.Clock.Fixed, smithers.keys.Digest.Native, ReadOnlyTools.TransientForTest, ToolJournal.UnsettledForTest } {
+        let link = LinkIdentity { address: LinkAddress { chain: "test", index: 0 }, script_digest: "test", catalog_digest: "test" }
+        let result = try { durable_tool_reply(link, ToolInput { flow: "echo", input: "null" }, ["echo"], 0, 0)? }
+        assert result is .Err(GuestError.ToolRetry)
+    }
 }

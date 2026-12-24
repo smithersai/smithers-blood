@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory(prefix="blood-code-mode-") as scratch:
     root = Path(scratch).resolve()
     driver = root / "docker"
     driver.write_text(f"#!{sys.executable}\n" + r'''
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -56,7 +57,10 @@ elif args[0] == "run":
             os.write(1, line + b"\n")
 
         def request(flow, value):
-            send(b"@smithers.call " + json.dumps({"flow": flow, "input": value}).encode())
+            frame = b"@smithers.call " + json.dumps({"flow": flow, "input": value}).encode()
+            os.write(1, frame[:20])
+            time.sleep(0.002)
+            send(frame[20:])
             return json.loads(sys.stdin.buffer.readline())
 
         if source == b"tools-no-header":
@@ -81,15 +85,36 @@ elif args[0] == "run":
                 assert missing["ordinal"] == 2 and not missing["ok"] and missing["error"]["code"] == "invalid_input"
                 assert request("count-lines", "first\nsecond") == {"ordinal": 3, "ok": True, "value": 2}
                 os.write(1, b"returned only guest logs")
-            elif source in (b"tools-durable", b"tools-durable-changed"):
+            elif source in (b"tools-durable", b"tools-durable-changed", b"tools-race"):
+                if (root / "tool-hot-wait").exists():
+                    (root / "tool-hot-ready").touch()
+                    deadline = time.monotonic() + 8
+                    while not (root / "tool-hot-resume").exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.01)
                 tag = "changed" if (root / "tool-variant").exists() else "initial"
+                if source == b"tools-race":
+                    counter = root / "tool-race-counter"
+                    with counter.open("a+") as slots:
+                        fcntl.flock(slots, fcntl.LOCK_EX)
+                        slots.seek(0)
+                        tag = f"contender-{len(slots.read().splitlines())}"
+                        slots.write(tag + "\n")
+                    deadline = time.monotonic() + 5
+                    while len(counter.read_text().splitlines()) < 2:
+                        assert time.monotonic() < deadline
+                        time.sleep(0.01)
                 assert request("echo", tag) == {"ordinal": 0, "ok": True, "value": tag}
                 if (root / "tool-pause").exists():
                     name = next(arg[7:] for arg in args if arg.startswith("--name="))
                     (root / name).write_text(str(os.getpid()))
                     time.sleep(60)
+                if (root / "tool-resource-stop").exists():
+                    sys.exit(137)
                 if not (root / "tool-short").exists():
                     assert request("count-lines", "first\nsecond") == {"ordinal": 1, "ok": True, "value": 2}
+                if (root / "tool-null").exists():
+                    assert request("echo", None) == {"ordinal": 2, "ok": True, "value": None}
                 if (root / "tool-long").exists():
                     request("echo", None)
                 send(b"persistent replies")
@@ -323,9 +348,80 @@ else:
         marker.unlink()
         assert journal_rows() == completed
 
+    (root / "tool-resource-stop").touch()
+    assert durable() == {"status": "terminated", "output": ""}
+    assert journal_rows() == completed
+    (root / "tool-resource-stop").unlink()
+
+    (root / "tool-null").touch()
+    assert durable(chain="nullable") == recovered
+    assert durable(chain="nullable") == recovered
+    assert journal_rows("nullable") == (completed[0] + [(2, {"ordinal": 2, "ok": True, "value": None})], (3,))
+    (root / "tool-null").unlink()
+
     with ThreadPoolExecutor(max_workers=4) as pool:
         outcomes = list(pool.map(lambda _: durable(chain="concurrent"), range(6)))
     assert outcomes == [recovered] * 6 and journal_rows("concurrent") == completed
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rivals = list(pool.map(lambda _: subprocess.run(durable_args(chain="racing-inputs"), input=b"tools-race",
+                          capture_output=True, timeout=14), range(2)))
+    assert sorted(rival.returncode for rival in rivals) == [0, 1], rivals
+    assert any(rival.stderr and json.loads(rival.stderr)["error"] == "replay_divergence" for rival in rivals)
+    rows, seal = journal_rows("racing-inputs")
+    assert seal == (2,) and rows[0][1]["value"] in ("contender-0", "contender-1") and rows[1] == completed[0][1]
+
+    # Leave a real SQLite hot rollback journal after pin but before the first
+    # replay lookup. The writer connection must restore the committed replies.
+    with sqlite3.connect(ledger) as db:
+        db.execute("CREATE TABLE recovery_payload (body TEXT NOT NULL)")
+        db.executemany("INSERT INTO recovery_payload VALUES (?)", [("x" * 3000,)] * 96)
+    (root / "tool-hot-wait").touch()
+    process = subprocess.Popen(durable_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    writer = None
+    try:
+        process.stdin.write(b"tools-durable")
+        process.stdin.close()
+        deadline = time.monotonic() + 8
+        while not (root / "tool-hot-ready").exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.025)
+        crash_code = (
+            "import sqlite3,sys,time; from pathlib import Path; "
+            "db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA cache_size=1'); "
+            "db.execute('BEGIN IMMEDIATE'); db.execute('UPDATE recovery_payload SET body = ?', ('y'*3000,)); "
+            "db.execute(\"UPDATE code_calls SET reply='corrupt' WHERE chain='demo' AND ordinal=0\"); "
+            "db.execute('UPDATE recovery_payload SET body = ?', ('z'*3000,)); "
+            "Path(sys.argv[2]).touch(); time.sleep(90)"
+        )
+        ready = root / "dirty-sqlite"
+        writer = subprocess.Popen([sys.executable, "-c", crash_code, ledger, ready],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            assert time.monotonic() < deadline and writer.poll() is None
+            time.sleep(0.025)
+        writer.kill()
+        writer.wait(5)
+        hot = Path(str(ledger) + "-journal")
+        assert hot.stat().st_size > 512
+        with hot.open("rb") as journal_file:
+            assert journal_file.read(8) == bytes.fromhex("d9d505f920a163d7")
+        (root / "tool-hot-resume").touch()
+        assert process.wait(10) == 0 and not process.stderr.read(), process.returncode
+        assert json.loads(process.stdout.read()) == recovered
+        assert not hot.exists() and journal_rows() == completed
+        with sqlite3.connect(ledger) as db:
+            assert db.execute("SELECT DISTINCT substr(body, 1, 1) FROM recovery_payload").fetchall() == [("x",)]
+    finally:
+        for child in (writer, process):
+            if child is not None:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(5)
+                child.stdout.close()
+                child.stderr.close()
+    (root / "tool-hot-wait").unlink()
+
     wrong = root / "outside.sqlite"
     with sqlite3.connect(wrong) as db:
         db.execute("CREATE TABLE outside (value INTEGER)")

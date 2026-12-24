@@ -74,6 +74,10 @@ theorem shorter_execution_cannot_complete (prior observed : Nat) (isShort : obse
     finish prior observed committed = false := by
   simp [finish, Nat.ne_of_gt isShort]
 
+theorem longer_execution_cannot_complete (prior observed : Nat) (isLong : prior < observed) (committed : Bool) :
+    finish prior observed committed = false := by
+  simp [finish, Nat.ne_of_lt isLong]
+
 theorem exact_prefix_completes_after_commit (count : Nat) :
     finish count count true = true := by
   simp [finish]
