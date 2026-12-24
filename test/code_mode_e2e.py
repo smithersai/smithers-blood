@@ -50,7 +50,7 @@ elif args[:2] == ["container", "rm"]:
     print(args[-1])
 elif args[0] == "run":
     assert "BLOOD_CODE_MODE_HOST_FIXTURE" not in os.environ
-    if args[-2] in ("--tools", "--system-tools"):
+    if args[-2] in ("--tools", "--system-tools", "--validate"):
         source = sys.stdin.buffer.read(int(args[-1]))
         assert len(source) == int(args[-1])
 
@@ -64,7 +64,25 @@ elif args[0] == "run":
             send(frame[20:])
             return json.loads(sys.stdin.buffer.readline())
 
-        if source == b"tools-no-header":
+        if args[-2] == "--validate":
+            if source == b"validate-invalid":
+                send(b"@smithers.code/1 compile_failed")
+                send(b"fixture compiler rejected the cell")
+                sys.exit(40)
+            if source == b"validate-bad-exit":
+                send(b"@smithers.code/1 validated")
+                sys.exit(40)
+            if source == b"validate-ready":
+                send(b"@smithers.code/1 ready")
+                send(b'@smithers.call {"flow":"echo","input":1}')
+                assert not select.select([sys.stdin], [], [], 0.1)[0]
+            elif source == b"validate-extra-output":
+                send(b"@smithers.code/1 validated")
+                send(b"unexpected program output")
+            else:
+                assert source == b"validate-good"
+                send(b"@smithers.code/1 validated")
+        elif source == b"tools-no-header":
             send(b"not a trusted start")
             send(b"@smithers.code/1 ready")
             send(b'@smithers.call {"flow":"echo","input":1}')
@@ -309,6 +327,17 @@ else:
     tool_status(b"tools-roundtrip", "completed", "returned only guest logs")
     tool_status(b"tools-budget", "call_limit", "")
     tool_status(b"tools-compile-failure", "compile_failed", '@smithers.call {"flow":"echo","input":1}\n')
+
+    for source, expected in [
+        (b"validate-good", {"status": "validated", "output": ""}),
+        (b"validate-invalid", {"status": "compile_failed", "output": "fixture compiler rejected the cell\n"}),
+        (b"validate-ready", {"status": "protocol_failed", "output": ""}),
+        (b"validate-extra-output", {"status": "protocol_failed", "output": ""}),
+        (b"validate-bad-exit", {"status": "protocol_failed", "output": ""}),
+    ]:
+        result = subprocess.run([binary, "code-mode", driver, socket, image, "--validate"], input=source,
+                                capture_output=True, timeout=15)
+        assert result.returncode == 0 and not result.stderr and json.loads(result.stdout) == expected, result
     tool_status(b"tools-no-header", "protocol_failed")
     for scenario in (b"tools-overflow", b"tools-nonutf8", b"tools-unpaired", b"tools-missing",
                      b"tools-ordinal", b"tools-unterminated"):

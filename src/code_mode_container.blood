@@ -51,7 +51,7 @@ priv fn engine_command(config: ContainerConfig, timeout_ns: u64) -> std.sys.Comm
     command
 }
 
-priv fn guest_command(config: ContainerConfig, name: str, source_size: Option<u64>, system_tools: bool) -> std.sys.Command {
+priv fn guest_command(config: ContainerConfig, name: str, source_size: Option<u64>, program: Program) -> std.sys.Command {
     let command = engine_command(config, wall_limit_ns)
     for value in ["run", "--rm", "--init", "--interactive", "--pull=never", "--runtime=runsc", "--network=none",
         "--ipc=none", "--cgroupns=private", "--read-only", "--no-healthcheck", "--cap-drop=ALL",
@@ -67,7 +67,8 @@ priv fn guest_command(config: ContainerConfig, name: str, source_size: Option<u6
     std.sys.arg(mut command, config.image)
     for value in ["--signal=KILL", "20s", "/bin/sh", "/opt/smithers-code/run"] { std.sys.arg(mut command, value) }
     if source_size is .Some(size) {
-        std.sys.arg(mut command, if system_tools { "--system-tools" } else { "--tools" })
+        let mode = if program.compile_only { "--validate" } else if program.system_tools { "--system-tools" } else { "--tools" }
+        std.sys.arg(mut command, mode)
         std.sys.arg(mut command, "$size")
     }
     command
@@ -130,8 +131,12 @@ priv fn process_guest_line(mut child: std.sys.IoChild, mut stream: ToolStream, l
     program: Program, started: u64, complete: bool)
     needs { std.sys.Clock, ReadOnlyTools, ToolJournal, smithers.keys.Digest } fails { GuestError } {
     let text = std.text.from_utf8_lossy(line.view_of())
+    if program.compile_only && stream.header == .Validated { fail GuestError.Protocol }
     if stream.header == .Header && complete {
         stream.header = startup_line(text)
+        if (program.compile_only && stream.header == .Ready) || (!program.compile_only && stream.header == .Validated) {
+            fail GuestError.Protocol
+        }
         if stream.header != .Unrecognized { return }
     } else if stream.header == .Ready && text.starts_with(frame_prefix) {
         if !complete { fail GuestError.Protocol }
@@ -220,7 +225,7 @@ priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> E
     let framed = program.tools.is_some()
     let source_size: Option<u64> = if framed { .Some(program.source.len()) } else { .None }
     let child = try {
-        std.sys.spawn_io(guest_command(config, name, source_size, program.system_tools), std.sys.SpawnOptions {
+        std.sys.spawn_io(guest_command(config, name, source_size, program), std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
         })?
     } catch { _ => fail SandboxError.Unavailable { stage: .Launch } }
@@ -249,6 +254,8 @@ priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> E
         },
     }
     let status = match exit {
+        .Code { code: 0 } if program.compile_only => compile_validation_status(output.protocol, true, output.calls),
+        .Code { code: 40 } if program.compile_only => compile_validation_status(output.protocol, false, output.calls),
         .Code { code: 0 } => if framed && output.protocol != .Ready { "protocol_failed" } else { "completed" },
         .Code { code: 40 } => "compile_failed",
         .Code { code: 41 } => "program_failed",
@@ -262,4 +269,21 @@ priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> E
     let transition: Option<CellTransition> = if status == "completed" && program.frame_transitions { .Some(output.transition.unwrap_or(.Continue)) }
         else { .None }
     Execution { status, output: move output.output, transition }
+}
+
+priv fn compile_validation_status(protocol: ToolStreamState, success: bool, calls: u64) -> str {
+    if calls != 0 { return "protocol_failed" }
+    if success && protocol == .Validated { return "validated" }
+    if !success && protocol == .CompileFailed { return "compile_failed" }
+    "protocol_failed"
+}
+
+test "compiler-only mode accepts exact exit and protocol evidence without calls" (seed: u64, mut tape: std.Tape) {
+    let states: Vec<ToolStreamState> = [.Header, .Ready, .CompileFailed, .Validated, .Unrecognized]
+    let protocol = states[tape.pick(states.len())]
+    let success = tape.pick(2) == 0
+    let calls = tape.pick(2)
+    let status = compile_validation_status(protocol, success, calls)
+    assert (status == "validated") == (success && protocol == .Validated && calls == 0)
+    assert (status == "compile_failed") == (!success && protocol == .CompileFailed && calls == 0)
 }

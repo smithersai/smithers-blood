@@ -31,6 +31,23 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 hello = run(hello_source)
 assert hello == {"status": "completed", "output": "from Blood Code Mode\n"}, hello
 
+validation_source = b'''namespace cell;
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let _ = cell.ctx.Client.new()
+    std.sys.Stdio.eprintln("This would print if the program ran")
+    7
+}
+'''
+validated = subprocess.run(prefix + ["--validate"], input=validation_source, capture_output=True, timeout=50)
+assert validated.returncode == 0 and not validated.stderr, validated
+assert json.loads(validated.stdout) == {"status": "validated", "output": ""}
+invalid = subprocess.run(prefix + ["--validate"], input=b"namespace cell; pub fn main() -> u8 { invalid syntax }",
+                         capture_output=True, timeout=50)
+assert invalid.returncode == 0 and not invalid.stderr, invalid
+assert json.loads(invalid.stdout)["status"] == "compile_failed" and json.loads(invalid.stdout)["output"]
+executed = run(validation_source.decode(), tools=True)
+assert executed == {"status": "program_failed", "output": "This would print if the program ran\n"}, executed
+
 tool_fixture = Path(__file__).with_name("fixtures") / "code_mode_tools.blood.fixture"
 called = run(tool_fixture.read_text(), tools=True)
 assert called == {"status": "completed", "output": "three Blood tool replies verified\n"}, called

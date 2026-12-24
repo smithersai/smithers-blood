@@ -44,7 +44,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay across budgeted agent session frames | General chain schedule, model attempt recovery, and compaction |
 | `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |
-| `@smthrs/harness` | Authored Blood cell extraction, gVisor execution, replayable read-only calls, completion or parking proposals, and a native session command | Durable prompt context and steering, live model routing, and full flow/tool catalog in the sandbox broker |
+| `@smthrs/harness` | Authored Blood cell extraction, compiler-only validation and execution in gVisor, replayable read-only calls, completion or parking proposals, and a native session driver | Durable steering and semantic prompt compaction, configurable model routing, and full flow/tool catalog in the sandbox broker |
 | `@smthrs/harness-detect` | | Installed harness detection, account probes, and model constraints |
 | `@smthrs/integrations` | | GitHub and Telegram adapters, including authenticated integration contract tests |
 | `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |
