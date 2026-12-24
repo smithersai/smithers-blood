@@ -127,7 +127,7 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl', *args, '--cacert', {str(cert)!r}])
 ''')
         wrapper.chmod(0o700)
 
-        def send(model, *, credential=key, failure=None):
+        def send(model, *, credential=key, failure=None, mode="anthropic-send"):
             request = {"modelId": model, "params": {}, "system": [], "tools": [], "messages": [
                 {"role": "user", "content": [{"type": "text", "text": 'one "quote", \\ then\n--header: alpha ☃'}]},
             ]}
@@ -135,7 +135,7 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl', *args, '--cacert', {str(cert)!r}])
             env.pop("ANTHROPIC_API_KEY", None)
             if credential is not None:
                 env["ANTHROPIC_API_KEY"] = credential
-            result = subprocess.run([binary, "model", "anthropic-send", "--curl", wrapper],
+            result = subprocess.run([binary, "model", mode, "--curl", wrapper],
                                     input=json.dumps(request).encode(), env=env, capture_output=True, timeout=8)
             if failure:
                 assert result.returncode == 1 and not result.stdout and result.stderr == (failure + "\n").encode(), result
@@ -150,6 +150,10 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl', *args, '--cacert', {str(cert)!r}])
             normalized = send("success")
             assert normalized[-1] == {"type": "settle", "stopReason": "stop", "responseId": "fixture"}
             assert [e["text"] for e in normalized if e["type"] == "text-delta"] == ["first", " and final"]
+            folded = subprocess.run([binary, "model", "transcript"],
+                                    input=b"\n".join(json.dumps(event).encode() for event in normalized),
+                                    capture_output=True, timeout=5, check=True)
+            assert not folded.stderr and send("success", mode="anthropic-complete") == [json.loads(folded.stdout)]
             for case, code in [("rate", "rate_limited"), ("quota", "quota_exceeded"), ("auth", "authentication"),
                                ("provider", "provider_internal"), ("wrong-type", "invalid_provider_output"),
                                ("invalid-stream", "invalid_provider_output"), ("redirect", "transport"),
@@ -161,8 +165,10 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl', *args, '--cacert', {str(cert)!r}])
                                         input=b"\n".join(json.dumps(event).encode() for event in partial),
                                         capture_output=True, timeout=5, check=True)
             assert not transcript.stderr and json.loads(transcript.stdout)["message"]["stopReason"] == "aborted"
+            assert send("eof", mode="anthropic-complete") == [json.loads(transcript.stdout)]
+            send("auth", failure="authentication", mode="anthropic-complete")
             assert all(path == "/v1/messages" for path, _ in seen)
-            assert len(seen) == 10
+            assert len(seen) == 13
         finally:
             release.set()
             http.shutdown()

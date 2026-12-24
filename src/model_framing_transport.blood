@@ -57,6 +57,10 @@ pub service ModelEventSink {
     fn emit(encoded: str) fails { ModelError };
 }
 
+pub layer ModelEventSink.Quiet: ModelEventSink {
+    fn emit(_event: str) fails { ModelError } {}
+}
+
 pub layer ModelEventSink.Stdio: ModelEventSink needs { std.sys.Stdio } {
     fn emit(encoded: str) fails { ModelError } {
         let bytes = std.bytes.Bytes.new()
@@ -80,6 +84,7 @@ priv struct AnthropicReceiver {
     decoder: FrameDecoder,
     stream: AnthropicStream = AnthropicStream {},
     available: u64,
+    transcript: Option<Transcript> = .None,
 }
 
 priv fn new_anthropic_receiver() -> AnthropicReceiver fails { ModelError } {
@@ -90,16 +95,49 @@ priv fn received_anthropic_terminal(receiver: AnthropicReceiver) -> bool {
     receiver.stream.finished() || receiver.decoder.finished()
 }
 
+priv fn forward_anthropic_event(mut receiver: AnthropicReceiver, event: ModelEvent) needs { ModelEventSink } fails { ModelError } {
+    let state = std.Option.take(mut receiver.transcript)
+    if move state is .Some(transcript) {
+        transcript.accept(event)?
+        receiver.transcript = .Some(move transcript)
+    }
+    emit_provider_event(event, mut receiver.available)?
+}
+
+test "in-process Anthropic collection matches the transcript of delivered events" (seed: u64, mut tape: std.Tape) {
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    let local = Transcript { indexes: std.SecureMap.with_key(key) }
+    let receiver = new_anthropic_receiver()?
+    receiver.transcript = .Some(Transcript { indexes: std.SecureMap.with_key(key) })
+    let events: Vec<ModelEvent> = []
+    for at in 0..tape.pick(22) {
+        match tape.pick(4) {
+            0 => events.push(.TextDelta { id: "answer", text: "$at 雪" }),
+            1 => events.push(.Usage { counters: Usage { output_tokens: .Some(at.to_f64()) } }),
+            2 => events.push(.Settle { stop_reason: .Stop, response_id: .Some("response-$at") }),
+            _ => events.push(.Retry { attempt: at.to_i64(), code: "transport" }),
+        }
+    }
+    provide { ModelEventSink.Quiet } {
+        for event in events {
+            local.accept(decode_model_event(std.json.encode(event))?)?
+            forward_anthropic_event(mut receiver, event)?
+        }
+    }
+    let .Some(collected) = std.Option.take(mut receiver.transcript) else { assert false; return }
+    assert std.json.encode(Transcript.finish(move collected)) == std.json.encode(local.finish())
+}
+
 priv fn feed_anthropic_receiver(mut receiver: AnthropicReceiver, bytes: [u8]) needs { ModelEventSink } fails { ModelError } {
     for frame in receiver.decoder.feed(bytes)? {
-        for event in receiver.stream.accept(frame)? { emit_provider_event(event, mut receiver.available)? }
+        for event in receiver.stream.accept(frame)? { forward_anthropic_event(mut receiver, event)? }
         if receiver.stream.finished() { break }
     }
 }
 
 priv fn finish_anthropic_receiver(mut receiver: AnthropicReceiver) needs { ModelEventSink } fails { ModelError } {
     let _ = receiver.decoder.finish()?
-    for event in receiver.stream.halt() { emit_provider_event(event, mut receiver.available)? }
+    for event in receiver.stream.halt() { forward_anthropic_event(mut receiver, event)? }
 }
 
 pub fn decode_anthropic_stream() needs { FrameTransport, ModelEventSink } fails { ModelError } {

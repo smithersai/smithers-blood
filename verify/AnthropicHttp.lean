@@ -82,4 +82,18 @@ theorem header_consumption_is_bounded (ceiling : Nat) (s after : Headers) (delim
       simp
       omega
 
+/-- The live collector feeds each event to `Transcript.accept` before sending
+    that event through the same normalized encoder as the CLI stream. The
+    comparison assumes encoded model events round trip through the decoder. -/
+def delivered {E : Type} (roundTrip : E → E) (events : List E) : List E := events.map roundTrip
+
+theorem live_collection_equals_delivered_transcript {E S : Type} (roundTrip : E → E) (accept : S → E → S)
+    (state : S) (events : List E) (exactEvent : ∀ event, roundTrip event = event) :
+    events.foldl accept state = (delivered roundTrip events).foldl accept state := by
+  have exactMap : delivered roundTrip events = events := by
+    induction events with
+    | nil => rfl
+    | cons event rest prior => simpa [delivered, exactEvent] using congrArg (List.cons event) prior
+  rw [exactMap]
+
 end Smithers.AnthropicHttp
