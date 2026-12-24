@@ -38,7 +38,8 @@ with tempfile.TemporaryDirectory(prefix="blood-control-summary-") as scratch:
         for fixture in ("run_store_v1001.sql", "run_store_v1003.sql", "journal_writer.sql"):
             writer.executescript((fixtures / fixture).read_text())
         writer.executescript("""
-            ALTER TABLE flows_runs ADD COLUMN execution_flow TEXT;
+            ALTER TABLE flows_runs ADD COLUMN execution_flow TEXT
+                GENERATED ALWAYS AS (json_extract(state_json, '$.flowName')) VIRTUAL;
             ALTER TABLE flows_runs ADD COLUMN waiting_request TEXT;
             CREATE TABLE flows_run_parents (seq INTEGER PRIMARY KEY, parent_id TEXT, child_id TEXT);
             CREATE TABLE control_runs (run_id TEXT PRIMARY KEY, created_seq INTEGER, principal_id TEXT, principal_kind TEXT);
@@ -46,12 +47,12 @@ with tempfile.TemporaryDirectory(prefix="blood-control-summary-") as scratch:
         """)
 
         def row(run, state, *, status="pending", time=7, parent=None, lineage=None, index=None, reason=None, wait=None,
-                request=None, flow=None, finished=None):
+                request=None, finished=None):
             writer.execute("""INSERT INTO flows_runs
                 (run_id, state_json, status, created_at_ms, parent_run_id, lineage_id, round_ordinal, waiting_reason,
-                 waiting_token, waiting_request, execution_flow, finished_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run, json.dumps(state), status, time, parent, lineage, index, reason, wait, request, flow, finished))
+                 waiting_token, waiting_request, finished_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run, json.dumps(state), status, time, parent, lineage, index, reason, wait, request, finished))
 
         control = {"runId": root, "flowId": "Parent", "status": "accepted", "createdAt": 7, "updatedAt": 9,
                    "planDigest": "accepted-plan", "launchedBy": {"id": "previous", "kind": "user"}}
@@ -59,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="blood-control-summary-") as scratch:
         row("bridge", {"flowName": "Bridge"}, time=9)
         approval_token = token("Approve-雪", "approval", "WaitFor/Review-雪#2")
         row("approval", {"flowName": "Approve-雪"}, status="suspended", time=11,
-            reason="approval", wait=approval_token, request='{"question":"continue?"}', flow="Approve-雪")
+            reason="approval", wait=approval_token, request='{"question":"continue?"}')
         row("detached", {"flowName": "Detached", "onParentExit": "detach"}, status="suspended", time=6,
             reason="approval", wait="opaque-detached")
         row("terminal", {"flowName": "Terminal"}, status="completed", finished=12)
