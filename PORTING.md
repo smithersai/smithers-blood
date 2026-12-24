@@ -46,7 +46,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |
 | `@smthrs/harness` | Authored Blood cell extraction, compiler-only validation and execution in gVisor, replayable read-only calls, completion or parking proposals, and a native session driver | Durable steering and semantic prompt compaction, configurable model routing, and full flow/tool catalog in the sandbox broker |
 | `@smthrs/harness-detect` | Installed harness discovery, parallel version probes, sanitized account signals, model launch flags, and bounded OpenCode model listings | Native Windows host verification and local RPC integration |
-| `@smthrs/integrations` | | GitHub and Telegram adapters, including authenticated integration contract tests |
+| `@smthrs/integrations` | Canonical signal and external-event admission, typed provider error classification, and durable failure projection into the native retry policy | GitHub and Telegram adapters, authenticated delivery, reconciliation, and integrated workflow dispatch |
 | `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |
 | `@smthrs/model` | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding, finite JSON tool arguments, and a direct Anthropic Messages route with credential injection and streaming HTTP | Other provider protocols and credential stores, route selection, bounded retries, and quota scheduling |
 | `@smthrs/model-host` | | Provider-neutral execution, durable chat, streaming and cancellation |
@@ -74,7 +74,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/notifications` | | Durable queue, admission, channel integration, and journal projection |
 | `@smthrs/effect-code-storage` | | Code Storage service and established-authentication integration |
 | `@smthrs/effect-electric`, `@smthrs/effect-tanstack-db` | | Headless synchronization, shape validation, and mutation and query interoperability |
-| `@smthrs/errors` | Tagged domain errors per service | Shared error wire contract across providers and transports |
+| `@smthrs/errors` | Closed integration error code catalog, documented message construction, and compatible JSON | Use the shared integration error through provider ingress and transport boundaries |
 | `@smthrs/fuzz` | Blood seeded fuzzing and comparison against independent oracles | Port equivalent feedback-guided and deterministic concurrency test facilities |
 | `@smthrs/repo-targets`, `smithers-ci` | Continuous Linux, Lean, sanitizer, and gVisor gates | Repository build and review contracts, incrementality, and CI release targets |
 | `@smthrs/rpc` | Local JSON command interfaces | Exact RPC schemas, routes, authentication, and streaming clients |

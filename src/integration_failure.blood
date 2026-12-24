@@ -1,0 +1,109 @@
+namespace smithers.integrations;
+
+priv const integration_failure_tag: str = "/integrations/IntegrationFailure";
+priv const retryable_failure_tag: str = "/integrations/RetryableIntegrationFailure";
+priv const max_safe_integer: f64 = 9007199254740991.0;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Reason {
+    InvalidConfig, InvalidSignature, DecodeFailed, PollFailed, DeliveryFailed,
+    CredentialsMissing, PermissionDenied, ListenerConflict, RateLimited,
+}
+
+pub struct IntegrationError {
+    pub reason: Reason,
+    pub summary: str,
+    pub details: std.json.Value,
+}
+
+pub fn integration_error(reason: Reason, summary: str, details: std.json.Value) -> IntegrationError {
+    let error = smithers.errors.make_error(.IntegrationError, summary, .None, false)
+    IntegrationError { reason, summary: error.document.summary.clone(), details: details.clone() }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IntegrationFailure {
+    @std.Json(rename: "_tag") pub tag: str,
+    pub reason: Reason,
+    pub message: str,
+    pub retryable: bool,
+    @std.Json(omit_empty) pub outcome_unknown: Option<bool> = .None,
+    @std.Json(omit_empty) pub delivered_message_ids: Option<Vec<u64>> = .None,
+    @std.Json(omit_empty) pub retry_after_millis: Option<u64> = .None,
+}
+
+priv fn integration_boolean(details: std.json.Value, key: str) -> bool {
+    let .Some(field) = details.get_view(key) else { return false }
+    field is .Bool { value: true }
+}
+
+priv fn safe_integer(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    let parsed = try { std.json.decode<f64>(number.text)? } catch { std.json.Bad { .. } => return .None }
+    if !(parsed >= 0.0 && parsed <= max_safe_integer) || std.f64.floor(parsed) != parsed { return .None }
+    .Some(parsed.to_u64())
+}
+
+priv fn delivered_ids(details: std.json.Value) -> Option<Vec<u64>> {
+    let .Some(field) = details.get_view("deliveredMessageIds") else { return .None }
+    let .List { items } = field else { return .None }
+    if items.len() == 0 { return .None }
+    let ids: Vec<u64> = []
+    for at in 0..items.len() {
+        let .Some(id) = safe_integer(items[at]) else { return .None }
+        if id == 0 { return .None }
+        ids.push(id)
+    }
+    .Some(move ids)
+}
+
+priv fn capped_message(text: str) -> str {
+    let at = 0u64
+    let units = 0u64
+    let prefix = 0u64
+    while at < text.len() {
+        let point = std.text.decode_char(text, at)
+        units += if point.c > 0xffff { 2u64 } else { 1u64 }
+        at += point.len
+        if units <= 511 { prefix = at }
+        if units > 512 {
+            let retained = text[..prefix]
+            return "$retained…"
+        }
+    }
+    text.clone()
+}
+
+pub fn durable_failure(error: IntegrationError, reconciles: bool) -> IntegrationFailure {
+    let outcome_unknown = integration_boolean(error.details, "outcomeUnknown")
+    let retryable = integration_boolean(error.details, "retryable") || (reconciles && outcome_unknown)
+    let retry_after_millis: Option<u64> = if retryable && error.details.get_view("retryAfterMillis") is .Some(wait) {
+        safe_integer(wait)
+    } else { .None }
+    IntegrationFailure {
+        tag: if retryable { retryable_failure_tag } else { integration_failure_tag },
+        reason: error.reason, message: capped_message(error.summary), retryable,
+        outcome_unknown: if outcome_unknown { .Some(true) } else { .None },
+        delivered_message_ids: delivered_ids(error.details), retry_after_millis,
+    }
+}
+
+test "Integration failure matches provider retry and reconciliation flags" (seed: u64, mut tape: std.Tape) {
+    let unknown = tape.pick(2) == 0
+    let retryable = tape.pick(2) == 0
+    let reconciles = tape.pick(2) == 0
+    let delay = tape.pick(60002)
+    let fields = std.json.object()
+    fields.push("outcomeUnknown", .Bool { value: unknown })
+    fields.push("retryable", .Bool { value: retryable })
+    fields.push("retryAfterMillis", .Number { value: std.json.Number { text: "$delay" } })
+    let error = IntegrationError { reason: .DeliveryFailed, summary: "transport failed", details: fields.finish() }
+    let result = durable_failure(error, reconciles)
+    let expected = if unknown && reconciles { true } else { retryable }
+    assert result.retryable == expected
+    assert result.tag == (if expected { retryable_failure_tag } else { integration_failure_tag })
+    assert result.retry_after_millis == (if expected { .Some(delay) } else { .None })
+    assert result.outcome_unknown == (if unknown { .Some(true) } else { .None })
+}
