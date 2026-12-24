@@ -1,6 +1,7 @@
 """Compile and run Blood programs through the actual gVisor-backed container boundary."""
 
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +41,32 @@ with tempfile.TemporaryDirectory(prefix="real-code-replay-") as scratch:
         assert json.loads(durable.stdout) == called
     changed = subprocess.run(prefix + opts, input=tool_fixture.read_bytes() + b"\n", capture_output=True, timeout=20)
     assert changed.returncode == 1 and json.loads(changed.stderr) == {"error": "replay_divergence"}, changed
+
+with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
+    ledger = Path(scratch).resolve() / "calls.sqlite"
+    opts = ["--system-tools", "--journal", ledger, "--chain", "real-system-tools", "--link", "0"]
+    source = Path(__file__).with_name("fixtures").joinpath("code_mode_system.blood.fixture").read_bytes()
+    start = time.time_ns() // 1_000_000
+    first = subprocess.run(prefix + opts, input=source, capture_output=True, timeout=50)
+    assert first.returncode == 0 and not first.stderr, first
+    result = json.loads(first.stdout)
+    assert result["status"] == "completed", result
+    now, randomness = json.loads(result["output"])
+    assert start <= now <= time.time_ns() // 1_000_000 and 0 <= randomness < 1
+    second = subprocess.run(prefix + opts, input=source, capture_output=True, timeout=50)
+    assert second.returncode == 0 and second.stdout == first.stdout and not second.stderr, second
+    refused = subprocess.run(prefix + opts[:-1] + ["1"], input=b"""namespace cell;
+pub fn main() -> u8 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(1))
+    0
+}
+""", capture_output=True, timeout=50)
+    assert refused.returncode == 0 and not refused.stderr, refused
+    failure = json.loads(refused.stdout)
+    assert failure["status"] == "compile_failed" and "Clock" in failure["output"], failure
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT link,completed FROM code_links ORDER BY link").fetchall() == [(0, 2), (1, None)]
+        assert db.execute("SELECT count(*) FROM code_calls WHERE link = 1").fetchone() == (0,)
 
 malformed = run("namespace cell; pub fn main() -> u8 { this is not Blood }")
 assert malformed["status"] == "compile_failed" and malformed["output"], malformed

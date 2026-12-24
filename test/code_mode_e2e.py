@@ -49,7 +49,7 @@ elif args[:2] == ["container", "rm"]:
     print(args[-1])
 elif args[0] == "run":
     assert "BLOOD_CODE_MODE_HOST_FIXTURE" not in os.environ
-    if args[-2] == "--tools":
+    if args[-2] in ("--tools", "--system-tools"):
         source = sys.stdin.buffer.read(int(args[-1]))
         assert len(source) == int(args[-1])
 
@@ -85,6 +85,14 @@ elif args[0] == "run":
                 assert missing["ordinal"] == 2 and not missing["ok"] and missing["error"]["code"] == "invalid_input"
                 assert request("count-lines", "first\nsecond") == {"ordinal": 3, "ok": True, "value": 2}
                 os.write(1, b"returned only guest logs")
+            elif source == b"system-tools":
+                assert args[-2] == "--system-tools"
+                clock = request("sys/now", None)
+                randomness = request("sys/random", None)
+                assert clock["ok"] and clock["ordinal"] == 0
+                assert randomness["ok"] and randomness["ordinal"] == 1
+                assert type(clock["value"]) is int and 0 <= randomness["value"] < 1
+                send(json.dumps([clock["value"], randomness["value"]]).encode())
             elif source in (b"tools-durable", b"tools-durable-changed", b"tools-race"):
                 if (root / "tool-hot-wait").exists():
                     (root / "tool-hot-ready").touch()
@@ -294,6 +302,41 @@ else:
             ).fetchall()
             stamp = reader.execute("SELECT completed FROM code_links WHERE chain = ? AND link = ?", (chain, link)).fetchone()
         return [(ordinal, json.loads(reply)) for ordinal, reply in records], stamp
+
+    system = [binary, "code-mode", driver, socket, image, "--system-tools"]
+    no_journal = subprocess.run(system, input=b"system-tools", capture_output=True, timeout=12)
+    assert no_journal.returncode == 2 and not no_journal.stdout, no_journal
+    system += ["--journal", ledger, "--chain", "journaled-system", "--link", "0"]
+    started = time.time_ns() // 1_000_000
+    first = subprocess.run(system, input=b"system-tools", capture_output=True, timeout=12)
+    assert first.returncode == 0 and not first.stderr, first
+    output = json.loads(first.stdout)
+    clock, randomness = json.loads(output["output"])
+    assert output["status"] == "completed" and started <= clock <= time.time_ns() // 1_000_000
+    assert 0 <= randomness < 1
+    system_rows = ([
+        (0, {"ordinal": 0, "ok": True, "value": clock}),
+        (1, {"ordinal": 1, "ok": True, "value": randomness}),
+    ], (2,))
+    assert journal_rows("journaled-system") == system_rows
+    time.sleep(0.02)
+    replay = subprocess.run(system, input=b"system-tools", capture_output=True, timeout=12)
+    assert replay.returncode == 0 and replay.stdout == first.stdout and not replay.stderr, replay
+    assert journal_rows("journaled-system") == system_rows
+    durable(b"system-tools", error="replay_divergence", chain="journaled-system")
+
+    concurrent_system = system.copy()
+    concurrent_system[9] = "racing-system"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        contenders = list(pool.map(lambda _: subprocess.run(
+            concurrent_system, input=b"system-tools", capture_output=True, timeout=12), range(4)))
+    assert all(result.returncode == 0 and not result.stderr for result in contenders), contenders
+    assert all(result.stdout == contenders[0].stdout for result in contenders)
+    race_clock, race_random = json.loads(json.loads(contenders[0].stdout)["output"])
+    assert journal_rows("racing-system") == ([
+        (0, {"ordinal": 0, "ok": True, "value": race_clock}),
+        (1, {"ordinal": 1, "ok": True, "value": race_random}),
+    ], (2,))
 
     (root / "tool-pause").touch()
     proc = subprocess.Popen(durable_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
