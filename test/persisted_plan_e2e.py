@@ -106,10 +106,58 @@ duplicate = {**source, "nodes": [left, left]}
 call(["plan", "compile"], duplicate, error="duplicate_node")
 call(["plan", "elaborate"], {"plan": base, "nodes": [draft(root)]}, error="duplicate_node")
 
+def file_draft(label, *, reads=(), writes=(), removes=(), strategy="serialize"):
+    shape = draft(root)
+    shape["id"] = label
+    shape["conflictStrategy"] = strategy
+    shape["effects"] = {"reads": list(reads), "writes": list(writes), "removes": list(removes), "boundaryMode": "hard"}
+    return shape
+
+
+producer = file_draft("first", writes=("src\\Value",))
+secondary = file_draft("second", removes=("SRC/value",))
+consumer = file_draft("read", reads=("src/value",))
+effects_source = {"planId": "file-effects", "flow": "FileEffects", "nodes": [producer, secondary, consumer]}
+effects_plan = call(["plan", "compile"], effects_source)
+first, second, read = effects_plan["nodes"]
+assert first["dependsOn"] == [] and second["dependsOn"] == ["first"]
+assert read["dependsOn"] == ["first", "second"]
+assert second["conflicts"] == [
+    {"with": "first", "paths": ["src\\Value"], "strategy": "serialize", "runtime": "delay-rebase"},
+]
+assert call(["plan", "verify"], effects_plan) == effects_plan
+forged = copy.deepcopy(effects_plan)
+forged["nodes"][1]["conflicts"].clear()
+forged["digest"] = forged["baseDigest"] = approval(forged, forged["nodes"])
+call(["plan", "verify"], forged, error="invalid_plan effects")
+
+lane = file_draft("second", writes=("src/value",), strategy="lane")
+independent = call(["plan", "compile"], {**effects_source, "nodes": [producer, lane]})
+assert independent["nodes"][1]["dependsOn"] == []
+assert independent["nodes"][1]["conflicts"][0]["strategy"] == "lane"
+refuse = {**lane, "conflictStrategy": "fail"}
+call(["plan", "compile"], {**effects_source, "nodes": [producer, refuse]}, error="overlap_forbidden")
+unsafe = file_draft("escape", reads=("src/../private",))
+call(["plan", "compile"], {**effects_source, "nodes": [unsafe]}, error="invalid_plan effects")
+
+frozen = call(["plan", "compile"], {**effects_source, "nodes": [producer]})
+extension = call(["plan", "elaborate"], {"plan": frozen, "nodes": [secondary, consumer]})
+assert extension["nodes"][0] == frozen["nodes"][0]
+assert extension["nodes"][1]["conflicts"][0]["with"] == "first"
+assert call(["plan", "verify"], extension) == extension
+
+reader = file_draft("reader", reads=("src/value",), writes=("common",))
+writer = file_draft("writer", writes=("src/value", "common"))
+call(["plan", "compile"], {**effects_source, "nodes": [reader, writer]}, error="cycle")
+writer["material"]["inputs"] = [{"_tag": "Pending", "from": "reader"}]
+version_selected = call(["plan", "compile"], {**effects_source, "nodes": [reader, writer]})
+assert version_selected["nodes"][0]["dependsOn"] == []
+assert version_selected["nodes"][1]["dependsOn"] == ["reader"]
+
 for value, issue in (
     ({**advanced, "baseDigest": advanced["digest"]}, "approval"),
     ({**advanced, "nodes": [child, root]}, "reference"),
-    ({**advanced, "nodes": [root, {**child, "dependsOn": []}]}, "ordering"),
+    ({**advanced, "nodes": [root, {**child, "dependsOn": []}]}, "effects"),
     ({**advanced, "nodes": [root, {**child, "key": root["key"]}]}, "node_key"),
 ):
     call(["plan", "verify"], value, error=f"invalid_plan {issue}")

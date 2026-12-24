@@ -1,0 +1,274 @@
+namespace smithers.persisted_plan;
+
+priv struct LiteralPath { written: str, folded: str }
+priv struct PathEffects { reads: Vec<LiteralPath>, produces: Vec<LiteralPath> }
+
+priv fn path_segment_valid(segment: str, first: bool) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." { return false }
+    if !first { return true }
+    if segment.ends_with(":") { return false }
+    if segment.len() > 1 && segment.byte(1) == ':' {
+        let letter = segment.byte(0)
+        if (letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z') { return false }
+    }
+    true
+}
+
+priv fn literal_path(value: std.json.Value) -> LiteralPath fails { PlanStoreError } {
+    if value is .Object { fail PlanStoreError.UnsupportedPlan }
+    let path = try { std.json.decode<str>(std.json.encode(value))? } catch {
+        std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
+    }
+    if path.len() > 3072 { fail PlanStoreError.ResourceLimit }
+    let start = 0u64
+    let folded = std.bytes.Bytes.new()
+    for index in 0..path.len() {
+        let byte = path.byte(index)
+        if byte < 32 || byte == 127 { fail PlanStoreError.InvalidPlan { check: .Effects } }
+        if byte >= 128 { fail PlanStoreError.UnsupportedPlan }
+        if byte == '/' || byte == 92 {
+            if !path_segment_valid(path[start..index], start == 0) { fail PlanStoreError.InvalidPlan { check: .Effects } }
+            folded.push_byte('/')
+            start = index + 1
+        } else { folded.push_byte(if byte >= 'a' && byte <= 'z' { byte - 32 } else { byte }) }
+    }
+    if !path_segment_valid(path[start..path.len()], start == 0) { fail PlanStoreError.InvalidPlan { check: .Effects } }
+    let normalized = try { folded.into_str()? } catch { std.Malformed { .. } => fail PlanStoreError.InvalidPlan { check: .Effects } }
+    LiteralPath { written: move path, folded: move normalized }
+}
+
+priv fn effect_paths(node: Node) -> PathEffects needs { std.sys.Random } fails { PlanStoreError, std.sys.IoError } {
+    let effects = try { std.json.decode<Effects>(node.effects)? } catch {
+        std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
+    }
+    let reads: Vec<LiteralPath> = []
+    let produces: Vec<LiteralPath> = []
+    for value in effects.reads { reads.push(literal_path(value)?) }
+    for value in effects.writes { produces.push(literal_path(value)?) }
+    if !effects.removes.is_empty() {
+        let removes = try { std.json.decode<Vec<std.json.Value>>(effects.removes)? } catch {
+            std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
+        }
+        if !removes.is_empty() {
+            let writes: std.SecureMap<str, bool> = std.SecureMap.new()?
+            for path in produces { writes.insert(path.folded.clone(), true) }
+            for value in removes {
+                let path = literal_path(value)?
+                if writes.contains_str(path.folded) { fail PlanStoreError.InvalidPlan { check: .Effects } }
+                produces.push(move path)
+            }
+        }
+    }
+    PathEffects { reads: move reads, produces: move produces }
+}
+
+priv struct WriterIndex { positions: std.SecureMap<str, u64>, lists: Vec<Vec<u64>> }
+priv struct EffectBudget { work: u64 = 10000000, pairs: u64 = 250000 }
+
+priv fn charge(mut budget: EffectBudget, work: u64) fails { PlanError } {
+    if work > budget.work { fail PlanError { code: .GraphTooLarge } }
+    budget.work -= work
+}
+
+priv fn charge_pair(mut budget: EffectBudget, left: u64, right: u64) fails { PlanError } {
+    if budget.pairs == 0 || (right != 0 && left > budget.work / right) { fail PlanError { code: .GraphTooLarge } }
+    budget.pairs -= 1
+    charge(mut budget, 32 + left * right)?
+}
+
+priv fn writer_index(paths: Vec<PathEffects>) -> WriterIndex needs { std.sys.Random } fails { std.sys.IoError } {
+    let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let lists: Vec<Vec<u64>> = []
+    for index in 0..paths.len() {
+        for path in paths[index].produces {
+            if positions.get_cloned_str(path.folded) is .Some(slot) {
+                let list = lists[slot]
+                if list[list.len() - 1] != index { lists[slot].push(index) }
+            } else {
+                positions.insert(path.folded.clone(), lists.len())
+                lists.push([index])
+            }
+        }
+    }
+    WriterIndex { positions: move positions, lists: move lists }
+}
+
+priv fn candidates(paths: Vec<LiteralPath>, writers: WriterIndex, mut reach: Reach, mut budget: EffectBudget)
+    -> Vec<u64> fails { PlanError } {
+    let matches: Vec<u64> = []
+    reach.epoch += 1
+    for path in paths {
+        let .Some(slot) = writers.positions.get_cloned_str(path.folded) else { continue }
+        let indices = writers.lists[slot]
+        charge(mut budget, indices.len())?
+        for index in indices {
+            if reach.marks[index] == reach.epoch { continue }
+            reach.marks[index] = reach.epoch
+            matches.push(index)
+        }
+    }
+    matches.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    move matches
+}
+
+priv fn has_path(paths: Vec<LiteralPath>, target: str) -> bool {
+    for path in paths {
+        if path.folded == target { return true }
+    }
+    false
+}
+
+priv fn overlap_names(left: Vec<LiteralPath>, right: Vec<LiteralPath>) -> Vec<str> {
+    let overlaps: Vec<str> = []
+    for path in left {
+        if has_path(right, path.folded) { overlaps.push(path.written.clone()) }
+    }
+    move overlaps
+}
+
+priv fn overlaps_any(left: Vec<LiteralPath>, right: Vec<LiteralPath>) -> bool {
+    for path in left {
+        if has_path(right, path.folded) { return true }
+    }
+    false
+}
+
+priv fn can_read_earlier(own: Vec<LiteralPath>, reads: Vec<LiteralPath>, produces: Vec<LiteralPath>) -> bool {
+    for output in produces {
+        if has_path(reads, output.folded) && !has_path(own, output.folded) { return false }
+    }
+    true
+}
+
+priv struct Reach { marks: Vec<u64>, epoch: u64 = 0 }
+
+priv fn reaches(graph: Vec<Vec<u64>>, source: u64, target: u64, mut reach: Reach, mut budget: EffectBudget)
+    -> bool fails { PlanError } {
+    reach.epoch += 1
+    let todo: Vec<u64> = [source]
+    reach.marks[source] = reach.epoch
+    let at = 0u64
+    while at < todo.len() {
+        let node = todo[at]
+        at += 1
+        if node == target { return true }
+        let edges = graph[node]
+        charge(mut budget, edges.len())?
+        for next in edges {
+            if reach.marks[next] == reach.epoch { continue }
+            reach.marks[next] = reach.epoch
+            todo.push(next)
+        }
+    }
+    false
+}
+
+priv fn add_effect_edge(mut nodes: Vec<Node>, mut graph: Vec<Vec<u64>>, consumer: u64, prerequisite: u64) {
+    graph[consumer].push(prerequisite)
+    nodes[consumer].depends_on.push(nodes[prerequisite].id.clone())
+}
+
+priv fn analyze_writers(mut nodes: Vec<Node>, mut graph: Vec<Vec<u64>>, paths: Vec<PathEffects>, writers: WriterIndex,
+    start: u64, end: u64, mut reach: Reach, mut budget: EffectBudget) fails { PlanError, PlanStoreError } {
+    for index in start..end {
+        let later = paths[index].produces
+        for before in candidates(later, writers, mut reach, mut budget)? {
+            if before >= index { break }
+            let earlier = paths[before].produces
+            charge_pair(mut budget, earlier.len(), later.len())?
+            let overlaps = overlap_names(earlier, later)
+            if overlaps.is_empty() || reaches(graph, index, before, mut reach, mut budget)? { continue }
+            let left = nodes[before]
+            let right = nodes[index]
+            if left.strategy == "fail" || right.strategy == "fail" { fail PlanStoreError.OverlapForbidden }
+            let strategy = if left.strategy == "lane" || right.strategy == "lane" { "lane" } else { "serialize" }
+            let runtime = if left.runtime == "stop-merge" || right.runtime == "stop-merge" { "stop-merge" } else { "delay-rebase" }
+            let left_id = left.id.clone()
+            let right_id = right.id.clone()
+            if before >= start {
+                nodes[before].conflicts.push(Conflict { other: move right_id, paths: overlaps.clone(),
+                    strategy: strategy.clone(), runtime: runtime.clone() })
+            }
+            nodes[index].conflicts.push(Conflict { other: move left_id, paths: move overlaps,
+                strategy: strategy.clone(), runtime: move runtime })
+            if strategy == "serialize" { add_effect_edge(mut nodes, mut graph, index, before) }
+        }
+    }
+}
+
+priv fn analyze_readers(mut nodes: Vec<Node>, mut graph: Vec<Vec<u64>>, declared: Vec<Vec<u64>>,
+    paths: Vec<PathEffects>, writers: WriterIndex, start: u64, end: u64, mut reach: Reach, mut budget: EffectBudget)
+    fails { PlanError } {
+    for index in start..end {
+        let reads = paths[index].reads
+        for writer in candidates(reads, writers, mut reach, mut budget)? {
+            if writer >= end { break }
+            let produces = paths[writer].produces
+            charge_pair(mut budget, reads.len(), if index == writer { 0 } else { produces.len() })?
+            if writer == index || !overlaps_any(reads, produces) ||
+                reaches(graph, index, writer, mut reach, mut budget)? { continue }
+            if reaches(graph, writer, index, mut reach, mut budget)? {
+                if reaches(declared, writer, index, mut reach, mut budget)? { continue }
+                let own = paths[index].produces
+                charge_pair(mut budget, produces.len(), reads.len() + own.len())?
+                if can_read_earlier(own, reads, produces) { continue }
+                fail PlanError { code: .Cycle }
+            }
+            add_effect_edge(mut nodes, mut graph, index, writer)
+        }
+    }
+}
+
+priv fn annotate_effects(move nodes: Vec<Node>) -> Vec<Node>
+    needs { std.sys.Random } fails { PlanError, PlanStoreError, std.sys.IoError } {
+    let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let paths: Vec<PathEffects> = []
+    let marks: Vec<u64> = []
+    for index in 0..nodes.len() {
+        ids.insert(nodes[index].id.clone(), index)
+        paths.push(effect_paths(nodes[index])?)
+        marks.push(0)
+    }
+    let graph: Vec<Vec<u64>> = []
+    for index in 0..nodes.len() {
+        let edges = material_edges(nodes[index].material)?
+        let dependencies: Vec<u64> = []
+        for name in edges {
+            let .Some(parent) = ids.get_cloned_str(name) else { fail PlanError { code: .UnknownDependency } }
+            if parent >= index { fail PlanError { code: .Cycle } }
+            dependencies.push(parent)
+        }
+        nodes[index].depends_on = move edges
+        nodes[index].conflicts = []
+        graph.push(move dependencies)
+    }
+    let declared = graph.clone()
+    let writers = writer_index(paths)?
+    let reach = Reach { marks: move marks }
+    let budget = EffectBudget {}
+    let start = 0u64
+    while start < nodes.len() {
+        let end = start + 1
+        while end < nodes.len() && nodes[end].generation == nodes[start].generation { end += 1 }
+        analyze_writers(mut nodes, mut graph, paths, writers, start, end, mut reach, mut budget)?
+        analyze_readers(mut nodes, mut graph, declared, paths, writers, start, end, mut reach, mut budget)?
+        start = end
+    }
+    move nodes
+}
+
+test "literal file effects fold only validated path aliases" (seed: u64, mut tape: std.Tape) {
+    let word = tape.pick(256)
+    let spelling = tape.pick(6)
+    let alternatives = ["SRC\\File-$word", "src/file-$word", "Src/File-${word + 1}",
+        "src/../File-$word", "C:src/File-$word", "src/**"]
+    let original = literal_path(smithers.canonical.parse("\"src/File-$word\"")?)?
+    let input = smithers.canonical.parse(std.json.encode(alternatives[spelling]))?
+    let actual: Result<LiteralPath, PlanStoreError> = try { .Ok(literal_path(input)?) } catch { error => .Err(error) }
+    if spelling == 3 || spelling == 4 {
+        assert actual is .Err(.InvalidPlan { check: .Effects })
+    } else if actual is .Ok(path) {
+        assert (original.folded == path.folded) == (spelling <= 1)
+        if spelling == 5 { assert path.folded == "SRC/**" }
+    } else { assert false }
+}

@@ -144,13 +144,40 @@ try {
   assert.deepEqual(invoke(["plan", "get", origin.planId, "--state", nativeDatabase, "--json"]), wire(nativeRecord))
   assert.deepEqual(command("record", { plan: origin, createdAtMs: 60 }), { _tag: "ExistingSame" })
 
-  const external = draft("file", 0, [])
-  external.effects.writes.push("out")
-  const scoped = await Effect.runPromise(Plan.compile({ planId: "writes", flow: "writes", nodes: [external] }).pipe(
+  const byFile = (id: string, reads: string[], writes: string[], removes: string[] = [], strategy = "serialize") => ({
+    ...draft(id, 0, []), effects: { reads, writes, removes, boundaryMode: "hard" }, conflictStrategy: strategy,
+  })
+  const conflictFixtures = [
+    [byFile("first", [], ["Dir\\File"]), byFile("second", [], ["dir/file"]), byFile("reader", ["DIR/FILE"], [])],
+    [byFile("first", [], ["src/file"], [], "lane"), byFile("second", [], ["SRC/FILE"])],
+    [byFile("literal", [], ["src/*"]), byFile("direct", ["src/file"], ["src/file"])],
+    [byFile("reader", ["work/result"], []), byFile("remover", [], [], ["work/result"])],
+    [byFile("literal", [], ["tree"]), byFile("child", ["tree/leaf"], ["tree/leaf"])],
+    [byFile("old", ["version"], []), {
+      ...byFile("new", [], ["version"]),
+      material: { ...draft("new", 0, []).material, inputs: [{ _tag: "Pending", from: "old" }] },
+    }],
+  ]
+  for (let index = 0; index < conflictFixtures.length; index++) {
+    const request = { planId: `effectful-${index}`, flow: "LiteralEffects", nodes: conflictFixtures[index] }
+    const expected = await Effect.runPromise(Plan.compile(request).pipe(Effect.provide(NodeCrypto.layer)))
+    const actual = invoke(["plan", "compile"], wire(request))
+    assert.deepEqual(actual, wire(expected))
+    assert.deepEqual(invoke(["plan", "verify"], actual), wire(expected))
+  }
+  const beforeAppend = { planId: "effectful-generation", flow: "LiteralEffects", nodes: [byFile("old", [], ["out"])] }
+  const appendedWriter = [byFile("new", [], ["OUT"])]
+  const prefix = await Effect.runPromise(Plan.compile(beforeAppend).pipe(Effect.provide(NodeCrypto.layer)))
+  const successor = await Effect.runPromise(Plan.append(prefix, appendedWriter).pipe(Effect.provide(NodeCrypto.layer)))
+  assert.deepEqual(invoke(["plan", "elaborate"], { plan: wire(prefix), nodes: appendedWriter }), wire(successor))
+
+  const globDraft = draft("glob", 0, [])
+  globDraft.effects.writes.push({ _tag: "Glob", include: ["out/**"] })
+  const scoped = await Effect.runPromise(Plan.compile({ planId: "glob", flow: "glob", nodes: [globDraft] }).pipe(
     Effect.provide(NodeCrypto.layer),
   ))
   invoke(["plan", "verify"], scoped, "unsupported_plan")
-  console.log(`Matched 32 pinned compile and elaboration results and verified bidirectional plan writes with seed ${seed}.`)
+  console.log(`Matched 32 pinned compile and elaboration results, 7 literal file-effect plans, and bidirectional plan writes with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

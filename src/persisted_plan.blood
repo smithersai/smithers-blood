@@ -4,7 +4,7 @@ const max_nodes: u64 = smithers.scheduling.maximum_plan_nodes;
 const safe_integer: i64 = 9007199254740991;
 
 @derive(Copy)
-pub enum PlanStoreError { InvalidPlan { check: PlanCheck }, UnsupportedPlan, DecodeFailed, Constraint, PersistenceFailed, ResourceLimit }
+pub enum PlanStoreError { InvalidPlan { check: PlanCheck }, UnsupportedPlan, DecodeFailed, Constraint, PersistenceFailed, ResourceLimit, OverlapForbidden }
 
 @derive(Copy)
 pub enum PlanCheck { Json, Envelope, Node, Material, Effects, Reference, Ordering, NodeKey, Approval }
@@ -20,6 +20,7 @@ pub fn PlanStoreError.label(error: PlanStoreError) -> str {
     match error {
         .InvalidPlan { .. } => "invalid_plan", .UnsupportedPlan => "unsupported_plan", .DecodeFailed => "decode_failed",
         .Constraint => "constraint", .PersistenceFailed => "persistence_failed", .ResourceLimit => "resource_limit",
+        .OverlapForbidden => "overlap_forbidden",
     }
 }
 
@@ -63,11 +64,21 @@ pub struct Node {
     pub effects: str,
     @std.Json(rename: "dependsOn")
     pub depends_on: Vec<str>,
-    pub conflicts: Vec<std.json.Value>,
+    pub conflicts: Vec<Conflict>,
     pub strategy: str,
     pub runtime: str,
     pub priority: i64,
     pub generation: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Conflict {
+    @std.Json(rename: "with")
+    pub other: str,
+    pub paths: Vec<str>,
+    pub strategy: str,
+    pub runtime: str,
 }
 
 @derive(std.Json)
@@ -173,7 +184,7 @@ priv struct ApprovalProjection {
     pub key: str,
     @std.Json(rename: "dependsOn")
     pub depends_on: Vec<str>,
-    pub conflicts: Vec<std.json.Value>,
+    pub conflicts: Vec<Conflict>,
     @std.Json(raw: true)
     pub effects: str,
     pub strategy: str,
@@ -241,15 +252,6 @@ priv fn verify_node_declaration(node: Node) fails { PlanStoreError } {
     if node.effects != node.material.effects && canonical_json(node.effects)? != canonical_json(node.material.effects)? {
         fail PlanStoreError.InvalidPlan { check: .Effects }
     }
-    if !effects.reads.is_empty() || !effects.writes.is_empty() || !node.conflicts.is_empty() {
-        fail PlanStoreError.UnsupportedPlan
-    }
-    if !effects.removes.is_empty() {
-        let removes = try { std.json.decode<Vec<std.json.Value>>(effects.removes)? } catch {
-            std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
-        }
-        if !removes.is_empty() { fail PlanStoreError.UnsupportedPlan }
-    }
 }
 
 priv struct Reference { from: str, tag: str, path: Option<Vec<str>> = .None }
@@ -270,14 +272,24 @@ priv fn reference(input: Input) -> Option<Reference> fails { PlanStoreError } {
     .Some(Reference { from: move from, tag: "ref-projected", path: .Some(move path) })
 }
 
+priv fn material_edges(material: Material) -> Vec<str> needs { std.sys.Random } fails { PlanStoreError, std.sys.IoError } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let edges: Vec<str> = []
+    for input in material.inputs {
+        if reference(input)? is .Some(ref) && !seen.contains_str(ref.from) {
+            seen.insert(ref.from.clone(), true)
+            edges.push(ref.from.clone())
+        }
+    }
+    move edges
+}
+
 priv fn digest_frame(ref: Reference, key: str) -> str {
     std.json.encode(DigestReference { digest: key.clone(), reference: ref.tag.clone(), path: ref.path.clone() })
 }
 
 priv fn compiled_key(node: Node, dependencies: std.SecureMap<str, str>) -> str
-    needs { smithers.keys.Digest, std.sys.Random } fails { PlanStoreError, std.sys.IoError } {
-    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
-    let edges: Vec<str> = []
+    needs { smithers.keys.Digest } fails { PlanStoreError } {
     let inputs = std.bytes.Bytes.new()
     inputs.push_byte('{')
     for index in 0..node.material.inputs.len() {
@@ -287,16 +299,11 @@ priv fn compiled_key(node: Node, dependencies: std.SecureMap<str, str>) -> str
         if reference(input)? is .Some(ref) {
             let .Some(key) = dependencies.get_cloned_str(ref.from) else { fail PlanStoreError.InvalidPlan { check: .Reference } }
             inputs.push_str(digest_frame(ref, key))
-            if seen.get_cloned_str(ref.from).is_none() {
-                seen.insert(ref.from.clone(), true)
-                edges.push(ref.from.clone())
-            }
         } else {
             inputs.push_str(std.json.encode(DigestLiteral { value: input.value.clone() }))
         }
     }
     inputs.push_byte('}')
-    if edges != node.depends_on { fail PlanStoreError.InvalidPlan { check: .Ordering } }
     let frames = try { inputs.into_str()? } catch { std.Malformed { .. } => fail PlanStoreError.InvalidPlan { check: .Ordering } }
     content_key(node, frames)?
 }
@@ -342,6 +349,17 @@ pub fn verify(plan: Plan) needs { smithers.keys.Digest, std.sys.Random } fails {
         generation = node.generation
     }
     if generation != plan.generation { fail PlanStoreError.InvalidPlan { check: .Ordering } }
+    let annotated = try { annotate_effects(plan.nodes.clone())? } catch {
+        PlanError { code: .GraphTooLarge } => fail PlanStoreError.ResourceLimit,
+        PlanError { .. } | PlanStoreError.OverlapForbidden => fail PlanStoreError.InvalidPlan { check: .Effects },
+        _ => ?,
+    }
+    for index in 0..annotated.len() {
+        if annotated[index].depends_on != plan.nodes[index].depends_on ||
+            std.json.encode(annotated[index].conflicts) != std.json.encode(plan.nodes[index].conflicts) {
+            fail PlanStoreError.InvalidPlan { check: .Effects }
+        }
+    }
     if approval_digest(plan, 0)? != plan.base_digest { fail PlanStoreError.InvalidPlan { check: .Approval } }
     let expected = if generation == 0 { plan.base_digest.clone() } else { approval_digest(plan, generation)? }
     if expected != plan.digest { fail PlanStoreError.InvalidPlan { check: .Approval } }

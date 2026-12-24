@@ -23,8 +23,8 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/merge-queue` | | Approval-bound queue, required checks, bisection, fixes, and safety proof integration |
 | `@smthrs/observability` | Typed CLI errors and journal evidence | Service-level tracing, metrics, redaction, and OTLP export |
 | `@smthrs/patterns` | | Higher-order flow combinators and rollback orchestration over the native interpreter |
-| `@smthrs/plan` | Bounded dependency graph, deterministic scheduling and round projections, and compile, elaborate, and verify effect-free plans | Path effect annotation, Unicode normalization, authored graph construction, keyed plan diff, and runtime reference resolution |
-| `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for effect-free plans in the pinned SQLite store | Path effect verification, full Unicode name normalization, and native migration composition |
+| `@smthrs/plan` | Bounded dependency graph, deterministic scheduling and round projections, and compile, elaborate, and verify literal-path plans | Structured file effect declarations, Unicode normalization, authored graph construction, keyed plan diff, and runtime reference resolution |
+| `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for literal-path plans in the pinned SQLite store | Structured file effect verification, Unicode name normalization, and native migration composition |
 | `@smthrs/platform-browser` | | Browser-host compatibility for headless workflow operations and host conformance |
 | `@smthrs/platform-bun` | Pinned Bun engine interoperability fixtures | Native host replacement and all Bun-backed host behaviors exercised |
 | `@smthrs/platform-cloudflare` | | Worker host, Postgres, durable object alarms, and deployment tests |
