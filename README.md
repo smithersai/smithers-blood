@@ -178,6 +178,15 @@ Pass `keyed: true` when the action declaration supplies an idempotency key. A se
 
 `attempts settle` reads an `admission` object with the same coordinates and exactly one JSON `outcome` or `error`. The owning incarnation commits the terminal attempt and its `flows.engine.attempt-finished` event together, after verifying the original start receipt. A typed failure uses the same tagged reason encoding Smithers JS reads. The write preserves an already recorded terminal result or an outcome captured at a side-effect boundary. Action execution, suspended attempts, and crash adoption still need engine support.
 
+## Read a sealed step result
+
+```sh
+printf '%s\n' '{"keyDigest":"KEY","recordedBy":{"runId":"RUN","eventSeq":4},"maxAgeMs":30000}' \
+  | dist/smithers-blood step-cache get /absolute/path/to/engine.sqlite --json
+```
+
+Omit `recordedBy` to read the mutable cache head. A lookup with a provenance reads the exact ledger row when present and consults the head only when that row is absent. An expired ledger row is a miss. The reader uses one SQLite snapshot and preserves the bounded, inert result and metadata JSON. Cache writes and shared caches remain open.
+
 ## Replay committed journal entries
 
 ```sh
@@ -376,6 +385,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 
 `EffectBoundary.lean` models `merge_route` after effect identity normalization and sequence sorting. The model admits exact duplicates and one forward terminal transition. The SQLite fixture covers generated histories, malformed evidence, conflicting results, and suffixes beyond the retained-history and page limits.
+
+`CacheRead.lean` models the provenance priority in `read_cache` and the inclusive age cutoff in `fresh`. The fixtures use the pinned head and ledger layout and exercise stale provenance, corrupt and oversized JSON, and concurrent WAL reads.
 
 `JournalAppend.lean` models `next_sequence` and the decision order in `write_durable` and `append_in`. It proves monotonic allocation above active and retired floors, fence precedence, and preservation of stored content on retries, conflicts, and failed writes. The model assumes the SQL queries return the correct floors and identity match, the compacted fingerprint identifies the same canonical content, and SQLite provides atomic transactions. The native tests exercise competing writers, retention floors, and rollback after a trigger rejects publication.
 

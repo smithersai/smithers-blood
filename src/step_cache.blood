@@ -1,0 +1,185 @@
+namespace smithers.step_cache;
+
+priv const max_safe: u64 = 9007199254740991;
+priv const max_json_bytes: u64 = 4 * 1024 * 1024;
+priv const max_json_nodes: u64 = 100000;
+priv const max_json_depth: u64 = 128;
+priv const max_key_bytes: u64 = 16 * 1024;
+
+@derive(Copy)
+pub enum CacheStoreError { InvalidCache, DecodeFailed, PersistenceFailed { stage: smithers.sqlite.Stage, code: Option<i32> } }
+
+@derive(std.Json)
+pub struct RecordedBy {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "eventSeq")
+    pub event_seq: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Lookup {
+    @std.Json(rename: "keyDigest")
+    pub key_digest: str,
+    @std.Json(rename: "recordedBy")
+    pub recorded_by: Option<RecordedBy> = .None,
+    @std.Json(rename: "maxAgeMs")
+    pub max_age_ms: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct CacheEntry {
+    @std.Json(rename: "keyDigest")
+    pub key_digest: str,
+    @std.Json(raw: true)
+    pub result: str,
+    @std.Json(raw: true)
+    pub meta: str,
+    @std.Json(rename: "createdAtMs")
+    pub created_at_ms: u64,
+    @std.Json(rename: "recordedRunId")
+    pub recorded_run_id: str,
+    @std.Json(rename: "recordedEventSeq")
+    pub recorded_event_seq: u64,
+}
+
+pub service CacheStore {
+    fn get(lookup: Lookup) -> Option<CacheEntry> fails { CacheStoreError };
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 { return false }
+    for index in 0..key.len() {
+        let byte = key.byte(index)
+        if !(std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            byte == '_' || byte == '-') { return false }
+    }
+    true
+}
+
+priv fn validated(lookup: Lookup) fails { CacheStoreError } {
+    if !valid_key(lookup.key_digest) || (lookup.max_age_ms ?? 0) > max_safe { fail CacheStoreError.InvalidCache }
+    if lookup.recorded_by is .Some(fence) && (!smithers.run_store.durable_identifier(fence.run_id) || fence.event_seq > max_safe) {
+        fail CacheStoreError.InvalidCache
+    }
+}
+
+priv fn fresh(recorded_at: u64, now: u64, age: Option<u64>) -> bool {
+    if age is .Some(limit) { return now - std.num.min(recorded_at, now) <= limit }
+    true
+}
+
+priv fn debit_json(mut bytes: u64, count: u64) fails { CacheStoreError } {
+    if count > bytes { fail CacheStoreError.DecodeFailed }
+    bytes -= count
+}
+
+priv fn separators(size: u64) -> u64 { if size == 0 { 2u64 } else { size + 1 } }
+
+priv fn check_json_node(value: std.json.Value, depth: u64, mut left: u64, mut bytes: u64) fails { CacheStoreError } {
+    if depth > max_json_depth || left == 0 { fail CacheStoreError.DecodeFailed }
+    left -= 1
+    match value {
+        .List { items } => {
+            debit_json(mut bytes, separators(items.len()))?
+            for item in std.buf.view_of(items) { check_json_node(item, depth + 1, mut left, mut bytes)? }
+        },
+        .Object { keys, values } => {
+            debit_json(mut bytes, separators(keys.len()))?
+            for key in std.buf.view_of(keys) {
+                if key.len() > max_key_bytes { fail CacheStoreError.DecodeFailed }
+                let encoded = std.json.encode(key).len()
+                if encoded > max_key_bytes { fail CacheStoreError.DecodeFailed }
+                debit_json(mut bytes, encoded + 1)?
+            }
+            for item in std.buf.view_of(values) { check_json_node(item, depth + 1, mut left, mut bytes)? }
+        },
+        .Number { value: number } => {
+            let encoded = try { smithers.json_decimal(number.text)? } catch { _ => fail CacheStoreError.DecodeFailed }
+            if encoded == "null" { fail CacheStoreError.DecodeFailed }
+            debit_json(mut bytes, encoded.len())?
+        },
+        .Str { value: string } => debit_json(mut bytes, std.json.encode(string).len())?,
+        .Bool { value: true } | .Null => debit_json(mut bytes, 4)?,
+        .Bool { value: false } => debit_json(mut bytes, 5)?,
+    }
+}
+
+priv fn validate_json(raw: str) fails { CacheStoreError } {
+    if !smithers.run_store.paired_json_escapes(raw) { fail CacheStoreError.DecodeFailed }
+    let value = try { std.json.decode_value_bytes(std.bytes.of_str(raw), max_json_depth + 1)? } catch {
+        _ => fail CacheStoreError.DecodeFailed,
+    }
+    let left = max_json_nodes
+    let bytes = max_json_bytes
+    check_json_node(value, 0, mut left, mut bytes)?
+}
+
+priv fn read_entry(db: smithers.sqlite.Connection, key: str, fence: Option<RecordedBy>) -> Option<CacheEntry>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { CacheStoreError, smithers.sqlite.Error } {
+    let (table, condition) = if fence.is_some() { ("flows_step_cache_recorded", "AND recorded_run_id = ?2 AND recorded_event_seq = ?3") }
+        else { ("flows_step_cache", "") }
+    let stmt = smithers.sqlite.prepare(db, "SELECT key_digest, result_json, meta_json, created_at_ms, recorded_run_id, recorded_event_seq
+        FROM main.$table WHERE key_digest = ?1 $condition")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(key.clone()))?
+    if fence is .Some(provenance) {
+        smithers.sqlite.bind_text(stmt, 2, .Some(provenance.run_id.clone()))?
+        smithers.sqlite.bind_natural(stmt, 3, .Some(provenance.event_seq))?
+    }
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(key_digest) = smithers.sqlite.text(stmt, 0, 256)? else { fail CacheStoreError.DecodeFailed }
+    let .Some(result) = smithers.sqlite.text(stmt, 1, max_json_bytes)? else { fail CacheStoreError.DecodeFailed }
+    let .Some(meta) = smithers.sqlite.text(stmt, 2, max_json_bytes)? else { fail CacheStoreError.DecodeFailed }
+    let .Some(created_at_ms) = smithers.sqlite.natural(stmt, 3)? else { fail CacheStoreError.DecodeFailed }
+    let .Some(recorded_run_id) = smithers.sqlite.text(stmt, 4, 3072)? else { fail CacheStoreError.DecodeFailed }
+    let .Some(recorded_event_seq) = smithers.sqlite.natural(stmt, 5)? else { fail CacheStoreError.DecodeFailed }
+    if key_digest != key || !smithers.run_store.durable_identifier(recorded_run_id) || smithers.sqlite.next(stmt)? {
+        fail CacheStoreError.DecodeFailed
+    }
+    validate_json(result)?
+    validate_json(meta)?
+    .Some(CacheEntry { key_digest: move key_digest, result: move result, meta: move meta, created_at_ms,
+        recorded_run_id: move recorded_run_id, recorded_event_seq })
+}
+
+priv fn read_cache(path: str, mode: smithers.sqlite.OpenMode, lookup: Lookup, now: u64) -> Option<CacheEntry>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { CacheStoreError, smithers.sqlite.Error, std.sys.IoError } {
+    let db = smithers.sqlite.open(path, mode)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 9 * 1024 * 1024)
+    smithers.sqlite.execute(db, "BEGIN")?
+    if lookup.recorded_by.is_some() && read_entry(db, lookup.key_digest, lookup.recorded_by)? is .Some(recorded) {
+        return if fresh(recorded.created_at_ms, now, lookup.max_age_ms) { .Some(recorded.clone()) } else { .None }
+    }
+    let .Some(head) = read_entry(db, lookup.key_digest, .None)? else { return .None }
+    if fresh(head.created_at_ms, now, lookup.max_age_ms) { .Some(move head) } else { .None }
+}
+
+pub layer CacheStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): CacheStore
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } {
+    fn get(lookup: Lookup) -> Option<CacheEntry> fails { CacheStoreError } {
+        if mode is .Writer { fail CacheStoreError.InvalidCache }
+        validated(lookup)?
+        let wall = if lookup.max_age_ms.is_some() { std.sys.Clock.wall().ns } else { 0 }
+        let now = if wall > 0 { wall.to_u64() / 1000000 } else { 0 }
+        try { read_cache(path, mode, lookup, now)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode || code & 255 == smithers.sqlite.row_too_big { fail CacheStoreError.DecodeFailed }
+                fail CacheStoreError.PersistenceFailed { stage, code: .Some(code) }
+            },
+            std.sys.IoError { .. } => fail CacheStoreError.PersistenceFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+test "cache freshness follows the signed cutoff even when the floor is negative" (seed: u64, mut tape: std.Tape) {
+    let stored = tape.draw<u64>() & max_safe
+    let now = tape.draw<u64>() & max_safe
+    let slack = tape.draw<u64>() & max_safe
+    assert fresh(stored, now, .Some(slack)) == (stored.to_i64() >= now.to_i64() - slack.to_i64())
+    assert fresh(stored, now, .None)
+}
