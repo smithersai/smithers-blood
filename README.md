@@ -112,6 +112,10 @@ Use `recovery-plan` to read pending audits and the evidence for completing or ro
 
 Use `--model-frame` with the same journal and address flags to receive a typed `transition` after a successful cell. `cell.ctx.Client.done` proposes `complete`, and `cell.ctx.Client.park` proposes `park` with a waiting reason. The first valid proposal is recorded as a durable tool reply, and later calls receive `run_completed`. A successful cell with no proposal returns `continue`. The frame profile grants the read-only catalog and the transition operation under its own journal identity.
 
+Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAGE_ID` to settle one frame from model events on stdin. The first frame is `0`, and the session pins a budget between 1 and 4096 frames. The session records each frame's source and catalog before launching it. Failed execution leaves the same frame pending for an exact retry. A successful execution commits its receipt and advances the cursor together. Repeating a settled frame returns its original receipt without launching a container.
+
+`agent-session status JOURNAL SESSION` reports the phase, next frame, budget, and whether an exact retry is pending. A `continue` keeps the session ready while budget remains, and `complete`, `park`, and an exhausted budget stop frame admission. The caller supplies each normalized model turn.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -667,6 +671,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `AgentCell.lean` models settlement admission, complete fences, ordered deduplication, and the joined source byte bound. Seed 80731 exercises repeated blocks and incomplete replies. The pinned Smithers fence fixture compares 64 projections after adapting the language marker and separator. Code Mode tests exercise admission, replay, and source divergence through the host transport, and the Linux gVisor fixture compiles the projected Blood cell and verifies its journaled tool calls.
 
 `AgentFrame.lean` models the first valid proposal, the closed-frame dispatch guard, replay of the exact refusal, and publication after a successful sandbox exit. Seed 80819 checks typed proposal and replay evidence. The native fixture recovers after a guest failure with a recorded proposal, tests complete, park, and continue, and verifies that late calls retain their refusals across replay. The Linux gVisor fixture runs a Blood cell using the guest context API and checks the resulting transition and durable replies.
+
+`AgentSession.lean` models request pinning, the frame budget, and atomic publication when the tool link has finished. It assumes SQLite supplies atomic transactions and compares the exact recorded link identity. Seed 80891 checks phase selection and cursor admission. The native fixture injects a failure between the receipt write and cursor update, then retries the same frame and verifies its tool receipts. It also checks competing writers, stale frames, closed sessions, and replayed receipts. The gVisor fixture drives a session across two compiled model cells and checks its durable cursor.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

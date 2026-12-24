@@ -1,0 +1,99 @@
+namespace smithers.code_mode;
+
+priv const session_frame_limit: u64 = 4096;
+// JSON may escape each byte of guest output as a six-byte sequence.
+priv const frame_receipt_limit: u64 = 6 * max_output + 2 * max_tool_frame + 1024;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SessionPhase { Ready, Parked, Completed, Exhausted }
+
+@derive(std.Json)
+pub struct SessionView {
+    pub session: str,
+    pub phase: SessionPhase,
+    @std.Json(rename: "nextFrame")
+    pub next_frame: u64,
+    @std.Json(rename: "maxFrames")
+    pub max_frames: u64,
+    pub pending: bool,
+}
+
+@derive(std.Json)
+pub struct SessionFrame {
+    pub session: str,
+    pub frame: u64,
+    pub phase: SessionPhase,
+    pub execution: Execution,
+}
+
+pub struct SessionRequest { pub session: str, pub frame: u64, pub max_frames: u64 }
+
+@derive(Copy)
+pub enum AgentSessionError {
+    InvalidRequest, SessionMissing, FrameOutOfOrder, BudgetChanged, SessionClosed, ReplayDivergence,
+    InvalidJournal, JournalUnavailable { stage: smithers.sqlite.Stage, code: Option<i32> },
+}
+
+pub service SessionLedger {
+    fn reserve(request: SessionRequest, link: LinkIdentity) -> Option<SessionFrame> fails { AgentSessionError };
+    fn publish(request: SessionRequest, link: LinkIdentity, execution: Execution) -> SessionFrame fails { AgentSessionError };
+    fn status(session: str) -> SessionView fails { AgentSessionError };
+}
+
+pub fn step_session(request: SessionRequest, source: str) -> SessionFrame
+    needs { SessionLedger, Sandbox, smithers.keys.Digest } fails { AgentSessionError, SandboxError } {
+    if !smithers.run_store.durable_identifier(request.session) || request.max_frames == 0 ||
+        request.max_frames > session_frame_limit || request.frame >= request.max_frames { fail AgentSessionError.InvalidRequest }
+    let digest = digest_tool_fact(request.session)?
+    let program = agent_frame_program(source, LinkAddress { chain: "agent-session/v1:$digest", index: request.frame })?
+    let .Some(link) = program.journal else { fail AgentSessionError.InvalidJournal }
+    let prior = SessionLedger.reserve(request, link)?
+    if move prior is .Some(receipt) { return move receipt }
+    let execution = Sandbox.evaluate(program)?
+    if execution.status != "completed" {
+        // A transport or guest failure leaves the request pinned for an exact retry.
+        return SessionFrame { session: request.session.clone(), frame: request.frame, phase: .Ready, execution: move execution }
+    }
+    SessionLedger.publish(request, link, execution)?
+}
+
+pub fn session_status(session: str) -> SessionView needs { SessionLedger } fails { AgentSessionError } {
+    if !smithers.run_store.durable_identifier(session) { fail AgentSessionError.InvalidRequest }
+    SessionLedger.status(session)?
+}
+
+priv fn session_successor(decision: CellTransition, frame: u64, limit: u64) -> SessionPhase {
+    match decision {
+        .Complete { .. } => .Completed,
+        .Park { .. } => .Parked,
+        .Continue => if frame + 1 == limit { .Exhausted } else { .Ready },
+    }
+}
+
+priv fn require_session_cursor(view: SessionView, request: SessionRequest) fails { AgentSessionError } {
+    if view.max_frames != request.max_frames { fail AgentSessionError.BudgetChanged }
+    if view.phase != .Ready { fail AgentSessionError.SessionClosed }
+    if view.next_frame != request.frame { fail AgentSessionError.FrameOutOfOrder }
+}
+
+test "agent session advances exactly one frame and closes on decisions or budget" (seed: u64, mut tape: std.Tape) {
+    let limit = tape.pick(session_frame_limit) + 1
+    let frame = tape.pick(limit)
+    let choice = tape.pick(3)
+    let decision: CellTransition = match choice {
+        0 => .Continue,
+        1 => .Complete { output: "finished" },
+        _ => .Park { reason: .WaitingEvent, message: "event" },
+    }
+    let phase = session_successor(decision, frame, limit)
+    assert (phase == .Ready) == (choice == 0 && frame < limit - 1)
+    assert (phase == .Exhausted) == (choice == 0 && frame == limit - 1)
+    assert (phase == .Completed) == (choice == 1)
+    assert (phase == .Parked) == (choice == 2)
+    let view = SessionView { session: "s", phase, next_frame: frame + 1, max_frames: limit, pending: false }
+    let at = tape.pick(limit + 1)
+    let proposed = if tape.pick(2) == 0 { limit } else { limit + 1 }
+    let result = try require_session_cursor(view, SessionRequest { session: "s", frame: at, max_frames: proposed })
+    assert result.is_ok() == (proposed == limit && phase == .Ready && at == frame + 1)
+}

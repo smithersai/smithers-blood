@@ -1,5 +1,6 @@
 """Compile and run Blood programs through the actual gVisor-backed container boundary."""
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -20,12 +21,13 @@ def run(source, tools=False):
     return json.loads(response.stdout)
 
 
-hello = run('''namespace cell;
+hello_source = '''namespace cell;
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(std.bytes.of_str("from Blood Code Mode\\n"))? } catch { _ => return 8 }
     0
 }
-''')
+'''
+hello = run(hello_source)
 assert hello == {"status": "completed", "output": "from Blood Code Mode\n"}, hello
 
 tool_fixture = Path(__file__).with_name("fixtures") / "code_mode_tools.blood.fixture"
@@ -73,6 +75,34 @@ with tempfile.TemporaryDirectory(prefix="real-code-replay-") as scratch:
         assert db.execute("SELECT completed FROM code_links WHERE chain='frame-gvisor'").fetchone() == (3,)
         rows = db.execute("SELECT reply FROM code_calls WHERE chain='frame-gvisor' ORDER BY ordinal").fetchall()
         assert [json.loads(row[0])["error"]["code"] for row in rows[1:]] == ["run_completed", "run_completed"]
+
+    session_prefix = [prefix[0], "agent-session", "step", ledger, "session-gvisor"]
+    hello_events = [
+        {"type": "text-delta", "id": "hello", "text": "```blood\n" + hello_source + "```"},
+        {"type": "settle", "stopReason": "stop"},
+    ]
+    hello_payload = b"\n".join(json.dumps(event).encode() for event in hello_events)
+    receipts = []
+    for index, payload in [(0, hello_payload), (1, frame_payload)]:
+        command = session_prefix + [str(index), "4", docker, socket, image]
+        response = subprocess.run(command, input=payload, capture_output=True, timeout=50)
+        assert response.returncode == 0 and not response.stderr, response
+        receipts.append((command, payload, response.stdout))
+    assert json.loads(receipts[0][2]) == {"session": "session-gvisor", "frame": 0, "phase": "ready",
+        "execution": {**hello, "transition": {"_tag": "continue"}}}
+    assert json.loads(receipts[1][2]) == {"session": "session-gvisor", "frame": 1, "phase": "completed",
+        "execution": json.loads(frame.stdout)}
+    for command, payload, prior in receipts:
+        retry = subprocess.run(command, input=payload, capture_output=True, timeout=20)
+        assert retry.returncode == 0 and retry.stdout == prior and not retry.stderr, retry
+    status = subprocess.run([prefix[0], "agent-session", "status", ledger, "session-gvisor"],
+                            capture_output=True, timeout=20)
+    assert status.returncode == 0 and not status.stderr, status
+    assert json.loads(status.stdout) == {"session": "session-gvisor", "maxFrames": 4,
+        "phase": "completed", "nextFrame": 2, "pending": False}
+    chain = "agent-session/v1:" + hashlib.sha256(b"session-gvisor").hexdigest()
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT link, completed FROM code_links WHERE chain=? ORDER BY link", (chain,)).fetchall() == [(0, 0), (1, 3)]
 
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"

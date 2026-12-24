@@ -1,0 +1,255 @@
+namespace smithers.code_mode;
+
+pub layer SessionLedger.Sqlite(move path: str): SessionLedger
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn reserve(request: SessionRequest, link: LinkIdentity) -> Option<SessionFrame> fails { AgentSessionError } {
+        try { reserve_session_frame(path, request, link)? } catch {
+            smithers.sqlite.Error { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail AgentSessionError.JournalUnavailable { stage: .Filesystem, code: .None },
+            ToolJournalError.ReplayDivergence => fail AgentSessionError.ReplayDivergence,
+            ToolJournalError.InvalidJournal => fail AgentSessionError.InvalidJournal,
+            ToolJournalError.Unavailable { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code },
+            _ => ?,
+        }
+    }
+
+    fn publish(request: SessionRequest, link: LinkIdentity, execution: Execution) -> SessionFrame fails { AgentSessionError } {
+        try { publish_session_frame(path, request, link, execution)? } catch {
+            smithers.sqlite.Error { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail AgentSessionError.JournalUnavailable { stage: .Filesystem, code: .None },
+            ToolJournalError.ReplayDivergence => fail AgentSessionError.ReplayDivergence,
+            ToolJournalError.InvalidJournal => fail AgentSessionError.InvalidJournal,
+            ToolJournalError.Unavailable { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code },
+            _ => ?,
+        }
+    }
+
+    fn status(session: str) -> SessionView fails { AgentSessionError } {
+        try { read_session_status(path, session)? } catch {
+            smithers.sqlite.Error { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail AgentSessionError.JournalUnavailable { stage: .Filesystem, code: .None },
+            ToolJournalError.ReplayDivergence => fail AgentSessionError.ReplayDivergence,
+            ToolJournalError.InvalidJournal => fail AgentSessionError.InvalidJournal,
+            ToolJournalError.Unavailable { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code },
+            _ => ?,
+        }
+    }
+}
+
+priv fn prepare_session_write(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ToolJournalError } {
+    smithers.sqlite.lower_length_limit(db, 524288)
+    configure_journal_sync(db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_journal_schema(db, true)?
+}
+
+priv fn init_session_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.code_agent_sessions (
+          session TEXT PRIMARY KEY,
+          max_frames INTEGER NOT NULL CHECK (max_frames BETWEEN 1 AND 4096),
+          next_frame INTEGER NOT NULL CHECK (next_frame BETWEEN 0 AND max_frames),
+          phase TEXT NOT NULL CHECK (phase IN ('ready','parked','completed','exhausted')),
+          CHECK (phase != 'ready' OR next_frame < max_frames),
+          CHECK (phase != 'exhausted' OR next_frame = max_frames)
+        ) STRICT, WITHOUT ROWID
+        """)?
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.code_agent_frames (
+          session TEXT NOT NULL REFERENCES code_agent_sessions(session),
+          frame INTEGER NOT NULL CHECK (frame BETWEEN 0 AND 4095),
+          script_digest TEXT NOT NULL CHECK (length(script_digest) = 64),
+          catalog_digest TEXT NOT NULL CHECK (length(catalog_digest) = 64),
+          receipt TEXT,
+          PRIMARY KEY (session, frame)
+        ) STRICT, WITHOUT ROWID
+        """)?
+}
+
+priv fn read_session(db: smithers.sqlite.Connection, session: str) -> Option<SessionView>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT max_frames, next_frame, phase, EXISTS (
+          SELECT 1 FROM main.code_agent_frames f
+          WHERE f.session = s.session AND f.frame = s.next_frame AND f.receipt IS NULL
+        ) FROM main.code_agent_sessions s WHERE s.session = ?
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(session.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(max_frames) = smithers.sqlite.natural(stmt, 0)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(next_frame) = smithers.sqlite.natural(stmt, 1)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(name) = smithers.sqlite.text(stmt, 2, 9)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(pending) = smithers.sqlite.natural(stmt, 3)? else { fail AgentSessionError.InvalidJournal }
+    let phase = match name {
+        "ready" => SessionPhase.Ready, "parked" => SessionPhase.Parked,
+        "completed" => SessionPhase.Completed, "exhausted" => SessionPhase.Exhausted,
+        _ => fail AgentSessionError.InvalidJournal,
+    }
+    if max_frames == 0 || max_frames > session_frame_limit || next_frame > max_frames ||
+        (phase == .Ready && next_frame == max_frames) || (phase == .Exhausted && next_frame != max_frames) ||
+        (phase != .Ready && (pending != 0 || next_frame == 0)) { fail AgentSessionError.InvalidJournal }
+    .Some(SessionView { session: session.clone(), phase, next_frame, max_frames, pending: pending == 1 })
+}
+
+priv fn read_session_status(path: str, session: str) -> SessionView
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    try { ensure_journal_file(path, false)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail AgentSessionError.SessionMissing,
+        _ => ?,
+    }
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 524288)
+    require_journal_schema(db, false)?
+    if journal_number(db, "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = 'code_agent_sessions'")? == 0 {
+        fail AgentSessionError.SessionMissing
+    }
+    let .Some(view) = read_session(db, session)? else { fail AgentSessionError.SessionMissing }
+    move view
+}
+
+priv enum PinnedFrame { Missing, Pending, Settled(str) }
+
+priv fn bind_session_frame(stmt: smithers.sqlite.Statement, request: SessionRequest)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(request.session.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(request.frame))?
+}
+
+priv fn lookup_session_frame(db: smithers.sqlite.Connection, request: SessionRequest, link: LinkIdentity) -> PinnedFrame
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT script_digest, catalog_digest, receipt FROM main.code_agent_frames WHERE session = ?1 AND frame = ?2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    if !smithers.sqlite.next(stmt)? { return .Missing }
+    if smithers.sqlite.text(stmt, 0, 64)? != .Some(link.script_digest.clone()) ||
+        smithers.sqlite.text(stmt, 1, 64)? != .Some(link.catalog_digest.clone()) { fail AgentSessionError.ReplayDivergence }
+    if smithers.sqlite.text(stmt, 2, frame_receipt_limit)? is .Some(receipt) { return .Settled(receipt.clone()) }
+    .Pending
+}
+
+priv fn insert_session(db: smithers.sqlite.Connection, request: SessionRequest)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_agent_sessions VALUES (?1, ?2, 0, 'ready') RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(request.session.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(request.max_frames))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn insert_session_frame(db: smithers.sqlite.Connection, request: SessionRequest, link: LinkIdentity)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_agent_frames VALUES (?1, ?2, ?3, ?4, NULL) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    smithers.sqlite.bind_text(stmt, 3, .Some(link.script_digest.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(link.catalog_digest.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn require_finished_frame(db: smithers.sqlite.Connection, link: LinkIdentity)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ToolJournalError, AgentSessionError } {
+    let .Some(evidence) = link_evidence(db, link)? else { fail AgentSessionError.InvalidJournal }
+    if !evidence.completed { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn session_frame_receipt(request: SessionRequest, view: SessionView, wire: str) -> SessionFrame
+    fails { AgentSessionError } {
+    let receipt = try { std.json.decode<SessionFrame>(wire)? } catch { _ => fail AgentSessionError.InvalidJournal }
+    let .Some(decision) = receipt.execution.transition else { fail AgentSessionError.InvalidJournal }
+    if receipt.session != request.session || receipt.frame != request.frame || receipt.execution.status != "completed" ||
+        request.frame >= view.next_frame || receipt.phase != session_successor(decision, request.frame, view.max_frames) {
+        fail AgentSessionError.InvalidJournal
+    }
+    move receipt
+}
+
+priv fn reserve_session_frame(path: str, request: SessionRequest, link: LinkIdentity) -> Option<SessionFrame>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    ensure_journal_file(path, request.frame == 0)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    prepare_session_write(db)?
+    init_session_schema(db)?
+    if read_session(db, request.session)?.is_none() {
+        if request.frame != 0 { fail AgentSessionError.SessionMissing }
+        insert_session(db, request)?
+    }
+    let .Some(view) = read_session(db, request.session)? else { fail AgentSessionError.InvalidJournal }
+    if view.max_frames != request.max_frames { fail AgentSessionError.BudgetChanged }
+    let found = lookup_session_frame(db, request, link)?
+    if found is .Settled(wire) {
+        require_finished_frame(db, link)?
+        return .Some(session_frame_receipt(request, view, wire)?)
+    }
+    require_session_cursor(view, request)?
+    if found is .Missing { insert_session_frame(db, request, link)? }
+    smithers.sqlite.execute(db, "COMMIT")?
+    .None
+}
+
+priv fn write_session_frame(db: smithers.sqlite.Connection, request: SessionRequest, wire: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.code_agent_frames SET receipt = ?3 WHERE session = ?1 AND frame = ?2 AND receipt IS NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    smithers.sqlite.bind_text(stmt, 3, .Some(wire.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn advance_session(db: smithers.sqlite.Connection, request: SessionRequest, phase: SessionPhase)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.code_agent_sessions SET phase = ?3, next_frame = next_frame + 1
+        WHERE session = ?1 AND next_frame = ?2 AND phase = 'ready' RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    let name = match phase { .Ready => "ready", .Parked => "parked", .Completed => "completed", .Exhausted => "exhausted" }
+    smithers.sqlite.bind_text(stmt, 3, .Some(name))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn publish_session_frame(path: str, request: SessionRequest, link: LinkIdentity, execution: Execution) -> SessionFrame
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    let .Some(decision) = execution.transition else { fail AgentSessionError.InvalidJournal }
+    if execution.status != "completed" { fail AgentSessionError.InvalidJournal }
+    let phase = session_successor(decision, request.frame, request.max_frames)
+    let receipt = SessionFrame { session: request.session.clone(), frame: request.frame, phase, execution: execution.clone() }
+    let wire = std.json.encode(receipt)
+    if wire.len() > frame_receipt_limit { fail AgentSessionError.InvalidJournal }
+    ensure_journal_file(path, false)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    prepare_session_write(db)?
+    let .Some(view) = read_session(db, request.session)? else { fail AgentSessionError.InvalidJournal }
+    if view.max_frames != request.max_frames { fail AgentSessionError.BudgetChanged }
+    require_finished_frame(db, link)?
+    let found = lookup_session_frame(db, request, link)?
+    if found is .Settled(prior) {
+        if prior != wire { fail AgentSessionError.ReplayDivergence }
+        return session_frame_receipt(request, view, prior)?
+    }
+    if found is .Missing { fail AgentSessionError.InvalidJournal }
+    require_session_cursor(view, request)?
+    write_session_frame(db, request, wire)?
+    advance_session(db, request, phase)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    move receipt
+}

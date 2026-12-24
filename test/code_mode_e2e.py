@@ -124,6 +124,10 @@ elif args[0] == "run":
                 assert request("cell/transition", proposal) == {"ordinal": 1, "ok": True, "value": proposal}
             elif source == b"agent-continue":
                 send(b"continue logs")
+            elif source == b"agent-escaped-output":
+                for _ in range(15):
+                    send(b"\x00" * 4095)
+                send(b"\x00" * 4063)
             elif source in (b"tools-durable", b"tools-durable-changed", b"tools-race"):
                 if (root / "tool-hot-wait").exists():
                     (root / "tool-hot-ready").touch()
@@ -590,6 +594,98 @@ else:
         "transition": {"_tag": "continue"}}
     assert journal_rows("frame", 2) == ([], (0,))
     durable(b"agent-frame", chain="frame", link=0, error="replay_divergence")
+
+    def session_step(session, index, source, *, limit=4, error=None):
+        args = [binary, "agent-session", "step", ledger, session, str(index), str(limit), driver, socket, image]
+        events = [{"type": "text-delta", "id": "assistant", "text": f"```blood\n{source}\n```"},
+                  {"type": "settle", "stopReason": "stop"}]
+        response = subprocess.run(args, input=b"\n".join(json.dumps(event).encode() for event in events),
+                                  capture_output=True, timeout=14)
+        if error:
+            assert response.returncode == 1 and not response.stdout and json.loads(response.stderr)["error"] == error, response
+            return json.loads(response.stderr)
+        assert response.returncode == 0 and not response.stderr, response
+        return json.loads(response.stdout)
+
+    def session_status(session, *, error=None, journal=ledger):
+        response = subprocess.run([binary, "agent-session", "status", journal, session], capture_output=True, timeout=14)
+        if error:
+            assert response.returncode == 1 and not response.stdout and json.loads(response.stderr)["error"] == error, response
+            return
+        assert response.returncode == 0 and not response.stderr, response
+        return json.loads(response.stdout)
+
+    def frame_for(session, index, phase, execution):
+        return {"session": session, "frame": index, "phase": phase, "execution": execution}
+
+    def session_view(session, index, phase, *, limit=4, pending=False):
+        return {"session": session, "nextFrame": index, "phase": phase, "maxFrames": limit, "pending": pending}
+
+    continued = {"status": "completed", "output": "continue logs\n", "transition": {"_tag": "continue"}}
+    first = frame_for("train", 0, "ready", continued)
+    session_status("train", error="agent_session_missing")
+    absent_journal = root / "absent.sqlite"
+    session_status("train", error="agent_session_missing", journal=absent_journal)
+    assert not absent_journal.exists()
+    session_step("train", 1, "agent-continue", error="agent_session_missing")
+    session_step("train", 0, "agent-continue", limit=4097, error="invalid_agent_session_request")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(lambda _: session_step("train", 0, "agent-continue"), range(2))) == [first, first]
+    assert session_status("train") == session_view("train", 1, "ready")
+    session_status("unknown", error="agent_session_missing")
+    before_rejections = (root / "calls").read_bytes()
+    session_step("train", 2, "agent-frame", error="agent_frame_out_of_order")
+    session_step("train", 1, "agent-frame", limit=5, error="agent_frame_budget_changed")
+    session_step("train", 0, "agent-frame", error="replay_divergence")
+    assert session_step("train", 0, "agent-continue") == first
+    assert (root / "calls").read_bytes() == before_rejections
+
+    # A crash or guest failure after recording the first proposal cannot advance the controller.
+    (root / "agent-exit").touch()
+    failed = session_step("train", 1, "agent-frame")
+    assert failed == frame_for("train", 1, "ready", {"status": "program_failed", "output": ""})
+    assert session_status("train") == session_view("train", 1, "ready", pending=True)
+    chain = "agent-session/v1:" + hashlib.sha256(b"train").hexdigest()
+    pending = journal_rows(chain, 1)
+    assert pending[1] == (None,) and len(pending[0]) == 5
+    session_step("train", 1, "agent-park", error="replay_divergence")
+    (root / "agent-exit").unlink()
+
+    # An abort between the receipt write and cursor update must roll both back.
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("""CREATE TRIGGER fail_agent_publish BEFORE UPDATE ON code_agent_sessions
+            WHEN OLD.session = 'train' BEGIN SELECT RAISE(ABORT, 'cursor rollback fixture'); END""")
+    refusal = session_step("train", 1, "agent-frame", error="agent_session_journal_unavailable")
+    assert refusal["sqliteCode"] != 0
+    assert session_status("train") == session_view("train", 1, "ready", pending=True)
+    assert journal_rows(chain, 1) == (pending[0], (5,))
+    with sqlite3.connect(ledger) as writer:
+        assert writer.execute("SELECT receipt FROM code_agent_frames WHERE session='train' AND frame=1").fetchone() == (None,)
+        writer.execute("DROP TRIGGER fail_agent_publish")
+    finished = frame_for("train", 1, "completed", frame)
+    assert session_step("train", 1, "agent-frame") == finished
+    assert session_status("train") == session_view("train", 2, "completed")
+    assert journal_rows(chain, 1) == (pending[0], (5,))
+    before_rejections = (root / "calls").read_bytes()
+    assert session_step("train", 1, "agent-frame") == finished
+    assert session_step("train", 0, "agent-continue") == first
+    session_step("train", 2, "agent-frame", error="agent_session_closed")
+    assert (root / "calls").read_bytes() == before_rejections
+
+    parked = session_step("waiting", 0, "agent-park")
+    assert parked["phase"] == "parked" and parked["execution"]["transition"]["reason"] == "waiting-event"
+    assert session_status("waiting") == session_view("waiting", 1, "parked")
+    session_step("waiting", 1, "agent-frame", error="agent_session_closed")
+    assert session_step("last", 0, "agent-continue", limit=1) == frame_for("last", 0, "exhausted", continued)
+    assert session_status("last") == session_view("last", 1, "exhausted", limit=1)
+
+    escaped = session_step("escapes", 0, "agent-escaped-output", limit=1)
+    assert escaped["execution"]["output"] == ("\0" * 4095 + "\n") * 15 + "\0" * 4063 + "\n", escaped["execution"]["status"]
+    assert session_step("escapes", 0, "agent-escaped-output", limit=1) == escaped
+
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("UPDATE code_links SET completed=NULL WHERE chain=? AND link=1", (chain,))
+    session_step("train", 1, "agent-frame", error="invalid_agent_session_journal")
 
     for variant in ("tool-short", "tool-long"):
         marker = root / variant

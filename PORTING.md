@@ -40,11 +40,11 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 
 | Package | Native behavior exercised | Work needed for switching |
 | --- | --- | --- |
-| `@smthrs/agent` | Claim authorization preview, settled model replies projected into sandboxed Blood cells, durable tool calls, and typed single-frame outcomes | Model-driven multi-turn loop, applying transitions to a durable run, typed workflow adapter, and Control sessions |
-| `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay | Durable chain schedule, turn state, resumable model execution, and compaction |
+| `@smthrs/agent` | Claim authorization preview, sandboxed model-authored Blood cells, durable tool calls, and a budgeted session cursor with atomic frame receipts | Automatic model-driven loop, failed-cell re-asking, park recovery, typed workflow adapter, and Control sessions |
+| `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay across budgeted agent session frames | General chain schedule, model attempt recovery, and compaction |
 | `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |
-| `@smthrs/harness` | Authored Blood cell extraction, gVisor execution, replayable read-only calls, and completion or parking proposals | Agent turn controller, durable multi-frame context, live model routing, and full flow/tool catalog in the sandbox broker |
+| `@smthrs/harness` | Authored Blood cell extraction, gVisor execution, replayable read-only calls, completion or parking proposals, and a native session command | Durable prompt context and steering, live model routing, and full flow/tool catalog in the sandbox broker |
 | `@smthrs/harness-detect` | | Installed harness detection, account probes, and model constraints |
 | `@smthrs/integrations` | | GitHub and Telegram adapters, including authenticated integration contract tests |
 | `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |
