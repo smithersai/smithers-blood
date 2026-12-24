@@ -18,22 +18,53 @@ priv fn anticipated_lease_wake(stamp: u64, now: u64) -> u64 {
     std.num.max(now, std.num.min(stamp + heartbeat_stale_ms, max_safe))
 }
 
-priv fn waiting_reason(db: smithers.sqlite.Connection, run_id: str) -> Option<str>
+priv struct WakeMarker {
+    pub reason: Option<str>,
+    pub token: Option<str>,
+    pub deadline: Option<u64>,
+    pub flow: Option<str>,
+    pub native: bool,
+}
+
+priv fn wake_marker(db: smithers.sqlite.Connection, run_id: str) -> WakeMarker
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
-    let stmt = smithers.sqlite.prepare(db, "SELECT waiting_reason FROM main.flows_runs WHERE run_id = ?1")?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT waiting_reason, waiting_token, waiting_wake_at_ms,
+          json_extract(state_json, '$.flowName'), json_type(state_json, '$.bloodWorkflow')
+        FROM main.flows_runs WHERE run_id = ?1
+        """)?
     defer smithers.sqlite.finalize(move stmt)?
     smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
     if !smithers.sqlite.next(stmt)? { fail location_failure() }
-    let reason = smithers.sqlite.text(stmt, 0, 128)?
+    let marker = WakeMarker { reason: smithers.sqlite.text(stmt, 0, 128)?,
+        token: smithers.sqlite.text(stmt, 1, smithers.deferred.token_limit)?,
+        deadline: smithers.sqlite.natural(stmt, 2)?, flow: smithers.sqlite.text(stmt, 3, 3072)?,
+        native: smithers.sqlite.text(stmt, 4, 16)? == .Some("text") }
     if smithers.sqlite.next(stmt)? { fail location_failure() }
-    move reason
+    move marker
+}
+
+priv fn native_approval_wake(db: smithers.sqlite.Connection, run_id: str, marker: WakeMarker, now: u64) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let .Some(token) = marker.token else { fail RunStoreError.DecodeFailed }
+    let .Some(address) = smithers.deferred.decode_token(token) else { fail RunStoreError.DecodeFailed }
+    if !smithers.deferred.valid(address) || address.run_id != run_id || marker.flow != .Some(address.flow.clone()) {
+        fail RunStoreError.DecodeFailed
+    }
+    let .Some(timer) = smithers.human_task.timer_address(address) else { fail RunStoreError.DecodeFailed }
+    if has_event_reply(db, address, marker.deadline)? { return .Some(now) }
+    if marker.deadline is .Some(deadline) && has_named_deadline(db, timer, marker.deadline, max_safe)? {
+        return .Some(std.num.max(deadline, now))
+    }
+    .None
 }
 
 priv fn pending_wake(db: smithers.sqlite.Connection, run_id: str, now: u64) -> Option<u64>
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
-    let reason = waiting_reason(db, run_id)?
-    if reason == .Some("quarantine") { return .None }
-    if reason == .Some("released") { return .Some(now) }
+    let marker = wake_marker(db, run_id)?
+    if marker.reason == .Some("quarantine") { return .None }
+    if marker.reason == .Some("released") { return .Some(now) }
+    if marker.native && marker.reason == .Some("approval") { return native_approval_wake(db, run_id, marker, now)? }
     let stmt = smithers.sqlite.prepare(db, """
         SELECT EXISTS (
             SELECT 1 FROM main.flows_deferred_completions WHERE execution_id = ?1 AND consumed_at_ms IS NULL

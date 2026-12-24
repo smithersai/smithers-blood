@@ -78,7 +78,8 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
         with sqlite3.connect(state) as db:
             db.execute("""INSERT INTO flows_deferred_completions
                 (flow_name,execution_id,deferred_name,exit_json,completed_at_ms) VALUES (?,?,?,?,?)""",
-                       (addressed_flow, run_id, name, json.dumps(exit_), time.time_ns() // 1_000_000 if at is None else at))
+                       (addressed_flow, run_id, name, exit_ if isinstance(exit_, str) else json.dumps(exit_),
+                        time.time_ns() // 1_000_000 if at is None else at))
 
     sibling = run("sibling", [question("wait-for-review"), step("scan", "count-lines", "one\ntwo"),
                               step("scanned", "summarize", None, ("scan",))])
@@ -175,18 +176,34 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
                                  "message": '"approval" was asked 2 times without an answer it could accept.'}
     assert run("reject") == rejected and clocks("reject") == []
 
-    replay = run("replay-verdict", [question(maxAttempts=2)])
-    assert answer(replay["waitingToken"], "wrong") == "Completed"
+    replay = run("replay-verdict", [question(maxAttempts=2, timeoutMs=30000)])
+    inject_completion(replay["waitingToken"],
+                      r'{"_id":"Exit", "_tag":"Success","value": { "z":"\u96ea", "x":0, "x": 8 }}')
     replay = run("replay-verdict")
     prior_reason = "the recorded refusal from the first validator"
     with sqlite3.connect(state) as db:
         changed = db.execute("""UPDATE flows_deferred_completions SET exit_json = json_set(exit_json,'$.value.rejection',?)
             WHERE execution_id = 'replay-verdict' AND deferred_name LIKE 'blood/approval-verdict/%'""", (prior_reason,))
         assert changed.rowcount == 1
+        db.execute("""UPDATE flows_deferred_completions SET exit_json = ?
+            WHERE execution_id = 'replay-verdict' AND deferred_name = 'WaitFor/approval#1'""",
+                   (json.dumps({"original_payload_archived": "x" * (256 * 1024 + 1024)}),))
     assert answer(replay["waitingToken"], "also wrong") == "Completed"
     replay = run("replay-verdict")
     assert replay["cause"]["rejections"] == ["attempt 1: " + prior_reason, "attempt 2: The answer must be a boolean."]
     assert run("replay-verdict") == replay
+
+    changed = run("changed-verdict", [question(maxAttempts=2)])
+    assert answer(changed["waitingToken"], "wrong") == "Completed"
+    changed = run("changed-verdict")
+    with sqlite3.connect(state) as db:
+        updated = db.execute("""UPDATE flows_deferred_completions
+            SET exit_json = json_set(exit_json,'$.value.answerDigest','bad')
+            WHERE execution_id = 'changed-verdict' AND deferred_name LIKE 'blood/approval-verdict/%'""")
+        assert updated.rowcount == 1
+    run("changed-verdict", error="invalid_result")
+    assert snapshot("changed-verdict")[:3] == ("suspended", "quarantine", None)
+    assert "changed-verdict" not in ready()
 
     over_budget = run("over-budget", [question(kind="ask", maxAttempts=2)])
     inject_completion(over_budget["waitingToken"], {"_id": "Exit", "_tag": "Success", "value": "x" * 131073})
@@ -218,7 +235,7 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
     if time.time_ns() // 1_000_000 < wait_until:
         time.sleep(max(0, (wait_until - time.time_ns() // 1_000_000) / 1000) + 0.02)
     assert answer(timeout["waitingToken"], True) == "NotWaiting"
-    inject_completion(timeout["waitingToken"], {"_id": "Exit", "_tag": "Success", "value": True}, at=wait_until)
+    inject_completion(timeout["waitingToken"], {"malformed": "x" * (256 * 1024 + 1024)}, at=wait_until)
     assert ready()["timeout"] == "approval"
     expired = run("timeout")
     assert expired["status"] == "failed" and expired["cause"]["code"] == "timeout"
@@ -233,6 +250,7 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
     future = run("future-approval", [question(timeoutMs=30000)])
     inject_completion(future["waitingToken"], {"_id": "Exit", "_tag": "Success", "value": True}, at=future["wakeAt"])
     assert "future-approval" not in ready()
+    assert call(["workflow-next-wake", "future-approval", "--state", state, "--json"], None) == future["wakeAt"]
 
     watch = run("watch", [question(timeoutMs=6000)])
     assert answer(watch["waitingToken"], "refused") == "Completed"

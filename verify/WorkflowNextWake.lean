@@ -69,4 +69,11 @@ theorem overdue_clock_wakes_now (now due : Nat) (past : due ≤ now) :
     parkedWake false false false (some due) now = some now := by
   simp [parkedWake, Nat.max_eq_left past]
 
+/-- `native_approval_wake` reads only completions before the persisted
+deadline. A completion at or after it cannot make a future clock ready. -/
+theorem late_approval_leaves_the_original_deadline (now due received : Nat)
+    (future : now ≤ due) (late : due ≤ received) :
+    parkedWake false false (decide (received < due)) (some due) now = some due := by
+  simp [parkedWake, Nat.not_lt.mpr late, Nat.max_eq_right future]
+
 end Smithers.WorkflowNextWake
