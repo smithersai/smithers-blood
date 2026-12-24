@@ -517,6 +517,34 @@ else:
     assert completed == (rows + [(1, {"ordinal": 1, "ok": True, "value": 2})], (2,))
     assert durable() == recovered and journal_rows() == completed
     durable(b"tools-durable-changed", error="replay_divergence")
+
+    def model_turn(text, stop="stop", *, chain="authored", error=None):
+        args = durable_args(chain=chain)
+        args[5] = "--model-turn"
+        wire = [{"type": "text-delta", "id": "assistant", "text": text}]
+        if stop is not None:
+            wire.append({"type": "settle", "stopReason": stop})
+        result = subprocess.run(args, input=b"\n".join(json.dumps(event).encode() for event in wire),
+                                capture_output=True, timeout=14)
+        if error:
+            assert result.returncode == 1 and not result.stdout and json.loads(result.stderr)["error"] == error, result
+        else:
+            assert result.returncode == 0 and not result.stderr, result
+            return json.loads(result.stdout)
+
+    proposal = "Plan\n```blood\ntools-durable\n```"
+    assert model_turn(proposal) == recovered
+    assert model_turn(proposal + "\n```Blood\ntools-durable\n```") == recovered
+    assert journal_rows("authored") == completed
+    before_rejections = (root / "calls").read_bytes()
+    model_turn(proposal, "length", chain="unsafe-length", error="output_truncated")
+    model_turn(proposal, None, chain="no-settlement", error="model_failed")
+    model_turn(proposal + "\n```blood\ntruncated", chain="open-fence", error="output_truncated")
+    model_turn("```javascript\ntools-durable\n```", chain="wrong-language", error="no_cell")
+    assert (root / "calls").read_bytes() == before_rejections
+    model_turn(proposal.replace("tools-durable", "tools-durable-changed"), error="replay_divergence")
+    assert journal_rows("authored") == completed
+
     for variant in ("tool-short", "tool-long"):
         marker = root / variant
         marker.touch()

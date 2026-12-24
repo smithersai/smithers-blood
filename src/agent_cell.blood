@@ -1,0 +1,136 @@
+namespace smithers.agent;
+
+const max_cell_blocks: u64 = 256;
+
+@derive(Copy)
+pub enum CellError { NoCell, OutputTruncated, ModelFailed, LimitExceeded, InvalidSource }
+
+pub fn CellError.label(error: CellError) -> str {
+    match error {
+        .NoCell => "no_cell",
+        .OutputTruncated => "output_truncated",
+        .ModelFailed => "model_failed",
+        .LimitExceeded => "limit_exceeded",
+        .InvalidSource => "invalid_source",
+    }
+}
+
+@derive(std.Json)
+pub struct ExtractedCell {
+    pub source: str,
+    pub blocks: u64,
+}
+
+@derive(Copy)
+priv struct ReplyLine {
+    end: u64,
+    next: u64,
+    terminated: bool,
+}
+
+priv fn next_reply_line(text: str, start: u64) -> ReplyLine {
+    let lf = try { text.find_from("\n", start)? } catch {
+        std.NotFound { .. } => return ReplyLine { end: text.len(), next: text.len(), terminated: false },
+    }
+    let end = if lf > start && text.byte(lf - 1) == 13 { lf - 1 } else { lf }
+    ReplyLine { end, next: lf + 1, terminated: true }
+}
+
+priv fn opens_fence(line: str) -> bool { line.starts_with("```") && !line[3..].contains("`") }
+
+priv fn closes_fence(line: str) -> bool {
+    if !line.starts_with("```") { return false }
+    for at in 3..line.len() {
+        let byte = line.byte(at)
+        if byte != 32 && byte != 9 { return false }
+    }
+    true
+}
+
+priv fn blood_info(info: str) -> bool {
+    let words = std.text.ascii_lower_str(info).replace("\t", " ").split(" ")
+    for word in words { if word == "blood" { return true } }
+    false
+}
+
+priv fn append_cell(mut distinct: Vec<str>, mut source: std.bytes.Bytes, move body: str) fails { CellError } {
+    if distinct.contains(body) { return }
+    let separator = if distinct.is_empty() { 0u64 } else { 2u64 }
+    let space = smithers.code_mode.max_source - source.len()
+    if separator > space || body.len() > space - separator { fail CellError.LimitExceeded }
+    if body.contains("\0") { fail CellError.InvalidSource }
+    if separator != 0 { source.push_str("\n\n") }
+    source.push_str(body)
+    distinct.push(move body)
+}
+
+pub fn extract_blood_cell(text: str) -> ExtractedCell fails { CellError } {
+    let offset = 0u64
+    let blocks = 0u64
+    let source = std.bytes.Bytes.new()
+    let distinct: Vec<str> = []
+    while offset < text.len() {
+        let open = next_reply_line(text, offset)
+        let first = text[offset..open.end]
+        offset = open.next
+        if !open.terminated || !opens_fence(first) { continue }
+        let blood = blood_info(first[3..])
+        let body = offset
+        let end: Option<u64> = .None
+        while offset < text.len() {
+            let close = next_reply_line(text, offset)
+            let start = offset
+            offset = close.next
+            if closes_fence(text[start..close.end]) {
+                end = .Some(if start > body { start - 1 } else { start })
+                break
+            }
+        }
+        // Skip the contents of every other language's fence as documentation.
+        if !blood { continue }
+        let .Some(limit) = end else { fail CellError.OutputTruncated }
+        if blocks == max_cell_blocks || limit - body > smithers.code_mode.max_source { fail CellError.LimitExceeded }
+        blocks += 1
+        append_cell(mut distinct, mut source, text[body..limit].clone())?
+    }
+    let body = try { source.into_str()? } catch { std.Malformed { .. } => fail CellError.InvalidSource }
+    if body.trim().is_empty() { fail CellError.NoCell }
+    ExtractedCell { source: move body, blocks }
+}
+
+pub fn cell_from_model(message: smithers.model.AssistantMessage) -> ExtractedCell fails { CellError } {
+    match message.stop_reason {
+        .Length | .ContentFilter => fail CellError.OutputTruncated,
+        .Aborted | .Error => fail CellError.ModelFailed,
+        _ => (),
+    }
+    let text = std.bytes.Bytes.new()
+    let parts = 0u64
+    for part in message.content {
+        if part is .Text { text: reply } {
+            if parts != 0 { text.push_byte(10) }
+            parts += 1
+            text.push_str(reply)
+        }
+    }
+    let reply = try { text.into_str()? } catch { std.Malformed { .. } => fail CellError.InvalidSource }
+    extract_blood_cell(reply)?
+}
+
+test "Blood cell extraction preserves distinct fenced blocks in reply order" (seed: u64, mut tape: std.Tape) {
+    let first = "let first = ${tape.pick(4096)}"
+    let second = "let second = ${tape.pick(2048)}"
+    let repeated = tape.pick(2) == 0
+    let truncated = tape.pick(2) == 0
+    let reply = "```text\nnot a cell\n```\n```blood\n$first\n```\n"
+    if repeated { reply.push("```Blood fixture\n$first\n```\n") }
+    reply.push("```blood\n$second\n")
+    if !truncated { reply.push("``` \t") }
+    let result = try extract_blood_cell(reply)
+    if truncated { assert result is .Err(CellError.OutputTruncated) }
+    else {
+        let .Ok(extracted) = result else { assert false; return }
+        assert extracted.source == "$first\n\n$second"
+        assert extracted.blocks == (if repeated { 3 } else { 2 })
+    }
+}

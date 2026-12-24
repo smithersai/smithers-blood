@@ -108,6 +108,8 @@ Use `recovery-plan` to read pending audits and the evidence for completing or ro
 
 `model anthropic` decodes Anthropic Messages SSE into normalized event objects. Pipe its output to `model transcript` to inspect the resulting assistant message and usage. A normally completed tool call requires a finite JSON object. Interrupted and truncated turns preserve the supplied fragments as transcript evidence. The decoder stops reading at the provider's terminal message and bounds normalized output to 128 MiB.
 
+`model cell` projects a settled reply's fenced Blood program from the same event stream. `code-mode DOCKER UNIX_SOCKET IMAGE_ID --model-turn --journal FILE --chain ID --link N` reads those events, validates the cell, and compiles and executes it through the gVisor boundary with the read-only tool catalog. Distinct Blood fences are joined in reply order. Identical blocks count toward the reply's block total and appear once in the program. An incomplete Blood fence or truncated reply fails before sandbox admission. Reusing the same chain and link reconciles the selected source and durable tool calls.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -659,6 +661,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `ModelTranscript.lean` models the first-settlement rule, retry reset, partial usage updates, type-consistent deltas, and preservation of incomplete argument text. Seed 80587 exercises retry histories and settlement conflicts. The native CLI checks bounded admission, and the pinned Effect fixture compares 98 message folds and seven invalid events.
 
 `ModelToolStream.lean` models finite-object admission in `ToolStream.end`, preservation through `ToolStream.interrupt`, and the truncation policy in `settle_anthropic`. Seed 80641 exercises fragmented tools and malformed, empty, and non-finite inputs. Native tests pipe Anthropic events through `model transcript`; the pinned Effect fixture compares 85 provider streams.
+
+`AgentCell.lean` models settlement admission, complete fences, ordered deduplication, and the joined source byte bound. Seed 80731 exercises repeated blocks and incomplete replies. The pinned Smithers fence fixture compares 64 projections after adapting the language marker and separator. Code Mode tests exercise admission, replay, and source divergence through the host transport, and the Linux gVisor fixture compiles the projected Blood cell and verifies its journaled tool calls.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

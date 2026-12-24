@@ -42,6 +42,21 @@ with tempfile.TemporaryDirectory(prefix="real-code-replay-") as scratch:
     changed = subprocess.run(prefix + opts, input=tool_fixture.read_bytes() + b"\n", capture_output=True, timeout=20)
     assert changed.returncode == 1 and json.loads(changed.stderr) == {"error": "replay_divergence"}, changed
 
+    module, definitions = tool_fixture.read_text().strip("\n").split("\n", 1)
+    text = f"This cell uses the read-only catalog.\n```blood\n{module}\n```\n```blood\n{definitions}\n```"
+    proposal = [
+        {"type": "text-delta", "id": "cell", "text": text},
+        {"type": "settle", "stopReason": "stop"},
+    ]
+    model_opts = ["--model-turn", "--journal", ledger, "--chain", "model-gvisor", "--link", "0"]
+    for _ in range(2):
+        payload = b"\n".join(json.dumps(event).encode() for event in proposal)
+        authored = subprocess.run(prefix + model_opts, input=payload, capture_output=True, timeout=50)
+        assert authored.returncode == 0 and not authored.stderr, authored
+        assert json.loads(authored.stdout) == called
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT completed FROM code_links WHERE chain='model-gvisor'").fetchall() == [(3,)]
+
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"
     opts = ["--system-tools", "--journal", ledger, "--chain", "real-system-tools", "--link", "0"]

@@ -43,12 +43,8 @@ for model in verify/*.lean; do
     "$lean_prefix/bin/leanchecker" "$module"
 done
 
-cat > "$proof_dir/Invalid.lean" <<'EOF'
-import Std
-
-axiom outsideAssumption : False
-theorem rejectedProof : False := outsideAssumption
-EOF
+printf '%s\n' 'import Std' '' 'axiom outsideAssumption : False' \
+    'theorem rejectedProof : False := outsideAssumption' > "$proof_dir/Invalid.lean"
 "$lean_bin" -DwarningAsError=true --root="$proof_dir" -o "$proof_dir/Invalid.olean" "$proof_dir/Invalid.lean"
 if unexpected="$(audit_module Invalid 1 2>&1)"; then
     printf '%s\n' 'Proof audit accepted an extra axiom.' >&2
