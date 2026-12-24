@@ -235,7 +235,8 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
             "SELECT event_type, count(*) FROM flows_journal_events WHERE run_id = ? GROUP BY event_type ORDER BY event_type",
             ("worker-crash",),
         ).fetchall()
-    assert events == [("flows.engine.attempt-finished", 2), ("flows.engine.attempt-started", 2)], events
+    assert events == [("flows.engine.attempt-finished", 2), ("flows.engine.attempt-started", 2),
+                      ("flows.engine.run-decision", 2)], events
     assert call(db, observations, request) == answer
     assert len(list(observations.glob("*-summarize"))) == 2
     call(db, observations, changed, "plan_changed")
@@ -356,7 +357,10 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
     assert len(list(observations.glob("*-publish-external"))) == markers
     assert [row[0] for row in attempts(db, admission["runId"])] == ["succeeded"]
     with sqlite3.connect(db) as reader:
-        assert reader.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (admission["runId"],)).fetchone() == (2,)
+        events = reader.execute("""SELECT event_type FROM flows_journal_events WHERE run_id=? ORDER BY seq""",
+                                (admission["runId"],)).fetchall()
+        assert events == [("flows.engine.run-decision",), ("flows.engine.attempt-started",),
+                          ("flows.engine.attempt-finished",)], events
 
     diamond = {
         **document("diamond"),
