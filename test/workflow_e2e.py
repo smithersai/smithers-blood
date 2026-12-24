@@ -95,6 +95,26 @@ def kill(proc):
     proc.stderr.close()
 
 
+def lease_stamps(db, run):
+    with sqlite3.connect(db) as reader:
+        return reader.execute(
+            "SELECT runs.heartbeat_at_ms, leases.heartbeat_at_ms FROM flows_runs runs "
+            "JOIN flows_consensus_leases leases USING (run_id) WHERE run_id = ?", (run,),
+        ).fetchone()
+
+
+def wait_for_pulse(db, run, after, proc):
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        assert proc.poll() is None
+        row, lease = lease_stamps(db, run)
+        assert row == lease
+        if row > after:
+            return row
+        time.sleep(0.02)
+    raise AssertionError("long action failed to renew the run and consensus lease")
+
+
 def interrupt_backoff(db, observations, run, initial, expiration=None):
     step = node("download", "flaky")
     step["retry"] = {"initialMs": initial, "factor": 2, "maxMs": initial * 4, "maxAttempts": 2}
@@ -139,6 +159,15 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
         changed["definition"]["steps"][0]["input"] = "changed"
         call(db, observations, changed, "plan_changed")
         assert not list(observations.glob("*-publish-summary"))
+        original, _ = lease_stamps(db, "worker-crash")
+        wait_for_pulse(db, "worker-crash", original, proc)
+        # Hold the writer past SQLite's busy limit and let the next pulse recover.
+        with sqlite3.connect(db) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            pulsed, _ = lease_stamps(db, "worker-crash")
+            time.sleep(3)
+            assert lease_stamps(db, "worker-crash") == (pulsed, pulsed)
+        wait_for_pulse(db, "worker-crash", pulsed, proc)
     finally:
         kill(proc)
 
@@ -227,4 +256,26 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
     assert len(attempts(db, "expired-retry")) == 1
     assert len(list(observations.glob("*-2-flaky"))) == 1
 
-print("Blood workflow passed SIGKILL recovery, durable retries, plan fencing, typed failure, and cancellation.")
+    # Install a successor's exact owner tuple while the old handler is blocked.
+    fenced = document("fenced-action")
+    proc, _ = start_paused(db, observations, fenced, "summarize")
+    try:
+        with sqlite3.connect(db) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            original, _ = lease_stamps(db, "fenced-action")
+            for table in ("flows_runs", "flows_consensus_leases"):
+                writer.execute(f"UPDATE {table} SET owner_nonce = 'successor' WHERE run_id = 'fenced-action'")
+        time.sleep(1.4)
+        (observations / f"{proc.pid}-release").touch()
+        assert proc.wait(12) == 1
+        assert proc.stdout.read() == b"" and proc.stderr.read() == b"fence_lost\n"
+        assert lease_stamps(db, "fenced-action") == (original, original)
+        assert [row[0] for row in attempts(db, "fenced-action")] == ["running", "succeeded"]
+    finally:
+        if proc.poll() is None:
+            kill(proc)
+        else:
+            proc.stdout.close()
+            proc.stderr.close()
+
+print("Blood workflow passed SIGKILL recovery, durable retries, live lease renewal, fence loss, typed failure, and cancellation.")
