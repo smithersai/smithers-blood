@@ -14,7 +14,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
 | `@smthrs/engine-store` | Attempts, durable waits, timers, approvals, and crossing evidence | Full engine-store boundary validation and compatibility across versions and backends |
-| `@smthrs/flow` | Compiled actions, typed payloads, reference projection, branches, child workflows, filtered recovery, and races | Authored graph compiler, nested input bindings, schema operations, inline calls, and full flow result semantics |
+| `@smthrs/flow` | Compiled actions, nested payload projections, branches, child workflows, filtered recovery, races, and versioned action import | General authored graph compilation, schema operations, and full flow result semantics |
 | `@smthrs/flows` | Native compiled host services | Stable host and authoring APIs, exported together with platform conformance |
 | `@smthrs/jj` | Existing workspace pointers are read for effect preflight | Injectable Jujutsu service, isolated workspaces, change and bookmark operations |
 | `@smthrs/journal` | Fenced writes, retry receipts, compaction, and live NDJSON following | Complete event and redaction parity, in-process subscriptions, and all built-in projections |
@@ -23,7 +23,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/merge-queue` | | Approval-bound queue, required checks, bisection, fixes, and safety proof integration |
 | `@smthrs/observability` | Typed CLI errors and journal evidence | Service-level tracing, metrics, redaction, and OTLP export |
 | `@smthrs/patterns` | | Higher-order flow combinators and rollback orchestration over the native interpreter |
-| `@smthrs/plan` | Bounded graph scheduling and round projections, plus compilation, elaboration, and verification with Unicode names, structured effects, and keyed plan diff, and nested predecessor bindings, pure terminal nodes, and verified pure graph import | General authored graph construction and schema-aware flow-call binding |
+| `@smthrs/plan` | Scheduling and round projections, Unicode plan keys, structured effect analysis, keyed diffs, and executable import of effect-free graphs with attested actions | General authored graph construction and schema-aware flow-call binding |
 | `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for verified plans in the pinned SQLite store, plus native initialization | Broader host conformance |
 | `@smthrs/platform-browser` | | Browser-host compatibility for headless workflow operations and host conformance |
 | `@smthrs/platform-bun` | Pinned Bun engine interoperability fixtures | Native host replacement and all Bun-backed host behaviors exercised |

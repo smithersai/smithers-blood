@@ -12,8 +12,9 @@ const url = (id: string) => pathToFileURL(require.resolve(id)).href
 const Effect: typeof import("effect/Effect") = await import(url("effect/Effect"))
 const Exit: typeof import("effect/Exit") = await import(url("effect/Exit"))
 const Layer = await import(url("effect/Layer"))
+const Schema = await import(url("effect/Schema"))
 const NodeCrypto = await import(url("@effect/platform-node/NodeCrypto"))
-const { Flow, FlowRuntime, Graph, Interpreter } = await import(join(flows, "flow/src/index.ts"))
+const { Action, Flow, FlowRuntime, Graph, Interpreter } = await import(join(flows, "flow/src/index.ts"))
 const Node = await import(join(flows, "plan/src/Node.ts"))
 const Plan = await import(join(flows, "plan/src/Plan.ts"))
 const { layerWired, makeInstance } = await import(join(flows, "flow/test/MemoryFlowRuntime.ts"))
@@ -85,7 +86,36 @@ try {
     planId: "has-closure", flow: "has-closure", nodes: Graph.drafts(unsupported),
   }).pipe(Effect.provide(NodeCrypto.layer)))
   invoke(["plan", "workflow"], wire(plan), "unsupported_workflow_node")
-  console.log(`Lowered and ran 24 authored Smithers JS plans with seed ${seed}, matching the pinned interpreter.`)
+  const lines = Action.make("portable-count-lines", {
+    payload: {text: Schema.String}, success: Schema.Int,
+    error: Schema.TaggedStruct("InvalidBuildInput", {}), tier: "sealed", implementationVersion: "1",
+  })
+  const registered = lines.toLayer(({text}) => Effect.succeed(text === "" ? 0 : text.split("\n").length),
+    {implementationVersion: "1"})
+  for (let index = 0; index < 16; index++) {
+    const input = Array.from({length: sample() % 8}, (_, n) => `line-${n}雪🚀`).join("\n")
+    const graph = Node.succeed({text: input}).pipe(Node.bindPlanned(value => lines.call({text: value.text})))
+    const flow = Flow.make("action/ported", {payload: {}, body: () => graph})
+    const runId = `imported-action-${index}`
+    const plan = await Effect.runPromise(Plan.compile({
+      planId: runId, flow: flow._tag, nodes: Graph.drafts(Graph.build(flow, {})),
+    }).pipe(Effect.provide(NodeCrypto.layer)))
+    const projected = invoke(["plan", "workflow"], wire(plan))
+    const action = projected.definition.steps.find(step => step.action === "portable-count-lines")
+    assert.equal(action.importedContract.version, "1")
+    assert.equal(action.inputBindings.length, 1)
+    const expected = await Effect.runPromise(Interpreter.interpret(graph).pipe(
+      Effect.provideService(FlowRuntime.FlowInstance, makeInstance(flow, runId)),
+      Effect.provide(layerWired(registered)),
+      Effect.provide(NodeCrypto.layer),
+    ))
+    const request = {runId, hostId: "interop", definition: projected.definition}
+    const result = invoke(drive, request)
+    assert.equal(result.status, "completed")
+    assert.equal(result.outputs.find(item => item.id === "root").value, expected.value)
+    assert.deepEqual(invoke(drive, {runId, hostId: request.hostId}), result)
+  }
+  console.log(`Lowered and ran 24 pure and 16 attested-action Smithers JS plans with seed ${seed}, matching the pinned interpreter.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
