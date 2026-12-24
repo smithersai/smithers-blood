@@ -189,6 +189,17 @@ Omit `upTo` to use the latest checkpoint. Compaction requires the current lease 
 
 The one-shot CLI has no registered streams. Separate readers can finish an open SQLite snapshot and may see a `compacted` response on their next page. Use `journal checkpoint` to recover the replay state. Automatic compaction and coordination with a live worker's streaming readers remain open.
 
+## Derive durable step keys
+
+```sh
+dist/smithers-blood keys canonical < value.json
+dist/smithers-blood keys derive < value.json
+dist/smithers-blood keys scope < allocation.json
+dist/smithers-blood keys invocation < invocation.json
+```
+
+The key commands accept JSON on standard input. `scope` accepts `kind` (`action` or `internal`), `name`, and optional `idempotency` and `site`. `invocation` accepts `runId`, a nonnegative safe-integer `ordinal`, `tier` (`unsealed`, `compensable`, or `irreversible`), and optional `parentScope`. The canonicalizer sorts object keys by UTF-16 code units. `derive` hashes that canonical JSON using the version-one key format. Input is limited to 2 MiB, 128 levels and 100,000 value slots. This CLI works with JSON data. Compatibility with JavaScript-only input types and sealed-action declaration keys remains open.
+
 ## Verify
 
 ```sh
@@ -219,6 +230,8 @@ blood test -k 'takeover evidence requires the exact owner time and host relation
 blood test -k 'takeover evidence requires the exact owner time and host relationship' --seeds 69379:1000
 blood test -k 'compaction reader cutoff keeps the next unread event available' --fuzz 10000
 blood test -k 'compaction reader cutoff keeps the next unread event available' --seeds 69919:1000
+blood test -k 'canonical object order follows UTF-16 with last duplicate member retained' --fuzz 10000
+blood test -k 'canonical object order follows UTF-16 with last duplicate member retained' --seeds 70477:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -233,6 +246,7 @@ python3 test/attempt_store_e2e.py dist/smithers-blood
 python3 test/journal_e2e.py dist/smithers-blood
 python3 test/journal_append_e2e.py dist/smithers-blood
 python3 test/journal_compaction_e2e.py dist/smithers-blood
+python3 test/keys_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
@@ -270,10 +284,13 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JournalCompaction.lean` models the event partition in `compact_in`, atomic publication in `compact_run`, and the exclusive cursor cutoff in `check_reader_floor`. It proves that the checkpoint event stays readable, retired sequences retain their retry identity, and a failed commit preserves both event and receipt state. The model assumes SQLite's writer serialization and transaction atomicity, the stored sequence ordering, and correct fingerprint computation. Native tests compare every retired fingerprint against a Python implementation and exercise concurrent compaction, open WAL snapshots, and rollback after deletion or floor publication fails.
 
+`KeyIdentity.lean` models the choice of the last occurrence in each equal-name group in `write_value`, value-slot charging, and the UTF-16 length frame in `frame`. It assumes the object fields are grouped in ascending key and source order before emission and that the native UTF-8 and UTF-16 conversions preserve valid text. Native fixtures use an independent serializer and digest implementation. `test/keys_upstream.ts` checks the pinned canonicalizer and Effect digest layer, including generated finite binary64 values and both idempotency forms.
+
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
+bun /path/to/smithers-blood/test/keys_upstream.ts /path/to/smithers-blood/dist/smithers-blood
 ```
 
 ## Switching from Smithers JS

@@ -1,0 +1,104 @@
+namespace smithers.canonical;
+
+pub const max_input_bytes: u64 = 2 * 1024 * 1024;
+const max_output_bytes: u64 = 4 * 1024 * 1024;
+const max_depth: u64 = 128;
+const max_values: u64 = 100000;
+
+@derive(Copy)
+pub enum CanonicalError { Malformed, LoneSurrogate, NonFinite, ResourceLimit }
+
+priv struct Member { key: str, units: Vec<u16>, ordinal: u64 }
+
+priv fn order(left: Member, right: Member) -> Ordering {
+    let key_order = std.slice.cmp<u16>(left.units, right.units)
+    if !(key_order is .Equal) { return key_order }
+    if left.ordinal < right.ordinal { .Less } else if left.ordinal > right.ordinal { .Greater } else { .Equal }
+}
+
+pub fn parse(source: str) -> std.json.Value fails { CanonicalError } {
+    if source.len() > max_input_bytes { fail CanonicalError.ResourceLimit }
+    let value = try { std.json.decode_value_bytes(std.bytes.of_str(source), max_depth + 1)? } catch {
+        std.json.Bad { .. } => fail CanonicalError.Malformed,
+    }
+    if !smithers.run_store.paired_json_escapes(source) { fail CanonicalError.LoneSurrogate }
+    move value
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, value: std.json.Value, depth: u64, mut remaining: u64)
+    fails { CanonicalError } {
+    if depth > max_depth { fail CanonicalError.ResourceLimit }
+    charge(mut remaining)?
+    match value {
+        .Number { value: number } => {
+            let decimal = try { smithers.json_decimal(number.text)? } catch {
+                smithers.JsonNumberError {} => fail CanonicalError.Malformed,
+            }
+            if decimal == "null" { fail CanonicalError.NonFinite }
+            out.push_str(decimal)
+        },
+        .List { items } => {
+            if items.len() > remaining { fail CanonicalError.ResourceLimit }
+            out.push_byte('[')
+            let index = 0u64
+            for item in std.buf.view_of(items) {
+                if index > 0 { out.push_byte(',') }
+                write_value(mut out, item, depth + 1, mut remaining)?
+                index += 1
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            if keys.len() > remaining { fail CanonicalError.ResourceLimit }
+            let names = std.buf.view_of(keys)
+            let fields = std.buf.view_of(values)
+            let members: Vec<Member> = []
+            for i in 0..keys.len() {
+                let key = names[i].clone()
+                let units = std.utf16.utf8_to_utf16(key)
+                members.push(Member { key: move key, units: move units, ordinal: i })
+            }
+            members.sort_by { left, right => order(left, right) }
+            out.push_byte('{')
+            let emitted = false
+            for i in 0..members.len() {
+                let member = members[i]
+                if i + 1 < members.len() && member.key == members[i + 1].key {
+                    charge(mut remaining)?
+                    continue
+                }
+                if emitted { out.push_byte(',') }
+                emitted = true
+                out.push_str(std.json.encode(member.key))
+                out.push_byte(':')
+                write_value(mut out, fields[member.ordinal], depth + 1, mut remaining)?
+            }
+            out.push_byte('}')
+        },
+        _ => { out.push_str(std.json.encode(value)) },
+    }
+    if out.len() > max_output_bytes { fail CanonicalError.ResourceLimit }
+}
+
+priv fn charge(mut remaining: u64) fails { CanonicalError } {
+    if remaining == 0 { fail CanonicalError.ResourceLimit }
+    remaining -= 1
+}
+
+pub fn encode(value: std.json.Value) -> str fails { CanonicalError } {
+    let out = std.bytes.Bytes.new()
+    let remaining = max_values
+    write_value(mut out, value, 0, mut remaining)?
+    try { out.into_str()? } catch { std.Malformed { .. } => fail CanonicalError.Malformed }
+}
+
+test "canonical object order follows UTF-16 with last duplicate member retained" (seed: u64, mut tape: std.Tape) {
+    let a = tape.pick(10000)
+    let b = tape.pick(10000)
+    let c = tape.pick(10000)
+    let left = "{\"ﬀ\":false,\"2\":$b,\"𐀀\":$c,\"10\":0,\"10\":$a}"
+    let right = "{\"10\":-1,\"𐀀\":$c,\"2\":$b,\"10\":$a,\"ﬀ\":false}"
+    let expected = "{\"10\":$a,\"2\":$b,\"𐀀\":$c,\"ﬀ\":false}"
+    assert encode(parse(left)?)? == expected
+    assert encode(parse(right)?)? == expected
+}
