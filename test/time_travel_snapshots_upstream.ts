@@ -156,7 +156,39 @@ try {
   assert.deepEqual(actual, native(blood, ["time-travel", "descendants"], {runId: root, frame}))
   assert.deepEqual(actual.detached.map(edge => edge.childRunId), [parked.waitingToken])
   assert.deepEqual(actual.attached, [])
-  console.log(`Matched the pinned time-travel schema and archive upgrade, 51 snapshot queries over JS and Blood writes, and 25 lineage queries including native child evidence with seed ${seed}.`)
+  {
+    using sql = new Database(blood)
+    sql.run("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES ('fork-attempt','pending',0,'{}')")
+    sql.run("INSERT INTO flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached) VALUES ('before-attempt',1,'fork-attempt','fork',0)")
+    const event = sql.query(`INSERT INTO flows_journal_events
+      (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+      VALUES (?,?,?,'seed',?,0,?,?,?)`)
+    for (const runId of ["plain-attempt", "fork-attempt"]) {
+      for (let seq = 0; seq < 48; seq++) {
+        const lineageId = ["a", "b", null][sample() % 3]
+        const eventType = sample() % 3 ? "flows.engine.attempt-started" : "flows.engine.attempt-succeeded"
+        event.run(runId, seq, `${runId}:${seq}`, seq, eventType,
+          JSON.stringify({stepKeyDigest: `key:${sample() % 12}`, attempt: sample() % 4, tier: "sealed"}),
+          JSON.stringify(lineageId === null ? {} : {lineageId}))
+      }
+    }
+  }
+  for (const runId of ["plain-attempt", "fork-attempt", "missing"]) {
+    for (const lineageId of ["a", "b", "missing"]) {
+      for (const seq of [0, 10, 30, 49]) {
+        const frame = {lineageId, seq}
+        assert.deepEqual(native(blood, ["time-travel", "attempts-at"], {runId, frame}),
+          await store(store => store.attemptsAt(runId, frame)))
+      }
+    }
+  }
+  for (const [runId, seq] of [["prior", 9], ["no-tail", 7], ["prior", 10]] as const) {
+    for (const generation of [undefined, 0, 1, 2]) {
+      assert.equal(native(blood, ["time-travel", "archived-at"], {runId, seq, generation}),
+        await store(store => store.archivedAt(runId, seq, generation)))
+    }
+  }
+  console.log(`Matched the pinned time-travel schema and archive upgrade, 51 snapshot queries over JS and Blood writes, and 25 lineage queries including native child evidence, and 48 frame-history and archive queries with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
