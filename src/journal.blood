@@ -1,0 +1,233 @@
+namespace smithers.journal;
+
+pub const max_page: u64 = 10000;
+const max_seq: u64 = 9007199254740991;
+const max_event_types: u64 = 64;
+const max_entry_text: u64 = 16 * 1024 * 1024;
+const max_page_text: u64 = 32 * 1024 * 1024;
+
+@derive(Copy)
+pub enum JournalError {
+    InvalidEvent, DecodeFailed, PageLimit,
+    ReadFailed { stage: smithers.sqlite.Stage, code: Option<i32> },
+    Compacted { checkpoint_seq: u64 },
+}
+
+@derive(Copy)
+pub enum Order { Asc, Desc }
+
+pub struct EntriesOptions {
+    pub run_id: str,
+    pub companion: Option<str> = .None,
+    pub after: Option<u64> = .None,
+    pub order: Order = .Asc,
+    pub event_types: Vec<str> = [],
+    pub limit: u64 = 100,
+}
+
+@derive(std.Json)
+pub struct Entry {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub seq: u64,
+    @std.Json(rename: "eventId")
+    pub event_id: str,
+    @std.Json(rename: "sourceId")
+    pub source_id: str,
+    @std.Json(rename: "sourceSeq")
+    pub source_seq: u64,
+    @std.Json(rename: "emittedAtMs")
+    pub emitted_at_ms: u64,
+    @std.Json(rename: "eventType")
+    pub event_type: str,
+    @std.Json(raw: true)
+    pub payload: str,
+    @std.Json(raw: true)
+    pub meta: str,
+}
+
+@derive(std.Json)
+pub struct EntriesPage {
+    pub entries: Vec<Entry>,
+    @std.Json(rename: "hasMore")
+    pub has_more: bool,
+}
+
+pub service Journal {
+    fn entries(options: EntriesOptions) -> EntriesPage fails { JournalError };
+}
+
+pub layer Journal.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): Journal needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs
+} {
+    fn entries(options: EntriesOptions) -> EntriesPage fails { JournalError } {
+        if mode is .Writer { fail JournalError.InvalidEvent }
+        let run = stream_id(options)?
+        try { read_page(path, mode, run, options)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode { fail JournalError.DecodeFailed }
+                fail JournalError.ReadFailed { stage, code: .Some(code) }
+            },
+            std.sys.IoError { .. } => fail JournalError.ReadFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn stream_id(options: EntriesOptions) -> str fails { JournalError } {
+    if !smithers.run_store.durable_identifier(options.run_id) || options.limit == 0 || options.limit > max_page ||
+        options.event_types.len() > max_event_types || (options.after ?? 0) > max_seq {
+        fail JournalError.InvalidEvent
+    }
+    for kind in options.event_types {
+        if !smithers.run_store.durable_identifier(kind) { fail JournalError.InvalidEvent }
+    }
+    let .Some(stream) = options.companion else { return options.run_id.clone() }
+    if !smithers.run_store.durable_identifier(stream) { fail JournalError.InvalidEvent }
+    let digest = std.crypto.sha256(std.bytes.of_str(options.run_id))
+    let hex = "0123456789abcdef"
+    let builder = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        builder.push_byte(hex.byte((byte >> 4).to_u64()))
+        builder.push_byte(hex.byte((byte & 15).to_u64()))
+    }
+    let suffix = try { builder.into_str()? } catch { _ => fail JournalError.InvalidEvent }
+    let run = "flows.companion/$stream/$suffix"
+    if !smithers.run_store.durable_identifier(run) { fail JournalError.InvalidEvent }
+    run
+}
+
+priv fn stale_cursor(after: Option<u64>, floor: u64) -> bool {
+    if floor == 0 { return false }
+    if after is .Some(seq) { seq < floor - 1 } else { true }
+}
+
+priv fn compaction_floor(db: smithers.sqlite.Connection, run: str) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT max(seq) FROM main.flows_journal_checkpoints
+        WHERE run_id = ? AND compacted_at_ms IS NOT NULL")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail JournalError.DecodeFailed }
+    smithers.sqlite.natural(stmt, 0)?
+}
+
+priv fn selection(options: EntriesOptions) -> str {
+    let index = if options.event_types.is_empty() { "" } else { "INDEXED BY flows_journal_events_run_event_type_idx" }
+    let clauses = "FROM main.flows_journal_events $index WHERE run_id = ? AND seq > coalesce(?, -1)"
+    if !options.event_types.is_empty() {
+        clauses.push(" AND event_type IN (")
+        for i in 0..options.event_types.len() {
+            if i > 0 { clauses.push(",") }
+            clauses.push("?")
+        }
+        clauses.push(")")
+    }
+    if options.order is .Desc { clauses.push(" ORDER BY seq DESC") } else { clauses.push(" ORDER BY seq ASC") }
+    clauses
+}
+
+priv fn bind_selection(stmt: smithers.sqlite.Statement, run: str, options: EntriesOptions) -> i32
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, options.after)?
+    let index = 3i32
+    for kind in options.event_types {
+        smithers.sqlite.bind_text(stmt, index, .Some(kind.clone()))?
+        index += 1
+    }
+    index
+}
+
+priv fn full_descending_page(db: smithers.sqlite.Connection, run: str, options: EntriesOptions, clauses: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 $clauses LIMIT 1 OFFSET ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    let index = bind_selection(stmt, run, options)?
+    smithers.sqlite.bind_natural(stmt, index, .Some(options.limit))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn named(stmt: smithers.sqlite.Statement, col: i32) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, JournalError } {
+    let .Some(value) = smithers.sqlite.text(stmt, col, 3072)? else { fail JournalError.DecodeFailed }
+    if !smithers.run_store.durable_identifier(value) { fail JournalError.DecodeFailed }
+    move value
+}
+
+priv fn decode_entry(stmt: smithers.sqlite.Statement) -> Entry
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, JournalError } {
+    if smithers.sqlite.natural(stmt, 9)? != .Some(1) { fail JournalError.DecodeFailed }
+    let .Some(seq) = smithers.sqlite.natural(stmt, 1)? else { fail JournalError.DecodeFailed }
+    let .Some(event_id) = smithers.sqlite.text(stmt, 2, 8192)? else { fail JournalError.DecodeFailed }
+    let .Some(source_seq) = smithers.sqlite.natural(stmt, 4)? else { fail JournalError.DecodeFailed }
+    let .Some(emitted_at_ms) = smithers.sqlite.natural(stmt, 5)? else { fail JournalError.DecodeFailed }
+    let .Some(payload) = smithers.sqlite.text(stmt, 7, max_entry_text)? else { fail JournalError.DecodeFailed }
+    let .Some(meta) = smithers.sqlite.text(stmt, 8, max_entry_text)? else { fail JournalError.DecodeFailed }
+    if payload.contains("\0") || meta.contains("\0") { fail JournalError.DecodeFailed }
+    Entry {
+        run_id: named(stmt, 0)?, seq, event_id: move event_id, source_id: named(stmt, 3)?, source_seq,
+        emitted_at_ms, event_type: named(stmt, 6)?, payload: move payload, meta: move meta,
+    }
+}
+
+priv fn read_page(path: str, mode: smithers.sqlite.OpenMode, run: str, options: EntriesOptions)
+    -> EntriesPage needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let db = smithers.sqlite.open(path, mode)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let clauses = selection(options)
+    if compaction_floor(db, run)? is .Some(floor) && stale_cursor(options.after, floor) {
+        if !(options.order is .Desc) || !full_descending_page(db, run, options, clauses)? {
+            fail JournalError.Compacted { checkpoint_seq: floor }
+        }
+    }
+    // Sort sequence numbers only. A filtered page can require a sorter, and
+    // copying its payloads there would bypass the decoded page's byte budget.
+    let ids = smithers.sqlite.prepare(db, "SELECT seq $clauses LIMIT ?")?
+    defer smithers.sqlite.finalize(move ids)?
+    let index = bind_selection(ids, run, options)?
+    smithers.sqlite.bind_natural(ids, index, .Some(options.limit + 1))?
+    let body = smithers.sqlite.prepare(db, """
+        SELECT run_id, seq, event_id, source_id, source_seq, emitted_at_ms, event_type, payload_json, meta_json,
+               json_valid(payload_json) AND json_valid(meta_json)
+        FROM main.flows_journal_events WHERE run_id = ? AND seq = ?
+        """)?
+    defer smithers.sqlite.finalize(move body)?
+    smithers.sqlite.bind_text(body, 1, .Some(run.clone()))?
+    let entries: Vec<Entry> = []
+    let remaining = max_page_text
+    let has_more = false
+    while smithers.sqlite.next(ids)? {
+        if entries.len() == options.limit { has_more = true; break }
+        let .Some(seq) = smithers.sqlite.natural(ids, 0)? else { fail JournalError.DecodeFailed }
+        smithers.sqlite.bind_natural(body, 2, .Some(seq))?
+        if !smithers.sqlite.next(body)? { fail JournalError.DecodeFailed }
+        let entry = decode_entry(body)?
+        if smithers.sqlite.next(body)? { fail JournalError.DecodeFailed }
+        smithers.sqlite.reset(body)?
+        let bytes = entry.run_id.len() + entry.event_id.len() + entry.source_id.len() + entry.event_type.len() +
+            entry.payload.len() + entry.meta.len()
+        if bytes > remaining { fail JournalError.PageLimit }
+        remaining -= bytes
+        entries.push(move entry)
+    }
+    EntriesPage { entries: move entries, has_more }
+}
+
+test "journal compaction compares the exclusive cursor with the retained floor" (seed: u64, mut tape: std.Tape) {
+    let floor = tape.draw<u64>() & max_seq
+    let has_after = tape.pick(2) == 1
+    let seq = match tape.pick(4) { 0 => floor, 1 => if floor == 0 { 0 } else { floor - 1 },
+        2 => if floor < 2 { 0 } else { floor - 2 }, _ => tape.draw<u64>() & max_seq }
+    let after: Option<u64> = if has_after { .Some(seq) } else { .None }
+    let cursor: i64 = if has_after { seq.to_i64() } else { -1 }
+    assert stale_cursor(after, floor) == (cursor + 1 < floor.to_i64())
+}
+
+test "journal companion names hash the exact UTF-8 run identifier" {
+    let options = EntriesOptions { run_id: "fixture-owner-🚀", companion: .Some("run-store") }
+    assert stream_id(options)? == "flows.companion/run-store/0fa6be1040170f8df0cefcf918da97b299f13b886f3d44dd3d94df6531d3da90"
+}

@@ -1,0 +1,119 @@
+"""File-backed journal pagination and compaction with an independent oracle."""
+
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import random
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+binary = Path(sys.argv[1]).resolve()
+seed = 43075
+schema = """
+CREATE TABLE flows_journal_events (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+    source_id TEXT NOT NULL, source_seq INTEGER NOT NULL, emitted_at_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL, payload_json TEXT NOT NULL, meta_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq), UNIQUE (run_id, source_id, source_seq)
+);
+CREATE INDEX flows_journal_events_run_event_type_idx ON flows_journal_events (run_id, event_type, seq);
+CREATE TABLE flows_journal_checkpoints (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, state_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL, compacted_at_ms INTEGER,
+    PRIMARY KEY (run_id, seq)
+);
+"""
+
+
+def entries(db, run, *flags, error=None):
+    proc = subprocess.run(
+        [binary, "journal", "entries", run, "--state", db, "--json", *flags],
+        capture_output=True, timeout=15,
+    )
+    assert b"private-checkpoint-state" not in proc.stdout + proc.stderr, proc
+    if error:
+        assert proc.returncode == 1 and not proc.stdout and proc.stderr.startswith(error), proc
+        return None
+    assert proc.returncode == 0 and not proc.stderr, proc
+    return json.loads(proc.stdout)
+
+
+def insert(db, run, seq, kind, payload, meta="null"):
+    source = "fixture-source"
+    event_id = f"flows:event:{len(run.encode('utf-16-le')) // 2}:{run}{len(source)}:{source}{seq}"
+    db.execute("INSERT INTO flows_journal_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               (run, seq, event_id, source, seq, 1400 + seq, kind, payload, meta))
+    return {"runId": run, "seq": seq, "eventId": event_id, "sourceId": source, "sourceSeq": seq,
+            "emittedAtMs": 1400 + seq, "eventType": kind, "payload": json.loads(payload), "meta": json.loads(meta)}
+
+
+with tempfile.TemporaryDirectory(prefix="smithers-journal-") as directory:
+    db = Path(directory).resolve() / "engine.sqlite"
+    with closing(sqlite3.connect(db)) as peer:
+        peer.executescript(schema)
+        peer.execute("PRAGMA journal_mode=WAL")
+        run = "main-🚀"
+        companion = "flows.companion/run-store/" + hashlib.sha256(run.encode()).hexdigest()
+        records = [insert(peer, run, seq, f"type-{seq % 4}", json.dumps({"item": [seq, "雪"]}), "[null,true]")
+                   for seq in range(0, 96, 2)]
+        claim = insert(peer, companion, 0, "flows.consensus.claimed", json.dumps({"runId": run}))
+        peer.execute("INSERT INTO flows_journal_checkpoints VALUES (?, 60, ?, 1, NULL)",
+                     (run, '"private-checkpoint-state"'))
+        peer.commit()
+        assert entries(db, "missing") == {"entries": [], "hasMore": False}
+        assert entries(db, run, "--companion", "run-store") == {"entries": [claim], "hasMore": False}
+        assert entries(db, run, "--event-type", "type-2' OR 1=1 --") == {"entries": [], "hasMore": False}
+        assert entries(db, run, "--limit", "1") == {"entries": records[:1], "hasMore": True}
+        assert entries(db, run, "--after", "9007199254740991") == {"entries": [], "hasMore": False}
+
+        rng = random.Random(seed)
+        for _ in range(144):
+            after = rng.choice([None, *range(100)])
+            desc = rng.choice((True, False))
+            kinds = rng.sample(["type-0", "type-1", "type-2", "type-3"], rng.randrange(5))
+            limit = rng.randrange(1, 33)
+            expected = [record for record in records
+                        if (after is None or record["seq"] > after) and (not kinds or record["eventType"] in kinds)]
+            expected.sort(key=lambda record: record["seq"], reverse=desc)
+            flags = ["--limit", str(limit), "--order", "desc" if desc else "asc"]
+            if after is not None:
+                flags.extend(("--after", str(after)))
+            for kind in kinds:
+                flags.extend(("--event-type", kind))
+            assert entries(db, run, *flags) == {"entries": expected[:limit], "hasMore": len(expected) > limit}
+
+        peer.execute("UPDATE flows_journal_checkpoints SET compacted_at_ms = 2 WHERE run_id = ?", (run,))
+        peer.execute("DELETE FROM flows_journal_events WHERE run_id = ? AND seq < 60", (run,))
+        peer.commit()
+        compacted = b"JournalError: compacted (checkpointSeq 60)"
+        entries(db, run, error=compacted)
+        entries(db, run, "--order", "desc", "--limit", "18", error=compacted)
+        entries(db, run, "--order", "desc", "--limit", "17", "--event-type", "type-0", error=compacted)
+        assert entries(db, run, "--order", "desc", "--limit", "1") == {"entries": records[-1:], "hasMore": True}
+        assert entries(db, run, "--after", "59") == {"entries": records[30:], "hasMore": False}
+        entries(db, run, "--limit", "10001", error=b"JournalError: invalid_event")
+        entries(db, run, *(part for _ in range(65) for part in ("--event-type", "type-0")), error=b"JournalError: invalid_event")
+
+        peer.execute("BEGIN IMMEDIATE")
+        try:
+            insert(peer, run, 100, "private-uncommitted", "{}")
+            assert entries(db, run, "--after", "94") == {"entries": [], "hasMore": False}
+        finally:
+            peer.rollback()
+
+        insert(peer, "broken", 0, "type-0", "true")
+        peer.execute("UPDATE flows_journal_events SET payload_json = ? WHERE run_id = 'broken'", ("true\0ignored",))
+        peer.commit()
+        entries(db, "broken", error=b"JournalError: decode_failed")
+
+        # Each payload fits the per-entry cap. The combined page exceeds it.
+        huge = '"' + "a" * (9 * 1024 * 1024) + '"'
+        for seq in range(4):
+            insert(peer, "large", seq, "type-0", huge)
+        peer.commit()
+        entries(db, "large", "--event-type", "type-0", error=b"JournalError: read_failed (page_byte_limit)")
+
+print(f"Journal entries passed 144 generated queries (seed {seed}), compaction, WAL isolation and byte limits.")

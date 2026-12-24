@@ -43,6 +43,10 @@ theorem renew_cannot_cross_owner_fence (previous : Mirror) (reading : Nat) (clai
     renew previous reading false claim publication = previous := by
   simp [renew]
 
+theorem renewal_requires_available_claim (previous : Mirror) (reading : Nat) (owner publication : Bool) :
+    renew previous reading owner false publication = previous := by
+  simp [renew]
+
 theorem mirrored_renewal_uses_one_stamp (previous : Mirror) (reading : Nat) (same : previous.row = previous.lease) :
     renew previous reading true true true = ⟨max previous.lease reading, max previous.lease reading⟩ := by
   simp [renew, same, Nat.max_eq_right (Nat.le_max_left previous.lease reading)]
@@ -64,6 +68,7 @@ theorem acknowledgement_keeps_first_receipt (first now : Nat) (owner requested :
 #print axioms renew_monotone
 #print axioms renew_mirror_unchanged_on_failure
 #print axioms renew_cannot_cross_owner_fence
+#print axioms renewal_requires_available_claim
 #print axioms mirrored_renewal_uses_one_stamp
 #print axioms acknowledge_requires_request_and_owner
 #print axioms acknowledgement_keeps_first_receipt

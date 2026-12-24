@@ -18,7 +18,7 @@ seed = 22983
 
 
 def run(db, verb, run_id, now=0, identity=owner, error=None):
-    input_bytes = json.dumps({"owner": identity, "nowMs": now}).encode()
+    input_bytes = json.dumps({"owner": identity, **({"nowMs": now} if now is not None else {})}).encode()
     proc = subprocess.run(
         [binary, "runs", verb, run_id, "--state", db, "--json"],
         input=input_bytes, capture_output=True, timeout=8,
@@ -63,6 +63,8 @@ with tempfile.TemporaryDirectory(prefix="smithers-ownership-") as directory:
         insert(peer, "reserved", 120, claim=True)
         insert(peer, "race", 0)
         insert(peer, "broken", 77)
+        insert(peer, "default-clock", 3)
+        insert(peer, "orphan", 9)
         peer.commit()
 
         before = revision(peer)
@@ -81,6 +83,7 @@ with tempfile.TemporaryDirectory(prefix="smithers-ownership-") as directory:
         run(db, "heartbeat", "ordinary", -1, error=invalid)
         run(db, "heartbeat", "ordinary", 0, {**owner, "pid": 9007199254740992}, error=invalid)
         run(db, "heartbeat", "ordinary", 0, {**owner, "nonce": "\0"}, error=invalid)
+        run(db, "heartbeat", "ordinary", 0, {**owner, "nonce": "\ud800"}, error=invalid)
         assert revision(peer) == before
 
         assert run(db, "heartbeat", "reserved", 401) == {"_tag": "Updated"}
@@ -119,6 +122,23 @@ with tempfile.TemporaryDirectory(prefix="smithers-ownership-") as directory:
         raw, state = peer.execute("SELECT cancel_acknowledgement_json, status FROM flows_runs WHERE run_id = 'ordinary'").fetchone()
         assert json.loads(raw) == {"observedAtMs": 0, "owner": owner}
         assert state == "running" and timestamps(peer, "ordinary") == (200, 200)
+
+        begin = int(time.time() * 1000)
+        assert run(db, "heartbeat", "default-clock", None) == {"_tag": "Updated"}
+        pulse, lease = timestamps(peer, "default-clock")
+        assert begin <= pulse == lease <= int(time.time() * 1000)
+        peer.execute("UPDATE flows_runs SET cancel_requested_at_ms = 8 WHERE run_id = 'default-clock'")
+        peer.commit()
+        assert run(db, "acknowledge-cancel", "default-clock", None) == {"acknowledged": True}
+        receipt, = peer.execute("SELECT cancel_acknowledgement_json FROM flows_runs WHERE run_id = 'default-clock'").fetchone()
+        assert pulse <= json.loads(receipt)["observedAtMs"] <= int(time.time() * 1000)
+
+        peer.execute("DELETE FROM flows_runs WHERE run_id = 'orphan'")
+        peer.commit()
+        before = revision(peer)
+        assert run(db, "heartbeat", "orphan", 300) == {"_tag": "NotFound"}
+        assert revision(peer) == before
+        assert peer.execute("SELECT heartbeat_at_ms FROM flows_consensus_leases WHERE run_id = 'orphan'").fetchone() == (9,)
 
         # A run row with no matching database lease has lost its fence, even
         # while the row still displays the incumbent owner.

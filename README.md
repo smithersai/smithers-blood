@@ -77,6 +77,18 @@ The input is `{"owner":{"hostId":"HOST","pid":123,"nonce":"INCARNATION"}}`. An o
 
 An acknowledgement requires a running run, matching owner fields, and an outstanding cancellation request. It reports `{"acknowledged":true}` for a repeat from the same live owner, retaining the first receipt. The existing owner can come from a JavaScript worker. Blood claim acquisition, activation and recovery remain open.
 
+## Replay committed journal entries
+
+```sh
+dist/smithers-blood journal entries RUN_ID --state /absolute/path/to/engine.sqlite --json --after 10
+dist/smithers-blood journal entries RUN_ID --state /absolute/path/to/engine.sqlite --json \
+    --companion run-store --event-type flows.consensus.activated --order desc --limit 20
+```
+
+`journal entries` reads the pinned journal schema and returns the stored event data and `hasMore`. Ascending order is the default. `--after` is an exclusive lower bound in either order. Repeat `--event-type` for up to 64 exact kinds. The page supports up to 10,000 entries and a 32 MiB total field budget. Request a smaller page if it hits the byte limit. Payload and metadata fields accept up to 16 MiB each.
+
+The reader sees the events and compaction floor in one SQLite snapshot. A cursor cut off by compaction reports `compacted` with the checkpoint sequence. In descending order a page with a matching lookahead entry can still be complete above the floor. `--companion` derives the same UTF-8 digest-based stream ID as Smithers JS. `--snapshot` uses the same stable-file mode as `runs get`. This command reads existing events. Writing journal events, checkpoint publication and compaction remain open.
+
 ## Verify
 
 ```sh
@@ -90,6 +102,7 @@ blood test -k 'run create accepts only paired surrogate escapes' --fuzz 10000
 blood test -k 'cancellation miss classification preserves terminal status and request times' --fuzz 10000
 blood test -k 'lineage cancellation misses keep the latest live request or latest terminal state' --fuzz 10000
 blood test -k 'lease reading admission matches the signed safe-integer oracle' --fuzz 10000
+blood test -k 'journal compaction compares the exclusive cursor with the retained floor' --fuzz 10000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -98,6 +111,7 @@ python3 test/run_store_e2e.py dist/smithers-blood
 python3 test/run_create_e2e.py dist/smithers-blood
 python3 test/run_cancel_e2e.py dist/smithers-blood
 python3 test/run_ownership_e2e.py dist/smithers-blood
+python3 test/journal_e2e.py dist/smithers-blood
 lean -DwarningAsError=true verify/CatalogBudget.lean
 lean -DwarningAsError=true verify/DiscoveryBounds.lean
 lean -DwarningAsError=true verify/Scheduling.lean
@@ -105,6 +119,7 @@ lean -DwarningAsError=true verify/RunMetadata.lean
 lean -DwarningAsError=true verify/RunCreate.lean
 lean -DwarningAsError=true verify/RunCancel.lean
 lean -DwarningAsError=true verify/RunOwnership.lean
+lean -DwarningAsError=true verify/JournalEntries.lean
 ```
 
 The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
@@ -120,6 +135,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `RunCancel.lean` models the guarded update in `write_cancel`, the outcome fold in `merge_miss`, and the target count in `verify_lineage`. It proves that terminal runs and earlier requests are immutable under the guarded update, and that the most recent live request in round order wins the outcome fold. The count lemma assumes the SQL join supplies one correct publication verdict per distinct target. The native tests exercise that join, competing requests, a busy writer, preservation of owner and claim metadata, and rollback after missing or partial revision publication.
 
 `RunOwnership.lean` models timestamp admission in `lease_time_valid`, the paired `max` updates in the SQLite consensus strategy and `mirror_heartbeat`, and first-receipt preservation in `write_acknowledgement`. It proves monotonicity, equal timestamps from a consistent starting pair, and preservation on a refused fence or publication. The model assumes SQLite rolls back an uncommitted write transaction. Native tests exercise concurrent pulses, losing a fence, reserved claims, mismatched mirrors and failed revision publication.
+
+`JournalEntries.lean` models the compaction predicate, the sequence-only lookahead and the byte debit. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and the page byte limit.
 
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. The JavaScript RunStore reads a record Blood creates, Blood reads the next round created by JavaScript, and both observe cancellation requests written by the other. It renews a lease created by JavaScript and acknowledges cancellation from Blood before the JavaScript owner makes its guarded transition. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 

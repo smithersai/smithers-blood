@@ -16,6 +16,9 @@ const modules = {
   sqlite: await import(join(flows, "database/src/bun/BunDatabase.ts")),
   writer: await import(join(flows, "database/src/DurableWriter.ts")),
   runs: await import(join(flows, "run-store/src/RunStore.ts")),
+  journal: await import(join(flows, "journal/src/Journal.ts")),
+  journalEvent: await import(join(flows, "journal/src/JournalEvent.ts")),
+  sqlJournal: await import(join(flows, "journal/src/SqlJournal.ts")),
 }
 const binary = resolve(process.argv[2])
 const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-create-upstream-"))
@@ -23,7 +26,8 @@ const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-create-upstre
 try {
   const filename = join(scratch, "migrated.sqlite")
   const sqlite = modules.sqlite.layer({ filename, settings: {} })
-  const runStore = modules.runs.layer.pipe(EffectLayer.provide(modules.writer.layer()), EffectLayer.provide(sqlite))
+  const runStore = EffectLayer.mergeAll(modules.runs.layer, modules.sqlJournal.layer({ capacity: 32, overflow: "reject" }))
+    .pipe(EffectLayer.provide(modules.writer.layer()), EffectLayer.provide(sqlite))
   const migrations = await Effect.runPromise(modules.migrations.run.pipe(Effect.provide(sqlite)))
   assert(migrations.some(([id]: [number, string]) => id === 3011))
 
@@ -112,9 +116,9 @@ try {
 
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* modules.runs.RunStore
-    const run = "live-owner"
+    const run = "live-owner-🚀"
     const expected = { status: "pending", owner: null, heartbeatAtMs: null } as const
-    const owner = { hostId: "fixture-host", pid: 23, nonce: "fixture-incarnation" }
+    const owner = { hostId: "fixture-雪", pid: 23, nonce: "fixture-incarnation" }
     yield* store.create(run, "{}")
     const claim = yield* store.claim(run, expected, owner, Date.now())
     assert.equal(claim._tag, "Claimed")
@@ -135,9 +139,10 @@ try {
     const active = yield* store.get(run)
     assert.deepEqual(active.owner, owner)
     assert.equal(active.cancelRequestedAtMs, outcome.requestedAtMs)
+    const advanced = active.heartbeatAtMs + 1
     for (const verb of ["heartbeat", "reconfirm", "acknowledge-cancel"]) {
       const request = Bun.spawnSync([binary, "runs", verb, run, "--state", filename, "--json"], {
-        stdin: Buffer.from(JSON.stringify({ owner, nowMs: 0 })),
+        stdin: Buffer.from(JSON.stringify({ owner, nowMs: verb === "heartbeat" ? advanced : 0 })),
       })
       assert.equal(request.exitCode, 0, request.stderr.toString())
       assert.deepEqual(JSON.parse(request.stdout.toString()), verb === "acknowledge-cancel" ?
@@ -146,7 +151,7 @@ try {
     const acknowledged = yield* store.acknowledgeCancel(run, owner, Date.now())
     assert.equal(acknowledged, true)
     const after = yield* store.get(run)
-    assert.equal(after.heartbeatAtMs, active.heartbeatAtMs)
+    assert.equal(after.heartbeatAtMs, advanced)
     const connection = new Database(filename, { readonly: true })
     try {
       const stored = connection.query<{ cancel_acknowledgement_json: string; heartbeat_at_ms: number }, [string]>(`
@@ -154,11 +159,21 @@ try {
         JOIN flows_consensus_leases AS l USING (run_id) WHERE r.run_id = ?
       `).get(run)
       assert(stored)
-      assert.equal(stored.heartbeat_at_ms, active.heartbeatAtMs)
-      assert.deepEqual(JSON.parse(stored.cancel_acknowledgement_json), { observedAtMs: 0, owner })
+      assert.equal(stored.heartbeat_at_ms, advanced)
+      assert.equal(stored.cancel_acknowledgement_json, JSON.stringify({ observedAtMs: 0, owner }))
     } finally {
       connection.close()
     }
+    const journal = yield* modules.journal.Journal
+    const companion = modules.journalEvent.companionRunId("run-store", run)
+    const activated = yield* journal.entries({
+      runId: companion, order: "desc", eventTypes: ["flows.consensus.activated"], limit: 1,
+    })
+    assert.equal(activated.entries.length, 1)
+    const replay = Bun.spawnSync([binary, "journal", "entries", run, "--state", filename,
+      "--json", "--companion", "run-store", "--order", "desc", "--event-type", "flows.consensus.activated", "--limit", "1"])
+    assert.equal(replay.exitCode, 0, replay.stderr.toString())
+    assert.deepEqual(JSON.parse(replay.stdout.toString()), JSON.parse(JSON.stringify(activated)))
     assert.deepEqual(yield* store.transitionOwned(run, owner, "completed", undefined, { cancelRequested: "absent" }), {
       _tag: "GuardFailed",
     })
