@@ -205,6 +205,44 @@ assert unicode_a["nodes"][0]["key"] == unicode_b["nodes"][0]["key"]
 assert unicode_a["digest"] == unicode_b["digest"]
 assert call(["plan", "verify"], unicode_b) == unicode_b
 
+# Exact identities reserve duplicate keys before the FIFO move pass. Reference
+# attribution follows the original ID even when two nodes exchange content.
+def entry(label, payload, references=()):
+    value = draft(root)
+    value["id"] = label
+    value["material"]["body"] = {"payload": payload}
+    value["material"]["inputs"] = list(references)
+    return value
+
+
+refs = [{"_tag": "Pending", "from": "a"}, {"_tag": "Ref", "from": "a", "path": ["value"]}]
+before_diff = call(["plan", "compile"], {"planId": "before", "flow": "Compare", "nodes": [
+    entry("a", 1), entry("b", 2), entry("duplicate", 2), entry("unused", 2),
+    entry("consumer", 3, refs), entry("gone", 4),
+]})
+after_diff = call(["plan", "compile"], {"planId": "after", "flow": "Compare", "nodes": [
+    entry("moved", 2), entry("duplicate", 2), entry("a", 2), entry("b", 1),
+    entry("consumer", 3, refs), entry("new", 5),
+]})
+report = call(["plan", "diff"], {"previous": before_diff, "next": after_diff})
+assert report == {
+    "added": ["new"], "removed": ["gone"],
+    "unchanged": ["moved", "duplicate", "a", "b"],
+    "rekeyed": [{"id": "consumer", "from": before_diff["nodes"][4]["key"],
+                 "to": after_diff["nodes"][4]["key"], "changed": ["input[0]", "input[1]"]}],
+}
+fewer = call(["plan", "compile"], {"planId": "fewer", "flow": "Compare", "nodes": [
+    entry("moved", 2), {**entry("duplicate", 2), "priority": 28},
+]})
+assert call(["plan", "diff"], {"previous": before_diff, "next": fewer}) == {
+    "added": [], "removed": ["a", "unused", "consumer", "gone"],
+    "unchanged": ["moved", "duplicate"], "rekeyed": [],
+}
+call(["plan", "diff"], {"previous": before_diff, "next": advanced}, error="invalid_plan envelope")
+corrupted = copy.deepcopy(after_diff)
+corrupted["nodes"][0]["material"]["body"]["payload"] = 500
+call(["plan", "diff"], {"previous": before_diff, "next": corrupted}, error="invalid_plan node_key")
+
 with tempfile.TemporaryDirectory(prefix="blood-persisted-plan-") as scratch:
     path = Path(scratch) / "plans.sqlite"
     get = ["plan", "get", base["planId"], "--state", path, "--json"]

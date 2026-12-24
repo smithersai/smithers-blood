@@ -39,6 +39,7 @@ printf '%s\n' '{"plan":{"planId":"demo","flow":"demo","nodes":[{"id":"compile","
 smithers-blood plan compile < drafts.json
 smithers-blood plan elaborate < elaboration.json
 smithers-blood plan verify < plan.json
+smithers-blood plan diff < comparison.json
 smithers-blood plan get ID --state state.sqlite --json
 smithers-blood plan record --state state.sqlite --json < record.json
 smithers-blood plan append --state state.sqlite --json < appended-plan.json
@@ -49,6 +50,8 @@ Pass `{"planId":"PLAN","flow":"FLOW","nodes":[...]}` to compile drafts, or `{"pl
 These commands normalize workspace paths, layer names, and capability names with Unicode 17.0.0. Read and write declarations may use globs or filegroups. Write declarations may also name output trees. They derive each node key from its material and earlier dependencies and check the base and current approval digests. The SQLite reader checks the plan and ordered node records in one statement and returns JSON `null` for a missing plan. It uses the verified `dependsOn` records for dependencies. Plan analysis folds case and separator aliases, applies writer conflict strategies, and infers dependencies from producers. Static overlap uses glob includes conservatively. Structured declarations can consume the bounded work budget sooner than the upstream planner. A failed verification reports a stage such as `node_key` or `approval` without including the plan contents.
 
 `plan record` reads `{"plan":{...},"createdAtMs":0}` and records a verified generation-zero plan. Repeating the same admission returns `ExistingSame` even if the plan has grown. A competing base returns `Conflict` with the current digest. `plan append` reads the full next-generation plan and checks the existing envelope and verified prefix before committing the new nodes, edges, and digest together. Writes require the pinned plan migrations through 4004.
+
+`plan diff` reads `{"previous":{...},"next":{...}}` and verifies both plans for the same flow. It pairs exact identities first, then moved content keys in earlier-plan order, then remaining matches by node ID. The report lists added, removed, rekeyed, and unchanged nodes. A rekeyed node includes the material fields that changed, including inputs whose referenced node acquired a different key.
 
 ## Run a compiled Blood workflow
 
@@ -577,6 +580,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`PersistedPlanDiff.lean` models exact reservations, same-key FIFO selection, and same-ID fallback in `pair_ordinals`. It assumes unique IDs and one ordered group per earlier key. It also models the upstream-ID comparison in `attribution`. The native fixture covers duplicate keys, exchanged IDs, approval-only changes, and tampered plans. Seed 79571 compares pairing against an independent scan, and the pinned JavaScript fixture compares 33 reports.
 
 `PersistedPlanCompile.lean` models the visit marks, bounded traversal work, and prefix preservation in `draft_order` and `compile_nodes`. The native fixture covers stable dependency order, cycles, duplicate and missing references, and verification of compiled output. Seed 79309 exercises draft graph shapes. The pinned JavaScript fixture compares 32 native compilations and elaborations with the upstream plan compiler.
 

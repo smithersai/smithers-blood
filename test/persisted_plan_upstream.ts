@@ -15,6 +15,7 @@ const Option: typeof import("effect/Option") = await import(url("effect/Option")
 const Layer: typeof import("effect/Layer") = await import(url("effect/Layer"))
 const NodeCrypto = await import(url("@effect/platform-node/NodeCrypto"))
 const Plan = await import(join(flows, "plan/src/Plan.ts"))
+const PlanDiff = await import(join(flows, "plan/src/PlanDiff.ts"))
 const KeyMaterial = await import(join(flows, "plan/src/KeyMaterial.ts"))
 const PlanStore = await import(join(flows, "plan-store/src/PlanStore.ts"))
 const Migrations = await import(join(flows, "engine-store/src/Migrations.ts"))
@@ -211,7 +212,38 @@ try {
   assert.deepEqual(nativeUnicode, wire(unicode))
   assert.deepEqual(invoke(["plan", "verify"], nativeUnicode), wire(unicode))
 
-  console.log(`Matched 32 pinned compile and elaboration results, 13 literal, structured, and Unicode file-effect plans, and bidirectional plan writes with seed ${seed}.`)
+  const compileDiff = (planId: string, nodes: Array<ReturnType<typeof draft>>) =>
+    Effect.runPromise(Plan.compile({ planId, flow: "Diff/雪", nodes }).pipe(Effect.provide(NodeCrypto.layer)))
+  const references = [
+    { _tag: "Pending", from: "a" }, { _tag: "Ref", from: "b", path: ["value"] },
+  ]
+  const original = await compileDiff("diff-prior", [
+    draft("a", 0, []), draft("b", 1, []), draft("reserve", 1, []), draft("same-key", 1, []),
+    draft("downstream", 6, references), draft("obsolete", 5, []),
+  ])
+  const exchanged = await compileDiff("diff-next", [
+    draft("shifted", 1, []), draft("reserve", 1, []), draft("a", 1, []), draft("b", 0, []),
+    draft("downstream", 6, references), draft("added", 2, []),
+  ])
+  const compare = (previous: Awaited<ReturnType<typeof compileDiff>>, next: typeof previous) => {
+    const result = invoke(["plan", "diff"], wire({ previous, next }))
+    assert.deepEqual(result, wire(PlanDiff.diff(previous, next)))
+    return result
+  }
+  assert.deepEqual(compare(original, exchanged).rekeyed[0].changed, ["input[0]", "input[1]"])
+  for (let index = 0; index < 32; index++) {
+    const inputs = () => Array.from({ length: 7 }, (_, pos) => {
+      const id = `candidate/${pos}`
+      const n = sample() % 7
+      const literal = (sample() % 3) === 0 ? [{ _tag: "Literal", value: n }] : []
+      return draft(id, n, literal)
+    })
+    const previous = await compileDiff(`diff-${index}-old`, inputs().slice(0, (sample() % 7) + 1))
+    const next = await compileDiff(`diff-${index}-new`, inputs().slice(sample() % 5).reverse())
+    compare(previous, next)
+  }
+
+  console.log(`Matched 32 pinned compile and elaboration results, 13 literal, structured, and Unicode file-effect plans, 33 keyed plan diffs, and bidirectional plan writes with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

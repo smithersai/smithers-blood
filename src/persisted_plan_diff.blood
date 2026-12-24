@@ -1,0 +1,191 @@
+namespace smithers.persisted_plan;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Comparison { pub previous: Plan, pub next: Plan }
+
+@derive(std.Json)
+pub struct PlanDiff {
+    pub added: Vec<str>,
+    pub removed: Vec<str>,
+    pub rekeyed: Vec<Rekeyed>,
+    pub unchanged: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Rekeyed {
+    pub id: str,
+    pub from: str,
+    pub to: str,
+    pub changed: Vec<str>,
+}
+
+@derive(Copy)
+priv struct Hint {
+    same_id: Option<u64>,
+    same_key_group: Option<u64>,
+    exact: bool,
+}
+
+priv struct Pairing {
+    before: Vec<Option<u64>>,
+    used: Vec<bool>,
+}
+
+pub fn decode_comparison(raw: str) -> Comparison fails { PlanStoreError } {
+    try { std.json.decode<Comparison>(canonical_json(raw)?)? } catch {
+        std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Json },
+        _ => ?,
+    }
+}
+
+priv fn pair_ordinals(prior_count: u64, hints: Vec<Hint>, groups: Vec<Vec<u64>>) -> Pairing {
+    let before: Vec<Option<u64>> = []
+    let used: Vec<bool> = []
+    let cursor: Vec<u64> = []
+    for _ in hints { before.push(.None) }
+    for _ in 0..prior_count { used.push(false) }
+    for _ in groups { cursor.push(0) }
+
+    // Reserve exact pairs first so a moved content key cannot consume them.
+    for index in 0..hints.len() {
+        if hints[index].exact && hints[index].same_id is .Some(original) {
+            before[index] = .Some(original)
+            used[original] = true
+        }
+    }
+    for index in 0..hints.len() {
+        if before[index].is_some() { continue }
+        let .Some(group) = hints[index].same_key_group else { continue }
+        let ordinals = groups[group]
+        while cursor[group] < ordinals.len() {
+            let original = ordinals[cursor[group]]
+            cursor[group] += 1
+            if used[original] { continue }
+            before[index] = .Some(original)
+            used[original] = true
+            break
+        }
+    }
+    for index in 0..hints.len() {
+        if before[index].is_some() { continue }
+        if hints[index].same_id is .Some(original) && !used[original] {
+            before[index] = .Some(original)
+            used[original] = true
+        }
+    }
+    Pairing { before: move before, used: move used }
+}
+
+priv fn same_json(left: str, right: str) -> bool fails { PlanStoreError } {
+    if left == right { return true }
+    if left.is_empty() || right.is_empty() { return false }
+    canonical_json(left)? == canonical_json(right)?
+}
+
+priv fn attribution(previous: Material, next: Material, rekeyed: std.SecureMap<str, bool>)
+    -> Vec<str> fails { PlanStoreError } {
+    let changed: Vec<str> = []
+    if previous.version != next.version { changed.push("version") }
+    if previous.kind != next.kind { changed.push("kind") }
+    if !same_json(previous.body, next.body)? { changed.push("body") }
+    if !same_json(previous.nondeterministic, next.nondeterministic)? { changed.push("nondeterministic") }
+    if !same_json(previous.effects, next.effects)? { changed.push("effects") }
+    if !same_json(previous.placement, next.placement)? { changed.push("placement") }
+    let width = std.num.max(previous.inputs.len(), next.inputs.len())
+    for index in 0..width {
+        if index >= previous.inputs.len() || index >= next.inputs.len() ||
+            !same_json(std.json.encode(previous.inputs[index]), std.json.encode(next.inputs[index]))? {
+            changed.push("input[$index]")
+            continue
+        }
+        if reference(next.inputs[index])? is .Some(ref) && rekeyed.contains_str(ref.from) {
+            changed.push("input[$index]")
+        }
+    }
+    if previous.layers != next.layers { changed.push("layers") }
+    if previous.capabilities != next.capabilities { changed.push("capabilities") }
+    move changed
+}
+
+pub fn diff(input: Comparison) -> PlanDiff needs { smithers.keys.Digest, std.sys.Random }
+    fails { PlanStoreError, std.sys.IoError } {
+    if input.previous.flow != input.next.flow { fail PlanStoreError.InvalidPlan { check: .Envelope } }
+    verify(input.previous)?
+    verify(input.next)?
+    let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let keys: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let groups: Vec<Vec<u64>> = []
+    for index in 0..input.previous.nodes.len() {
+        let node = input.previous.nodes[index]
+        ids.insert(node.id.clone(), index)
+        if keys.get_cloned_str(node.key) is .Some(group) { groups[group].push(index) }
+        else {
+            keys.insert(node.key.clone(), groups.len())
+            groups.push([index])
+        }
+    }
+    let hints: Vec<Hint> = []
+    let changed_ids: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for node in input.next.nodes {
+        let original_id = ids.get_cloned_str(node.id)
+        let exact = if original_id is .Some(index) { input.previous.nodes[index].key == node.key } else { false }
+        if !exact { changed_ids.insert(node.id.clone(), true) }
+        hints.push(Hint { same_id: original_id, same_key_group: keys.get_cloned_str(node.key), exact })
+    }
+    let paired = pair_ordinals(input.previous.nodes.len(), hints, groups)
+    let result = PlanDiff { added: [], removed: [], rekeyed: [], unchanged: [] }
+    for index in 0..input.next.nodes.len() {
+        let next = input.next.nodes[index]
+        if paired.before[index] is .Some(original) {
+            let previous = input.previous.nodes[original]
+            if previous.key == next.key { result.unchanged.push(next.id.clone()) }
+            else {
+                result.rekeyed.push(Rekeyed { id: next.id.clone(), from: previous.key.clone(), to: next.key.clone(),
+                    changed: attribution(previous.material, next.material, changed_ids)? })
+            }
+        } else { result.added.push(next.id.clone()) }
+    }
+    for index in 0..input.previous.nodes.len() {
+        if !paired.used[index] { result.removed.push(input.previous.nodes[index].id.clone()) }
+    }
+    move result
+}
+
+test "persisted plan diff pairs exact identities before moves and rekeys" (seed: u64, mut tape: std.Tape) {
+    let prior = tape.pick(10)
+    let after = tape.pick(10)
+    let old_keys: Vec<u64> = []
+    let new_keys: Vec<u64> = []
+    for _ in 0..prior { old_keys.push(tape.pick(4)) }
+    for _ in 0..after { new_keys.push(tape.pick(4)) }
+    let groups: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..prior { groups[old_keys[i]].push(i) }
+    let hints: Vec<Hint> = []
+    let expected: Vec<Option<u64>> = []
+    let seen: Vec<bool> = []
+    for _ in 0..prior { seen.push(false) }
+    for i in 0..after {
+        let exact = i < prior && old_keys[i] == new_keys[i]
+        hints.push(Hint { exact, same_id: if i < prior { .Some(i) } else { .None }, same_key_group: .Some(new_keys[i]) })
+        expected.push(if exact { .Some(i) } else { .None })
+        if exact { seen[i] = true }
+    }
+    for i in 0..after {
+        if expected[i].is_some() { continue }
+        for original in 0..prior {
+            if seen[original] || old_keys[original] != new_keys[i] { continue }
+            seen[original] = true
+            expected[i] = .Some(original)
+            break
+        }
+    }
+    for i in 0..std.num.min(prior, after) {
+        if expected[i].is_none() && !seen[i] {
+            seen[i] = true
+            expected[i] = .Some(i)
+        }
+    }
+    let paired = pair_ordinals(prior, hints, groups)
+    assert paired.before == expected && paired.used == seen
+}
