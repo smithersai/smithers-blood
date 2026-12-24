@@ -53,6 +53,8 @@ The SQLite worker renews the run's lease during a compiled action. A scoped task
 
 Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to stop at a safe boundary after cancellation or lost ownership. The worker records a cancellation acknowledgement and retains previously completed outputs. An interrupted attempt remains in its last recorded state. The settlement transaction checks cancellation and both owner fences before writing a new result or completion entry. Outside effects that require exclusive ownership need their own fence.
 
+A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
+
 ## Run Blood Code Mode
 
 Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
@@ -388,6 +390,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 
+`EffectCrossing.lean` models the atomic admission and terminal writes in `start_attempt` and `settle_attempt`, and the two terminal receipt lookups in `finish_effect`. The model assumes SQLite holds the writer lock and permits rollback across both stores. The native fixture inspects intent while a real process is inside its handler, kills the process, exercises interruption, and injects failures into each commit. `test/effect_crossing_upstream.ts` compares emitted records with the pinned JavaScript producer after the full engine migrations.
+
 `EffectBoundary.lean` models `merge_route` after effect identity normalization and sequence sorting. The model admits exact duplicates and one forward terminal transition. The SQLite fixture covers generated histories, malformed evidence, conflicting results, and suffixes beyond the retained-history and page limits.
 
 `CacheRead.lean` models the provenance priority in `read_cache` and the inclusive age cutoff in `fresh`. The fixtures use the pinned head and ledger layout and exercise stale provenance, corrupt and oversized JSON, and concurrent WAL reads.
@@ -416,7 +420,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `CodeModeBounds.lean` models `room_for` and `remaining` in the Code Mode transport. The host fixture checks the full container argv, unavailable isolation, the output boundary, and watchdog cleanup after a client dies. The Linux gVisor fixture compiles and runs real Blood programs and checks the applied container policy, compilation and runtime failures, output overflow, termination, and cleanup after client death.
 
-The Linux workflow sanitizer test suppresses three Blood 0.0.19 runtime allocation sites in the scheduler and telemetry. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
+The workflow sanitizer test suppresses three Blood 0.0.19 runtime allocation sites in the scheduler and Linux telemetry. The scheduler sites also appeared with LeakSanitizer explicitly enabled on macOS. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
 
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 

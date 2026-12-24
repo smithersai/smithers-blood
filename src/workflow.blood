@@ -29,6 +29,9 @@ pub struct ActionDeclaration {
     pub version: str,
     /// This handler may be repeated after an interrupted call, including overlap with a fenced worker.
     pub replayable: bool,
+    /// Opt in to evidence for an irreversible action's crossing into external state.
+    @std.Json(rename: "effectKind", omit_empty: true)
+    pub effect_kind: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -132,6 +135,10 @@ priv fn prepare(definition: Definition) -> Prepared needs { Actions, smithers.ke
         }
         let .Some(declaration) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
         if !smithers.run_store.durable_identifier(declaration.version) { fail WorkflowError.InvalidDefinition }
+        if declaration.effect_kind is .Some(kind) &&
+            (declaration.replayable || !smithers.run_store.effect_kind_allowed(kind, "irreversible", false)) {
+            fail WorkflowError.InvalidDefinition
+        }
         if step.retry is .Some(policy) && (!declaration.replayable || !smithers.retry.valid(policy)) {
             fail WorkflowError.InvalidDefinition
         }
@@ -317,7 +324,7 @@ priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration
     } catch { _ => fail WorkflowError.InvalidDefinition }
     let id = smithers.run_store.AttemptId { run_id: request.run_id.clone(), step_key_digest: move key, attempt: 1 }
     let admission = smithers.run_store.AttemptStart { owner: request.owner.clone(), source_id: "blood-workflow",
-        lineage_id: request.run_id.clone(), cache_key: .None, tier: move tier }
+        lineage_id: request.run_id.clone(), cache_key: .None, tier: move tier, effect_kind: declaration.effect_kind.clone() }
     let origin: Option<u64> = .None
     let retry_cause: Option<str> = .None
     if step.retry.is_some() && smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? is .Some(history) {
@@ -378,24 +385,55 @@ priv fn invoke_and_settle(id: smithers.run_store.AttemptId, step: Step, admissio
     input: str, dependencies: Vec<StepValue>, remaining: u64) -> bool
     needs { Actions, ActionLease, std.tasks.Tasks, smithers.run_store.AttemptAdmission, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
-    let .Some(result) = invoke_with_lease(Call { run_id: id.run_id.clone(), step: step.node.id.clone(),
-        action: step.action.clone(), attempt: id.attempt, input: input.clone(), dependencies: dependencies.clone() }, admission.owner)?
-        else { return false }
-    let patch = match result {
-        .Succeeded { value } => smithers.run_store.AttemptSettlement {
-            admission: admission.clone(), require_no_cancellation: true, outcome: bounded_result(step.node.id, value, remaining)?,
-        },
-        .Failed { error } => {
-            let encoded = bounded_result(step.node.id, error, remaining)?
-            let cause = smithers.run_store.typed_attempt_cause(encoded)
-            let _ = bounded_result(step.node.id, cause, remaining)?
-            smithers.run_store.AttemptSettlement { admission: admission.clone(), require_no_cancellation: true, error: move encoded }
+    let result = try {
+        invoke_with_lease(Call { run_id: id.run_id.clone(), step: step.node.id.clone(), action: step.action.clone(),
+            attempt: id.attempt, input: input.clone(), dependencies: dependencies.clone() }, admission.owner)?
+    } catch {
+        WorkflowError.FenceLost => fail WorkflowError.FenceLost,
+        error => {
+            close_uncertain(id, admission)?
+            fail error
         },
     }
+    let .Some(result) = move result else {
+        close_uncertain(id, admission)?
+        return false
+    }
+    let patch = try {
+        match move result {
+            .Succeeded { value } => smithers.run_store.AttemptSettlement {
+                admission: admission.clone(), require_no_cancellation: true,
+                outcome: bounded_result(step.node.id, value, effect_budget(admission, remaining))?,
+            },
+            .Failed { error } => {
+                let encoded = bounded_result(step.node.id, error, remaining)?
+                let cause = smithers.run_store.typed_attempt_cause(encoded)
+                let _ = bounded_result(step.node.id, cause, remaining)?
+                smithers.run_store.AttemptSettlement { admission: admission.clone(), require_no_cancellation: true, error: move encoded }
+            },
+        }
+    } catch {
+        error => {
+            close_uncertain(id, admission)?
+            fail error
+        },
+    }
+
     match smithers.run_store.AttemptAdmission.settle(id, patch)? {
         .Settled { .. } => true,
-        .CancelRequested => false,
+        .CancelRequested => {
+            close_uncertain(id, admission)?
+            false
+        },
         _ => fail WorkflowError.FenceLost,
+    }
+}
+
+priv fn close_uncertain(id: smithers.run_store.AttemptId, admission: smithers.run_store.AttemptStart)
+    needs { smithers.run_store.AttemptAdmission } fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    if admission.effect_kind.is_none() { return }
+    if !smithers.run_store.AttemptAdmission.mark_effect_uncertain(id, admission)? {
+        fail WorkflowError.FenceLost
     }
 }
 
@@ -421,6 +459,11 @@ test "workflow dispatch consults terminal evidence before permitting an action" 
         _ => .Refuse,
     }
     assert actual == expected
+}
+
+priv fn effect_budget(admission: smithers.run_store.AttemptStart, remaining: u64) -> u64 {
+    if admission.effect_kind.is_some() { return std.num.min(remaining, smithers.journal.effect_output_limit) }
+    remaining
 }
 
 priv fn bounded_result(id: str, raw: str, remaining: u64) -> str fails { WorkflowError } {

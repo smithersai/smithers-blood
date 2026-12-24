@@ -194,4 +194,43 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempt-admission-") as direct
         assert guarded_row["state"] == "running" and "outcome" not in guarded_row
         assert settle(guarded, admission=carried, outcome=None)["_tag"] == "Settled"
 
+        tracked = {**carried, "tier": "irreversible", "effectKind": "publish-fixture"}
+        record = digest("tracked-boundary")
+        for bad in (
+            {**tracked, "tier": "compensable"},
+            {**tracked, "keyed": True},
+            {**tracked, "effectKind": "flows/engine-store/child-spawn"},
+            {**tracked, "effectKind": ""},
+            {**tracked, "sourceId": "a" * 1024},
+        ):
+            admit(record, body=bad, error="invalid_attempt")
+        assert peer.execute("SELECT count(*) FROM flows_attempts WHERE step_key_digest = ?", (record,)).fetchone() == (0,)
+        started = admit(record, body=tracked)
+        assert started["_tag"] == "Started"
+        settle(record, admission={**tracked, "effectKind": "wrong-fixture"}, outcome=None, error="invalid_attempt")
+        settle(record, admission={**tracked, "sourceId": "different-fixture"}, outcome=None, error="persistence_failed")
+        # Compact away the content of the intent. Exact archival receipts still authorize settlement.
+        fence = started["seq"] + 1
+        call("journal", "append", run, body={"owner": successor, "event": {
+            "sourceId": "archive-tracked-fixture", "sourceSeq": 0, "eventType": "fixture.archive", "payload": None,
+        }})
+        call("journal", "save-checkpoint", run, body={"owner": successor, "seq": fence + 1, "state": {}})
+        call("journal", "compact", run, body={"owner": successor, "upTo": fence + 1})
+        assert peer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ? AND seq = ?",
+                            (run, fence)).fetchone() == (0,)
+        assert settle(record, admission=tracked, outcome={"apiKey": "synthetic", "public": None})["_tag"] == "Settled"
+        terminal = peer.execute("SELECT payload_json FROM flows_journal_events WHERE run_id = ? AND source_id = ?",
+                                (run, f'{tracked["sourceId"]}:effect:{run}:{record}:1:succeeded')).fetchone()
+        assert json.loads(terminal[0])["effect"]["output"] == {"apiKey": "[REDACTED]", "public": None}
+        assert settle(record, admission=tracked, outcome=None) == {"_tag": "StateChanged"}
+
+        previous = digest("tracked-earlier-terminal")
+        assert admit(previous, body=tracked)["_tag"] == "Started"
+        identity = f"{run}:{previous}:1"
+        event = {"sourceId": f'{tracked["sourceId"]}:effect:{identity}:unknown', "sourceSeq": 0,
+                 "eventType": "flows.time-travel.effect-boundary", "payload": {}, "meta": {}}
+        call("journal", "append", run, body={"owner": successor, "event": event})
+        settle(previous, admission=tracked, outcome=None, error="persistence_failed")
+        assert peer.execute("SELECT state FROM flows_attempts WHERE step_key_digest = ?", (previous,)).fetchone() == ("running",)
+
 print("Attempt admission and settlement passed ownership, cancellation races, WAL, archived receipts, and rollback checks.")

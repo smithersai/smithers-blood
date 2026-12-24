@@ -5,6 +5,7 @@ CREATE TABLE flows_journal_events (
   event_type TEXT NOT NULL, payload_json TEXT NOT NULL, meta_json TEXT NOT NULL,
   PRIMARY KEY (run_id, seq), UNIQUE (run_id, source_id, source_seq)
 );
+CREATE INDEX flows_journal_events_run_event_type_idx ON flows_journal_events (run_id, event_type, seq);
 CREATE TABLE flows_journal_dedup (
   run_id TEXT NOT NULL, source_id TEXT NOT NULL, source_seq INTEGER NOT NULL,
   event_id TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL, content_hash TEXT NOT NULL,

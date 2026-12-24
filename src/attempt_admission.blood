@@ -12,6 +12,8 @@ pub struct AttemptStart {
     pub cache_key: Option<str>,
     pub tier: str,
     pub keyed: bool = false,
+    @std.Json(rename: "effectKind", omit_empty: true)
+    pub effect_kind: Option<str> = .None,
     @std.Json(rename: "latestStartMs", omit_empty: true)
     pub latest_start_ms: Option<u64> = .None,
 }
@@ -44,6 +46,7 @@ pub service AttemptAdmission {
     /// The caller must establish that re-executing this handler is safe.
     fn adopt_replayable(id: AttemptId, request: AttemptStart) -> AttemptAdoption fails { AttemptStoreError };
     fn settle(id: AttemptId, request: AttemptSettlement) -> AttemptSettlementOutcome fails { AttemptStoreError };
+    fn mark_effect_uncertain(id: AttemptId, admission: AttemptStart) -> bool fails { AttemptStoreError };
 }
 
 @derive(std.Json)
@@ -53,6 +56,8 @@ priv struct AdmittedAttempt {
     pub admitted_by: Owner,
     @std.Json(omit_empty: true)
     pub keyed: Option<bool>,
+    @std.Json(rename: "effectKind", omit_empty: true)
+    pub effect_kind: Option<str> = .None,
 }
 
 pub layer AttemptAdmission.Sqlite(move path: str): AttemptAdmission needs {
@@ -73,14 +78,13 @@ pub layer AttemptAdmission.Sqlite(move path: str): AttemptAdmission needs {
     fn settle(id: AttemptId, request: AttemptSettlement) -> AttemptSettlementOutcome fails { AttemptStoreError } {
         validate_admission(id, request.admission)?
         let fields = settlement_fields(request.outcome, request.error)?
-        try { settle_attempt(path, id, request.admission, move fields, attempt_clock()?, request.require_no_cancellation)? } catch {
-            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
-            std.sys.IoError { .. } => fail attempt_filesystem_error(),
-            RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
-            RunStoreError.Constraint { sqlite_code } => fail AttemptStoreError.Constraint { sqlite_code },
-            RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
-            _ => ?,
-        }
+        commit_settlement(path, id, request.admission, .Some(move fields), request.require_no_cancellation)?
+    }
+
+    fn mark_effect_uncertain(id: AttemptId, admission: AttemptStart) -> bool fails { AttemptStoreError } {
+        validate_admission(id, admission)?
+        if admission.effect_kind.is_none() { fail AttemptStoreError.InvalidAttempt }
+        commit_settlement(path, id, admission, .None, false)? is .Settled { .. }
     }
 
     fn adopt_replayable(id: AttemptId, request: AttemptStart) -> AttemptAdoption fails { AttemptStoreError } {
@@ -93,6 +97,19 @@ pub layer AttemptAdmission.Sqlite(move path: str): AttemptAdmission needs {
             RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
             _ => ?,
         }
+    }
+}
+
+priv fn commit_settlement(path: str, id: AttemptId, admission: AttemptStart, move fields: Option<AttemptPatch>, guard: bool)
+    -> AttemptSettlementOutcome needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal,
+        std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } fails { AttemptStoreError } {
+    try { settle_attempt(path, id, admission, move fields, attempt_clock()?, guard)? } catch {
+        smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+        std.sys.IoError { .. } => fail attempt_filesystem_error(),
+        RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
+        RunStoreError.Constraint { sqlite_code } => fail AttemptStoreError.Constraint { sqlite_code },
+        RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
+        _ => ?,
     }
 }
 
@@ -140,9 +157,19 @@ priv fn validate_admission(id: AttemptId, request: AttemptStart) fails { Attempt
         (request.tier != "sealed" && request.tier != "compensable" && request.tier != "irreversible") {
         fail AttemptStoreError.InvalidAttempt
     }
+    if request.effect_kind is .Some(kind) {
+        if !effect_kind_allowed(kind, request.tier, request.keyed) ||
+            !durable_identifier(smithers.journal.effect_source(id.run_id, id.step_key_digest, id.attempt, request.source_id, "succeeded")) {
+            fail AttemptStoreError.InvalidAttempt
+        }
+    }
     if request.cache_key.is_some() != (request.tier == "sealed") { fail AttemptStoreError.InvalidAttempt }
     if request.cache_key is .Some(key) && !smithers.keys.is_sha256_hex(key) { fail AttemptStoreError.InvalidAttempt }
     if request.latest_start_ms is .Some(deadline) && deadline > max_safe { fail AttemptStoreError.InvalidAttempt }
+}
+
+pub fn effect_kind_allowed(kind: str, tier: str, keyed: bool) -> bool {
+    tier == "irreversible" && !keyed && kind != "flows/engine-store/child-spawn" && durable_identifier(kind)
 }
 
 priv fn start_attempt(path: str, id: AttemptId, request: AttemptStart) -> AttemptAdmissionOutcome
@@ -169,7 +196,7 @@ priv fn start_attempt(path: str, id: AttemptId, request: AttemptStart) -> Attemp
     if request.latest_start_ms is .Some(deadline) && now > deadline { return .RetryExpired }
     let meta = std.json.encode(AdmittedAttempt {
         tier: request.tier.clone(), admitted_by: request.owner.clone(),
-        keyed: if request.keyed { .Some(true) } else { .None },
+        keyed: if request.keyed { .Some(true) } else { .None }, effect_kind: request.effect_kind.clone(),
     })
     write_attempt(db, id, Attempt {
         run_id: id.run_id.clone(), step_key_digest: id.step_key_digest.clone(), attempt: id.attempt,
@@ -184,7 +211,7 @@ priv fn start_attempt(path: str, id: AttemptId, request: AttemptStart) -> Attemp
     .Started { seq }
 }
 
-priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move fields: AttemptPatch, now: u64, require_no_cancellation: bool)
+priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move patch: Option<AttemptPatch>, now: u64, require_no_cancellation: bool)
     -> AttemptSettlementOutcome needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal,
         std.Unsafe, std.mem.Arena, std.sys.Fs }
     fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, AttemptStoreError } {
@@ -203,19 +230,39 @@ priv fn settle_attempt(path: str, id: AttemptId, admission: AttemptStart, move f
         std.json.Bad { .. } => fail AttemptStoreError.DecodeFailed,
     }
     if previous.admitted_by != admission.owner { return .FenceLost }
-    if previous.tier != admission.tier || (previous.keyed ?? false) != admission.keyed {
+    if previous.tier != admission.tier || (previous.keyed ?? false) != admission.keyed || previous.effect_kind != admission.effect_kind {
         fail AttemptStoreError.InvalidAttempt
     }
     if cancellation_blocks_settlement(require_no_cancellation, observation) { return .CancelRequested }
-    let state = if fields.error.is_empty() { "succeeded" } else { "failed" }
-    write_attempt_edit(db, id, AttemptEdit { finished_at_ms: .Some(now), state: .Some(state.clone()), fields: move fields })?
-    let seq = try { smithers.journal.AttemptJournal.finished(db, id, admission, state, now)? } catch {
+    let finished: Option<AttemptJournalFinish> = match move patch {
+        .Some(fields) => {
+            let state = if fields.error.is_empty() { "succeeded" } else { "failed" }
+            let output = if admission.effect_kind.is_some() { fields.outcome.clone() } else { "" }
+            write_attempt_edit(db, id, AttemptEdit {
+                finished_at_ms: .Some(now), state: .Some(state.clone()), fields: move fields,
+            })?
+            .Some(AttemptJournalFinish { state: move state, output: move output })
+        },
+        .None => .None,
+    }
+    let seq = try {
+        if finished is .Some(result) {
+            smithers.journal.AttemptJournal.finished(db, id, admission, result.state, result.output, now)?
+        } else {
+            smithers.journal.AttemptJournal.uncertain(db, id, admission, now)?
+        }
+    } catch {
         smithers.sqlite.Error { code, .. } => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
         smithers.journal.JournalError.SinkFailed { code, .. } => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: code },
         _ => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
     }
     smithers.sqlite.execute(db, "COMMIT")?
     .Settled { seq }
+}
+
+priv struct AttemptJournalFinish {
+    state: str,
+    output: str,
 }
 
 priv fn cancellation_blocks_settlement(required: bool, observed: LeaseObservation) -> bool {
@@ -256,7 +303,7 @@ priv fn adopt_attempt(path: str, id: AttemptId, request: AttemptStart) -> Attemp
         !row.error.is_empty() || !row.outcome.is_empty() || !row.checkpoint.is_empty() { return .Unresolved }
     let previous = try { std.json.decode<AdmittedAttempt>(row.meta)? } catch { std.json.Bad { .. } => return .Unresolved }
     if previous.admitted_by == request.owner || previous.tier != request.tier || (previous.keyed ?? false) != request.keyed ||
-        !same_body(row.meta, std.json.encode(previous))? { return .Unresolved }
+        previous.effect_kind != request.effect_kind || !same_body(row.meta, std.json.encode(previous))? { return .Unresolved }
     try { smithers.journal.AttemptJournal.verify_start(db, id, request)? } catch {
         smithers.sqlite.Error { code, .. } => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
         _ => fail AttemptStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },

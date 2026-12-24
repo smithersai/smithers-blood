@@ -1,0 +1,119 @@
+namespace smithers.journal;
+
+priv const effect_type: str = "flows.time-travel.effect-boundary";
+pub const effect_output_limit: u64 = max_event_bytes - 65536;
+
+@derive(std.Json)
+priv struct EffectBoundaryPayload {
+    pub version: u64 = 1,
+    pub effect: EffectBoundaryBody,
+}
+
+@derive(std.Json)
+priv struct EffectBoundaryBody {
+    pub id: str,
+    pub kind: str,
+    pub tier: str,
+    pub status: str,
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "lineageId")
+    pub lineage_id: str,
+    pub attempt: u64,
+    @std.Json(rename: "durableBoundary")
+    pub durable_boundary: bool = true,
+    @std.Json(rename: "providerStream")
+    pub provider_stream: bool = false,
+    @std.Json(raw: true, omit_empty: true)
+    pub output: str = "",
+}
+
+@derive(std.Json)
+priv struct EffectBoundaryMeta {
+    @std.Json(rename: "lineageId")
+    pub lineage_id: str,
+    @std.Json(rename: "timeTravel")
+    pub time_travel: EffectBoundaryStatus,
+}
+
+@derive(std.Json)
+priv struct EffectBoundaryStatus {
+    @std.Json(rename: "effectId")
+    pub effect_id: str,
+    pub kind: str,
+    pub tier: str,
+    pub status: str,
+}
+
+priv enum EffectPhase { Intended, Succeeded { value: str }, Unknown }
+
+/// The identity is the pinned engine-store EffectRecords.boundary wire identity.
+pub fn effect_source(run: str, digest: str, attempt: u64, source: str, status: str) -> str {
+    "$source:effect:$run:$digest:$attempt:$status"
+}
+
+priv fn effect_entry(id: smithers.run_store.AttemptId, request: smithers.run_store.AttemptStart, move phase: EffectPhase)
+    -> PreparedEvent needs { Redaction } fails { JournalError } {
+    let .Some(kind) = request.effect_kind else { fail JournalError.InvalidEvent }
+    let (status, output) = match phase {
+        .Intended => ("intended", ""), .Succeeded { value } => ("succeeded", move value), .Unknown => ("unknown", ""),
+    }
+    if output.len() > effect_output_limit { fail JournalError.EntryLimit }
+    let run = id.run_id
+    let digest = id.step_key_digest
+    let attempt = id.attempt
+    let effect_id = "$run:$digest:$attempt"
+    if Redaction.text(run) != run || Redaction.text(request.lineage_id) != request.lineage_id ||
+        Redaction.text(kind) != kind || Redaction.text(effect_id) != effect_id {
+        fail JournalError.InvalidEvent
+    }
+    let payload = std.json.encode(EffectBoundaryPayload { effect: EffectBoundaryBody {
+        id: effect_id.clone(), kind: kind.clone(), tier: request.tier.clone(), status: status.clone(),
+        run_id: run.clone(), lineage_id: request.lineage_id.clone(), attempt, output: move output,
+    } })
+    let meta = std.json.encode(EffectBoundaryMeta { lineage_id: request.lineage_id.clone(), time_travel: EffectBoundaryStatus {
+        effect_id: move effect_id, kind: kind.clone(), tier: request.tier.clone(), status: status.clone(),
+    } })
+    try {
+        prepare_event(run, EventInput {
+            source_id: effect_source(run, digest, attempt, request.source_id, status), source_seq: .Some(0), event_type: effect_type,
+            payload: std.json.Value.parse(payload)?, meta: std.json.Value.parse(meta)?,
+        })?
+    } catch { std.json.Bad { .. } => fail JournalError.InvalidEvent, _ => ? }
+}
+
+priv fn effect_receipt(db: smithers.sqlite.Connection, event: PreparedEvent) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    existing_receipt(db, event, 0, event_id(event.run_id, event.source_id, 0))?.is_some()
+}
+
+priv fn finish_effect(db: smithers.sqlite.Connection, id: smithers.run_store.AttemptId, request: smithers.run_store.AttemptStart,
+    output: str, now: u64) -> u64 needs { Redaction, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, JournalError } {
+    if !effect_receipt(db, effect_entry(id, request, .Intended)?)? { fail JournalError.IdempotencyConflict }
+    for status in ["succeeded", "unknown"] {
+        // Check either terminal producer identity even when its content differs.
+        let source = effect_source(id.run_id, id.step_key_digest, id.attempt, request.source_id, status)
+        if effect_receipt(db, PreparedEvent { run_id: id.run_id.clone(), source_id: move source, source_seq: .Some(0),
+            event_type: effect_type, payload: "", meta: "", identity_only: true })? { fail JournalError.IdempotencyConflict }
+    }
+    let phase: EffectPhase = if output.is_empty() { .Unknown } else { .Succeeded { value: output.clone() } }
+    publish_attempt_event(db, effect_entry(id, request, move phase)?, now)?
+}
+
+test "effect boundary source identity preserves the exact engine wire format" (seed: u64, mut tape: std.Tape) {
+    let names = ["run", "123", "雪🚀", "colon:1"]
+    let run = names[tape.pick(names.len())]
+    let source = names[tape.pick(names.len())]
+    let digest = names[tape.pick(names.len())]
+    let attempt = tape.draw<u64>()
+    let phases = ["intended", "unknown", "succeeded"]
+    let status = phases[tape.pick(phases.len())]
+    let fields = [source.clone(), "effect", run.clone(), digest.clone(), std.json.encode(attempt), status.clone()]
+    let expected = fields[0].clone()
+    for index in 1..fields.len() {
+        expected.push(":")
+        expected.push(fields[index])
+    }
+    assert effect_source(run, digest, attempt, source, status) == expected
+}

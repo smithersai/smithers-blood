@@ -63,6 +63,43 @@ def attempts(db, run):
         ).fetchall()
 
 
+def boundary(db, run_id):
+    with sqlite3.connect(db) as reader:
+        step, = reader.execute("SELECT step_key_digest FROM flows_attempts WHERE run_id = ? "
+                               "AND json_extract(meta_json, '$.effectKind') IS NOT NULL", (run_id,)).fetchone()
+        lifecycle = reader.execute(
+            "SELECT seq, event_type, source_id, source_seq, payload_json, meta_json FROM flows_journal_events "
+            "WHERE run_id = ? ORDER BY seq", (run_id,),
+        ).fetchall()
+    effect_id = f"{run_id}:{step}:1"
+    records = []
+    for seq, event_type, source, source_seq, body, metadata in lifecycle:
+        if event_type != "flows.time-travel.effect-boundary":
+            continue
+        effect = json.loads(body)["effect"]
+        phase = effect["status"]
+        assert source == f"blood-workflow:effect:{effect_id}:{phase}" and source_seq == 0
+        expected = {"id": effect_id, "kind": "publish-summary", "tier": "irreversible", "status": phase,
+                    "runId": run_id, "lineageId": run_id, "attempt": 1,
+                    "durableBoundary": True, "providerStream": False}
+        if "output" in effect:
+            assert phase == "succeeded"
+            expected["output"] = effect["output"]
+        assert json.loads(body) == {"version": 1, "effect": expected}
+        assert json.loads(metadata) == {"lineageId": run_id, "timeTravel": {
+            "effectId": effect_id, "kind": "publish-summary", "tier": "irreversible", "status": phase,
+        }}
+        records.append({**expected, "seq": seq})
+    assert records
+    first = records[0]["seq"]
+    assert lifecycle[first - 1][1:4] == ("flows.engine.attempt-started", f"blood-workflow:attempt:{step}:1:started", 0)
+    result = subprocess.run([binary, "journal", "effects", run_id, "--state", db, "--json"],
+                            capture_output=True, timeout=20)
+    assert result.returncode == 0 and result.stderr == b"", result
+    assert json.loads(result.stdout) == records[-1:]
+    return records
+
+
 def start_paused(db, observations, request, action):
     proc = subprocess.Popen(argv(db, observations, True), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     proc.stdin.write(json.dumps(request).encode())
@@ -236,6 +273,79 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
             proc.stderr.close()
     assert call(db, observations, cancelled) == result
 
+
+    recorded = document("effect-success-雪", "publish-external")
+    receipt = call(db, observations, recorded)
+    assert receipt["status"] == "completed"
+    phases = boundary(db, recorded["runId"])
+    assert [rec["status"] for rec in phases] == ["intended", "succeeded"]
+    assert phases[-1]["output"] == receipt["outputs"][-1]["value"]
+    assert call(db, observations, recorded) == receipt and boundary(db, recorded["runId"]) == phases
+
+    outcome_unknown = document("effect-failure", "publish-failing")
+    assert call(db, observations, outcome_unknown)["status"] == "failed"
+    assert [rec["status"] for rec in boundary(db, outcome_unknown["runId"])] == ["intended", "unknown"]
+
+    crashed = document("effect-crash", "publish-external")
+    proc, effect_owner = start_paused(db, observations, crashed, "publish-external")
+    try:
+        # The handler has started. A separate connection must already see intent.
+        intended = boundary(db, crashed["runId"])
+        assert [rec["status"] for rec in intended] == ["intended"]
+    finally:
+        kill(proc)
+    markers = len(list(observations.glob("*-publish-external")))
+    call(db, observations, {**crashed, "evidence": evidence(effect_owner)}, "unresolved_attempt")
+    assert boundary(db, crashed["runId"]) == intended
+    assert len(list(observations.glob("*-publish-external"))) == markers
+
+    cancel_effect = document("effect-cancel", "publish-external")
+    proc, _ = start_paused(db, observations, cancel_effect, "publish-external")
+    try:
+        subprocess.run([binary, "runs", "cancel", cancel_effect["runId"], "--state", db, "--json"],
+                       capture_output=True, timeout=10, check=True)
+        assert proc.wait(12) == 0 and proc.stderr.read() == b""
+        assert json.loads(proc.stdout.read())["status"] == "cancelled"
+    finally:
+        if proc.poll() is None:
+            kill(proc)
+        else:
+            proc.stdout.close()
+            proc.stderr.close()
+    assert [rec["status"] for rec in boundary(db, cancel_effect["runId"])] == ["intended", "unknown"]
+    assert [row[0] for row in attempts(db, cancel_effect["runId"])] == ["running", "succeeded"]
+
+    # Force the attempt-finished insert to fail after the terminal boundary insert.
+    # A durable observer must see neither the new boundary nor the new attempt state.
+    atomic = document("effect-atomic", "publish-external")
+    with sqlite3.connect(db) as writer:
+        writer.executescript("""
+            CREATE TRIGGER fail_effect_finish BEFORE INSERT ON flows_journal_events
+            WHEN NEW.run_id = 'effect-atomic' AND NEW.event_type = 'flows.engine.attempt-finished'
+              AND EXISTS (SELECT 1 FROM flows_journal_events WHERE run_id = NEW.run_id
+                  AND event_type = 'flows.time-travel.effect-boundary')
+            BEGIN SELECT RAISE(ABORT, 'reject after crossing insert'); END
+        """)
+    failure = subprocess.run(argv(db, observations), input=json.dumps(atomic).encode(), capture_output=True, timeout=20)
+    assert failure.returncode == 1 and failure.stderr.startswith(b"persistence_failed journal "), failure
+    assert [rec["status"] for rec in boundary(db, atomic["runId"])] == ["intended"]
+    assert [row[0] for row in attempts(db, atomic["runId"])] == ["running", "succeeded"]
+    with sqlite3.connect(db) as writer:
+        writer.executescript("""
+            DROP TRIGGER fail_effect_finish;
+            CREATE TRIGGER fail_effect_start BEFORE INSERT ON flows_journal_events
+            WHEN NEW.run_id = 'effect-admission-atomic' AND NEW.event_type = 'flows.time-travel.effect-boundary'
+            BEGIN SELECT RAISE(ABORT, 'reject the effect admission'); END
+        """)
+    admission = document("effect-admission-atomic", "publish-external")
+    markers = len(list(observations.glob("*-publish-external")))
+    failure = subprocess.run(argv(db, observations), input=json.dumps(admission).encode(), capture_output=True, timeout=20)
+    assert failure.returncode == 1 and failure.stderr.startswith(b"persistence_failed journal "), failure
+    assert len(list(observations.glob("*-publish-external"))) == markers
+    assert [row[0] for row in attempts(db, admission["runId"])] == ["succeeded"]
+    with sqlite3.connect(db) as reader:
+        assert reader.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (admission["runId"],)).fetchone() == (2,)
+
     diamond = {
         **document("diamond"),
         "definition": {
@@ -295,4 +405,4 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
             proc.stdout.close()
             proc.stderr.close()
 
-print("Blood workflow passed SIGKILL recovery, durable retries, live lease renewal, fence loss, typed failure, and cancellation.")
+print("Blood workflow passed SIGKILL recovery, durable retries, live lease renewal, fence loss, typed failure, cancellation, and atomic effect boundaries.")
