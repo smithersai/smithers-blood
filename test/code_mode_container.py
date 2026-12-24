@@ -174,6 +174,17 @@ sys.stdout.buffer.flush()
     assert held.returncode == 0 and held.stdout == first.stdout and not held.stderr, held
     assert counter.read_bytes() == b"provider called\n"
 
+    drive_args = [prefix[0], "agent-session", "drive", ledger, "drive-gvisor", "2", "1", docker, socket, image, provider]
+    env["ANTHROPIC_API_KEY"] = "fixture-agent-key"
+    drove = subprocess.run(drive_args, input=request, env=env, capture_output=True, timeout=50)
+    assert drove.returncode == 0 and not drove.stderr, drove
+    assert json.loads(drove.stdout) == {"session": "drive-gvisor", "modelTurns": 1, "nextFrame": 1, "phase": "completed",
+        "frame": {"session": "drive-gvisor", "frame": 0, "phase": "completed", "execution": json.loads(frame.stdout)}}
+    env.pop("ANTHROPIC_API_KEY")
+    replay = subprocess.run(drive_args, input=request, env=env, capture_output=True, timeout=20)
+    assert replay.returncode == 0 and replay.stdout == drove.stdout and not replay.stderr, replay
+    assert counter.read_bytes() == b"provider called\n" * 2
+
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"
     opts = ["--system-tools", "--journal", ledger, "--chain", "real-system-tools", "--link", "0"]

@@ -1,0 +1,173 @@
+namespace smithers.code_mode;
+
+priv const drive_history_bytes: u64 = 1024 * 1024;
+priv const drive_history_count: u64 = 256;
+priv const drive_echo_bytes: u64 = 65536;
+priv const drive_output_bytes: u64 = 16384;
+priv const drive_instruction: str = "Write one self-contained Blood cell in a ```blood fence. Use namespace cell and a pub fn main entry point returning u8. A successful cell may call cell.ctx.Client.done with an output and an optional JSON value, or cell.ctx.Client.park with a waiting reason and message. Without a transition a successful cell continues. The cell runs in the Blood Code Mode sandbox and may use the read-only echo and count-lines tools through cell.ctx.Client.";
+
+pub struct SessionDriveRequest { pub session: str, pub max_frames: u64, pub reasks: u64 }
+
+@derive(std.Json)
+pub struct SessionDriveResult {
+    pub session: str,
+    pub phase: SessionPhase,
+    @std.Json(rename: "nextFrame") pub next_frame: u64,
+    @std.Json(rename: "modelTurns") pub model_turns: u64,
+    @std.Json(omit_empty) pub error: Option<str> = .None,
+    @std.Json(omit_empty) pub frame: Option<SessionFrame> = .None,
+}
+
+priv struct DriveEntry {
+    answer: Option<smithers.model.RequestMessage>,
+    instruction: smithers.model.RequestMessage,
+    size: u64,
+}
+
+priv struct DriveHistory { entries: Vec<DriveEntry> = [], bytes: u64 = 0 }
+
+priv fn bound_drive_echo(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let marker = "\n[Middle omitted]\n"
+    if limit <= marker.len() { return text[..text.floor_char_boundary(limit)].clone() }
+    let half = (limit - marker.len()) / 2
+    let start = text.floor_char_boundary(half)
+    let end = text.len() - half
+    while end < text.len() && text.byte(end) & 0xc0u8 == 0x80u8 { end += 1 }
+    let head = text[..start]
+    let tail = text[end..]
+    "${head}${marker}${tail}"
+}
+
+priv fn drive_answer(turn: SessionModelTurn) -> Option<smithers.model.RequestMessage> {
+    let .Some(answer) = turn.answer else { return .None }
+    let text = std.bytes.Bytes.new()
+    let seen = false
+    for part in answer.content {
+        if part is .Text { text: fragment } {
+            if seen { text.push_byte('\n') }
+            text.push_str(fragment)
+            seen = true
+        }
+    }
+    if text.len() == 0 { return .None }
+    let bounded = bound_drive_echo(std.text.from_utf8_lossy(text.view_of()), drive_echo_bytes)
+    .Some(smithers.model.RequestMessage.Assistant { content: [.Text { text: move bounded }], stop_reason: answer.stop_reason })
+}
+
+priv fn append_drive_history(mut history: DriveHistory, turn: SessionModelTurn, followup: str) fails { AgentSessionError } {
+    let answer = drive_answer(turn)
+    let user = smithers.model.RequestMessage.User { content: [.Text { text: followup.clone() }] }
+    let size = std.json.encode(answer).len() + std.json.encode(user).len() + 2
+    if size > drive_history_bytes { fail AgentSessionError.InvalidRequest }
+    let first = 0u64
+    while size > drive_history_bytes - history.bytes || history.entries.len() - first >= drive_history_count {
+        history.bytes -= history.entries[first].size
+        first += 1
+    }
+    if first != 0 { history.entries = history.entries.slice(first, history.entries.len()) }
+    history.entries.push(DriveEntry { answer: move answer, instruction: move user, size })
+    history.bytes += size
+}
+
+priv fn drive_model_request(input: smithers.model.ModelRequest, history: DriveHistory, reasks: u64) -> smithers.model.ModelRequest {
+    let request = input.clone()
+    request.system.push(.Text { text: drive_instruction })
+    request.system.push(.Text { text: "The host permits up to $reasks corrected replies in the same frame." })
+    for entry in history.entries {
+        if entry.answer is .Some(answer) { request.messages.push(answer.clone()) }
+        request.messages.push(entry.instruction.clone())
+    }
+    if !history.entries.is_empty() { request.cache_boundary = .Some(request.messages.len() - 1) }
+    move request
+}
+
+priv fn reask_note(turn: SessionModelTurn, attempt: u64, allowed: u64) -> Option<str> {
+    if attempt >= allowed { return .None }
+    let .Some(answer) = turn.answer else { return .None }
+    if answer.stop_reason is .Aborted || answer.stop_reason is .Error || answer.stop_reason is .ContentFilter { return .None }
+    let .Some(reason) = turn.result.error else { return .None }
+    let note = match reason {
+        "no_cell" => "The reply did not contain a Blood cell.",
+        "output_truncated" => "The Blood cell was incomplete.",
+        "invalid_source" => "The Blood source contains an invalid byte.",
+        "limit_exceeded" => "The Blood source exceeded the cell size limit.",
+        _ => return .None,
+    }
+    .Some("$note The cell did not run. Reply with the corrected Blood cell in a single blood fence.")
+}
+
+priv fn next_frame_prompt(output: str, wake: Option<SessionWakeReceipt>) -> str {
+    let data = std.json.encode(bound_drive_echo(output, drive_output_bytes))
+    if wake is .Some(resume) {
+        let event = std.json.encode(resume.event)
+        return "The previous cell parked for ${resume.reason.label()} and was woken by event $event. Previous cell output (JSON string): $data\nContinue the task in the next Blood cell."
+    }
+    "Previous cell output (JSON string): $data\nContinue the task in the next Blood cell."
+}
+
+pub fn drive_session(request: SessionDriveRequest, input: smithers.model.ModelRequest) -> SessionDriveResult
+    needs { SessionModelLedger, SessionLedger, Sandbox, smithers.model.AnthropicTransport, smithers.keys.Digest, std.sys.Random }
+    fails { AgentSessionError, SandboxError, smithers.model.ModelError } {
+    validate_session_request(SessionRequest { session: request.session.clone(), frame: 0, max_frames: request.max_frames })?
+    if request.reasks >= model_attempt_limit { fail AgentSessionError.InvalidRequest }
+    let history = DriveHistory {}
+    let turns = 0u64
+    let index = 0u64
+    let attempt = 0u64
+    while index < request.max_frames {
+        let target = SessionRequest { session: request.session.clone(), frame: index, max_frames: request.max_frames }
+        let turn = session_model_turn(SessionModelRequest { target: move target, attempt }, drive_model_request(input, history, request.reasks))?
+        turns += 1
+        if reask_note(turn, attempt, request.reasks) is .Some(note) {
+            append_drive_history(mut history, turn, note)?
+            attempt += 1
+            continue
+        }
+        if turn.result.error is .Some(error) {
+            return SessionDriveResult { session: request.session.clone(), phase: .Ready, next_frame: index,
+                model_turns: turns, error: .Some(error.clone()) }
+        }
+        let .Some(frame) = turn.result.frame else { fail AgentSessionError.InvalidJournal }
+        if frame.execution.status != "completed" {
+            return SessionDriveResult { session: request.session.clone(), phase: .Ready, next_frame: index,
+                model_turns: turns, frame: .Some(frame.clone()) }
+        }
+        let wake: Option<SessionWakeReceipt> = if frame.phase == .Parked { SessionLedger.read_wake(request.session, index)? } else { .None }
+        if frame.phase == .Completed || frame.phase == .Exhausted || (frame.phase == .Parked && wake.is_none()) {
+            return SessionDriveResult { session: request.session.clone(), phase: frame.phase, next_frame: index + 1,
+                model_turns: turns, frame: .Some(frame.clone()) }
+        }
+        append_drive_history(mut history, turn, next_frame_prompt(frame.execution.output, wake))?
+        index += 1
+        attempt = 0
+    }
+    fail AgentSessionError.InvalidJournal
+}
+
+test "agent drive clips echoed Unicode without exceeding the byte ceiling" (seed: u64, mut tape: std.Tape) {
+    let samples = ["ab", "雪", "🌊", "\n", "é"]
+    let source = std.bytes.Bytes.new()
+    for _ in 0..tape.pick(80) { source.push_str(samples[tape.pick(samples.len())]) }
+    let text = source.into_str()?
+    let cap = 32 + tape.pick(80)
+    let echo = bound_drive_echo(text, cap)
+    assert echo.len() <= cap
+    assert (echo == text) == (text.len() <= cap)
+    assert echo.contains("[Middle omitted]") == (text.len() > cap)
+}
+
+test "agent drive discards the oldest entries when a followup cannot fit" {
+    let message: smithers.model.RequestMessage = .User { content: [.Text { text: "fixture" }] }
+    let history = DriveHistory { bytes: drive_history_bytes - 1, entries: [
+        DriveEntry { size: 4, answer: .None, instruction: message.clone() },
+        DriveEntry { size: 4, answer: .None, instruction: message.clone() },
+        DriveEntry { size: drive_history_bytes - 9, answer: .None, instruction: message.clone() },
+    ] }
+    let followup = SessionModelTurn { result: SessionModelResult { attempt: 0 }, answer: .None }
+    append_drive_history(mut history, followup, "new result")?
+    assert history.entries.len() == 1
+    let .User { content } = history.entries[0].instruction else { assert false; return }
+    assert content[0] is .Text { text: "new result" }
+    assert history.bytes == history.entries[0].size
+}

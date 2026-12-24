@@ -758,12 +758,29 @@ if mode == "held-provider":
         time.sleep(0.01)
 source = "agent-frame" if mode == "complete" else "agent-continue"
 output = "no fenced cell" if mode == "invalid" else f"```blood\n{source}\n```"
+reason = "end_turn"
+if mode == "drive":
+    assert any("Blood Code Mode" in item["text"] for item in request["system"])
+    last = request["messages"][-1]["content"][-1]["text"]
+    if "woken by event" in last:
+        assert '"notification-drive"' in last
+        output = "```blood\nagent-frame\n```"
+    elif "continue logs" in last:
+        output = "```blood\nagent-park\n```"
+    elif "corrected Blood cell" in last:
+        assert request["messages"][-2]["role"] == "assistant"
+        output = "```blood\nagent-continue\n```"
+    else:
+        assert last == "drive"
+        output = "no fenced cell on the first try"
+if mode == "refusal":
+    reason = "refusal"
 sys.stdout.buffer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
 for e in [
     {"type": "message_start", "message": {"id": "test-reply", "usage": {"input_tokens": 11}}},
     {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": output}},
     {"type": "content_block_stop", "index": 0},
-    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+    {"type": "message_delta", "delta": {"stop_reason": reason}},
     {"type": "message_stop"},
 ]:
     sys.stdout.buffer.write(b"data: " + json.dumps(e).encode() + b"\n\n")
@@ -843,6 +860,43 @@ sys.stdout.buffer.flush()
         writer.execute("DROP TRIGGER fail_model_settlement")
         writer.execute("UPDATE code_agent_model_attempts SET deadline_ms=1 WHERE session='author-rollback'")
     assert model_step("author-rollback", 0, 1, "complete")["frame"]["phase"] == "completed"
+
+    def drive(session, mode):
+        request = {"modelId": "fixture", "params": {}, "system": [], "tools": [],
+                   "messages": [{"role": "user", "content": [{"type": "text", "text": mode}]}]}
+        args = [binary, "agent-session", "drive", ledger, session, "4", "2", driver, socket, image, provider]
+        response = subprocess.run(args, input=json.dumps(request).encode(), capture_output=True, timeout=30,
+                                  env=dict(os.environ, ANTHROPIC_API_KEY="fixture-agent-key"))
+        assert response.returncode == 0 and not response.stderr, response
+        return json.loads(response.stdout)
+
+    count_before_drive = len((root / "provider-calls").read_text().splitlines())
+    waiting_drive = drive("automatic", "drive")
+    assert waiting_drive["phase"] == "parked" and waiting_drive["nextFrame"] == 2 and waiting_drive["modelTurns"] == 3
+    assert (root / "provider-calls").read_text().splitlines()[count_before_drive:] == ["drive"] * 3
+    before_guest = (root / "calls").read_bytes()
+    assert drive("automatic", "drive") == waiting_drive
+    assert (root / "calls").read_bytes() == before_guest
+    assert len((root / "provider-calls").read_text().splitlines()) == count_before_drive + 3
+    session_wake("automatic", 1, "notification-drive")
+    finished_drive = drive("automatic", "drive")
+    assert finished_drive == {"session": "automatic", "phase": "completed", "nextFrame": 3, "modelTurns": 4,
+                              "frame": frame_for("automatic", 2, "completed", frame)}
+    assert drive("automatic", "drive") == finished_drive
+    assert (root / "provider-calls").read_text().splitlines()[count_before_drive:] == ["drive"] * 4
+    refused_drive = drive("provider-refusal", "refusal")
+    assert refused_drive == {"session": "provider-refusal", "phase": "ready", "nextFrame": 0, "modelTurns": 1,
+                             "error": "output_truncated"}
+    assert (root / "provider-calls").read_text().splitlines()[count_before_drive:] == ["drive"] * 4 + ["refusal"]
+
+    (root / "agent-exit").touch()
+    paused_drive = drive("drive-interrupted", "complete")
+    assert paused_drive["phase"] == "ready" and paused_drive["nextFrame"] == 0
+    assert paused_drive["frame"]["execution"]["status"] == "program_failed"
+    calls_after_model = (root / "provider-calls").read_bytes()
+    (root / "agent-exit").unlink()
+    assert drive("drive-interrupted", "complete")["phase"] == "completed"
+    assert (root / "provider-calls").read_bytes() == calls_after_model
 
     for variant in ("tool-short", "tool-long"):
         marker = root / variant
