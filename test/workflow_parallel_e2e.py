@@ -50,6 +50,18 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-parallel-") as scratch:
     assert result(command, {"runId": "overlap", "hostId": host}) == completed
     assert len(list(observations.iterdir())) == 3
 
+    # The release node depends only on the quick peer. A wave barrier would
+    # leave the other handler waiting for a node that cannot be admitted.
+    streaming = workflow("stream", [
+        node("quick", "summarize"), node("slow", "release-after"),
+        node("gate", "release-gate", deps=("quick",)),
+    ])
+    result_stream = result(command, streaming)
+    assert result_stream == {"status": "completed", "outputs": [
+        {"id": "quick", "value": []}, {"id": "slow", "value": "release-after"},
+        {"id": "gate", "value": [{"id": "quick", "value": []}]},
+    ]}
+
     first = len(list(observations.glob("*-join-a")))
     second = len(list(observations.glob("*-join-b")))
     agent_bound = workflow("agent-bound", [node("a", "join-a", kind="agent"), node("b", "join-b", kind="agent")])
@@ -75,6 +87,26 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-parallel-") as scratch:
         invalid = workflow("invalid-concurrency", [node("item", "summarize")], steps=count)
         error = subprocess.run(command, input=json.dumps(invalid).encode(), capture_output=True, timeout=8)
         assert error.returncode == 1 and error.stderr.strip() == b"invalid_definition"
+
+    aborting = workflow("coordinator-aborted", [
+        {**node("fast", "count-lines"), "input": "one"},
+        node("long", "hold-a"),
+        node("dependent", "summarize", deps=("fast",)),
+    ])
+    with sqlite3.connect(db) as sql:
+        sql.execute("""CREATE TRIGGER refuse_third_attempt BEFORE INSERT ON flows_attempts
+            WHEN NEW.run_id = 'coordinator-aborted'
+                AND (SELECT count(*) FROM flows_attempts WHERE run_id = NEW.run_id) >= 2
+            BEGIN SELECT RAISE(ABORT, 'admission failure'); END""")
+    abort = subprocess.run(command + ["--pause"], input=json.dumps(aborting).encode(), capture_output=True, timeout=12)
+    assert abort.returncode == 1 and not abort.stdout and abort.stderr.strip() == b"constraint", abort
+    with sqlite3.connect(db) as sql:
+        assert sql.execute("""SELECT status,owner_pid,waiting_reason FROM flows_runs
+            WHERE run_id = 'coordinator-aborted'""").fetchone() == ("suspended", None, "released")
+        assert sorted(row[0] for row in sql.execute("""SELECT state FROM flows_attempts
+            WHERE run_id = 'coordinator-aborted'""")) == ["running", "succeeded"]
+        sql.execute("DROP TRIGGER refuse_third_attempt")
+    assert result(command, {"runId": "coordinator-aborted", "hostId": host})["status"] == "completed"
 
     def invoke_paused(run):
         plan = workflow(run, [node("a", "hold-a"), node("b", "hold-b")])
@@ -129,4 +161,4 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-parallel-") as scratch:
         interrupted.stdout.close()
         interrupted.stderr.close()
 
-print("Parallel workflow wave passed live overlap, agent admission caps, SIGKILL recovery, and joined cancellation.")
+print("Parallel workflows passed live overlap, completion-driven admission, agent caps, SIGKILL recovery, and joined cancellation.")
