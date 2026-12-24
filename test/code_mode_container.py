@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -132,6 +133,46 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     assert json.loads(resumed.stdout)["execution"] == json.loads(frame.stdout)
     retry = subprocess.run(wake_args, capture_output=True, timeout=20)
     assert retry.returncode == 0 and retry.stdout == wake.stdout and not retry.stderr, retry
+
+    provider = ledger.parent / "provider-fixture"
+    counter = ledger.parent / "model-posts"
+    response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + b"".join(
+        b"data: " + json.dumps(event).encode() + b"\n\n" for event in [
+            {"type": "message_start", "message": {"id": "real-frame-fixture"}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "text", "text": frame_events[0]["text"]}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ])
+    provider.write_text(f"#!{sys.executable}\n" + f'''
+from pathlib import Path
+import json
+import os
+import sys
+assert 'ANTHROPIC_API_KEY' not in os.environ
+lines = sys.stdin.read().splitlines()
+assert lines[0] == 'header = "x-api-key: fixture-agent-key"'
+body = json.loads(json.loads(lines[1].split(' = ', 1)[1]))
+assert body['stream'] and 'tools' not in body
+with Path({str(counter)!r}).open('ab') as entries:
+    entries.write(b'provider called\\n')
+sys.stdout.buffer.write({response!r})
+sys.stdout.buffer.flush()
+''')
+    provider.chmod(0o700)
+    request = json.dumps({"modelId": "fixture", "system": [], "params": {}, "tools": [],
+                          "messages": [{"role": "user", "content": [{"type": "text", "text": "produce the fixture"}]}]}).encode()
+    model_args = [prefix[0], "agent-session", "model-step", ledger, "live-gvisor", "0", "2", "0", docker, socket, image, provider]
+    env = dict(os.environ, ANTHROPIC_API_KEY="fixture-agent-key")
+    first = subprocess.run(model_args, input=request, env=env, capture_output=True, timeout=50)
+    assert first.returncode == 0 and not first.stderr, first
+    assert json.loads(first.stdout) == {"attempt": 0, "frame": {"session": "live-gvisor", "frame": 0,
+        "phase": "completed", "execution": json.loads(frame.stdout)}}
+    env.pop("ANTHROPIC_API_KEY")
+    held = subprocess.run(model_args, input=request, env=env, capture_output=True, timeout=20)
+    assert held.returncode == 0 and held.stdout == first.stdout and not held.stderr, held
+    assert counter.read_bytes() == b"provider called\n"
 
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"

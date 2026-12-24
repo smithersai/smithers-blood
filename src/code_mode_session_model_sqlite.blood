@@ -1,0 +1,227 @@
+namespace smithers.code_mode;
+
+priv const model_observation_wire_limit: u64 = model_answer_limit + 2048;
+
+pub layer SessionModelLedger.Sqlite(move path: str): SessionModelLedger
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } {
+    fn issue(request: SessionModelRequest, fingerprint: str) -> Option<ModelObservation> fails { AgentSessionError } {
+        try { issue_model_attempt(path, request, fingerprint, model_now()?)? } catch {
+            smithers.sqlite.Error { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail AgentSessionError.JournalUnavailable { stage: .Filesystem, code: .None },
+            ToolJournalError.ReplayDivergence => fail AgentSessionError.ReplayDivergence,
+            ToolJournalError.InvalidJournal => fail AgentSessionError.InvalidJournal,
+            ToolJournalError.Unavailable { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code },
+            _ => ?,
+        }
+    }
+
+    fn record(request: SessionModelRequest, fingerprint: str, observation: ModelObservation) fails { AgentSessionError } {
+        try { record_model_attempt(path, request, fingerprint, observation)? } catch {
+            smithers.sqlite.Error { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail AgentSessionError.JournalUnavailable { stage: .Filesystem, code: .None },
+            ToolJournalError.ReplayDivergence => fail AgentSessionError.ReplayDivergence,
+            ToolJournalError.InvalidJournal => fail AgentSessionError.InvalidJournal,
+            ToolJournalError.Unavailable { stage, code } => fail AgentSessionError.JournalUnavailable { stage, code },
+            _ => ?,
+        }
+    }
+}
+
+priv fn model_now() -> u64 needs { std.sys.Clock } fails { AgentSessionError } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail AgentSessionError.InvalidRequest }
+    ns.to_u64() / 1000000
+}
+
+priv fn init_session_model_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.code_agent_model_attempts (
+          session TEXT NOT NULL REFERENCES code_agent_sessions(session),
+          frame INTEGER NOT NULL CHECK (frame BETWEEN 0 AND 4095),
+          attempt INTEGER NOT NULL CHECK (attempt BETWEEN 0 AND 7),
+          fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+          deadline_ms INTEGER NOT NULL CHECK (deadline_ms > 0),
+          phase TEXT NOT NULL CHECK (phase IN ('issued','rejected','accepted')),
+          source_digest TEXT CHECK (length(source_digest) = 64),
+          observation TEXT,
+          CHECK ((phase = 'issued') = (observation IS NULL)),
+          CHECK ((phase = 'accepted') = (source_digest IS NOT NULL)),
+          PRIMARY KEY (session, frame, attempt)
+        ) STRICT, WITHOUT ROWID
+        """)?
+}
+
+priv struct ModelAttemptRecord {
+    attempt: u64,
+    fingerprint: str,
+    phase: ModelAttemptPhase,
+    deadline: u64,
+    observation: Option<ModelObservation>,
+}
+
+priv fn parse_model_attempt_phase(name: str) -> ModelAttemptPhase fails { AgentSessionError } {
+    match name {
+        "issued" => .Issued, "rejected" => .Rejected, "accepted" => .Accepted,
+        _ => fail AgentSessionError.InvalidJournal,
+    }
+}
+
+priv fn read_model_status(db: smithers.sqlite.Connection, view: SessionView) -> Option<SessionModelStatus>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ToolJournalError, AgentSessionError } {
+    if journal_number(db, "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = 'code_agent_model_attempts'")? == 0 {
+        return .None
+    }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT attempt, phase, deadline_ms FROM main.code_agent_model_attempts
+        WHERE session = ?1 AND frame = ?2 ORDER BY attempt DESC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, SessionRequest { session: view.session.clone(), frame: view.next_frame, max_frames: view.max_frames })?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(attempt) = smithers.sqlite.natural(stmt, 0)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(name) = smithers.sqlite.text(stmt, 1, 8)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(deadline) = smithers.sqlite.natural(stmt, 2)? else { fail AgentSessionError.InvalidJournal }
+    if attempt >= model_attempt_limit || deadline == 0 || view.phase != .Ready { fail AgentSessionError.InvalidJournal }
+    let phase = parse_model_attempt_phase(name)?
+    .Some(SessionModelStatus { attempt, phase, deadline: if phase == .Issued { .Some(deadline) } else { .None } })
+}
+
+priv fn observation_phase(observation: ModelObservation) -> ModelAttemptPhase fails { AgentSessionError } {
+    if observation.error is .Some(error) {
+        if error.is_empty() || error.len() > 80 || observation.source_digest.is_some() { fail AgentSessionError.InvalidJournal }
+        return .Rejected
+    }
+    let .Some(digest) = observation.source_digest else { fail AgentSessionError.InvalidJournal }
+    if !smithers.keys.is_sha256_hex(digest) || observation.settlement.is_none() { fail AgentSessionError.InvalidJournal }
+    .Accepted
+}
+
+priv fn read_model_attempt(db: smithers.sqlite.Connection, request: SessionRequest, attempt: Option<u64>) -> Option<ModelAttemptRecord>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT attempt, fingerprint, deadline_ms, phase, source_digest, observation FROM main.code_agent_model_attempts
+        WHERE session = ?1 AND frame = ?2 AND (?3 IS NULL OR attempt = ?3) ORDER BY attempt DESC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    smithers.sqlite.bind_natural(stmt, 3, attempt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(index) = smithers.sqlite.natural(stmt, 0)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(fingerprint) = smithers.sqlite.text(stmt, 1, 64)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(deadline) = smithers.sqlite.natural(stmt, 2)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(name) = smithers.sqlite.text(stmt, 3, 8)? else { fail AgentSessionError.InvalidJournal }
+    let phase = parse_model_attempt_phase(name)?
+    if index >= model_attempt_limit || deadline == 0 || !smithers.keys.is_sha256_hex(fingerprint) { fail AgentSessionError.InvalidJournal }
+    let source = smithers.sqlite.text(stmt, 4, 64)?
+    let wire = smithers.sqlite.text(stmt, 5, model_observation_wire_limit)?
+    let observation: Option<ModelObservation> = if move wire is .Some(text) {
+        let recorded = try { std.json.decode<ModelObservation>(text)? } catch { _ => fail AgentSessionError.InvalidJournal }
+        if observation_phase(recorded)? != phase || recorded.source_digest != source { fail AgentSessionError.InvalidJournal }
+        .Some(move recorded)
+    } else {
+        if phase != .Issued || source.is_some() { fail AgentSessionError.InvalidJournal }
+        .None
+    }
+    .Some(ModelAttemptRecord { attempt: index, fingerprint: move fingerprint, phase, deadline, observation })
+}
+
+priv fn require_authored_source(db: smithers.sqlite.Connection, request: SessionRequest, script: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT source_digest FROM main.code_agent_model_attempts WHERE session = ?1 AND frame = ?2 ORDER BY attempt DESC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    if !smithers.sqlite.next(stmt)? { return }
+    let .Some(digest) = smithers.sqlite.text(stmt, 0, 64)? else { fail AgentSessionError.ModelResultRequired }
+    if digest != script { fail AgentSessionError.ReplayDivergence }
+}
+
+priv fn model_frame_pinned(db: smithers.sqlite.Connection, request: SessionRequest) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.code_agent_frames WHERE session = ?1 AND frame = ?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn insert_model_attempt(db: smithers.sqlite.Connection, request: SessionModelRequest, fingerprint: str, deadline: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_agent_model_attempts VALUES (?1, ?2, ?3, ?4, ?5, 'issued', NULL, NULL) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request.target)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(request.attempt))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(fingerprint.clone()))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(deadline))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn issue_model_attempt(path: str, request: SessionModelRequest, fingerprint: str, now: u64) -> Option<ModelObservation>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    let target = request.target
+    ensure_journal_file(path, target.frame == 0 && request.attempt == 0)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    prepare_session_write_limit(db, 2 * 1024 * 1024)?
+    init_session_schema(db)?
+    if read_session(db, target.session)?.is_none() {
+        if target.frame != 0 || request.attempt != 0 { fail AgentSessionError.SessionMissing }
+        insert_session(db, target)?
+    }
+    let .Some(view) = read_session(db, target.session)? else { fail AgentSessionError.InvalidJournal }
+    if view.max_frames != target.max_frames { fail AgentSessionError.BudgetChanged }
+    let previous = read_model_attempt(db, target, .Some(request.attempt))?
+    if move previous is .Some(prior) {
+        if prior.fingerprint != fingerprint { fail AgentSessionError.ReplayDivergence }
+        if prior.phase == .Issued { fail AgentSessionError.ModelAttemptPending }
+        return prior.observation.clone()
+    }
+    require_session_cursor(view, target)?
+    if model_frame_pinned(db, target)? { fail AgentSessionError.ModelAttemptClosed }
+    let last = read_model_attempt(db, target, .None)?
+    if last is .Some(row) {
+        can_issue_model_attempt(request.attempt, row.attempt, row.phase, now, row.deadline)?
+    } else if request.attempt != 0 { fail AgentSessionError.ModelAttemptOutOfOrder }
+    insert_model_attempt(db, request, fingerprint, now + model_lease_ms)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .None
+}
+
+priv fn update_model_attempt(db: smithers.sqlite.Connection, request: SessionModelRequest, observation: ModelObservation)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let phase = observation_phase(observation)?
+    let wire = std.json.encode(observation)
+    if wire.len() > model_observation_wire_limit { fail AgentSessionError.InvalidJournal }
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.code_agent_model_attempts SET phase = ?4, source_digest = ?5, observation = ?6
+        WHERE session = ?1 AND frame = ?2 AND attempt = ?3 AND phase = 'issued' RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request.target)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(request.attempt))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(if phase == .Accepted { "accepted" } else { "rejected" }))?
+    smithers.sqlite.bind_text(stmt, 5, observation.source_digest)?
+    smithers.sqlite.bind_text(stmt, 6, .Some(wire))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn record_model_attempt(path: str, request: SessionModelRequest, fingerprint: str, observation: ModelObservation)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    ensure_journal_file(path, false)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    prepare_session_write_limit(db, 2 * 1024 * 1024)?
+    let .Some(view) = read_session(db, request.target.session)? else { fail AgentSessionError.InvalidJournal }
+    require_session_cursor(view, request.target)?
+    let .Some(last) = read_model_attempt(db, request.target, .None)? else { fail AgentSessionError.InvalidJournal }
+    if last.attempt != request.attempt || last.phase != .Issued { fail AgentSessionError.ModelAttemptClosed }
+    if last.fingerprint != fingerprint { fail AgentSessionError.ReplayDivergence }
+    update_model_attempt(db, request, observation)?
+    smithers.sqlite.execute(db, "COMMIT")?
+}

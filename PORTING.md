@@ -40,7 +40,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 
 | Package | Native behavior exercised | Work needed for switching |
 | --- | --- | --- |
-| `@smthrs/agent` | Claim authorization preview, sandboxed model-authored Blood cells, durable tool calls, and a budgeted session cursor with atomic frame and operator wake receipts | Automatic model-driven loop, failed-cell re-asking, Control-driven wake routing, and typed workflow adapter |
+| `@smthrs/agent` | Claim authorization preview, Anthropic model attempts with durable answers, sandboxed Blood cells, durable tool calls, and a budgeted session cursor with atomic frame and operator wake receipts | Automatic prompt reconstruction and failed-cell re-asking, Control-driven wake routing, and typed workflow adapter |
 | `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay across budgeted agent session frames | General chain schedule, model attempt recovery, and compaction |
 | `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |

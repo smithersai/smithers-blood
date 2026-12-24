@@ -1,0 +1,108 @@
+namespace smithers.code_mode;
+
+priv const model_attempt_limit: u64 = 8;
+priv const model_lease_ms: u64 = 360000;
+priv const model_answer_limit: u64 = 1024 * 1024;
+
+pub struct SessionModelRequest { pub target: SessionRequest, pub attempt: u64 }
+
+@derive(std.Json)
+pub struct SessionModelResult {
+    pub attempt: u64,
+    @std.Json(omit_empty) pub error: Option<str> = .None,
+    @std.Json(omit_empty) pub frame: Option<SessionFrame> = .None,
+}
+
+@derive(std.Json)
+pub struct ModelObservation {
+    @std.Json(omit_empty) pub settlement: Option<smithers.model.ModelSettlement> = .None,
+    @std.Json(omit_empty) pub error: Option<str> = .None,
+    @std.Json(rename: "sourceDigest", omit_empty) pub source_digest: Option<str> = .None,
+}
+
+pub service SessionModelLedger {
+    fn issue(request: SessionModelRequest, fingerprint: str) -> Option<ModelObservation> fails { AgentSessionError };
+    fn record(request: SessionModelRequest, fingerprint: str, observation: ModelObservation) fails { AgentSessionError };
+}
+
+priv fn fingerprint_model_request(body: smithers.model.AnthropicRequestBody) -> str
+    needs { smithers.keys.Digest } fails { AgentSessionError, SandboxError } {
+    let raw = std.json.encode(body)
+    if raw.len() > smithers.model.max_model_request_bytes { fail AgentSessionError.InvalidRequest }
+    let content = try {
+        let value = std.json.decode_value_bytes(std.bytes.of_str(raw), 128)?
+        smithers.canonical.encode(value)?
+    } catch { _ => fail AgentSessionError.InvalidRequest }
+    digest_tool_fact("anthropic/2023-06-01/blood-cell-v1\n$content")?
+}
+
+priv fn observe_session_model(body: smithers.model.AnthropicRequestBody) -> ModelObservation
+    needs { smithers.model.AnthropicTransport, smithers.keys.Digest } fails { SandboxError } {
+    let response = try { smithers.model.complete_anthropic_body(body)? } catch {
+        error => return ModelObservation { error: .Some(smithers.model.ModelError.label(error)) },
+    }
+    if std.json.encode(response).len() > model_answer_limit {
+        return ModelObservation { error: .Some("invalid_provider_output") }
+    }
+    let cell = try { smithers.agent.cell_from_model(response.message)? } catch {
+        error => return ModelObservation { error: .Some(smithers.agent.CellError.label(error)), settlement: .Some(move response) },
+    }
+    ModelObservation { settlement: .Some(move response), source_digest: .Some(digest_tool_fact(cell.source)?) }
+}
+
+/// Resume a retained answer before entering the sandbox. A newly issued model
+/// request has a durable attempt before the provider can observe it.
+pub fn step_session_model(request: SessionModelRequest, input: smithers.model.ModelRequest) -> SessionModelResult
+    needs { SessionModelLedger, SessionLedger, Sandbox, smithers.model.AnthropicTransport, smithers.keys.Digest, std.sys.Random }
+    fails { AgentSessionError, SandboxError, smithers.model.ModelError } {
+    validate_session_request(request.target)?
+    if request.attempt >= model_attempt_limit { fail AgentSessionError.InvalidRequest }
+    let cell_request = input.clone()
+    cell_request.tool_choice = .Some(.None)
+    let body = smithers.model.anthropic_request(cell_request, true)?
+    let fingerprint = fingerprint_model_request(body)?
+    let issued = SessionModelLedger.issue(request, fingerprint)?
+    let observation = if move issued is .Some(prior) { move prior } else {
+        let fresh = observe_session_model(body)?
+        SessionModelLedger.record(request, fingerprint, fresh)?
+        move fresh
+    }
+    if observation.error is .Some(error) {
+        return SessionModelResult { attempt: request.attempt, error: .Some(error.clone()) }
+    }
+    let .Some(reply) = observation.settlement else { fail AgentSessionError.InvalidJournal }
+    let cell = try { smithers.agent.cell_from_model(reply.message)? } catch { _ => fail AgentSessionError.ReplayDivergence }
+    if observation.source_digest != .Some(digest_tool_fact(cell.source)?) { fail AgentSessionError.ReplayDivergence }
+    let frame = step_session(request.target, cell.source)?
+    SessionModelResult { attempt: request.attempt, frame: .Some(move frame) }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ModelAttemptPhase { Issued, Rejected, Accepted }
+
+@derive(Copy, std.Json)
+pub struct SessionModelStatus {
+    pub attempt: u64,
+    pub phase: ModelAttemptPhase,
+    @std.Json(rename: "retryAfterMsSinceEpoch", omit_empty)
+    pub deadline: Option<u64> = .None,
+}
+
+priv fn can_issue_model_attempt(next: u64, prior: u64, phase: ModelAttemptPhase, now: u64, deadline: u64)
+    fails { AgentSessionError } {
+    if phase == .Accepted { fail AgentSessionError.ModelAttemptClosed }
+    if next != prior + 1 { fail AgentSessionError.ModelAttemptOutOfOrder }
+    if phase == .Issued && now < deadline { fail AgentSessionError.ModelAttemptPending }
+}
+
+test "model attempts admit the next number after rejection or the expired lease" (seed: u64, mut tape: std.Tape) {
+    let prior = tape.pick(model_attempt_limit)
+    let next = tape.pick(model_attempt_limit)
+    let phases: Vec<ModelAttemptPhase> = [.Issued, .Rejected, .Accepted]
+    let phase = phases[tape.pick(phases.len())]
+    let deadline = tape.pick(4)
+    let now = tape.pick(4)
+    let accepted = try can_issue_model_attempt(next, prior, phase, now, deadline)
+    assert accepted.is_ok() == (next == prior + 1 && (phase == .Rejected || (phase == .Issued && now >= deadline)))
+}

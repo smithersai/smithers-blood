@@ -734,6 +734,116 @@ else:
         writer.execute("UPDATE code_links SET completed=NULL WHERE chain=? AND link=1", (chain,))
     session_step("train", 1, "agent-frame", error="invalid_agent_session_journal")
 
+    provider = root / "model-curl"
+    provider.write_text(f"#!{sys.executable}\n" + r'''
+import json
+import os
+from pathlib import Path
+import sys
+import time
+root = Path(__file__).parent
+assert "ANTHROPIC_API_KEY" not in os.environ
+config = sys.stdin.read().splitlines()
+assert config[0] == 'header = "x-api-key: fixture-agent-key"'
+request = json.loads(json.loads(config[1].split(" = ", 1)[1]))
+assert "tools" not in request and request["stream"]
+mode = request["messages"][0]["content"][0]["text"]
+with (root / "provider-calls").open("a") as calls:
+    calls.write(mode + "\n")
+if mode == "held-provider":
+    (root / "provider-issued").touch()
+    deadline = time.monotonic() + 12
+    while not (root / "provider-release").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+source = "agent-frame" if mode == "complete" else "agent-continue"
+output = "no fenced cell" if mode == "invalid" else f"```blood\n{source}\n```"
+sys.stdout.buffer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+for e in [
+    {"type": "message_start", "message": {"id": "test-reply", "usage": {"input_tokens": 11}}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": output}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+    {"type": "message_stop"},
+]:
+    sys.stdout.buffer.write(b"data: " + json.dumps(e).encode() + b"\n\n")
+sys.stdout.buffer.flush()
+''')
+    provider.chmod(0o700)
+
+    def model_step(session, index, attempt, mode, *, error=None, pretty=False, image_id=image):
+        request = {"modelId": "fixture", "params": {}, "system": [], "tools": [
+            {"name": "ignored", "description": "unused", "parameters": {"type": "object"}},
+        ], "messages": [{"role": "user", "content": [{"type": "text", "text": mode}]}]}
+        body = json.dumps(request, sort_keys=pretty, indent=2 if pretty else None).encode()
+        args = [binary, "agent-session", "model-step", ledger, session, str(index), "4", str(attempt), driver,
+                socket, image_id, provider]
+        response = subprocess.run(args, input=body, capture_output=True, timeout=19,
+                                  env=dict(os.environ, ANTHROPIC_API_KEY="fixture-agent-key"))
+        if error:
+            assert response.returncode == 1 and not response.stdout and json.loads(response.stderr)["error"] == error, response
+            return
+        assert response.returncode == 0 and not response.stderr, response
+        return json.loads(response.stdout)
+
+    model_step("bad-config", 0, 0, "first", image_id="mutable-image", error="unsupported")
+    assert not (root / "provider-calls").exists()
+    assert model_step("author", 0, 0, "first") == {"attempt": 0, "frame": frame_for("author", 0, "ready", continued)}
+    before_replay = (root / "provider-calls").read_bytes()
+    assert model_step("author", 0, 0, "first", pretty=True)["frame"]["phase"] == "ready"
+    model_step("author", 0, 0, "changed", error="replay_divergence")
+    model_step("author", 1, 1, "complete", error="agent_model_attempt_out_of_order")
+    assert (root / "provider-calls").read_bytes() == before_replay
+    assert model_step("author", 1, 0, "invalid") == {"attempt": 0, "error": "no_cell"}
+    assert session_status("author") == {**session_view("author", 1, "ready"),
+                                        "modelAttempt": {"attempt": 0, "phase": "rejected"}}
+    session_step("author", 1, "agent-frame", error="agent_model_result_required")
+    assert model_step("author", 1, 0, "invalid") == {"attempt": 0, "error": "no_cell"}
+    assert model_step("author", 1, 1, "complete") == {"attempt": 1, "frame": frame_for("author", 1, "completed", frame)}
+    assert session_status("author") == session_view("author", 2, "completed")
+
+    # A replacement after the lease must fence the late response from the first provider process.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(model_step, "author-race", 0, 0, "held-provider", error="agent_model_attempt_closed")
+        try:
+            deadline = time.monotonic() + 9
+            while not (root / "provider-issued").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            snapshot = session_status("author-race")
+            assert snapshot["modelAttempt"]["phase"] == "issued" and snapshot["modelAttempt"]["retryAfterMsSinceEpoch"] > 0
+            model_step("author-race", 0, 0, "held-provider", error="agent_model_attempt_pending")
+            model_step("author-race", 0, 1, "complete", error="agent_model_attempt_pending")
+            session_step("author-race", 0, "agent-frame", error="agent_model_result_required")
+            with sqlite3.connect(ledger) as writer:
+                writer.execute("UPDATE code_agent_model_attempts SET deadline_ms=1 WHERE session='author-race'")
+            (root / "agent-exit").touch()
+            assert model_step("author-race", 0, 1, "complete")["frame"]["execution"]["status"] == "program_failed"
+            assert session_status("author-race") == {**session_view("author-race", 0, "ready", pending=True),
+                "modelAttempt": {"attempt": 1, "phase": "accepted"}}
+        finally:
+            (root / "provider-release").touch()
+        pending.result(timeout=10)
+    (root / "agent-exit").unlink()
+    assert model_step("author-race", 0, 1, "complete")["frame"]["phase"] == "completed"
+    with sqlite3.connect(ledger) as reader:
+        assert reader.execute("SELECT attempt, phase FROM code_agent_model_attempts WHERE session='author-race' ORDER BY attempt").fetchall() == [
+            (0, "issued"), (1, "accepted")]
+    assert (root / "provider-calls").read_text().splitlines() == ["first", "invalid", "complete", "held-provider", "complete"]
+
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("""CREATE TRIGGER fail_model_settlement BEFORE UPDATE ON code_agent_model_attempts
+            WHEN OLD.session = 'author-rollback' BEGIN SELECT RAISE(ABORT, 'observation rollback fixture'); END""")
+    before_guest = (root / "calls").read_bytes()
+    model_step("author-rollback", 0, 0, "complete", error="agent_session_journal_unavailable")
+    assert (root / "calls").read_bytes() == before_guest
+    assert session_status("author-rollback")["modelAttempt"]["phase"] == "issued"
+    with sqlite3.connect(ledger) as writer:
+        assert writer.execute("SELECT observation FROM code_agent_model_attempts WHERE session='author-rollback'").fetchone() == (None,)
+        writer.execute("DROP TRIGGER fail_model_settlement")
+        writer.execute("UPDATE code_agent_model_attempts SET deadline_ms=1 WHERE session='author-rollback'")
+    assert model_step("author-rollback", 0, 1, "complete")["frame"]["phase"] == "completed"
+
     for variant in ("tool-short", "tool-long"):
         marker = root / variant
         marker.touch()
