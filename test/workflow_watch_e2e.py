@@ -107,10 +107,19 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-watch-") as scratch:
             wait_for(lambda: any(row["runId"] == "d-transient" and row.get("error") == "persistence_failed"
                                  for row in records()),
                      "watch did not report the transient consumption error")
-            with sqlite3.connect(db) as sql:
-                assert sql.execute("SELECT status,waiting_reason,owner_pid FROM flows_runs WHERE run_id = 'd-transient'").fetchone() == (
-                    "suspended", "released", None)
-                sql.execute("DROP TRIGGER fail_transient")
+            def clear_transient_when_released():
+                # Check the state and remove the fault under the same writer
+                # lock. A retry may be between its claim and lease release.
+                with sqlite3.connect(db) as sql:
+                    sql.execute("BEGIN IMMEDIATE")
+                    state = sql.execute("""SELECT status,waiting_reason,owner_pid FROM flows_runs
+                        WHERE run_id = 'd-transient'""").fetchone()
+                    if state != ("suspended", "released", None):
+                        return False
+                    sql.execute("DROP TRIGGER fail_transient")
+                    return True
+
+            wait_for(clear_transient_when_released, "watch did not release the run after its failed drive")
             wait_for(lambda: any(row["runId"] == "d-transient" and row.get("status") == "completed"
                                  for row in records()),
                      "the same watcher did not re-drive its released run")
