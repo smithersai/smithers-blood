@@ -68,6 +68,38 @@ pub fn main() -> u8 needs { std.sys.Clock } {
         assert db.execute("SELECT link,completed FROM code_links ORDER BY link").fetchall() == [(0, 2), (1, None)]
         assert db.execute("SELECT count(*) FROM code_calls WHERE link = 1").fetchone() == (0,)
 
+with tempfile.TemporaryDirectory(prefix="real-code-run-status-") as scratch:
+    home = Path(scratch).resolve()
+    ledger, state, policy = home / "calls.sqlite", home / "state.sqlite", home / "policy.json"
+    fixtures = Path(__file__).with_name("fixtures")
+    with sqlite3.connect(state) as db:
+        db.executescript((fixtures / "run_store_v1001.sql").read_text())
+        db.executescript((fixtures / "run_store_v1003.sql").read_text())
+        db.execute("""INSERT INTO flows_runs (run_id, status, created_at_ms, state_json)
+            VALUES ('fixture-run', 'pending', 0, '{"privateFixture":"not a status field"}')""")
+    policy.write_text('{"rules":[]}')
+    source = (fixtures / "code_mode_run_status.blood.fixture").read_bytes()
+    opts = ["--run-status-tools", "--journal", ledger, "--chain", "real-run-status", "--link", "0",
+            "--state", state, "--policy", policy]
+    approval = subprocess.run(prefix + opts, input=source, capture_output=True, timeout=50)
+    assert approval.returncode == 0 and not approval.stderr, approval
+    assert json.loads(approval.stdout) == {"status": "approval_required", "output": ""}
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT completed FROM code_links").fetchone() == (None,)
+        assert db.execute("SELECT ordinal FROM code_calls").fetchall() == [(0,)]
+    policy.write_text(json.dumps({
+        "rules": [{"effect": "allow", "pattern": {"action": "fs:read", "resource": str(state)}}],
+    }))
+    allowed = subprocess.run(prefix + opts, input=source, capture_output=True, timeout=50)
+    assert allowed.returncode == 0 and not allowed.stderr, allowed
+    report = json.loads(allowed.stdout)
+    assert report["status"] == "completed", report
+    assert json.loads(report["output"]) == {"runId": "fixture-run", "status": "pending"}
+    with sqlite3.connect(state) as db:
+        db.execute("UPDATE flows_runs SET status = 'completed' WHERE run_id = 'fixture-run'")
+    again = subprocess.run(prefix + opts, input=source, capture_output=True, timeout=50)
+    assert again.returncode == 0 and not again.stderr and again.stdout == allowed.stdout, again
+
 malformed = run("namespace cell; pub fn main() -> u8 { this is not Blood }")
 assert malformed["status"] == "compile_failed" and malformed["output"], malformed
 

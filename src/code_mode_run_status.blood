@@ -1,0 +1,90 @@
+namespace smithers.code_mode;
+
+priv const minimum_read_budget_ns: u64 = 2000000000;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RunStatusPolicy {
+    pub rules: Vec<smithers.permission.Rule>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RunStatusRequest {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+}
+
+@derive(std.Json)
+priv struct RunStatusReply {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub status: str,
+}
+
+pub layer ReadOnlyTools.RunStatus(move state: str, move policy_digest: str): ReadOnlyTools needs {
+    smithers.authorize.Authorize, smithers.run_store.RunStore, std.sys.Clock, std.sys.Random
+} {
+    fn invoke(call: Invocation) -> ToolResult {
+        if call.flow != "runs/status" { return system_tool(call) }
+        read_run_status_tool(state, policy_digest, call)
+    }
+}
+
+priv fn read_run_status_tool(state: str, policy_digest: str, call: Invocation) -> ToolResult
+    needs { smithers.authorize.Authorize, smithers.run_store.RunStore, std.sys.Clock } {
+    let .Some(link) = call.link else { return status_retry("tool_unavailable") }
+    let started = std.sys.Clock.now()
+    if call.remaining_ns < minimum_read_budget_ns { return status_retry("deadline_exceeded") }
+    let request = try { std.json.decode<RunStatusRequest>(call.input)? } catch {
+        std.json.Bad { .. } => return invalid_status_request(),
+    }
+    if !smithers.run_store.durable_identifier(request.run_id) { return invalid_status_request() }
+    let check = smithers.authorize.Request {
+        name: call.flow.clone(), capabilities: ["fs:read:$state"],
+        slot: smithers.authorize.CallSlot { chain: link.chain.clone(), link: link.index, ordinal: call.ordinal },
+    }
+    let receipt = try { smithers.authorize.Authorize.authorize(check)? } catch {
+        smithers.authorize.AuthorizeError.Denied { .. } =>
+            return .Refused { code: "permission_denied", message: "The host policy denies run status reads." },
+        smithers.authorize.AuthorizeError.ApprovalRequired { .. } => return .ApprovalRequired,
+        smithers.authorize.AuthorizeError.AuthorizeUnavailable => return status_retry("authorize_unavailable"),
+    }
+    if !smithers.authorize.Receipt.matches(receipt, check, policy_digest) { return status_retry("authorize_unavailable") }
+    let now = std.sys.Clock.now()
+    if !read_budget(started, now, call.remaining_ns) { return status_retry("deadline_exceeded") }
+    let metadata = try { smithers.run_store.RunStore.get(request.run_id)? } catch {
+        smithers.run_store.RunStoreError.NotFoundRow =>
+            return .Refused { code: "run_not_found", message: "The run does not exist." },
+        smithers.run_store.RunStoreError.InvalidRun => return invalid_status_request(),
+        smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.RunStoreError.Constraint { .. } |
+        smithers.run_store.RunStoreError.PersistenceFailed { .. } => return status_retry("run_store_unavailable"),
+    }
+    let finished = std.sys.Clock.now()
+    if finished < started || finished - started >= call.remaining_ns { return status_retry("deadline_exceeded") }
+    .Succeeded { value: std.json.encode(RunStatusReply { run_id: request.run_id.clone(), status: metadata.status.clone() }) }
+}
+
+priv fn read_budget(started: u64, now: u64, available: u64) -> bool {
+    now >= started && now - started <= available && available - (now - started) >= minimum_read_budget_ns
+}
+
+priv fn status_retry(code: str) -> ToolResult {
+    .Retryable { code: code.clone(), message: "The host could not read the run status." }
+}
+
+priv fn invalid_status_request() -> ToolResult {
+    .Refused { code: "invalid_input", message: "runs/status expects a valid run identifier." }
+}
+
+test "run status broker reserves read time only after a monotonic authorization" (seed: u64, mut tape: std.Tape) {
+    let ceiling = 9007199254740991
+    let started = tape.draw<u64>() & ceiling
+    let available = tape.draw<u64>() & ceiling
+    let now = match tape.pick(4) {
+        0 => 0, 1 => started, 2 => started + available, _ => tape.draw<u64>() & ceiling,
+    }
+    let elapsed = now.to_i64() - started.to_i64()
+    let enough = elapsed >= 0 && elapsed + minimum_read_budget_ns.to_i64() <= available.to_i64()
+    assert read_budget(started, now, available) == enough
+}

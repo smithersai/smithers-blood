@@ -85,6 +85,18 @@ elif args[0] == "run":
                 assert missing["ordinal"] == 2 and not missing["ok"] and missing["error"]["code"] == "invalid_input"
                 assert request("count-lines", "first\nsecond") == {"ordinal": 3, "ok": True, "value": 2}
                 os.write(1, b"returned only guest logs")
+            elif source in (b"run-status-tools", b"run-status-missing", b"run-status-policy-swap"):
+                assert args[-2] == "--system-tools"
+                assert request("echo", "before ledger status")["value"] == "before ledger status"
+                if source == b"run-status-policy-swap":
+                    (root / "policy-is-bound").touch()
+                    deadline = time.monotonic() + 6
+                    while not (root / "policy-swap-done").exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.01)
+                run_id = "not-a-run" if source == b"run-status-missing" else "fixture-run"
+                row = request("runs/status", {"runId": run_id})
+                send(json.dumps(row).encode())
             elif source == b"system-tools":
                 assert args[-2] == "--system-tools"
                 clock = request("sys/now", None)
@@ -337,6 +349,83 @@ else:
         (0, {"ordinal": 0, "ok": True, "value": race_clock}),
         (1, {"ordinal": 1, "ok": True, "value": race_random}),
     ], (2,))
+
+    fixtures = Path(__file__).with_name("fixtures")
+    observer_state = root / "observer.sqlite"
+    observer_policy = root / "policy.json"
+    with sqlite3.connect(observer_state) as db:
+        db.executescript((fixtures / "run_store_v1001.sql").read_text())
+        db.executescript((fixtures / "run_store_v1003.sql").read_text())
+        db.execute("""INSERT INTO flows_runs (run_id, status, created_at_ms, state_json)
+            VALUES ('fixture-run', 'pending', 0, '{"secretFixture":"must stay outside tool results"}')""")
+    observer_policy.write_text('{"rules":[]}')
+    observer = [binary, "code-mode", driver, socket, image, "--run-status-tools", "--journal", ledger,
+                "--chain", "observer", "--link", "0", "--state", observer_state, "--policy", observer_policy]
+
+    def observe(options=observer, source=b"run-status-tools", error=None):
+        result = subprocess.run(options, input=source, capture_output=True, timeout=16)
+        if error:
+            assert result.returncode == 1 and not result.stdout, result
+            assert json.loads(result.stderr) == {"error": error}, result
+            return None
+        assert result.returncode == 0 and not result.stderr, result
+        assert b"secretFixture" not in result.stdout, result
+        return json.loads(result.stdout)
+
+    assert observe() == {"status": "approval_required", "output": ""}
+    first_row = (0, {"ordinal": 0, "ok": True, "value": "before ledger status"})
+    assert journal_rows("observer") == ([first_row], (None,))
+    observer_policy.write_text(json.dumps({
+        "rules": [{"effect": "allow", "pattern": {"action": "fs:read", "resource": str(observer_state)}}],
+    }))
+    allowed = observe()
+    pending = {"ordinal": 1, "ok": True, "value": {"runId": "fixture-run", "status": "pending"}}
+    assert allowed["status"] == "completed" and json.loads(allowed["output"]) == pending
+    assert journal_rows("observer") == ([first_row, (1, pending)], (2,))
+    with sqlite3.connect(observer_state) as db:
+        db.execute("UPDATE flows_runs SET status = 'completed' WHERE run_id = 'fixture-run'")
+    assert observe() == allowed
+    fresh = observer.copy()
+    fresh[11] = "1"
+    assert json.loads(observe(fresh)["output"])["value"]["status"] == "completed"
+    fresh[11] = "2"
+    missing = json.loads(observe(fresh, b"run-status-missing")["output"])
+    assert not missing["ok"] and missing["error"]["code"] == "run_not_found"
+    observer_policy.write_text(json.dumps({
+        "rules": [{"effect": "deny", "pattern": {"action": "fs:read", "resource": str(observer_state)}}],
+    }))
+    fresh[11] = "3"
+    denied = json.loads(observe(fresh)["output"])
+    assert not denied["ok"] and denied["error"]["code"] == "permission_denied"
+    assert observe() == allowed
+
+    fresh[11] = "4"
+    with subprocess.Popen(fresh, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as swapping:
+        swapping.stdin.write(b"run-status-policy-swap")
+        swapping.stdin.close()
+        swapping.stdin = None
+        deadline = time.monotonic() + 8
+        while not (root / "policy-is-bound").exists():
+            assert time.monotonic() < deadline and swapping.poll() is None
+            time.sleep(0.02)
+        observer_policy.write_text(json.dumps({
+            "rules": [{"effect": "allow", "pattern": {"action": "fs:read", "resource": str(observer_state)}}],
+        }))
+        (root / "policy-swap-done").touch()
+        stdout, stderr = swapping.communicate(timeout=12)
+        assert swapping.returncode == 0 and not stderr, swapping
+        assert json.loads(json.loads(stdout)["output"])["error"]["code"] == "permission_denied"
+    fresh[11] = "5"
+    assert json.loads(observe(fresh)["output"])["value"]["status"] == "completed"
+
+    observer_policy.chmod(0o622)
+    observe(error="invalid_tool_policy")
+    observer_policy.chmod(0o600)
+    observer_policy.write_text('{"rules":[{"effect":"allow","pattern":{"action":"invalid:*","resource":"**"}}]}')
+    observe(error="invalid_tool_policy")
+    confused = observer.copy()
+    confused[13] = ledger
+    observe(confused, error="invalid_tool_state")
 
     (root / "tool-pause").touch()
     proc = subprocess.Popen(durable_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

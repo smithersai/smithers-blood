@@ -71,7 +71,9 @@ for (let sample = 0; sample < 512; sample++) {
         assert(capabilities.includes(actual.claim), detail)
       }
     } else {
-      assert.deepEqual(JSON.parse(output.stdout.toString()), { authorized: true }, detail)
+      const { policyDigest, ...receipt } = JSON.parse(output.stdout.toString())
+      assert.deepEqual(receipt, { authorized: true, ...request }, detail)
+      assert.match(policyDigest, /^[0-9a-f]{64}$/, detail)
     }
   }
 }

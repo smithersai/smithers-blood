@@ -1,5 +1,6 @@
 """Exercise capability claim decisions through the agent authorization CLI."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -23,7 +24,10 @@ def authorize(claims, rules, expected=None, *, name="fixture-tool", slot=None):
         assert json.loads(result.stderr) == expected, (str(expected), result.stderr[:240])
     else:
         assert result.returncode == 0 and not result.stderr, result
-        assert json.loads(result.stdout) == {"authorized": True}, result
+        material = json.dumps(rules, ensure_ascii=False, separators=(",", ":")).encode()
+        digest = hashlib.sha256(b"authorize-policy-v1:" + material).hexdigest()
+        assert json.loads(result.stdout) == {"authorized": True, "name": name, "slot": slot,
+                                            "capabilities": claims, "policyDigest": digest}, result
 
 
 def ask(claim):

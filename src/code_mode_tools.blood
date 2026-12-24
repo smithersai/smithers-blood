@@ -8,6 +8,7 @@ priv const failed_header: str = "@smithers.code/1 compile_failed";
 
 pub struct Invocation {
     pub ordinal: u64,
+    pub link: Option<LinkAddress> = .None,
     pub flow: str,
     pub input: str,
     pub remaining_ns: u64,
@@ -17,6 +18,7 @@ pub enum ToolResult {
     Succeeded { value: str },
     Refused { code: str, message: str },
     Retryable { code: str, message: str },
+    ApprovalRequired,
 }
 
 /// This scope is bound by the trusted host. Implementations accept read-only work
@@ -37,18 +39,20 @@ pub layer ReadOnlyTools.Example: ReadOnlyTools {
 }
 
 pub layer ReadOnlyTools.System: ReadOnlyTools needs { std.sys.Clock, std.sys.Random } {
-    fn invoke(call: Invocation) -> ToolResult {
-        if call.flow == "sys/now" {
-            return .Succeeded { value: std.json.encode(epoch_millis(std.sys.Clock.wall().ns)) }
-        }
-        if call.flow == "sys/random" {
-            let value = try { smithers.unit_random()? } catch {
-                std.os.Errno { .. } => return .Retryable { code: "random_unavailable", message: "Host entropy is unavailable." },
-            }
-            return .Succeeded { value: std.json.encode(value) }
-        }
-        example_tool(call)
+    fn invoke(call: Invocation) -> ToolResult { system_tool(call) }
+}
+
+priv fn system_tool(call: Invocation) -> ToolResult needs { std.sys.Clock, std.sys.Random } {
+    if call.flow == "sys/now" {
+        return .Succeeded { value: std.json.encode(epoch_millis(std.sys.Clock.wall().ns)) }
     }
+    if call.flow == "sys/random" {
+        let value = try { smithers.unit_random()? } catch {
+            std.os.Errno { .. } => return .Retryable { code: "random_unavailable", message: "Host entropy is unavailable." },
+        }
+        return .Succeeded { value: std.json.encode(value) }
+    }
+    example_tool(call)
 }
 
 priv fn epoch_millis(ns: i64) -> i64 {
@@ -127,7 +131,10 @@ priv fn refusal(ordinal: u64, code: str, message: str) -> str {
     "$encoded\n"
 }
 
-priv struct ToolResponse { wire: str, retryable: bool = false }
+@derive(Copy)
+priv enum ToolDisposition { Reply, Retry, ApprovalRequired }
+
+priv struct ToolResponse { wire: str = "", disposition: ToolDisposition = .Reply }
 
 priv fn bounded_refusal(ordinal: u64, code: str, message: str) -> str {
     if code.len() > max_tool_frame || message.len() > max_tool_frame - code.len() {
@@ -138,15 +145,17 @@ priv fn bounded_refusal(ordinal: u64, code: str, message: str) -> str {
     move wire
 }
 
-priv fn invoke_tool(request: ToolInput, catalog: Vec<str>, ordinal: u64, limit: u64) -> ToolResponse needs { ReadOnlyTools } {
+priv fn invoke_tool(request: ToolInput, catalog: Vec<str>, ordinal: u64, limit: u64, link: Option<LinkAddress>)
+    -> ToolResponse needs { ReadOnlyTools } {
     if !is_allowed(catalog, request.flow) {
         return ToolResponse { wire: refusal(ordinal, "tool_unavailable", "The cell has no grant for that tool.") }
     }
     match ReadOnlyTools.invoke(Invocation { ordinal, flow: request.flow.clone(),
-        input: request.input.clone(), remaining_ns: limit }) {
+        input: request.input.clone(), remaining_ns: limit, link: link.clone() }) {
         .Succeeded { value } => ToolResponse { wire: bounded_tool_value(ordinal, value) },
         .Refused { code, message } => ToolResponse { wire: bounded_refusal(ordinal, code, message) },
-        .Retryable { code, message } => ToolResponse { wire: bounded_refusal(ordinal, code, message), retryable: true },
+        .Retryable { code, message } => ToolResponse { wire: bounded_refusal(ordinal, code, message), disposition: .Retry },
+        .ApprovalRequired => ToolResponse { disposition: .ApprovalRequired },
     }
 }
 
@@ -180,8 +189,9 @@ priv fn durable_tool_reply(link: LinkIdentity, request: ToolInput, catalog: Vec<
     if replay is .Some(reply) { return reply.clone() }
     let budget = remaining(started)
     if budget == 0 { fail GuestError.TimedOut }
-    let response = invoke_tool(request, catalog, ordinal, budget)
-    if response.retryable { fail GuestError.ToolRetry }
+    let response = invoke_tool(request, catalog, ordinal, budget, .Some(link.address.clone()))
+    if response.disposition is .Retry { fail GuestError.ToolRetry }
+    if response.disposition is .ApprovalRequired { fail GuestError.ToolApproval }
     try { ToolJournal.settle(link, ordinal, id, response.wire)? } catch { error => fail GuestError.Journal { error } }
 }
 

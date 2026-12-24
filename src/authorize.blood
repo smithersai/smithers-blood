@@ -25,18 +25,68 @@ pub enum AuthorizeError {
     AuthorizeUnavailable,
 }
 
-pub service Authorize {
-    fn authorize(request: Request) fails { AuthorizeError };
+pub struct Policy {
+    priv rules: Vec<smithers.permission.Rule>,
+    priv exact: smithers.permission.Policy,
+    priv digest: str,
 }
 
-pub layer Authorize.Rules(move rules: Vec<smithers.permission.Rule>): Authorize {
-    fn authorize(request: Request) fails { AuthorizeError } {
+pub fn Policy.prepare(move rules: Vec<smithers.permission.Rule>) -> Policy
+    needs { smithers.keys.Digest } fails { AuthorizeError } {
+    let exact = prepare_policy(rules)?
+    let wire = std.json.encode(rules)
+    let digest = try { smithers.keys.sha256_hex("authorize-policy-v1:$wire")? } catch {
+        smithers.keys.Sha256Error.DigestFailed | smithers.keys.Sha256Error.InvalidDigest =>
+            fail AuthorizeError.AuthorizeUnavailable,
+    }
+    Policy { rules: move rules, exact: move exact, digest: move digest }
+}
+
+pub fn Policy.digest(policy: Policy) -> str { policy.digest.clone() }
+
+pub struct Receipt {
+    priv request: Request,
+    priv digest: str,
+}
+
+@derive(std.Json)
+pub struct Decision {
+    pub authorized: bool,
+    pub name: str,
+    pub slot: CallSlot,
+    pub capabilities: Vec<str>,
+    @std.Json(rename: "policyDigest")
+    pub policy_digest: str,
+}
+
+pub fn Receipt.decision(receipt: Receipt) -> Decision {
+    Decision { authorized: true, name: receipt.request.name.clone(), slot: receipt.request.slot.clone(),
+        capabilities: receipt.request.capabilities.clone(), policy_digest: receipt.digest.clone() }
+}
+
+pub fn Receipt.matches(receipt: Receipt, request: Request, policy_digest: str) -> bool {
+    if receipt.digest != policy_digest || receipt.request.name != request.name ||
+        receipt.request.slot.chain != request.slot.chain || receipt.request.slot.link != request.slot.link ||
+        receipt.request.slot.ordinal != request.slot.ordinal ||
+        receipt.request.capabilities.len() != request.capabilities.len() { return false }
+    for index in 0..request.capabilities.len() {
+        if receipt.request.capabilities[index] != request.capabilities[index] { return false }
+    }
+    true
+}
+
+pub service Authorize {
+    fn authorize(request: Request) -> Receipt fails { AuthorizeError };
+}
+
+pub layer Authorize.Rules(move policy: Policy): Authorize {
+    fn authorize(request: Request) -> Receipt fails { AuthorizeError } {
         if !smithers.run_store.durable_identifier(request.name) || request.capabilities.len() > max_claims ||
             !smithers.run_store.durable_identifier(request.slot.chain) || request.slot.link > max_ordinal ||
             request.slot.ordinal > max_ordinal { fail AuthorizeError.AuthorizeUnavailable }
-        let policy = prepare_policy(rules)?
-        if request.capabilities.is_empty() { authorize_claims(rules, policy, ["*"])? }
-        else { authorize_claims(rules, policy, request.capabilities)? }
+        if request.capabilities.is_empty() { authorize_claims(policy.rules, policy.exact, ["*"])? }
+        else { authorize_claims(policy.rules, policy.exact, request.capabilities)? }
+        Receipt { request: request.clone(), digest: policy.digest.clone() }
     }
 }
 
@@ -172,4 +222,36 @@ test "wildcard authorization preserves denied normalized members and private opt
     let action = authorities[tape.pick(authorities.len())]
     let network = smithers.capability.CapabilityPattern { action: action.clone(), resource: "host:**" }
     assert claim_verdict(rules, policy, network, mut work)? is .Ask
+}
+
+test "authorization receipts bind the entire call and prepared policy" {
+    provide { smithers.keys.Digest.Native } {
+        let rules: Vec<smithers.permission.Rule> = [
+            smithers.permission.Rule { effect: .Allow, pattern: smithers.capability.CapabilityPattern {
+                action: "fs:read", resource: "src/**",
+            } },
+        ]
+        let policy = Policy.prepare(move rules)?
+        let digest = Policy.digest(policy)
+        let call = Request { name: "fixture", capabilities: ["fs:read:src/a"],
+            slot: CallSlot { chain: "test", link: 2, ordinal: 3 },
+        }
+        let receipt = provide { Authorize.Rules(move policy) } { Authorize.authorize(call)? }
+        assert Receipt.matches(receipt, call, digest)
+        assert !Receipt.matches(receipt, call, "different-policy")
+        call.slot.ordinal = 4
+        assert !Receipt.matches(receipt, call, digest)
+        call.slot.ordinal = 3
+        call.slot.link = 5
+        assert !Receipt.matches(receipt, call, digest)
+        call.slot.link = 2
+        call.slot.chain = "another-chain"
+        assert !Receipt.matches(receipt, call, digest)
+        call.slot.chain = "test"
+        call.capabilities[0] = "fs:read:src/b"
+        assert !Receipt.matches(receipt, call, digest)
+        call.capabilities[0] = "fs:read:src/a"
+        call.name = "another-tool"
+        assert !Receipt.matches(receipt, call, digest)
+    }
 }
