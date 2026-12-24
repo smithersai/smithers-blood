@@ -1,0 +1,130 @@
+namespace smithers.run_store;
+
+const heartbeat_skew_ms: u64 = 10000;
+
+priv fn validate_fence(run_id: str, owner: Owner) fails { RunStoreError } {
+    if !durable_identifier(run_id) || !durable_identifier(owner.host_id) ||
+        !durable_identifier(owner.nonce) || owner.pid > max_safe {
+        fail RunStoreError.InvalidRun
+    }
+}
+
+priv fn lease_time_valid(at: u64, wall: u64) -> bool {
+    at <= max_safe && (at <= wall || at - wall <= heartbeat_skew_ms)
+}
+
+priv fn bind_fence(stmt: smithers.sqlite.Statement, run_id: str, owner: Owner)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(owner.host_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(owner.pid))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(owner.nonce.clone()))?
+}
+
+priv fn check_consensus_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT EXISTS(SELECT 1 FROM main.flows_migrations WHERE migration_id = 6 AND name = 'journal_consensus'),
+               EXISTS(SELECT 1 FROM main.flows_migrations WHERE migration_id BETWEEN 7 AND 999)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    if smithers.sqlite.natural(stmt, 0)? != .Some(1) || smithers.sqlite.natural(stmt, 1)? != .Some(0) {
+        fail location_failure()
+    }
+}
+
+priv const owned_run: str = "run_id = ?1 AND owner_host_id = ?2 AND owner_pid = ?3 AND owner_nonce = ?4 AND status = 'running'";
+
+priv fn renewal_status(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> HeartbeatOutcome
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT coalesce(($owned_run), 0) FROM main.flows_runs WHERE run_id = ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, run_id, owner)?
+    if !smithers.sqlite.next(stmt)? { return .NotFound }
+    let held = smithers.sqlite.natural(stmt, 0)? == .Some(1)
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    if held { .Updated } else { .FenceLost }
+}
+
+priv fn mirror_heartbeat(db: smithers.sqlite.Connection, run_id: str, owner: Owner, stamp: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let sql = "UPDATE main.flows_runs SET heartbeat_at_ms = max(heartbeat_at_ms, ?5)
+        WHERE $owned_run RETURNING heartbeat_at_ms"
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, run_id, owner)?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(stamp))?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    if smithers.sqlite.natural(stmt, 0)? != .Some(stamp) { fail location_failure() }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn renew_ownership(path: str, run_id: str, owner: Owner, now: u64, kind: LeaseRenewal)
+    -> HeartbeatOutcome needs { Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let guard = renewal_status(db, run_id, owner)?
+    if !(guard is .Updated) { return guard }
+    let previous = read_position(db)?
+    let .Some(stamp) = Consensus.renew(db, run_id, owner, now, kind)? else { return .FenceLost }
+    mirror_heartbeat(db, run_id, owner, stamp)?
+    let _ = revision_published(db, run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Updated
+}
+
+@derive(std.Json)
+priv struct CancellationAcknowledgement {
+    @std.Json(rename: "observedAtMs")
+    pub observed_at_ms: u64,
+    pub owner: Owner,
+}
+
+priv fn write_acknowledgement(db: smithers.sqlite.Connection, run_id: str, owner: Owner, now: u64)
+    -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let sql = "UPDATE main.flows_runs SET cancel_acknowledgement_json = coalesce(cancel_acknowledgement_json, ?5)
+        WHERE $owned_run AND cancel_requested_at_ms IS NOT NULL RETURNING 1"
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, run_id, owner)?
+    let receipt = CancellationAcknowledgement { observed_at_ms: now, owner: owner.clone() }
+    smithers.sqlite.bind_text(stmt, 5, .Some(std.json.encode(receipt)))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    true
+}
+
+priv fn acknowledge_ownership_cancel(path: str, run_id: str, owner: Owner, now: u64)
+    -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let previous = read_position(db)?
+    if !write_acknowledgement(db, run_id, owner, now)? { return false }
+    let _ = revision_published(db, run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    true
+}
+
+test "lease reading admission matches the signed safe-integer oracle" (seed: u64, mut tape: std.Tape) {
+    let range = 20000u64
+    let wall = if tape.pick(3) == 0 { max_safe - tape.pick(range) } else { tape.draw<u64>() & max_safe }
+    let at = match tape.pick(3) {
+        0 => wall + tape.pick(range),
+        1 => tape.draw<u64>() & (max_safe * 2 + 1),
+        _ => wall - std.num.min(wall, tape.pick(range)),
+    }
+    assert lease_time_valid(at, wall) == (at <= max_safe && at.to_i64() - wall.to_i64() <= 10000)
+}

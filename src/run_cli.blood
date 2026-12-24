@@ -1,7 +1,7 @@
 namespace smithers;
 
 @derive(Copy)
-priv enum RunVerb { Get, List, Count, Create, Cancel }
+priv enum RunVerb { Get, List, Count, Create, Cancel, Heartbeat, Reconfirm, AcknowledgeCancel }
 
 priv struct RunCommand {
     path: str,
@@ -37,10 +37,13 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
         "count" => .Count,
         "create" => .Create,
         "cancel" => .Cancel,
+        "heartbeat" => .Heartbeat,
+        "reconfirm" => .Reconfirm,
+        "acknowledge-cancel" => .AcknowledgeCancel,
         _ => fail RunUsageError {},
     }
     let path: Option<str> = .None
-    let writes = verb is .Create || verb is .Cancel
+    let writes = match verb { .Get | .List | .Count => false, _ => true }
     let mode: sqlite.OpenMode = if writes { .Writer } else { .Live }
     let json = false
     let cancel_lineage = false
@@ -72,7 +75,7 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
         let value = args[at]
         at += 1
         if flag == "--state" { path = .Some(value.clone()); continue }
-        if verb is .Get || verb is .Cancel { fail RunUsageError {} }
+        if verb is .Get || (writes && !(verb is .Create)) { fail RunUsageError {} }
         if verb is .Create && flag != "--parent" {
             match flag {
                 "--lineage" => {
@@ -145,6 +148,22 @@ priv fn cancel_reply(outcome: run_store.RequestCancelOutcome) -> CancelReply {
     }
 }
 
+@derive(std.Json)
+priv struct LeaseReading {
+    pub owner: run_store.Owner,
+    @std.Json(rename: "nowMs")
+    pub now_ms: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct LeaseReply {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+}
+
+@derive(Copy, std.Json)
+priv struct AcknowledgementReply { pub acknowledged: bool }
+
 priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys.Stdio } {
     try {
         match command.verb {
@@ -167,6 +186,22 @@ priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys
                     run_store.RunStore.request_cancel_lineage(id)?
                 } else { run_store.RunStore.request_cancel(id)? }
                 write_document(cancel_reply(outcome))?
+            },
+            .Heartbeat | .Reconfirm | .AcknowledgeCancel => {
+                let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
+                let bytes = read_input(32768)?
+                let request = try { std.json.decode_bytes<LeaseReading>(bytes.view_of())? } catch {
+                    std.json.Bad { .. } => fail run_store.RunStoreError.InvalidRun,
+                }
+                if command.verb is .AcknowledgeCancel {
+                    let acknowledged = run_store.RunStore.acknowledge_cancel(id, request.owner, request.now_ms)?
+                    write_document(AcknowledgementReply { acknowledged })?
+                } else {
+                    let renewal: run_store.LeaseRenewal = if command.verb is .Reconfirm { .Reconfirm } else { .Heartbeat }
+                    let outcome = run_store.RunStore.renew_lease(id, request.owner, request.now_ms, renewal)?
+                    let tag = match outcome { .Updated => "Updated", .NotFound => "NotFound", .FenceLost => "FenceLost" }
+                    write_document(LeaseReply { tag })?
+                }
             },
             .List => { write_document(run_store.RunStore.list(command.filters, command.order, command.limit)?)? },
             .Count => {

@@ -135,6 +135,30 @@ try {
     const active = yield* store.get(run)
     assert.deepEqual(active.owner, owner)
     assert.equal(active.cancelRequestedAtMs, outcome.requestedAtMs)
+    for (const verb of ["heartbeat", "reconfirm", "acknowledge-cancel"]) {
+      const request = Bun.spawnSync([binary, "runs", verb, run, "--state", filename, "--json"], {
+        stdin: Buffer.from(JSON.stringify({ owner, nowMs: 0 })),
+      })
+      assert.equal(request.exitCode, 0, request.stderr.toString())
+      assert.deepEqual(JSON.parse(request.stdout.toString()), verb === "acknowledge-cancel" ?
+        { acknowledged: true } : { _tag: "Updated" })
+    }
+    const acknowledged = yield* store.acknowledgeCancel(run, owner, Date.now())
+    assert.equal(acknowledged, true)
+    const after = yield* store.get(run)
+    assert.equal(after.heartbeatAtMs, active.heartbeatAtMs)
+    const connection = new Database(filename, { readonly: true })
+    try {
+      const stored = connection.query<{ cancel_acknowledgement_json: string; heartbeat_at_ms: number }, [string]>(`
+        SELECT r.cancel_acknowledgement_json, l.heartbeat_at_ms FROM flows_runs AS r
+        JOIN flows_consensus_leases AS l USING (run_id) WHERE r.run_id = ?
+      `).get(run)
+      assert(stored)
+      assert.equal(stored.heartbeat_at_ms, active.heartbeatAtMs)
+      assert.deepEqual(JSON.parse(stored.cancel_acknowledgement_json), { observedAtMs: 0, owner })
+    } finally {
+      connection.close()
+    }
     assert.deepEqual(yield* store.transitionOwned(run, owner, "completed", undefined, { cancelRequested: "absent" }), {
       _tag: "GuardFailed",
     })
