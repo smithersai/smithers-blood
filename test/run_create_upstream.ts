@@ -16,6 +16,7 @@ const modules = {
   sqlite: await import(join(flows, "database/src/bun/BunDatabase.ts")),
   writer: await import(join(flows, "database/src/DurableWriter.ts")),
   runs: await import(join(flows, "run-store/src/RunStore.ts")),
+  attempts: await import(join(flows, "run-store/src/AttemptStore.ts")),
   journal: await import(join(flows, "journal/src/Journal.ts")),
   journalEvent: await import(join(flows, "journal/src/JournalEvent.ts")),
   sqlJournal: await import(join(flows, "journal/src/SqlJournal.ts")),
@@ -26,7 +27,9 @@ const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-create-upstre
 try {
   const filename = join(scratch, "migrated.sqlite")
   const sqlite = modules.sqlite.layer({ filename, settings: {} })
-  const runStore = EffectLayer.mergeAll(modules.runs.layer, modules.sqlJournal.layer({ capacity: 32, overflow: "reject" }))
+  const runStore = EffectLayer.mergeAll(
+    modules.runs.layer, modules.attempts.layer, modules.sqlJournal.layer({ capacity: 32, overflow: "reject" }),
+  )
     .pipe(EffectLayer.provide(modules.writer.layer()), EffectLayer.provide(sqlite))
   const migrations = await Effect.runPromise(modules.migrations.run.pipe(Effect.provide(sqlite)))
   assert(migrations.some(([id]: [number, string]) => id === 3011))
@@ -332,7 +335,71 @@ try {
     const release = yield* journal.entries({ runId: companion, eventTypes: ["flows.consensus.released"], limit: 1 })
     assert.deepEqual(release.entries.map((entry) => entry.payload), [{ runId: run, owner, grantedAtMs: null }])
   }).pipe(Effect.provide(runStore)))
-  console.log("Pinned Smithers migrator and RunStore interoperated with the Blood CLI in both directions.")
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    const attempts = yield* modules.attempts.AttemptStore
+    const runId = "peer-attempt-🚀"
+    const owner = { hostId: "attempt-host", pid: 27, nonce: "attempt-incarnation" }
+    const expected = { status: "pending", owner: null, heartbeatAtMs: null } as const
+    yield* store.create(runId, "{}")
+    const claim = yield* store.claim(runId, expected, owner, Date.now())
+    assert.equal(claim._tag, "Claimed")
+    assert.deepEqual(yield* store.activate(runId, owner, claim.claimedAtMs, expected), { _tag: "Activated" })
+    const invoke = (verb: string, id: { stepKeyDigest: string; attempt: number }, request?: object) => {
+      const command = Bun.spawnSync([binary, "attempts", verb, runId, "--state", filename, "--json",
+        "--step", id.stepKeyDigest, "--attempt", String(id.attempt)], {
+        stdin: request ? Buffer.from(JSON.stringify(request)) : undefined,
+      })
+      assert.equal(command.exitCode, 0, command.stderr.toString())
+      return JSON.parse(command.stdout.toString())
+    }
+
+    const fromJs = {
+      runId, stepKeyDigest: "js-step-雪", attempt: 2, state: "running", startedAtMs: 14,
+      meta: { b: ["雪", 1e-7], a: 2 }, checkpoint: null,
+    }
+    assert.deepEqual(yield* attempts.put(fromJs, owner), { _tag: "Inserted" })
+    assert.deepEqual(invoke("put", fromJs, {
+      owner, state: fromJs.state, startedAtMs: fromJs.startedAtMs, meta: { a: 2, b: fromJs.meta.b }, checkpoint: null,
+    }), { _tag: "ExistingSame" })
+    assert.deepEqual(invoke("put", fromJs, {
+      owner, state: fromJs.state, startedAtMs: fromJs.startedAtMs, meta: fromJs.meta,
+    }), { _tag: "Conflict" })
+    assert.deepEqual(invoke("heartbeat", fromJs, { owner, nowMs: 40, checkpoint: { cursor: 3 } }), { _tag: "Updated" })
+    assert.deepEqual(yield* attempts.finish({
+      runId, stepKeyDigest: fromJs.stepKeyDigest, attempt: fromJs.attempt, state: "failed", finishedAtMs: 50, error: null,
+    }, owner), { _tag: "Finished" })
+    assert.deepEqual(invoke("get", fromJs).attempt, {
+      ...fromJs, state: "failed", heartbeatAtMs: 40, finishedAtMs: 50, checkpoint: { cursor: 3 }, error: null,
+    })
+
+    const fromBlood = {
+      runId, stepKeyDigest: "blood-step-🚁", attempt: 0, state: "running", startedAtMs: 17, meta: null,
+    }
+    assert.deepEqual(invoke("put", fromBlood, {
+      owner, state: fromBlood.state, startedAtMs: fromBlood.startedAtMs, meta: null,
+    }), { _tag: "Inserted" })
+    assert.deepEqual(yield* attempts.put(fromBlood, owner), { _tag: "ExistingSame" })
+    assert.deepEqual(yield* attempts.heartbeat(runId, fromBlood.stepKeyDigest, 0, owner, 27, null), { _tag: "Updated" })
+    assert.deepEqual(invoke("finish", fromBlood, { owner, state: "passed", finishedAtMs: 35, outcome: ["ok"] }), {
+      _tag: "Finished",
+    })
+    assert.deepEqual(yield* attempts.patch(fromBlood, { meta: { emitted: true } }, owner), { _tag: "Patched" })
+    const read = yield* attempts.get(fromBlood)
+    assert.equal(read._tag, "Some")
+    assert.deepEqual(JSON.parse(JSON.stringify(read.value)), {
+      ...fromBlood, state: "passed", heartbeatAtMs: 27, finishedAtMs: 35,
+      checkpoint: null, outcome: ["ok"], meta: { emitted: true },
+    })
+    assert(attempts.listRun)
+    const jsPage = yield* attempts.listRun(runId, { limit: 1 })
+    const nativePage = Bun.spawnSync([binary, "attempts", "list", runId, "--state", filename, "--json", "--limit", "1"])
+    assert.equal(nativePage.exitCode, 0, nativePage.stderr.toString())
+    assert.deepEqual(JSON.parse(nativePage.stdout.toString()), {
+      attempts: JSON.parse(JSON.stringify(jsPage)), hasMore: true,
+    })
+  }).pipe(Effect.provide(runStore)))
+  console.log("Pinned Smithers migrations, run ownership, journal and step attempts interoperated with the Blood CLI.")
 } finally {
   rmSync(scratch, { recursive: true })
 }

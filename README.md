@@ -97,7 +97,25 @@ dist/smithers-blood runs acknowledge-cancel RUN_ID --state /absolute/path/to/eng
 
 The input is `{"owner":{"hostId":"HOST","pid":123,"nonce":"INCARNATION"}}`. An optional `nowMs` overrides the wall-clock reading. Lease renewal rejects a supplied time more than 10 seconds ahead of the store clock. `heartbeat` renews the incumbent owner's lease, and `reconfirm` requires that no claimant has reserved that lease. Both return `Updated`, `NotFound`, or `FenceLost`. The writer checks the run row and SQLite consensus lease under one write lock and publishes the revision in the same transaction. A delayed pulse preserves the latest heartbeat. A divergent mirror that cannot advance to the lease's stamp rolls the renewal back.
 
-An acknowledgement requires a running run, matching owner fields, and an outstanding cancellation request. It reports `{"acknowledged":true}` for a repeat from the same live owner, retaining the first receipt. The existing owner can come from a JavaScript worker. Blood claim acquisition, activation and recovery remain open.
+An acknowledgement requires a running run, matching owner fields, and an outstanding cancellation request. It reports `{"acknowledged":true}` for a repeat from the same live owner, retaining the first receipt. The existing owner can come from a JavaScript worker.
+
+## Persist and replay step attempts
+
+```sh
+dist/smithers-blood attempts put RUN_ID --step STEP_DIGEST --attempt 0 --state engine.sqlite --json < attempt.json
+dist/smithers-blood attempts get RUN_ID --step STEP_DIGEST --attempt 0 --state engine.sqlite --json
+dist/smithers-blood attempts list RUN_ID --state engine.sqlite --json --limit 100
+```
+
+```json
+{"owner":{"hostId":"worker","pid":123,"nonce":"incarnation"},"state":"running","startedAtMs":42,"meta":{}}
+```
+
+Each mutation checks the running run's persisted owner in the same transaction as the attempt change. First-writer-wins insertion compares retries by JSON value. Supply `--put-mode upsert` to replace an in-progress attempt. Repeat `--in-progress STATE` to set the in-progress states for the command. The default is `running`.
+
+Use the same command options for `heartbeat`, `finish`, and `patch`. A heartbeat reads `owner`, `nowMs`, and optional `checkpoint`. A finish reads `owner`, terminal `state`, `finishedAtMs`, and optional `error`, `outcome`, and `meta`. A patch reads `owner` and a `patch` object with any of `checkpoint`, `error`, `outcome`, and `meta`. An omitted field retains its prior value on edits. Explicit JSON `null` persists as a value. Checkpoints default to 1 MiB per write, configurable up to 16 MiB with `--checkpoint-bytes`. Each other JSON field can store up to 32 MiB per write.
+
+The read cursor uses the last returned `stepKeyDigest` and `attempt` as `--after-step` and `--after-attempt`. Follow `hasMore`, including after a short page. A page holds up to 256 rows and 128 MiB of JSON text. Both read commands accept `--snapshot`. Rows above the native size ceiling return an error.
 
 ## Replay committed journal entries
 
@@ -148,6 +166,8 @@ blood test -k 'claim freshness matches the signed comparison at the cutoff' --fu
 blood test -k 'claim freshness matches the signed comparison at the cutoff' --seeds 62983:1000
 blood test -k 'owned transition cancellation guard uses request presence, including time zero' --fuzz 10000
 blood test -k 'owned transition cancellation guard uses request presence, including time zero' --seeds 63107:1000
+blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --fuzz 10000
+blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --seeds 65927:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -157,6 +177,7 @@ python3 test/run_create_e2e.py dist/smithers-blood
 python3 test/run_cancel_e2e.py dist/smithers-blood
 python3 test/run_ownership_e2e.py dist/smithers-blood
 python3 test/run_claim_e2e.py dist/smithers-blood
+python3 test/attempt_store_e2e.py dist/smithers-blood
 python3 test/journal_e2e.py dist/smithers-blood
 python3 test/journal_append_e2e.py dist/smithers-blood
 bash verify/check.sh
@@ -182,11 +203,13 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunTransition.lean` models the outcome order in `transition_run`, cancellation presence, exact state comparison for pending restore, and atomic release. The model assumes the injected strategy supplies the lease result and SQLite provides bytewise comparison and transaction isolation. Native fixtures test a suspended claim, a terminal transition with two release facts, and rollback when SQLite rejects the second fact.
 
+`AttemptStore.lean` models the owner and state checks in `put_attempt_in` and `edit_attempt_in`, monotonic heartbeat and field preservation in `write_attempt_edit`, and the exclusive cursor and lookahead in `read_attempts`. The model assumes SQLite's write isolation, atomic commit, and the strict order of the composite attempt key. The native fixture exercises competing writers, rollback, stored JSON null, and generated pages checked against an independent sorted-key oracle.
+
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 
 `JournalAppend.lean` models `next_sequence` and the decision order in `write_durable` and `append_in`. It proves monotonic allocation above active and retired floors, fence precedence, and preservation of stored content on retries, conflicts, and failed writes. The model assumes the SQL queries return the correct floors and identity match, the compacted fingerprint identifies the same canonical content, and SQLite provides atomic transactions. The native tests exercise competing writers, retention floors, and rollback after a trigger rejects publication.
 
-`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, step attempt persistence, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
@@ -194,4 +217,4 @@ bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, engine database inspection, durable pending-run creation, cancellation requests and acknowledgement, two-phase ownership and lease renewal, journal and checkpoint reads, and fenced journal append. Remote Control, workflow execution, claim recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, plan rehearsal, run creation and owned transitions, cancellation, step attempt storage, lease renewal, journal and checkpoint reads, and fenced journal append. Remote Control, workflow execution, claim recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)

@@ -1,0 +1,329 @@
+namespace smithers.run_store;
+
+pub layer AttemptStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode, move policy: AttemptPolicy): AttemptStore
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena } {
+    fn get(id: AttemptId) -> Option<Attempt> fails { AttemptStoreError } {
+        if !attempt_id_valid(id) { fail AttemptStoreError.InvalidAttempt }
+        try {
+            let db = smithers.sqlite.open(path, mode)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+            read_attempt(db, id)?
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+            std.sys.IoError { .. } => fail attempt_filesystem_error(),
+            _ => ?,
+        }
+    }
+
+    fn list_run(run_id: str, page: AttemptList) -> AttemptPage fails { AttemptStoreError } {
+        if !durable_identifier(run_id) || page.limit == 0 || page.limit > attempt_page_limit {
+            fail AttemptStoreError.InvalidAttempt
+        }
+        if page.after is .Some(cursor) && (!durable_identifier(cursor.step_key_digest) ||
+            cursor.attempt < 0 - max_safe.to_i64() || cursor.attempt > max_safe.to_i64()) {
+            fail AttemptStoreError.InvalidAttempt
+        }
+        try {
+            let db = smithers.sqlite.open(path, mode)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+            read_attempts(db, run_id, page)?
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+            std.sys.IoError { .. } => fail attempt_filesystem_error(),
+            _ => ?,
+        }
+    }
+
+    fn put(input: Attempt, owner: Owner) -> AttemptPut fails { AttemptStoreError } {
+        if !(mode is .Writer) || !attempt_owner_valid(owner) { fail AttemptStoreError.InvalidAttempt }
+        validate_attempt_policy(policy)?
+        validate_attempt(input, policy)?
+        try { put_attempt(path, input, owner, policy)? } catch {
+            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+            std.sys.IoError { .. } => fail attempt_filesystem_error(),
+            RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
+            RunStoreError.Constraint { sqlite_code } => fail AttemptStoreError.Constraint { sqlite_code },
+            RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
+            _ => ?,
+        }
+    }
+
+    fn heartbeat(id: AttemptId, owner: Owner, now: u64, checkpoint: str)
+        -> AttemptHeartbeat fails { AttemptStoreError } {
+        if !(mode is .Writer) || now > max_safe { fail AttemptStoreError.InvalidAttempt }
+        let edit = AttemptEdit { heartbeat_at_ms: .Some(now), fields: AttemptPatch { checkpoint: checkpoint.clone() } }
+        match store_attempt_edit(path, id, owner, policy, edit)? {
+            .Committed => .Updated, .Missing => .NotFound, .FenceLost => .FenceLost, .StateChanged => .StateChanged,
+        }
+    }
+
+    fn finish(id: AttemptId, owner: Owner, state: str, now: u64, fields: AttemptPatch)
+        -> AttemptFinish fails { AttemptStoreError } {
+        if !(mode is .Writer) || now > max_safe || !durable_identifier(state) ||
+            in_progress(policy, state) || !fields.checkpoint.is_empty() { fail AttemptStoreError.InvalidAttempt }
+        let edit = AttemptEdit { finished_at_ms: .Some(now), state: .Some(state.clone()), fields: fields.clone() }
+        match store_attempt_edit(path, id, owner, policy, edit)? {
+            .Committed => .Finished, .Missing => .NotFound, .FenceLost => .FenceLost, .StateChanged => .StateChanged,
+        }
+    }
+
+    fn patch(id: AttemptId, owner: Owner, fields: AttemptPatch) -> AttemptPatched fails { AttemptStoreError } {
+        if !(mode is .Writer) { fail AttemptStoreError.InvalidAttempt }
+        let edit = AttemptEdit { fields: fields.clone() }
+        match store_attempt_edit(path, id, owner, policy, edit)? {
+            .Committed => .Patched, .Missing => .NotFound, .FenceLost => .FenceLost,
+            .StateChanged => fail AttemptStoreError.PersistenceFailed { stage: .Execute, sqlite_code: .None },
+        }
+    }
+}
+
+const attempt_row_limit: i32 = 129 * 1024 * 1024;
+const attempt_key: str = "run_id = ?1 AND step_key_digest = ?2 AND attempt = ?3";
+const attempt_columns: str = """
+    run_id, step_key_digest, attempt, state, started_at_ms, finished_at_ms, heartbeat_at_ms,
+    checkpoint_json, error_json, outcome_json, meta_json
+    """;
+
+priv fn attempt_sql_error(stage: smithers.sqlite.Stage, code: i32) -> AttemptStoreError {
+    if stage is .Decode { return .DecodeFailed }
+    if code & 255 == 19 { return .Constraint { sqlite_code: code } }
+    .PersistenceFailed { stage, sqlite_code: .Some(code) }
+}
+
+priv fn attempt_filesystem_error() -> AttemptStoreError {
+    .PersistenceFailed { stage: .Filesystem, sqlite_code: .None }
+}
+
+priv fn bind_attempt_id(stmt: smithers.sqlite.Statement, id: AttemptId)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(id.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(id.step_key_digest.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(id.attempt))?
+}
+
+priv fn bind_body(stmt: smithers.sqlite.Statement, idx: i32, text: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let body: Option<str> = if text.is_empty() { .None } else { .Some(text.clone()) }
+    smithers.sqlite.bind_text(stmt, idx, body)?
+}
+
+priv fn attempt_identifier(stmt: smithers.sqlite.Statement, col: i32) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let .Some(value) = smithers.sqlite.text(stmt, col, max_id_units * 3)? else { fail AttemptStoreError.DecodeFailed }
+    if !durable_identifier(value) { fail AttemptStoreError.DecodeFailed }
+    value
+}
+
+priv fn read_body(stmt: smithers.sqlite.Statement, col: i32, limit: u64, required: bool) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, AttemptStoreError } {
+    if smithers.sqlite.text(stmt, col, limit)? is .Some(raw) {
+        let _ = attempt_json(raw, limit, .DecodeFailed)?
+        return raw.clone()
+    }
+    if required { fail AttemptStoreError.DecodeFailed }
+    ""
+}
+
+priv fn decode_attempt(stmt: smithers.sqlite.Statement) -> Attempt
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let .Some(sequence) = smithers.sqlite.natural(stmt, 2)? else { fail AttemptStoreError.DecodeFailed }
+    let .Some(started) = smithers.sqlite.natural(stmt, 4)? else { fail AttemptStoreError.DecodeFailed }
+    Attempt {
+        run_id: attempt_identifier(stmt, 0)?, step_key_digest: attempt_identifier(stmt, 1)?, attempt: sequence,
+        state: attempt_identifier(stmt, 3)?, started_at_ms: started,
+        finished_at_ms: smithers.sqlite.natural(stmt, 5)?, heartbeat_at_ms: smithers.sqlite.natural(stmt, 6)?,
+        checkpoint: read_body(stmt, 7, attempt_checkpoint_limit, false)?, error: read_body(stmt, 8, attempt_page_bytes, false)?,
+        outcome: read_body(stmt, 9, attempt_page_bytes, false)?, meta: read_body(stmt, 10, attempt_page_bytes, true)?,
+    }
+}
+
+priv fn read_attempt(db: smithers.sqlite.Connection, id: AttemptId) -> Option<Attempt>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT $attempt_columns FROM main.flows_attempts WHERE $attempt_key")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_attempt_id(stmt, id)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let row = decode_attempt(stmt)?
+    if smithers.sqlite.next(stmt)? { fail AttemptStoreError.DecodeFailed }
+    .Some(move row)
+}
+
+priv fn read_attempts(db: smithers.sqlite.Connection, run_id: str, options: AttemptList) -> AttemptPage
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let after = if options.after.is_some() { "AND (step_key_digest, attempt) > (?2, ?3)" } else { "" }
+    let stmt = smithers.sqlite.prepare(db, "SELECT $attempt_columns,
+        coalesce(length(CAST(checkpoint_json AS BLOB)), 0) + coalesce(length(CAST(error_json AS BLOB)), 0) +
+        coalesce(length(CAST(outcome_json AS BLOB)), 0) + length(CAST(meta_json AS BLOB))
+        FROM main.flows_attempts WHERE run_id = ?1 $after ORDER BY step_key_digest, attempt LIMIT ?4")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if options.after is .Some(cursor) {
+        smithers.sqlite.bind_text(stmt, 2, .Some(cursor.step_key_digest.clone()))?
+        smithers.sqlite.bind_integer(stmt, 3, cursor.attempt)?
+    }
+    smithers.sqlite.bind_natural(stmt, 4, .Some(options.limit + 1))?
+    let rows: Vec<Attempt> = []
+    let remaining = attempt_page_bytes
+    while smithers.sqlite.next(stmt)? {
+        if rows.len() == options.limit { return AttemptPage { attempts: move rows, has_more: true } }
+        let .Some(bytes) = smithers.sqlite.natural(stmt, 11)? else { fail AttemptStoreError.DecodeFailed }
+        if bytes > remaining {
+            if rows.is_empty() { fail AttemptStoreError.DecodeFailed }
+            return AttemptPage { attempts: move rows, has_more: true }
+        }
+        remaining -= bytes
+        rows.push(decode_attempt(stmt)?)
+    }
+    AttemptPage { attempts: move rows, has_more: false }
+}
+
+priv fn attempt_state(db: smithers.sqlite.Connection, id: AttemptId) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT state FROM main.flows_attempts WHERE $attempt_key")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_attempt_id(stmt, id)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let state = attempt_identifier(stmt, 0)?
+    if smithers.sqlite.next(stmt)? { fail AttemptStoreError.DecodeFailed }
+    .Some(move state)
+}
+
+priv fn verify_attempt_update(stmt: smithers.sqlite.Statement) needs { smithers.sqlite.Native }
+    fails { smithers.sqlite.Error, AttemptStoreError } {
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? {
+        fail AttemptStoreError.PersistenceFailed { stage: .Execute, sqlite_code: .None }
+    }
+}
+
+priv fn write_attempt(db: smithers.sqlite.Connection, id: AttemptId, input: Attempt, replace: bool)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let upsert = if replace {
+        "ON CONFLICT (run_id, step_key_digest, attempt) DO UPDATE SET state = excluded.state,
+        started_at_ms = excluded.started_at_ms, finished_at_ms = excluded.finished_at_ms, heartbeat_at_ms = excluded.heartbeat_at_ms,
+        checkpoint_json = excluded.checkpoint_json, error_json = excluded.error_json, outcome_json = excluded.outcome_json,
+        meta_json = excluded.meta_json"
+    } else { "" }
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.flows_attempts ($attempt_columns)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) $upsert RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_attempt_id(stmt, id)?
+    smithers.sqlite.bind_text(stmt, 4, .Some(input.state.clone()))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(input.started_at_ms))?
+    smithers.sqlite.bind_natural(stmt, 6, input.finished_at_ms)?
+    smithers.sqlite.bind_natural(stmt, 7, input.heartbeat_at_ms)?
+    bind_body(stmt, 8, input.checkpoint)?
+    bind_body(stmt, 9, input.error)?
+    bind_body(stmt, 10, input.outcome)?
+    bind_body(stmt, 11, input.meta)?
+    verify_attempt_update(stmt)?
+}
+
+priv fn put_attempt(path: str, input: Attempt, owner: Owner, policy: AttemptPolicy) -> AttemptPut
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, AttemptStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let result = put_attempt_in(db, input, owner, policy)?
+    if result is .Inserted || result is .Upserted { smithers.sqlite.execute(db, "COMMIT")? }
+    result
+}
+
+// The caller owns the writer transaction that covers both the run fence and
+// the attempt. This lets the engine publish a step fact in that transaction.
+priv fn put_attempt_in(db: smithers.sqlite.Connection, input: Attempt, owner: Owner, policy: AttemptPolicy)
+    -> AttemptPut needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError, AttemptStoreError } {
+    match renewal_status(db, input.run_id, owner)? {
+        .NotFound => { return .RunNotFound },
+        .FenceLost => { return .FenceLost },
+        .Updated => {},
+    }
+    let id = attempt_id(input)
+    let existing = attempt_state(db, id)?
+    if existing is .Some(state) {
+        if policy.put_mode is .Upsert && in_progress(policy, state) {
+            write_attempt(db, id, input, true)?
+            return .Upserted
+        }
+        let .Some(row) = read_attempt(db, id)? else { fail AttemptStoreError.DecodeFailed }
+        return if same_attempt(row, input)? { .ExistingSame } else { .Conflict }
+    }
+    write_attempt(db, id, input, false)?
+    .Inserted
+}
+
+priv struct AttemptEdit {
+    heartbeat_at_ms: Option<u64> = .None,
+    finished_at_ms: Option<u64> = .None,
+    state: Option<str> = .None,
+    fields: AttemptPatch,
+}
+
+@derive(Copy)
+priv enum EditResult { Committed, Missing, FenceLost, StateChanged }
+
+priv fn write_attempt_edit(db: smithers.sqlite.Connection, id: AttemptId, edit: AttemptEdit)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AttemptStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_attempts SET
+        heartbeat_at_ms = CASE WHEN ?4 IS NULL THEN heartbeat_at_ms ELSE max(coalesce(heartbeat_at_ms, ?4), ?4) END,
+        finished_at_ms = coalesce(?5, finished_at_ms), state = coalesce(?6, state),
+        checkpoint_json = coalesce(?7, checkpoint_json), error_json = coalesce(?8, error_json),
+        outcome_json = coalesce(?9, outcome_json), meta_json = coalesce(?10, meta_json)
+        WHERE $attempt_key RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_attempt_id(stmt, id)?
+    smithers.sqlite.bind_natural(stmt, 4, edit.heartbeat_at_ms)?
+    smithers.sqlite.bind_natural(stmt, 5, edit.finished_at_ms)?
+    smithers.sqlite.bind_text(stmt, 6, edit.state)?
+    bind_body(stmt, 7, edit.fields.checkpoint)?
+    bind_body(stmt, 8, edit.fields.error)?
+    bind_body(stmt, 9, edit.fields.outcome)?
+    bind_body(stmt, 10, edit.fields.meta)?
+    verify_attempt_update(stmt)?
+}
+
+priv fn edit_attempt(path: str, id: AttemptId, owner: Owner, policy: AttemptPolicy, edit: AttemptEdit)
+    -> EditResult needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, AttemptStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let result = edit_attempt_in(db, id, owner, policy, edit)?
+    if result is .Committed { smithers.sqlite.execute(db, "COMMIT")? }
+    result
+}
+
+priv fn edit_attempt_in(db: smithers.sqlite.Connection, id: AttemptId, owner: Owner, policy: AttemptPolicy, edit: AttemptEdit)
+    -> EditResult needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError, AttemptStoreError } {
+    let .Some(state) = attempt_state(db, id)? else { return .Missing }
+    if !(renewal_status(db, id.run_id, owner)? is .Updated) { return .FenceLost }
+    if (edit.heartbeat_at_ms.is_some() || edit.finished_at_ms.is_some()) && !in_progress(policy, state) { return .StateChanged }
+    write_attempt_edit(db, id, edit)?
+    .Committed
+}
+
+priv fn store_attempt_edit(path: str, id: AttemptId, owner: Owner, policy: AttemptPolicy, edit: AttemptEdit)
+    -> EditResult needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena } fails { AttemptStoreError } {
+    if !attempt_id_valid(id) || !attempt_owner_valid(owner) { fail AttemptStoreError.InvalidAttempt }
+    validate_attempt_policy(policy)?
+    validate_body(edit.fields.checkpoint, policy.checkpoint_bytes)?
+    for raw in [edit.fields.error.clone(), edit.fields.outcome.clone(), edit.fields.meta.clone()] {
+        validate_body(raw, attempt_payload_limit)?
+    }
+    try { edit_attempt(path, id, owner, policy, edit)? } catch {
+        smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+        std.sys.IoError { .. } => fail attempt_filesystem_error(),
+        RunStoreError.PersistenceFailed { stage, sqlite_code } => fail AttemptStoreError.PersistenceFailed { stage, sqlite_code },
+        RunStoreError.Constraint { sqlite_code } => fail AttemptStoreError.Constraint { sqlite_code },
+        RunStoreError.InvalidRun | RunStoreError.NotFoundRow | RunStoreError.DecodeFailed => fail AttemptStoreError.DecodeFailed,
+        _ => ?,
+    }
+}

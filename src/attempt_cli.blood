@@ -1,0 +1,225 @@
+namespace smithers;
+
+@derive(Copy)
+priv enum AttemptVerb { Get, List, Put, Heartbeat, Finish, Patch }
+
+priv struct AttemptCommand {
+    verb: AttemptVerb,
+    mode: sqlite.OpenMode,
+    path: str,
+    id: run_store.AttemptId,
+    page: run_store.AttemptList,
+    policy: run_store.AttemptPolicy,
+}
+
+priv fn attempt_options(args: Vec<str>) -> AttemptCommand fails { RunUsageError } {
+    if args.len() < 3 || !run_store.durable_identifier(args[2]) || args[2].starts_with("--") { fail RunUsageError {} }
+    let verb: AttemptVerb = match args[1] {
+        "get" => .Get, "list" => .List, "put" => .Put, "heartbeat" => .Heartbeat, "finish" => .Finish, "patch" => .Patch,
+        _ => fail RunUsageError {},
+    }
+    let writes = !(verb is .Get || verb is .List)
+    let mode: sqlite.OpenMode = if writes { .Writer } else { .Live }
+    let path = ""
+    let json = false
+    let step = ""
+    let sequence: Option<i64> = .None
+    let limit = run_store.attempt_page_limit
+    let policy = run_store.AttemptPolicy {}
+    let states: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag != "--in-progress" && !seen.insert(flag.clone()) { fail RunUsageError {} }
+        if flag == "--json" { json = true; continue }
+        if flag == "--snapshot" {
+            if writes { fail RunUsageError {} }
+            mode = .Snapshot
+            continue
+        }
+        if i == args.len() || args[i].starts_with("--") { fail RunUsageError {} }
+        let value = args[i]
+        i += 1
+        match flag {
+            "--state" => { path = value.clone() },
+            "--step" if !(verb is .List) => {
+                if !run_store.durable_identifier(value) { fail RunUsageError {} }
+                step = value.clone()
+            },
+            "--attempt" if !(verb is .List) => { sequence = .Some(run_epoch(value)?.to_i64()) },
+            "--after-step" if verb is .List => {
+                if !run_store.durable_identifier(value) { fail RunUsageError {} }
+                step = value.clone()
+            },
+            "--after-attempt" if verb is .List => {
+                let number = try { std.num.parse_i64(value.trim())? } catch { _ => fail RunUsageError {} }
+                sequence = .Some(number)
+            },
+            "--limit" if verb is .List => {
+                limit = run_epoch(value)?
+                if limit == 0 || limit > run_store.attempt_page_limit { fail RunUsageError {} }
+            },
+            "--in-progress" if writes => { states.push(value.clone()) },
+            "--checkpoint-bytes" if writes => { policy.checkpoint_bytes = run_epoch(value)? },
+            "--put-mode" if verb is .Put => {
+                policy.put_mode = match value { "insert" => .Insert, "upsert" => .Upsert, _ => fail RunUsageError {} }
+            },
+            _ => fail RunUsageError {},
+        }
+    }
+    if !json || path.is_empty() { fail RunUsageError {} }
+    if step.is_empty() != sequence.is_none() { fail RunUsageError {} }
+    if !(verb is .List) && step.is_empty() { fail RunUsageError {} }
+    if !states.is_empty() { policy.in_progress = move states }
+    let page = run_store.AttemptList {
+        limit, after: if verb is .List && sequence is .Some(n) {
+            .Some(run_store.AttemptCursor { step_key_digest: step.clone(), attempt: n })
+        } else { .None },
+    }
+    AttemptCommand {
+        verb, mode, path: move path, policy: move policy, page: move page,
+        id: run_store.AttemptId {
+            run_id: args[2].clone(), step_key_digest: move step, attempt: if verb is .List { 0 } else { (sequence ?? 0).to_u64() },
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct AttemptPutRequest {
+    pub owner: run_store.Owner,
+    pub state: str,
+    @std.Json(rename: "startedAtMs")
+    pub started_at_ms: u64,
+    @std.Json(rename: "finishedAtMs")
+    pub finished_at_ms: Option<u64> = .None,
+    @std.Json(rename: "heartbeatAtMs")
+    pub heartbeat_at_ms: Option<u64> = .None,
+    @std.Json(raw: true)
+    pub checkpoint: str = "",
+    @std.Json(raw: true)
+    pub error: str = "",
+    @std.Json(raw: true)
+    pub outcome: str = "",
+    @std.Json(raw: true)
+    pub meta: str,
+}
+
+@derive(std.Json)
+priv struct AttemptHeartbeatRequest {
+    pub owner: run_store.Owner,
+    @std.Json(rename: "nowMs")
+    pub now_ms: u64,
+    @std.Json(raw: true)
+    pub checkpoint: str = "",
+}
+
+@derive(std.Json)
+priv struct AttemptFinishRequest {
+    pub owner: run_store.Owner,
+    pub state: str,
+    @std.Json(rename: "finishedAtMs")
+    pub finished_at_ms: u64,
+    @std.Json(raw: true)
+    pub error: str = "",
+    @std.Json(raw: true)
+    pub outcome: str = "",
+    @std.Json(raw: true)
+    pub meta: str = "",
+}
+
+@derive(std.Json)
+priv struct AttemptPatchRequest {
+    pub owner: run_store.Owner,
+    pub patch: run_store.AttemptPatch,
+}
+
+@derive(std.Json)
+priv struct AttemptGetReply { pub attempt: Option<run_store.Attempt> }
+
+@derive(std.Json)
+priv struct AttemptFailure {
+    pub error: str,
+    @std.Json(omit_empty: true)
+    pub stage: Option<str> = .None,
+    @std.Json(rename: "sqliteCode", omit_empty: true)
+    pub sqlite_code: Option<i32> = .None,
+}
+
+priv fn attempt_failure(reply: AttemptFailure) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.json.encode(reply))
+    1
+}
+
+priv fn attempt_command<T: std.Json>(limit: u64) -> T needs { std.sys.Stdio }
+    fails { run_store.AttemptStoreError, std.sys.IoError, InputTooLarge } {
+    let bytes = read_input(limit)?
+    let text = try { bytes.into_str()? } catch { std.Malformed { .. } => fail run_store.AttemptStoreError.InvalidAttempt }
+    if !run_store.paired_json_escapes(text) { fail run_store.AttemptStoreError.InvalidAttempt }
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail run_store.AttemptStoreError.InvalidAttempt }
+}
+
+priv fn attempt_query(command: AttemptCommand) -> u8 needs { run_store.AttemptStore, std.sys.Stdio } {
+    try {
+        match command.verb {
+            .Get => {
+                let row = run_store.AttemptStore.get(command.id)?
+                write_document(AttemptGetReply { attempt: move row })?
+            },
+            .List => { write_document(run_store.AttemptStore.list_run(command.id.run_id, command.page)?)? },
+            .Put => {
+                let request = attempt_command<AttemptPutRequest>(
+                    run_store.attempt_checkpoint_limit + 3 * run_store.attempt_payload_limit + 32768)?
+                let reply = run_store.AttemptStore.put(run_store.Attempt {
+                    run_id: command.id.run_id.clone(), step_key_digest: command.id.step_key_digest.clone(),
+                    attempt: command.id.attempt, state: request.state.clone(), started_at_ms: request.started_at_ms,
+                    finished_at_ms: request.finished_at_ms, heartbeat_at_ms: request.heartbeat_at_ms,
+                    checkpoint: request.checkpoint.clone(), error: request.error.clone(),
+                    outcome: request.outcome.clone(), meta: request.meta.clone(),
+                }, request.owner)?
+                let tag = match reply {
+                    .Inserted => "Inserted", .Upserted => "Upserted", .ExistingSame => "ExistingSame",
+                    .Conflict => "Conflict", .FenceLost => "FenceLost", .RunNotFound => "RunNotFound",
+                }
+                write_document(LeaseReply { tag })?
+            },
+            .Heartbeat => {
+                let request = attempt_command<AttemptHeartbeatRequest>(run_store.attempt_checkpoint_limit + 32768)?
+                let tag = match run_store.AttemptStore.heartbeat(command.id, request.owner, request.now_ms, request.checkpoint)? {
+                    .Updated => "Updated", .FenceLost => "FenceLost", .NotFound => "NotFound", .StateChanged => "StateChanged",
+                }
+                write_document(LeaseReply { tag })?
+            },
+            .Finish => {
+                let request = attempt_command<AttemptFinishRequest>(3 * run_store.attempt_payload_limit + 32768)?
+                let fields = run_store.AttemptPatch {
+                    error: request.error.clone(), outcome: request.outcome.clone(), meta: request.meta.clone(),
+                }
+                let tag = match run_store.AttemptStore.finish(command.id, request.owner, request.state, request.finished_at_ms, fields)? {
+                    .Finished => "Finished", .FenceLost => "FenceLost", .NotFound => "NotFound", .StateChanged => "StateChanged",
+                }
+                write_document(LeaseReply { tag })?
+            },
+            .Patch => {
+                let request = attempt_command<AttemptPatchRequest>(
+                    run_store.attempt_checkpoint_limit + 3 * run_store.attempt_payload_limit + 32768)?
+                let tag = match run_store.AttemptStore.patch(command.id, request.owner, request.patch)? {
+                    .Patched => "Patched", .FenceLost => "FenceLost", .NotFound => "NotFound",
+                }
+                write_document(LeaseReply { tag })?
+            },
+        }
+        0
+    } catch {
+        run_store.AttemptStoreError.InvalidAttempt | InputTooLarge {} => attempt_failure(AttemptFailure { error: "invalid_attempt" }),
+        run_store.AttemptStoreError.DecodeFailed => attempt_failure(AttemptFailure { error: "decode_failed" }),
+        run_store.AttemptStoreError.Constraint { sqlite_code } => attempt_failure(AttemptFailure {
+            error: "constraint", sqlite_code: .Some(sqlite_code),
+        }),
+        run_store.AttemptStoreError.PersistenceFailed { stage, sqlite_code } => attempt_failure(AttemptFailure {
+            error: "persistence_failed", stage: .Some(stage.label()), sqlite_code,
+        }),
+        std.sys.IoError { .. } => attempt_failure(AttemptFailure { error: "io_error" }),
+    }
+}

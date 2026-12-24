@@ -1,4 +1,4 @@
--- SQLite rendition of flows_runs from Smithers 22e35152, run-store migration 0001.
+-- SQLite rendition of flows_runs and flows_attempts from Smithers 22e35152, run-store migration 0001.
 -- packages/smithers/flows/run-store/src/migrations/0001_initial.ts
 CREATE TABLE flows_runs (
     run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -51,3 +51,19 @@ CREATE TABLE flows_runs (
     ),
     FOREIGN KEY (parent_run_id) REFERENCES flows_runs (run_id)
   );
+
+CREATE TABLE flows_attempts (
+    run_id TEXT NOT NULL CHECK (length(run_id) > 0),
+    step_key_digest TEXT NOT NULL CHECK (length(step_key_digest) > 0),
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt BETWEEN 0 AND 9007199254740991),
+    state TEXT NOT NULL CHECK (length(state) > 0),
+    started_at_ms INTEGER NOT NULL CHECK (typeof(started_at_ms) = 'integer' AND started_at_ms BETWEEN 0 AND 9007199254740991),
+    finished_at_ms INTEGER CHECK (finished_at_ms IS NULL OR (typeof(finished_at_ms) = 'integer' AND finished_at_ms BETWEEN 0 AND 9007199254740991)),
+    heartbeat_at_ms INTEGER CHECK (heartbeat_at_ms IS NULL OR (typeof(heartbeat_at_ms) = 'integer' AND heartbeat_at_ms BETWEEN 0 AND 9007199254740991)),
+    checkpoint_json TEXT CHECK (checkpoint_json IS NULL OR json_valid(checkpoint_json)),
+    error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+    outcome_json TEXT CHECK (outcome_json IS NULL OR json_valid(outcome_json)),
+    meta_json TEXT NOT NULL CHECK (json_valid(meta_json)),
+    PRIMARY KEY (run_id, step_key_digest, attempt),
+    FOREIGN KEY (run_id) REFERENCES flows_runs (run_id)
+);
