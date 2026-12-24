@@ -1,0 +1,81 @@
+namespace smithers.control;
+
+pub const status_observed: str = "control.status.observed";
+const attempt_finished: str = "flows.engine.attempt-finished";
+
+pub fn run_status(run: RunIncarnationInput, after: Option<u64>, now: u64) -> StatusRollup
+    needs { smithers.journal.Journal, smithers.keys.Digest }
+    fails { HealthError, smithers.journal.JournalError } {
+    let page = smithers.journal.Journal.entries(smithers.journal.EntriesOptions {
+        run_id: run.run_id.clone(), after, limit: smithers.journal.max_page,
+    })?
+    if page.has_more { fail HealthError.EvidenceLimit }
+    status_from_entries(run, page.entries, now)?
+}
+
+pub fn status_from_entries(run: RunIncarnationInput, entries: Vec<smithers.journal.Entry>, now: u64)
+    -> StatusRollup needs { smithers.keys.Digest } fails { HealthError } {
+    if entries.len() > smithers.journal.max_page { fail HealthError.EvidenceLimit }
+    let incarnation = run_incarnation(run)?
+    let run_id = run.run_id
+    let subject = "run:$run_id"
+    let evidence = 0u64
+    let failed = false
+    let candidates: Vec<RecordedObservation> = []
+    for event in entries {
+        if event.run_id != run_id { continue }
+        if event.event_type == status_observed {
+            let decoded: Option<HealthObservation> = try { std.json.decode<HealthObservation>(event.payload)? }
+            if move decoded is .Some(probe) {
+                let record = RecordedObservation { observation: move probe, sequence: event.seq }
+                if valid_reading(record) { candidates.push(move record) }
+            }
+            continue
+        }
+        if !bookkeeping(event.event_type) { evidence = std.num.max(evidence, event.seq) }
+        if event.event_type == attempt_finished {
+            let payload: Option<AttemptHealth> = try { std.json.decode<AttemptHealth>(event.payload)? }
+            failed = false
+            if payload is .Some(attempt) { failed = attempt.state == "failed" }
+        }
+    }
+    let latest = latest_observation(candidates, subject, incarnation)?
+    let baseline = monitor_health(run, failed)
+    let health = if latest is .Some(reading) { reading.observation.base_health.clone() ?? baseline.clone() } else { move baseline }
+    rollup(RollupInput {
+        subject_id: move subject, state: run.status.clone(), incarnation: move incarnation,
+        waiting_reason: run.waiting_reason.clone(), base_health: .Some(move health), latest: move latest,
+        evidence_seq: .Some(evidence), now, updated_at: run.updated_at,
+    })?
+}
+
+@derive(std.Json)
+priv struct AttemptHealth { pub state: str }
+
+priv fn monitor_health(run: RunIncarnationInput, failed: bool) -> str {
+    if run.status == "failed" { return "failing" }
+    if run.status == "completed" || run.status == "cancelled" { return "healthy" }
+    if run.status == "waiting-approval" ||
+        (run.status == "parked" && (run.waiting_reason == .Some("approval") || run.waiting_reason.is_none())) {
+        return "awaiting-human"
+    }
+    if wait_reason(run.status, run.waiting_reason).is_some() { return "healthy" }
+    if (run.round_ordinal ?? 0) >= 32 { return "runaway-loop" }
+    if failed { return "failing" }
+    "healthy"
+}
+
+priv fn bookkeeping(kind: str) -> bool {
+    kind.starts_with("control.monitor.") || kind.starts_with("control.status.") || kind.starts_with("flows.alerts.") ||
+        kind == "flows/notifications/Admitted" || kind == "flows/notifications/Promoted"
+}
+
+test "Control bookkeeping boundaries never count as durable execution progress" (seed: u64, mut tape: std.Tape) {
+    let names = [
+        "control.monitor.beat", "control.monitor.", "control.status.observed", "flows.alerts.signal",
+        "flows/notifications/Admitted", "flows/notifications/Promoted", "control.status", "control.monitor-outsider",
+        "flows/notifications/AdmittedExtra", "control.statusish", "flows.engine.attempt-finished", "other",
+    ]
+    let ordinal = tape.pick(names.len())
+    assert bookkeeping(names[ordinal]) == (ordinal < 6)
+}

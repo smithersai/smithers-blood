@@ -4,8 +4,10 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import sqlite3
 import subprocess
 import sys
+import tempfile
 
 binary = Path(sys.argv[1]).resolve()
 base = {"subjectId": "session:snow-雪", "state": "running", "incarnation": "owner:one",
@@ -102,4 +104,59 @@ for fields in (
     assert result.returncode == 0 and not result.stderr, result
     assert json.loads(result.stdout) == {"incarnation": expected}
 
-print("Control health passed lifecycle precedence, freshness cutoffs, incarnation digests, and 48 generated evidence orderings.")
+
+with tempfile.TemporaryDirectory(prefix="blood-control-status-") as scratch:
+    db = Path(scratch).resolve() / "engine.sqlite"
+    run = {"runId": "projected-雪", "createdAt": 0, "updatedAt": 10, "ownerId": "incumbent", "status": "running"}
+    run_id = run["runId"]
+    wire_identity = [run.get(key) for key in ("runId", "createdAt", "updatedAt", "ownerId", "parkedBy", "status", "waitingReason")]
+    identity = hashlib.sha256(json.dumps(wire_identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    observed = {**template, "subjectId": "run:" + run_id, "incarnation": identity, "evidenceSeq": 2}
+
+    def insert(writer, seq, kind, payload, active=run_id):
+        writer.execute("INSERT INTO flows_journal_events VALUES (?, ?, ?, 'fixture', ?, 0, ?, ?, '{}')",
+                       (active, seq, f"status:{active}:{seq}", seq, kind, json.dumps(payload)))
+
+    def run_status(patch=None, *args, error=None):
+        result = subprocess.run([binary, "control", "run-status", "--state", db, "--json", "--now", "25", *args],
+                                input=json.dumps({**run, **(patch or {})}).encode(), capture_output=True, timeout=20)
+        if error:
+            assert result.returncode == 1 and not result.stdout, result
+            assert json.loads(result.stderr) == error, result
+            return None
+        assert result.returncode == 0 and not result.stderr, result
+        return json.loads(result.stdout)
+
+    with sqlite3.connect(db) as writer:
+        writer.execute("CREATE TABLE flows_migrations (migration_id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        writer.executescript((Path(__file__).with_name("fixtures") / "journal_writer.sql").read_text())
+        insert(writer, 2, "flows.engine.attempt-started", {})
+        insert(writer, 20, "control.status.observed", observed)
+        insert(writer, 40, "control.status.observed", {**observed, "incarnation": "old-process", "evidenceSeq": 900})
+        insert(writer, 45, "control.status.observed", {**observed, "outcome": "arbitrary"})
+        insert(writer, 47, "control.monitor.beat", None)
+        insert(writer, 98, "flows/notifications/Admitted", {})
+        insert(writer, 99, "flows.alerts.health", {})
+        insert(writer, 999, "execution-foreign", {}, "foreign-run")
+    result = run_status()
+    assert result["provenance"]["version"] == 20
+    assert (result["health"], result["activity"], result["freshness"]) == ("healthy", "working", "fresh")
+
+    with sqlite3.connect(db) as writer:
+        insert(writer, 101, "flows.engine.attempt-finished", {"state": "failed"})
+    result = run_status()
+    assert result["freshness"] == "stale" and result["health"] == "unknown"
+    assert result["provenance"]["version"] == 20
+    with sqlite3.connect(db) as writer:
+        insert(writer, 103, "control.status.observed", {**observed, "evidenceSeq": 101})
+    result = run_status()
+    assert result["health"] == "failing" and result["provenance"]["version"] == 103
+    assert run_status({"roundOrdinal": 32})["health"] == "runaway-loop"
+    parked = run_status({"status": "parked", "waitingReason": "approval"})
+    assert parked["attention"] == "awaiting-approval" and parked["freshness"] == "unobserved"
+    with sqlite3.connect(db) as writer:
+        writer.execute("INSERT INTO flows_journal_checkpoints VALUES (?, 47, '{}', 5, 6)", (run_id,))
+    run_status(error={"error": "compacted", "checkpointSeq": 47})
+    assert run_status(None, "--after", "46") == result
+
+print("Control health passed lifecycle precedence, freshness cutoffs, incarnation digests, persisted journal status, and 48 generated evidence orderings.")

@@ -72,9 +72,10 @@ The source defines `cell.main` in a package with standard I/O and clock capabili
 ```sh
 dist/smithers-blood control health --json < observation.json
 dist/smithers-blood control incarnation --json < run-summary.json
+dist/smithers-blood control run-status --state /absolute/path/to/engine.sqlite --json < run-summary.json
 ```
 
-Pass the authoritative subject state, incarnation, current time and update time together with the latest observation or a list of recorded observations. The projection applies the pinned Control precedence rules and selects evidence by evidence sequence, then by journal sequence. The result carries observation provenance and distinguishes stale evidence from a current reading. The incarnation command derives the same opaque identity from a Control run summary as Smithers JS. This command derives a status from supplied evidence. Live probe scheduling and remote Control transport remain open.
+Pass the authoritative subject state, incarnation, current time and update time together with the latest observation or a list of recorded observations. The projection applies the pinned Control precedence rules and selects evidence by evidence sequence, then by journal sequence. The result carries observation provenance and distinguishes stale evidence from a current reading. The incarnation command derives the same opaque identity from a Control run summary as Smithers JS. The run-status command reads the supplied run's journal in one SQLite snapshot. It excludes monitor and notification bookkeeping from execution progress and ignores invalid observations or evidence from another incarnation. Live probe scheduling and remote Control transport remain open.
 
 ## Inspect engine runs
 
@@ -436,6 +437,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
 
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
+
+`ControlStatus.lean` models progress cursor updates in `status_from_entries` and the pinned monitor fallback in `monitor_health`. The native fixture reads the normal journal path and covers foreign incarnations, malformed observations, stale progress, and a compacted cursor.
 
 `ControlHealth.lean` models evidence ordering in `newer_probe`, the authority and validity window in `is_fresh`, and when `rollup` may derive activity. `test/control_health_upstream.ts` compares Control output with the pinned JavaScript projection on generated evidence.
 
