@@ -90,7 +90,21 @@ dist/smithers-blood journal checkpoint RUN_ID --state /absolute/path/to/engine.s
 
 The reader sees the events and compaction floor in one SQLite snapshot. Journal operation errors are JSON on standard error. A cursor cut off by compaction reports `compacted` with `checkpointSeq`. In descending order a page with a matching lookahead entry can still be complete above the floor. Read `journal checkpoint` to get the latest stored state, then resume `journal entries` after that checkpoint's sequence. A run without a checkpoint returns `{"checkpoint":null}`. The checkpoint response accepts up to 16 MiB of state text. A larger checkpoint returns `checkpoint_byte_limit`, so resyncing from that checkpoint requires Smithers JS.
 
-`--companion` derives the same UTF-8 digest-based stream ID as Smithers JS. `--snapshot` uses the same stable-file mode as `runs get`. Writing journal events, checkpoint publication and compaction remain open.
+`--companion` derives the same UTF-8 digest-based stream ID as Smithers JS. `--snapshot` uses the same stable-file mode as `runs get`.
+
+## Append a fenced journal event
+
+```sh
+dist/smithers-blood journal append RUN_ID --state /absolute/path/to/engine.sqlite --json < event.json
+```
+
+```json
+{"owner":{"hostId":"worker","pid":123,"nonce":"incarnation"},"event":{"sourceId":"worker","sourceSeq":3,"eventType":"workflow.step","payload":{"step":"build"}}}
+```
+
+Use the current persisted ownership tuple. An omitted `sourceSeq` allocates the next durable sequence for the source. Use an explicit sequence for retryable writes. Reusing one with the same canonicalized, redacted content returns the original receipt, even after compaction. Content conflicts return `idempotency_conflict`. Set `dedupe` to `identity` only for a producer that defines retries by identity alone.
+
+The native redactor masks structured credential fields and conservatively masks whole strings that contain recognized credential markers. Matching the upstream redactor’s full free-text behavior remains open, so free-text events can persist differently across the two writers. Checkpoint publication and compaction are still handled by Smithers JS.
 
 ## Verify
 
@@ -106,6 +120,8 @@ blood test -k 'cancellation miss classification preserves terminal status and re
 blood test -k 'lineage cancellation misses keep the latest live request or latest terminal state' --fuzz 10000
 blood test -k 'lease reading admission matches the signed safe-integer oracle' --fuzz 10000
 blood test -k 'journal compaction compares the exclusive cursor with the retained floor' --fuzz 10000
+blood test -k 'journal durable sequence allocator reserves the upstream sentinel' --fuzz 10000
+blood test -k 'journal durable sequence allocator reserves the upstream sentinel' --seeds 62591:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -115,6 +131,7 @@ python3 test/run_create_e2e.py dist/smithers-blood
 python3 test/run_cancel_e2e.py dist/smithers-blood
 python3 test/run_ownership_e2e.py dist/smithers-blood
 python3 test/journal_e2e.py dist/smithers-blood
+python3 test/journal_append_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
@@ -136,7 +153,9 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 
-`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It covers creation and cancellation in both directions, lease renewal and acknowledgement over a JavaScript-owned run, and replay of its ownership events. It also replays from a checkpoint after the JavaScript Journal compacts the stream. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`JournalAppend.lean` models `next_sequence` and the decision order in `write_durable` and `append_in`. It proves monotonic allocation above active and retired floors, fence precedence, and preservation of stored content on retries, conflicts, and failed writes. The model assumes the SQL queries return the correct floors and identity match, the compacted fingerprint identifies the same canonical content, and SQLite provides atomic transactions. The native tests exercise competing writers, retention floors, and rollback after a trigger rejects publication.
+
+`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
@@ -144,4 +163,4 @@ bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, engine database inspection, durable pending-run creation, cancellation requests and acknowledgement, existing lease renewal, and journal and checkpoint reads. Remote Control, workflow execution, claim and activation, recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, admission and dependency scheduling for plan rehearsal, engine database inspection, durable pending-run creation, cancellation requests and acknowledgement, existing lease renewal, journal and checkpoint reads, and fenced journal append. Remote Control, workflow execution, claim and activation, recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)

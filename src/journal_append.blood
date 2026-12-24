@@ -1,0 +1,230 @@
+namespace smithers.journal;
+
+@derive(std.Json)
+pub struct EventInput {
+    @std.Json(rename: "sourceId")
+    pub source_id: str,
+    @std.Json(rename: "sourceSeq")
+    pub source_seq: Option<u64> = .None,
+    @std.Json(rename: "eventType")
+    pub event_type: str,
+    pub payload: std.json.Value,
+    pub meta: std.json.Value = .Null,
+    pub dedupe: str = "content",
+}
+
+@derive(std.Json)
+pub struct DurableReceipt {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    pub seq: u64,
+    @std.Json(rename: "sourceSeq")
+    pub source_seq: u64,
+    @std.Json(omit_empty: true)
+    pub status: Option<str> = .None,
+}
+
+pub service Appender {
+    fn emit_durable(run_id: str, owner: smithers.run_store.Owner, input: EventInput) -> DurableReceipt fails { JournalError };
+}
+
+pub layer Appender.Sqlite(move path: str): Appender needs {
+    Redaction, smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn emit_durable(run_id: str, owner: smithers.run_store.Owner, input: EventInput) -> DurableReceipt fails { JournalError } {
+        if !smithers.run_store.durable_identifier(owner.host_id) || !smithers.run_store.durable_identifier(owner.nonce) ||
+            owner.pid > max_seq { fail JournalError.InvalidEvent }
+        let prepared = prepare_event(run_id, input)?
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail JournalError.InvalidEvent }
+        try { write_durable(path, owner, prepared, ns.to_u64() / 1000000)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode { fail JournalError.DecodeFailed }
+                fail JournalError.SinkFailed { stage, code: .Some(code) }
+            },
+            std.sys.IoError { .. } => fail JournalError.SinkFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv struct PreparedEvent {
+    run_id: str,
+    source_id: str,
+    source_seq: Option<u64>,
+    event_type: str,
+    payload: str,
+    meta: str,
+    identity_only: bool,
+}
+
+priv fn prepare_event(run_id: str, input: EventInput) -> PreparedEvent needs { Redaction } fails { JournalError } {
+    if !smithers.run_store.durable_identifier(run_id) || !smithers.run_store.durable_identifier(input.source_id) ||
+        !smithers.run_store.durable_identifier(input.event_type) || (input.source_seq ?? 0) >= max_seq ||
+        (input.dedupe != "content" && input.dedupe != "identity") {
+        fail JournalError.InvalidEvent
+    }
+    let payload = event_field(input.payload)?
+    let meta = event_field(input.meta)?
+    if payload.len() + meta.len() > max_event_bytes { fail JournalError.EntryLimit }
+    PreparedEvent {
+        run_id: run_id.clone(), source_id: input.source_id.clone(), source_seq: input.source_seq,
+        event_type: input.event_type.clone(), payload: move payload, meta: move meta, identity_only: input.dedupe == "identity",
+    }
+}
+
+priv fn event_id(run_id: str, source: str, seq: u64) -> str {
+    let run_length = std.utf16.utf8_to_utf16(run_id).len()
+    let source_length = std.utf16.utf8_to_utf16(source).len()
+    "flows:event:$run_length:$run_id$source_length:$source$seq"
+}
+
+priv fn require_append_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT count(*), EXISTS(SELECT 1 FROM main.flows_migrations WHERE migration_id BETWEEN 7 AND 999)
+        FROM main.flows_migrations
+        WHERE (migration_id = 1 AND name = 'journal_initial')
+           OR (migration_id = 2 AND name = 'journal_checkpoints')
+           OR (migration_id = 4 AND name = 'journal_dedup')
+           OR (migration_id = 6 AND name = 'journal_consensus')
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.natural(stmt, 0)? != .Some(4) ||
+        smithers.sqlite.natural(stmt, 1)? != .Some(0) {
+        fail JournalError.SinkFailed { stage: .Schema, code: .None }
+    }
+}
+
+priv fn next_sequence(tail: Option<u64>) -> u64 fails { JournalError } {
+    let .Some(used) = tail else { return 0 }
+    if used >= max_seq - 1 { fail JournalError.SequenceConflict }
+    used + 1
+}
+
+priv fn source_sequence(db: smithers.sqlite.Connection, event: PreparedEvent) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    if event.source_seq is .Some(seq) { return seq }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT max(tail) FROM (
+            SELECT max(source_seq) AS tail FROM main.flows_journal_events WHERE run_id = ?1 AND source_id = ?2
+            UNION ALL
+            SELECT max(source_seq) AS tail FROM main.flows_journal_dedup WHERE run_id = ?1 AND source_id = ?2
+        )
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(event.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(event.source_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail JournalError.DecodeFailed }
+    next_sequence(sequence(stmt, 0)?)?
+}
+
+priv fn next_event_seq(db: smithers.sqlite.Connection, run: str) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT max(tail) FROM (
+            SELECT max(seq) AS tail FROM main.flows_journal_events WHERE run_id = ?1
+            UNION ALL
+            SELECT max(seq) AS tail FROM main.flows_journal_checkpoints WHERE run_id = ?1 AND compacted_at_ms IS NOT NULL
+        )
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail JournalError.DecodeFailed }
+    next_sequence(sequence(stmt, 0)?)?
+}
+
+priv fn existing_receipt(db: smithers.sqlite.Connection, event: PreparedEvent, source_seq: u64, id: str) -> Option<DurableReceipt>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT seq, run_id, source_id, source_seq, event_type, payload_json, meta_json, NULL AS content_hash
+        FROM main.flows_journal_events WHERE event_id = ?4 OR (run_id = ?1 AND source_id = ?2 AND source_seq = ?3)
+        UNION ALL
+        SELECT seq, run_id, source_id, source_seq, '', '', '', content_hash
+        FROM main.flows_journal_dedup WHERE event_id = ?4 OR (run_id = ?1 AND source_id = ?2 AND source_seq = ?3)
+        LIMIT 2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(event.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(event.source_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(source_seq))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(seq) = sequence(stmt, 0)? else { fail JournalError.DecodeFailed }
+    if named(stmt, 1)? != event.run_id || named(stmt, 2)? != event.source_id || sequence(stmt, 3)? != .Some(source_seq) {
+        fail JournalError.SequenceConflict
+    }
+    if !event.identity_only {
+        if smithers.sqlite.text(stmt, 7, 64)? is .Some(hash) {
+            let fingerprint: Vec<str> = [event.event_type.clone(), event.payload.clone(), event.meta.clone()]
+            if content_digest(std.json.encode(fingerprint))? != hash { fail JournalError.IdempotencyConflict }
+        } else {
+            if smithers.sqlite.text(stmt, 4, 3072)? != .Some(event.event_type.clone()) ||
+                smithers.sqlite.text(stmt, 5, max_entry_text)? != .Some(event.payload.clone()) ||
+                smithers.sqlite.text(stmt, 6, max_entry_text)? != .Some(event.meta.clone()) {
+                fail JournalError.IdempotencyConflict
+            }
+        }
+    }
+    if smithers.sqlite.next(stmt)? { fail JournalError.SequenceConflict }
+    .Some(DurableReceipt { tag: "Duplicate", seq, source_seq, status: .Some("committed") })
+}
+
+priv fn insert_event(db: smithers.sqlite.Connection, event: PreparedEvent, source_seq: u64, id: str, seq: u64, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_journal_events (run_id, source_id, source_seq, event_id, seq, emitted_at_ms, event_type, payload_json, meta_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(event.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(event.source_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(source_seq))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(seq))?
+    smithers.sqlite.bind_natural(stmt, 6, .Some(now))?
+    smithers.sqlite.bind_text(stmt, 7, .Some(event.event_type.clone()))?
+    smithers.sqlite.bind_text(stmt, 8, .Some(event.payload.clone()))?
+    smithers.sqlite.bind_text(stmt, 9, .Some(event.meta.clone()))?
+    if !smithers.sqlite.next(stmt)? || sequence(stmt, 0)? != .Some(seq) || smithers.sqlite.next(stmt)? {
+        fail JournalError.SequenceConflict
+    }
+}
+
+priv fn write_durable(path: str, owner: smithers.run_store.Owner, event: PreparedEvent, now: u64) -> DurableReceipt
+    needs { smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_append_schema(db)?
+    if !smithers.run_store.Consensus.holds(db, event.run_id, owner)? { fail JournalError.FenceLost }
+    let receipt = append_in(db, event, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    receipt
+}
+
+priv fn append_in(db: smithers.sqlite.Connection, event: PreparedEvent, now: u64) -> DurableReceipt
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, JournalError } {
+    let source_seq = source_sequence(db, event)?
+    let id = event_id(event.run_id, event.source_id, source_seq)
+    if existing_receipt(db, event, source_seq, id)? is .Some(receipt) { return receipt }
+    let seq = next_event_seq(db, event.run_id)?
+    insert_event(db, event, source_seq, id, seq, now)?
+    DurableReceipt { tag: "Accepted", seq, source_seq }
+}
+
+test "journal durable identifiers use UTF-16 lengths and preserve the tuple" {
+    assert event_id("snow🚀", "source雪", 12) == "flows:event:6:snow🚀7:source雪12"
+    assert event_id("ab", "cd1", 2) != event_id("ab", "cd", 12)
+}
+
+test "journal durable sequence allocator reserves the upstream sentinel" (seed: u64, mut tape: std.Tape) {
+    let tail = if tape.pick(2) == 0 { tape.draw<u64>() & max_seq } else { max_seq - tape.pick(10) }
+    if tape.pick(8) == 0 { assert (next_sequence(.None)?) == 0 }
+    let result = try next_sequence(.Some(tail))
+    let expected = tail + 1
+    if expected < max_seq { assert result is .Ok(value) && value == expected }
+    else { assert result is .Err(JournalError.SequenceConflict) }
+}

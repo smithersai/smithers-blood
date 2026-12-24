@@ -4,17 +4,21 @@ priv struct JournalCommand {
     path: str,
     mode: sqlite.OpenMode,
     options: journal.EntriesOptions,
-    checkpoint: bool,
+    verb: JournalVerb,
 }
+
+@derive(Copy)
+priv enum JournalVerb { Entries, Checkpoint, Append }
 
 priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError } {
     if args.len() < 3 || args[2].starts_with("--") { fail RunUsageError {} }
-    let checkpoint = args[1] == "checkpoint"
-    if !checkpoint && args[1] != "entries" { fail RunUsageError {} }
+    let verb: JournalVerb = match args[1] {
+        "entries" => .Entries, "checkpoint" => .Checkpoint, "append" => .Append, _ => fail RunUsageError {},
+    }
     let options = journal.EntriesOptions { run_id: args[2].clone() }
     let path: Option<str> = .None
     let json = false
-    let mode: sqlite.OpenMode = .Live
+    let mode: sqlite.OpenMode = if verb is .Append { .Writer } else { .Live }
     let seen: Set<str> = Set.new()
     let i = 3u64
     while i < args.len() {
@@ -22,11 +26,17 @@ priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError 
         i += 1
         if flag != "--event-type" && !seen.insert(flag.clone()) { fail RunUsageError {} }
         if flag == "--json" { json = true; continue }
-        if flag == "--snapshot" { mode = .Snapshot; continue }
+        if flag == "--snapshot" {
+            if verb is .Append { fail RunUsageError {} }
+            mode = .Snapshot
+            continue
+        }
         if i >= args.len() || args[i].starts_with("--") { fail RunUsageError {} }
         let value = args[i]
         i += 1
-        if checkpoint && flag != "--state" && flag != "--companion" { fail RunUsageError {} }
+        if !(verb is .Entries) && flag != "--state" && !(verb is .Checkpoint && flag == "--companion") {
+            fail RunUsageError {}
+        }
         match flag {
             "--state" => { path = .Some(value.clone()) },
             "--companion" => { options.companion = .Some(value.clone()) },
@@ -39,11 +49,17 @@ priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError 
     }
     let .Some(db) = path else { fail RunUsageError {} }
     if !json || db.is_empty() { fail RunUsageError {} }
-    JournalCommand { path: db, mode, options: move options, checkpoint }
+    JournalCommand { path: db, mode, options: move options, verb }
 }
 
 @derive(std.Json)
 priv struct CheckpointReply { pub checkpoint: Option<journal.Checkpoint> }
+
+@derive(std.Json)
+priv struct AppendRequest {
+    pub owner: run_store.Owner,
+    pub event: journal.EventInput,
+}
 
 @derive(std.Json)
 priv struct JournalFailure {
@@ -61,12 +77,23 @@ priv fn journal_failure(reply: JournalFailure) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn journal_query(options: journal.EntriesOptions, checkpoint: bool) -> u8 needs { journal.Journal, std.sys.Stdio } {
+priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb) -> u8
+    needs { journal.Journal, journal.Appender, std.sys.Stdio } {
     try {
-        if checkpoint {
-            let latest = journal.Journal.latest_checkpoint(options.run_id, options.companion)?
-            write_document(CheckpointReply { checkpoint: move latest })?
-        } else { write_document(journal.Journal.entries(options)?)? }
+        match verb {
+            .Checkpoint => {
+                let latest = journal.Journal.latest_checkpoint(options.run_id, options.companion)?
+                write_document(CheckpointReply { checkpoint: move latest })?
+            },
+            .Entries => { write_document(journal.Journal.entries(options)?)? },
+            .Append => {
+                let bytes = read_input(4 * 1024 * 1024)?
+                let raw = try { bytes.into_str()? } catch { std.Malformed { .. } => fail journal.JournalError.InvalidEvent }
+                if !run_store.paired_json_escapes(raw) { fail journal.JournalError.InvalidEvent }
+                let record = try { std.json.decode<AppendRequest>(raw)? } catch { std.json.Bad { .. } => fail journal.JournalError.InvalidEvent }
+                write_document(journal.Appender.emit_durable(options.run_id, record.owner, record.event)?)?
+            },
+        }
         0
     } catch {
         journal.JournalError.InvalidEvent => journal_failure(JournalFailure { error: "invalid_event" }),
@@ -74,6 +101,12 @@ priv fn journal_query(options: journal.EntriesOptions, checkpoint: bool) -> u8 n
         journal.JournalError.EntryLimit => journal_failure(JournalFailure { error: "entry_byte_limit" }),
         journal.JournalError.PageLimit => journal_failure(JournalFailure { error: "page_byte_limit" }),
         journal.JournalError.CheckpointLimit => journal_failure(JournalFailure { error: "checkpoint_byte_limit" }),
+        journal.JournalError.FenceLost => journal_failure(JournalFailure { error: "fence_lost" }),
+        journal.JournalError.IdempotencyConflict => journal_failure(JournalFailure { error: "idempotency_conflict" }),
+        journal.JournalError.SequenceConflict => journal_failure(JournalFailure { error: "sequence_conflict" }),
+        journal.JournalError.SinkFailed { stage, code } => journal_failure(JournalFailure {
+            error: "sink_failed", stage: .Some(stage.label()), sqlite_code: code,
+        }),
         journal.JournalError.ReadFailed { stage, code } => journal_failure(JournalFailure {
             error: "read_failed", stage: .Some(stage.label()), sqlite_code: code,
         }),
@@ -81,5 +114,6 @@ priv fn journal_query(options: journal.EntriesOptions, checkpoint: bool) -> u8 n
             error: "compacted", checkpoint_seq: .Some(checkpoint_seq),
         }),
         std.sys.IoError { .. } => journal_failure(JournalFailure { error: "io_error" }),
+        InputTooLarge {} => journal_failure(JournalFailure { error: "invalid_event" }),
     }
 }

@@ -228,6 +228,52 @@ try {
     assert.equal(resumed.exitCode, 0, resumed.stderr.toString())
     const expectedReplay = yield* journal.entries({ runId: run, after: saved.seq, limit: 100 })
     assert.deepEqual(JSON.parse(resumed.stdout.toString()), JSON.parse(JSON.stringify(expectedReplay)))
+
+    const append = (event: {
+      sourceId: string
+      sourceSeq: number
+      eventType: string
+      payload: unknown
+      meta?: unknown
+    }, error?: string) => {
+      const request = Bun.spawnSync([binary, "journal", "append", run, "--state", filename, "--json"], {
+        stdin: Buffer.from(JSON.stringify({ owner, event })),
+      })
+      assert.equal(request.exitCode, error ? 1 : 0, request.stderr.toString())
+      if (error) {
+        assert.equal(request.stdout.toString(), "")
+        assert.equal(JSON.parse(request.stderr.toString()).error, error)
+        return null
+      }
+      return JSON.parse(request.stdout.toString())
+    }
+    const jsEvent = {
+      sourceId: "cross-writer-🚀", sourceSeq: 80, eventType: "fixture.js",
+      payload: { a: { apiKey: "synthetic-value", 10: 1e21, 2: 1e-7 }, "𐀀": 7, "ﬀ": 5 },
+      meta: { action: "fixture", wrapper: { "1": true, "10": false } },
+    }
+    const fromJs = yield* journal.emitDurable(new modules.journalEvent.Input({ runId: run, ...jsEvent }), owner)
+    const changedSecret = { ...jsEvent, payload: { ...jsEvent.payload, a: { ...jsEvent.payload.a, apiKey: "other-synthetic-value" } } }
+    const jsDuplicate = { _tag: "Duplicate", seq: fromJs.seq, sourceSeq: 80, status: "committed" }
+    assert.deepEqual(append(changedSecret), jsDuplicate)
+    append({ ...jsEvent, payload: { a: "different" } }, "idempotency_conflict")
+
+    const bloodEvent = { ...jsEvent, sourceSeq: 81, eventType: "fixture.blood", payload: { value: [1e20, 1e-6, -7] } }
+    const fromBlood = append(bloodEvent)
+    assert.equal(fromBlood._tag, "Accepted")
+    const bloodInput = new modules.journalEvent.Input({ runId: run, ...bloodEvent })
+    const bloodDuplicate = { _tag: "Duplicate", seq: fromBlood.seq, sourceSeq: 81, status: "committed" }
+    assert.deepEqual(yield* journal.emitDurable(bloodInput, owner), bloodDuplicate)
+    const afterBlood = yield* journal.entries({ runId: run, after: fromJs.seq, limit: 100 })
+    assert.deepEqual(afterBlood.entries.map((entry) => entry.payload), [bloodEvent.payload])
+    const latestEvent = yield* journal.emitDurable(new modules.journalEvent.Input({
+      runId: run, sourceId: "checkpoint-peer", eventType: "fixture.last", payload: null,
+    }), owner)
+    yield* journal.checkpoint({ runId: run, seq: latestEvent.seq, state: { fixture: true } }, owner)
+    yield* journal.compact({ runId: run, upTo: latestEvent.seq }, owner)
+    assert.deepEqual(append(changedSecret), jsDuplicate)
+    assert.deepEqual(yield* journal.emitDurable(bloodInput, owner), bloodDuplicate)
+
     assert.deepEqual(yield* store.transitionOwned(run, owner, "completed", undefined, { cancelRequested: "absent" }), {
       _tag: "GuardFailed",
     })

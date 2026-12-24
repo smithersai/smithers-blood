@@ -1,0 +1,318 @@
+namespace smithers.journal;
+
+const max_event_depth: u64 = 64;
+const max_event_bytes: u64 = 2 * 1024 * 1024 - 64 * 1024;
+const redacted: str = "[REDACTED]";
+
+pub service Redaction {
+    fn text(input: str) -> str;
+}
+
+// Preserve ordinary text, and redact an entire string when it contains a
+// credential marker. The payload walker separately handles named fields and
+// split command-line arguments before any bytes are serialized.
+pub layer Redaction.Durable: Redaction {
+    fn text(input: str) -> str {
+        let lower = ascii_key(input, false)
+        for marker in ["-----begin", "smm_", "smithers_scoped_", "smithers_task_", "smithers_lfs_",
+            "smithers_agent_", "smithers_cijob_", "smithers_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+            "smt1.", "github_pat_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "glpat-", "npm_", "akia",
+            "aiza", "eyj", "sk-", "sk_", "pk-", "pk_", "hooks.slack.com/services/"] {
+            if lower.contains(marker) { return redacted }
+        }
+        for marker in ["api_key", "api-key", "apikey", "token", "password", "passphrase", "credential", "cookie",
+            "authorization", "session", "secret", "signature", "sig", "private_key", "access_key", "api.key", "dsn"] {
+            if contextual_credential(lower, marker) { return redacted }
+        }
+        if has_userinfo(lower) || scheme_credentials(lower, "bearer") || scheme_credentials(lower, "basic") {
+            return redacted
+        }
+        if lower.contains(" -pw") || lower.contains(" -passin") || lower.contains(" -passout") ||
+            ((lower.contains("sshpass") || lower.contains("mysql") || lower.contains("mysqldump")) &&
+                lower.contains(" -p")) || ((lower.contains("curl") || lower.contains("wget")) &&
+                (lower.contains(" -u") || lower.contains(" --user"))) { return redacted }
+        // The unversioned Smithers tokens use a hexadecimal suffix. Keeping
+        // the shape check separate leaves public identifiers such as Smithers
+        // environment field names untouched.
+        for i in 0..lower.len() {
+            if lower.byte(i) != 's' || lower.len() - i < 49 { continue }
+            if !lower[i..].starts_with("smithers_") { continue }
+            let hex = for j in i + 9..i + 49 {
+                let c = lower.byte(j)
+                if !std.text.is_ascii_digit(c) && (c < 'a' || c > 'f') { break false }
+            } else { true }
+            if hex { return redacted }
+        }
+        input.clone()
+    }
+}
+
+priv fn separator(input: str, i: u64) -> bool {
+    let byte = input.byte(i)
+    // A field can contain escaped JSON. Non-ASCII whitespace and escape
+    // sequences are treated conservatively at credential boundaries.
+    byte == ' ' || (byte >= 9 && byte <= 13) || byte == 92 || byte >= 128
+}
+
+priv fn scheme_credentials(input: str, scheme: str) -> bool {
+    if !input.contains(scheme) { return false }
+    for i in 0..input.len() {
+        let end = i + scheme.len()
+        if end >= input.len() || input.byte(i) != scheme.byte(0) || !input[i..].starts_with(scheme) { continue }
+        if separator(input, end) { return true }
+    }
+    false
+}
+
+priv fn has_userinfo(input: str) -> bool {
+    if !input.contains("//") || !input.contains("@") { return false }
+    let authority = false
+    let slash = false
+    let bytes = 0u64
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if c == '/' {
+            authority = slash
+            slash = true
+            bytes = 0
+            continue
+        }
+        slash = false
+        if !authority { continue }
+        if c == '@' && bytes > 0 { return true }
+        if c == '"' || c == 39 || c == '?' || c == '#' || (c < 128 && separator(input, i)) {
+            authority = false
+            continue
+        }
+        bytes += 1
+    }
+    false
+}
+
+priv fn contextual_credential(input: str, marker: str) -> bool {
+    if !input.contains(marker) { return false }
+    let i = 0u64
+    while i + marker.len() < input.len() {
+        if input.byte(i) != marker.byte(0) || !input[i..].starts_with(marker) { i += 1; continue }
+        let end = i + marker.len()
+        let j = end
+        while j < input.len() {
+            let c = input.byte(j)
+            if !separator(input, j) && c != 39 && c != '"' { break }
+            j += 1
+        }
+        if j < input.len() && (input.byte(j) == '=' || input.byte(j) == ':') { return true }
+        if i >= 2 && input.byte(i - 1) == '-' && input.byte(i - 2) == '-' && j > end && j < input.len() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ascii_key(input: str, strip: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let byte = input.byte(i)
+        let folded = if byte >= 'A' && byte <= 'Z' { byte | 32 } else { byte }
+        if !strip || std.text.is_ascii_alnum(folded) { out.push_byte(folded) }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => redacted }
+}
+
+priv fn secret_key(key: str, value: std.json.Value) -> bool {
+    let original = ascii_key(key, false)
+    let folded = ascii_key(key, true)
+    let normalized = if folded.ends_with("s") { folded[0..folded.len() - 1].clone() } else { folded.clone() }
+    if value is .Number { value: number } {
+        if original.ends_with("tokens") || normalized == "inputtoken" || normalized == "outputtoken" ||
+            normalized == "cachedinputtoken" || normalized == "reasoningtoken" || normalized == "totaltoken" {
+            let parsed = try { std.num.parse_f64(number.text)? } catch { std.Malformed { .. } => -1.0 }
+            if parsed >= 0.0 && parsed < max_seq.to_f64() + 1.0 && parsed == parsed.to_u64().to_f64() { return false }
+        }
+    }
+    if original == "key" || (original.len() > 3 && original.ends_with("key") &&
+        !std.text.is_ascii_alnum(original.byte(original.len() - 4))) { return true }
+    for suffix in ["auth", "authorization", "cookie", "apikey", "token", "password", "passphrase", "secret",
+        "secretaccesskey", "credential", "dsn", "connection", "connectionstring", "connectionuri", "connectionurl",
+        "secretkey", "privatekey", "sshkey", "signingkey", "signature", "encryptionkey", "session", "sessionkey"] {
+        if normalized.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn json_decimal(text: str) -> str fails { JournalError } {
+    let n = try { std.num.parse_f64(text)? } catch { _ => fail JournalError.InvalidEvent }
+    if !std.f64.is_finite(n) { return "null" }
+    if n == 0.0 { return "0" }
+    let shortest = std.json.encode(n)
+    let negative = shortest.starts_with("-")
+    let i = if negative { 1u64 } else { 0u64 }
+    let digits = ""
+    let point = 0i64
+    let integer = true
+    while i < shortest.len() && shortest.byte(i) != 'e' {
+        if shortest.byte(i) == '.' { integer = false } else {
+            digits.push(shortest[i..i + 1])
+            if integer { point += 1 }
+        }
+        i += 1
+    }
+    if i < shortest.len() {
+        let suffix = shortest[i + 1..]
+        let unsigned = if suffix.starts_with("+") { suffix[1..].clone() } else { suffix.clone() }
+        point += try { std.num.parse_i64(unsigned)? } catch { _ => fail JournalError.InvalidEvent }
+    }
+    let lo = 0u64
+    let hi = digits.len()
+    while lo < hi && digits.byte(lo) == '0' { lo += 1; point -= 1 }
+    while hi > lo + 1 && digits.byte(hi - 1) == '0' { hi -= 1 }
+    if lo == hi { return "0" }
+    let out = if negative { "-" } else { "" }
+    let significant = digits[lo..hi]
+    if point > 0 && point <= 21 {
+        let split = point.to_u64()
+        if split >= significant.len() {
+            out.push(significant)
+            out.push(std.text.repeat("0", split - significant.len()))
+        } else {
+            out.push(significant[0..split])
+            out.push(".")
+            out.push(significant[split..])
+        }
+    } else if point > -6 && point <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - point).to_u64()))
+        out.push(significant)
+    } else {
+        out.push(significant[0..1])
+        if significant.len() > 1 { out.push("."); out.push(significant[1..]) }
+        let exponent = point - 1
+        if exponent >= 0 { out.push("e+") } else { out.push("e") }
+        out.push("$exponent")
+    }
+    move out
+}
+
+priv struct Member { key: str, units: Vec<u16>, ordinal: u64, index: Option<u64> }
+
+priv fn array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return .None }
+    for i in 0..key.len() { if !std.text.is_ascii_digit(key.byte(i)) { return .None } }
+    let index = try { std.num.parse_u64(key)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if index >= 4294967295 { return .None }
+    .Some(index)
+}
+
+priv fn member_order(left: Member, right: Member) -> Ordering {
+    if left.index is .Some(a) {
+        let .Some(b) = right.index else { return .Less }
+        if a != b { return if a < b { .Less } else { .Greater } }
+    } else if right.index.is_some() { return .Greater }
+    let length = std.num.min(left.units.len(), right.units.len())
+    for i in 0..length {
+        if left.units[i] != right.units[i] { return if left.units[i] < right.units[i] { .Less } else { .Greater } }
+    }
+    if left.units.len() != right.units.len() { return if left.units.len() < right.units.len() { .Less } else { .Greater } }
+    if left.ordinal < right.ordinal { .Less } else if left.ordinal > right.ordinal { .Greater } else { .Equal }
+}
+
+priv fn write_masked(mut out: std.bytes.Bytes, value: std.json.Value, depth: u64, mut remaining: u64)
+    needs { Redaction } fails { JournalError } {
+    if depth > max_event_depth || remaining == 0 { fail JournalError.InvalidEvent }
+    remaining -= 1
+    match value {
+        .Str { value: text } => { out.push_str(std.json.encode(Redaction.text(text))) },
+        .Number { value: n } => { out.push_str(json_decimal(n.text)?) },
+        .List { items } => {
+            out.push_byte('[')
+            let flag = false
+            let i = 0u64
+            for item in std.buf.view_of(items) {
+                if i > 0 { out.push_byte(',') }
+                if flag {
+                    out.push_str(std.json.encode(redacted))
+                    flag = false
+                } else {
+                    write_masked(mut out, item, depth + 1, mut remaining)?
+                    if item is .Str { value: text } && text.starts_with("-") && !text.contains("=") {
+                        flag = secret_key(text, std.json.Value.Null) || text == "-p" || text == "-pw" || text == "-passin"
+                    }
+                }
+                i += 1
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let names = std.buf.view_of(keys)
+            let members: Vec<Member> = []
+            if keys.len() > remaining { fail JournalError.InvalidEvent }
+            for i in 0..keys.len() {
+                let key = Redaction.text(names[i])
+                let index = array_index(key)
+                let units = std.utf16.utf8_to_utf16(key)
+                members.push(Member { key: move key, units: move units, ordinal: i, index })
+            }
+            members.sort_by { left, right => member_order(left, right) }
+            let fields = std.buf.view_of(values)
+            let prior = false
+            out.push_byte('{')
+            for i in 0..members.len() {
+                let field = members[i]
+                // JSON.parse and redaction both use the last value for a key.
+                if i + 1 < members.len() && field.key == members[i + 1].key { continue }
+                if prior { out.push_byte(',') }
+                prior = true
+                out.push_str(std.json.encode(field.key))
+                out.push_byte(':')
+                let member = fields[field.ordinal]
+                if field.key != names[field.ordinal] || secret_key(names[field.ordinal], member) {
+                    out.push_str(std.json.encode(redacted))
+                } else {
+                    write_masked(mut out, member, depth + 1, mut remaining)?
+                }
+            }
+            out.push_byte('}')
+        },
+        _ => { out.push_str(std.json.encode(value)) },
+    }
+    if out.len() > max_event_bytes { fail JournalError.InvalidEvent }
+}
+
+priv fn event_field(value: std.json.Value) -> str needs { Redaction } fails { JournalError } {
+    let out = std.bytes.Bytes.new()
+    let remaining = 100000u64
+    write_masked(mut out, value, 0, mut remaining)?
+    try { out.into_str()? } catch { _ => fail JournalError.InvalidEvent }
+}
+
+test "journal numbers follow JavaScript decimal placement at exponent boundaries" {
+    assert (json_decimal("-0.0")?) == "0"
+    assert (json_decimal("1e20")?) == "100000000000000000000"
+    assert (json_decimal("1e21")?) == "1e+21"
+    assert (json_decimal("0.000001")?) == "0.000001"
+    assert (json_decimal("1e-7")?) == "1e-7"
+    assert (json_decimal("1e999")?) == "null"
+}
+
+test "journal redacts values before sorting a canonical durable object" {
+    provide { Redaction.Durable } {
+        let raw = "{\"z\":1.00,\"tokenizer\":\"public\",\"apiKey\":\"fiction\",\"nested\":{\"2\":true,\"1\":null},\"x\":\"ok\",\"x\":\"last\"}"
+        let value = std.json.Value.parse(raw)?
+        let cooked = event_field(value)?
+        assert cooked == "{\"apiKey\":\"[REDACTED]\",\"nested\":{\"1\":null,\"2\":true},\"tokenizer\":\"public\",\"x\":\"last\",\"z\":1}"
+    }
+}
+
+test "journal masks opaque credential text across container and command boundaries" {
+    provide { Redaction.Durable } {
+        assert Redaction.text("bearer\tsynthetic-value") == redacted
+        assert Redaction.text("Basic synthetic-value") == redacted
+        assert Redaction.text("//synthetic-value@localhost/path") == redacted
+        assert Redaction.text("//雪:synthetic-value@localhost/path") == redacted
+        assert Redaction.text("prefix smt1.synthetic.synthetic suffix") == redacted
+        assert Redaction.text("sshpass -p synthetic-value") == redacted
+        assert Redaction.text("curl --user user:synthetic-value") == redacted
+        assert Redaction.text("https://localhost/path someone@example.test") == "https://localhost/path someone@example.test"
+    }
+}
