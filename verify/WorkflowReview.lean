@@ -81,4 +81,46 @@ theorem rejection_failure_preserves_replay (before : Receipt) :
 theorem rejection_commit_couples_consumption_and_receipt (before : Receipt) :
     rejectionTransaction before true = ⟨true, true⟩ := rfl
 
+/-- Both the answer writer and the review reader use the persisted deadline
+as a strict cutoff. The reader applies it to the completion's own timestamp. -/
+def timely (deadline : Option Nat) (completedAt : Nat) : Bool :=
+  match deadline with
+  | none => true
+  | some cutoff => decide (completedAt < cutoff)
+
+theorem exact_deadline_is_too_late (deadline : Nat) :
+    timely (some deadline) deadline = false := by
+  simp [timely]
+
+theorem a_late_external_completion_does_not_win (completedAt deadline : Nat)
+    (late : deadline ≤ completedAt) (value : Nat) :
+    decideRace none (if timely (some deadline) completedAt then some value else none) true =
+      some .timedOut := by
+  simp [timely, Nat.not_lt.mpr late, decideRace]
+
+structure Verdict where
+  digest : Nat
+  reason : Option Nat
+  deriving DecidableEq
+
+/-- `review_verdict` restores the immutable record on a matching answer
+digest. A missing record and consumed answer is inconsistent. -/
+def verdict (previous : Option Verdict) (digest : Nat) (consumed : Bool) (validated : Option Nat) :
+    Option Verdict :=
+  match previous with
+  | some stored => if stored.digest == digest then some stored else none
+  | none => if consumed then none else some ⟨digest, validated⟩
+
+theorem verdict_replay_ignores_a_later_validator (digest : Nat) (oldReason newReason : Option Nat) :
+    verdict (some ⟨digest, oldReason⟩) digest true newReason = some ⟨digest, oldReason⟩ := by
+  simp [verdict]
+
+theorem verdict_cannot_apply_to_a_changed_answer (saved actual : Nat) (reason : Option Nat)
+    (changed : saved ≠ actual) :
+    verdict (some ⟨saved, reason⟩) actual true none = none := by
+  simp [verdict, changed]
+
+theorem consumed_answer_without_a_verdict_cannot_be_reinterpreted (digest : Nat) (reason : Option Nat) :
+    verdict none digest true reason = none := rfl
+
 end Smithers.WorkflowReview

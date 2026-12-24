@@ -40,6 +40,12 @@ priv struct ParkedQuestion {
 }
 
 priv struct TaskPoint { pub name: str, pub attempt: u64 }
+priv struct OpenQuestion { pub request: str, pub deadline: Option<u64> }
+
+pub fn before_approval_deadline(stamp: u64, deadline: Option<u64>) -> bool {
+    if deadline is .Some(due) { return stamp < due }
+    true
+}
 
 pub service ApprovalStore {
     fn answer(input: Answer) -> AnswerOutcome fails {
@@ -90,11 +96,11 @@ priv fn task_point(deferred: str) -> Option<TaskPoint> {
     .Some(TaskPoint { name: deferred[task_prefix.len()..separator - 1].clone(), attempt })
 }
 
-priv fn parked_question(conn: smithers.sqlite.Connection, address: smithers.deferred.Address, token: str) -> Option<str>
+priv fn parked_question(conn: smithers.sqlite.Connection, address: smithers.deferred.Address, token: str) -> Option<OpenQuestion>
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, ApprovalError } {
     let stmt = smithers.sqlite.prepare(conn, """
-        SELECT waiting_request FROM main.flows_runs
+        SELECT waiting_request, waiting_wake_at_ms FROM main.flows_runs
         WHERE run_id = ?1 AND json_extract(state_json, '$.flowName') = ?2 COLLATE BINARY
           AND status IN ('pending', 'running', 'suspended')
           AND waiting_reason = 'approval' AND waiting_token = ?3 COLLATE BINARY
@@ -105,9 +111,14 @@ priv fn parked_question(conn: smithers.sqlite.Connection, address: smithers.defe
     smithers.sqlite.bind_text(stmt, 2, .Some(address.flow.clone()))?
     smithers.sqlite.bind_text(stmt, 3, .Some(token.clone()))?
     if !smithers.sqlite.next(stmt)? { return .None }
-    let .Some(raw) = smithers.sqlite.text(stmt, 0, max_approval_document)? else { fail ApprovalError.QuestionInvalid }
+    let document = try { smithers.sqlite.text(stmt, 0, max_approval_document)? } catch {
+        smithers.sqlite.Error { stage: .Decode, .. } => fail ApprovalError.QuestionInvalid,
+        _ => ?,
+    }
+    let .Some(raw) = document else { fail ApprovalError.QuestionInvalid }
+    let deadline = smithers.sqlite.natural(stmt, 1)?
     if smithers.sqlite.next(stmt)? { fail ApprovalError.QuestionInvalid }
-    .Some(move raw)
+    .Some(OpenQuestion { request: move raw, deadline })
 }
 
 priv fn allowed_to_answer(raw: str, point: TaskPoint, principal: str) -> bool fails { ApprovalError } {
@@ -141,12 +152,14 @@ priv fn deliver_approval(path: str, token: str, address: smithers.deferred.Addre
     let conn = smithers.sqlite.open(path, .Writer)?
     defer smithers.sqlite.close(move conn)?
     smithers.sqlite.execute(conn, "BEGIN IMMEDIATE")?
-    let .Some(raw) = parked_question(conn, address, token)? else { return AnswerOutcome { tag: "NotWaiting" } }
-    if !allowed_to_answer(raw, point, principal)? { return AnswerOutcome { tag: "Forbidden" } }
+    let .Some(question) = parked_question(conn, address, token)? else { return AnswerOutcome { tag: "NotWaiting" } }
+    if !allowed_to_answer(question.request, point, principal)? { return AnswerOutcome { tag: "Forbidden" } }
     if smithers.deferred.read_in(conn, address)?.is_some() { return AnswerOutcome { tag: "Existing" } }
     let now = std.sys.Clock.wall().ns
     if now < 0 { fail ApprovalError.PersistenceError { stage: .Execute, code: .None } }
-    let entry = smithers.deferred.successful_completion(address, value, "", now.to_u64() / 1000000)
+    let at = now.to_u64() / 1000000
+    if !before_approval_deadline(at, question.deadline) { return AnswerOutcome { tag: "NotWaiting" } }
+    let entry = smithers.deferred.successful_completion(address, value, "", at)
     smithers.deferred.append_completion(conn, entry, address)?
     smithers.sqlite.execute(conn, "COMMIT")?
     AnswerOutcome { tag: "Completed" }
@@ -173,6 +186,16 @@ test "human task approval point accepts only a canonical safe positive attempt" 
         let .Some(point) = actual else { assert false; return }
         assert point.name == label && point.attempt == ordinal
     } else { assert actual.is_none() }
+}
+
+test "human task answer deadline excludes the exact cutoff for every attempt" (seed: u64, mut tape: std.Tape) {
+    let deadline = tape.draw<u64>() & 9007199254740991
+    let stamp = match tape.pick(4) {
+        0 => deadline, 1 => deadline.saturating_sub(1), 2 => deadline + 1,
+        _ => tape.draw<u64>() & 9007199254740991,
+    }
+    assert before_approval_deadline(stamp, .None)
+    assert before_approval_deadline(stamp, .Some(deadline)) == (stamp.to_i64() - deadline.to_i64() < 0)
 }
 
 test "human task approval rejection uses the published exact principal and task" (seed: u64, mut tape: std.Tape) {

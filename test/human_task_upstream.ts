@@ -83,4 +83,8 @@ for (const value of [long, long + "x", ["x".repeat(131070), long], "🐙".repeat
   answer(value, { kind: "json" })
   answer(value, { kind: "ask" })
 }
+answer({ ["a".repeat(1000)]: 1, ["b".repeat(1000)]: 1, ["c".repeat(1000)]: 1 },
+  { kind: "select", options: ["a"] })
+answer(Object.fromEntries(Array.from({ length: 70 }, (_, index) => [String(index).padEnd(4000, "x"), false])),
+  { kind: "json" })
 console.log("Matched " + count + " pinned Smithers HumanTask validation and diagnostic cases with seed " + seed + ".")

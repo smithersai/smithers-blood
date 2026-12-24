@@ -91,7 +91,7 @@ printf '%s\n' '{"token":"…","value":true}' \
 
 The store checks the parked question's allow-list and token under the writer lock, then commits the first answer and its digest-only journal record together. Hosts composing the service supply a principal from their own authentication. The command records bounded JSON for the waiting engine to validate and resume.
 
-A compiled workflow can ask a question with a `system/human-task` step. The step takes `name`, `kind`, and `prompt`, plus optional `options`, `schema`, `allowedPrincipals`, `maxAttempts`, and `timeoutMs`. The workflow returns the current approval token and its deadline when present. The watcher and drain resume the workflow when that answer is recorded or its durable clock is due. Refused answers open a new token under the original deadline, and a valid answer becomes the step's output. Workflows can reuse a task name with identical question inputs to replay the same answer.
+A compiled workflow can ask a question with a `system/human-task` step. The step takes `name`, `kind`, and `prompt`, plus optional `options`, `schema`, `allowedPrincipals`, `maxAttempts`, and `timeoutMs`. The workflow returns the current approval token and its deadline when present. The watcher and drain resume the workflow when a timely answer is recorded or its durable clock is due. The answer must be recorded before the deadline. The runner persists each accept or reject decision with the consumed answer. On replay it restores that decision and any rejection message from the engine database. Refused answers open a new token under the original deadline. An accepted answer becomes the step's output. Workflows can reuse a task name with identical question inputs to replay the same answer.
 
 ## Run Blood Code Mode
 

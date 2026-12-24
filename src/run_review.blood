@@ -6,7 +6,7 @@ pub enum ReviewOutcome {
     Parked { token: str, due: Option<u64> },
     Answered { value: str },
     Rejected { reason: str },
-    TimedOut, InvalidDeadline, CancelRequested, FenceLost,
+    TimedOut, InvalidDeadline, InvalidCompletion, CancelRequested, FenceLost,
 }
 
 pub service ReviewWait {
@@ -15,7 +15,7 @@ pub service ReviewWait {
 
 pub layer ReviewWait.Sqlite(move path: str): ReviewWait needs {
     Consensus, smithers.journal.OwnershipJournal, smithers.journal.DeferredJournal,
-    smithers.journal.ClockJournal, smithers.journal.HumanTaskJournal,
+    smithers.journal.ClockJournal, smithers.journal.HumanTaskJournal, smithers.keys.Digest,
     smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
 } {
     fn await_or_park(owner: Owner, task: smithers.human_task.Task, site: ReviewSite) -> ReviewOutcome fails { RunStoreError } {
@@ -99,15 +99,17 @@ priv fn resolve_review(db: smithers.sqlite.Connection, address: smithers.deferre
     let prior: Option<smithers.deferred.Completion> = if race is .Some(point) {
         smithers.deferred.read_in(db, point)?
     } else { .None }
-    let answered = smithers.deferred.read_in(db, address)?
+    let answer = smithers.deferred.read_in(db, address)?
     let due = clock is .Some(armed) && now >= armed.state.due
-    let result: ReviewResult = match review_choice(prior.is_some(), answered.is_some(), due) {
+    let deadline: Option<u64> = if clock is .Some(armed) { .Some(armed.state.due) } else { .None }
+    let timely = answer is .Some(reply) && smithers.human_task.before_approval_deadline(reply.completed_at, deadline)
+    let result: ReviewResult = match review_choice(prior.is_some(), timely, due) {
         .Replay => {
             let .Some(persisted) = prior else { fail location_failure() }
             return replay_race(persisted)?
         },
         .Answer => {
-            let .Some(reply) = answered else { fail location_failure() }
+            let .Some(reply) = answer else { fail location_failure() }
             .Answered { value: successful_reply(reply)? }
         },
         .Timeout => {
@@ -129,15 +131,43 @@ priv fn resolve_review(db: smithers.sqlite.Connection, address: smithers.deferre
     move result
 }
 
-priv fn review_rejection(db: smithers.sqlite.Connection, address: smithers.deferred.Address,
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReviewVerdict {
+    @std.Json(rename: "answerDigest")
+    pub digest: str,
+    @std.Json(omit_empty: true)
+    pub rejection: Option<str> = .None,
+}
+
+priv fn review_digest(value: str) -> str needs { smithers.keys.Digest } fails { RunStoreError } {
+    try { smithers.keys.sha256_hex(value)? } catch { _ => fail location_failure() }
+}
+
+priv fn review_verdict(db: smithers.sqlite.Connection, address: smithers.deferred.Address,
     task: smithers.human_task.Task, attempt: u64, value: str, now: u64) -> Option<str> needs {
-    smithers.journal.DeferredJournal, smithers.journal.HumanTaskJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena
-} fails { smithers.sqlite.Error, RunStoreError } {
+    smithers.journal.DeferredJournal, smithers.journal.HumanTaskJournal, smithers.keys.Digest,
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena
+} fails { smithers.sqlite.Error, smithers.deferred.DeferredError, RunStoreError } {
+    let hash = review_digest(address.name)?
+    let record_address = smithers.deferred.Address { flow: address.flow.clone(), run_id: address.run_id.clone(),
+        name: "${smithers.human_task.verdict_prefix}$hash" }
+    let digest = review_digest(value)?
+    if smithers.deferred.read_in(db, record_address)? is .Some(saved) {
+        let record = try { std.json.decode<ReviewVerdict>(successful_reply(saved)?)? } catch {
+            std.json.Bad { .. } => fail RunStoreError.DecodeFailed, _ => ?,
+        }
+        if record.digest != digest { fail RunStoreError.DecodeFailed }
+        return move record.rejection
+    }
     let parsed = try { smithers.human_task.parse_value(value)? } catch { _ => fail RunStoreError.DecodeFailed }
-    if smithers.human_task.answer_budget_complaint(parsed).is_some() { fail RunStoreError.DecodeFailed }
     let problem = smithers.human_task.validate(parsed, task.request)
-    let newly_consumed = record_consumption(db, address, now)?
-    if newly_consumed && problem is .Some(reason) {
+    if !record_consumption(db, address, now)? { fail RunStoreError.DecodeFailed }
+    let verdict = std.json.encode(ReviewVerdict { digest: move digest, rejection: problem.clone() })
+    let entry = smithers.deferred.successful_completion(record_address, verdict, "", now)
+    smithers.deferred.append_completion(db, entry, record_address)?
+    let _ = record_consumption(db, record_address, now)?
+    if problem is .Some(reason) {
         try { smithers.journal.HumanTaskJournal.rejected(db, address, attempt, reason, now)? } catch {
             smithers.sqlite.Error { code, .. } => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
             smithers.journal.JournalError.SinkFailed { stage, code } => fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
@@ -150,7 +180,7 @@ priv fn review_rejection(db: smithers.sqlite.Connection, address: smithers.defer
 priv fn await_review(path: str, owner: Owner, task: smithers.human_task.Task, site: ReviewSite,
     address: smithers.deferred.Address, token: str) -> ReviewOutcome needs {
     Consensus, smithers.journal.OwnershipJournal, smithers.journal.DeferredJournal,
-    smithers.journal.ClockJournal, smithers.journal.HumanTaskJournal,
+    smithers.journal.ClockJournal, smithers.journal.HumanTaskJournal, smithers.keys.Digest,
     smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
 } fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, smithers.deferred.DeferredError } {
     let db = smithers.sqlite.open(path, .Writer)?
@@ -181,9 +211,18 @@ priv fn await_review(path: str, owner: Owner, task: smithers.human_task.Task, si
     let wake_at: Option<u64> = if clock is .Some(armed) { .Some(armed.state.due) } else { .None }
     let marker = WaitMarker { reason: "approval", token: .Some(token.clone()), wake_at,
         request: .Some(task.question(site.attempt)) }
-    let outcome: ReviewOutcome = match resolve_review(db, address, race, clock, now)? {
+    let result = try { resolve_review(db, address, race, clock, now)? } catch {
+        RunStoreError.DecodeFailed | smithers.deferred.DeferredError.DecodeFailed |
+        smithers.sqlite.Error { stage: .Decode, .. } => return .InvalidCompletion,
+        _ => ?,
+    }
+    let outcome: ReviewOutcome = match move result {
         .Answered { value } => {
-            let problem = review_rejection(db, address, task, site.attempt, value, now)?
+            let problem = try { review_verdict(db, address, task, site.attempt, value, now)? } catch {
+                RunStoreError.DecodeFailed | smithers.deferred.DeferredError.DecodeFailed |
+                smithers.sqlite.Error { stage: .Decode, .. } => return .InvalidCompletion,
+                _ => ?,
+            }
             if (problem.is_none() || site.attempt == task.attempts) && clock is .Some(armed) && armed.state.completed.is_none() {
                 complete_clock(db, armed.timer, now)?
                 clock_fact(db, armed.timer, .Completed { at: now }, now)?
@@ -191,7 +230,10 @@ priv fn await_review(path: str, owner: Owner, task: smithers.human_task.Task, si
             if problem is .Some(reason) { .Rejected { reason: move reason } }
             else { .Answered { value: move value } }
         },
-        .TimedOut => .TimedOut,
+        .TimedOut => {
+            let _ = record_consumption(db, address, now)?
+            .TimedOut
+        },
         .Pending => {
             park_owned_wait(db, site.run_id, owner, marker)?
             release_transition(db, site.run_id, row, owner, now)?

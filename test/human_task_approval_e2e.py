@@ -65,6 +65,7 @@ with tempfile.TemporaryDirectory(prefix="blood-human-answer-") as scratch:
             ("missing-marker", "approval", "suspended", None, None),
             ("null-allowlist", "approval", "suspended", None, {**approved, "allowedPrincipals": None}),
             ("broken-allowlist", "approval", "suspended", None, {**approved, "allowedPrincipals": [reviewer, ""]}),
+            ("oversized-marker", "approval", "suspended", None, {**approved, "prompt": "x" * (2 * 1024 * 1024)}),
             ("public-review", "approval", "suspended", None, {k: v for k, v in approved.items()
                                                             if k != "allowedPrincipals"}),
         ]:
@@ -86,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="blood-human-answer-") as scratch:
                     f"WaitFor/{question}#1e0", f"WaitFor/{question}#9007199254740992",
                     "Other/release#1", "WaitFor/release#+1", "WaitFor/release#1\n"):
         send("race", True, address=token("race", addressed_name=invalid), error="token_invalid")
-    for malformed in ("corrupt", "missing-marker", "null-allowlist", "broken-allowlist"):
+    for malformed in ("corrupt", "missing-marker", "null-allowlist", "broken-allowlist", "oversized-marker"):
         send(malformed, True, error="question_invalid")
         assert get(malformed) is None
     assert send("not-authorized", True, principal="Release-Reviewer") == {"_tag": "Forbidden"}

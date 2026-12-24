@@ -54,8 +54,8 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
                 FROM flows_runs WHERE run_id=?""", (run,)).fetchone()
             return row
 
-    def run(run_id, steps=None, error=None):
-        payload = {"runId": run_id, "hostId": host}
+    def run(run_id, steps=None, error=None, host_id=host):
+        payload = {"runId": run_id, "hostId": host_id}
         if steps is not None:
             payload["definition"] = {"name": flow, "steps": steps, "concurrency": {"steps": 3}}
         return call(["workflow-example", state, observations], payload, error=error)
@@ -73,6 +73,13 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
             return db.execute("""SELECT clock_name,due_at_ms,completed_at_ms FROM flows_clock_deadlines
                 WHERE execution_id = ?""", (run_id,)).fetchall()
 
+    def inject_completion(token, exit_, at=None):
+        addressed_flow, run_id, name = parts(token)
+        with sqlite3.connect(state) as db:
+            db.execute("""INSERT INTO flows_deferred_completions
+                (flow_name,execution_id,deferred_name,exit_json,completed_at_ms) VALUES (?,?,?,?,?)""",
+                       (addressed_flow, run_id, name, json.dumps(exit_), time.time_ns() // 1_000_000 if at is None else at))
+
     for code, body in [
         ("options", question(kind="rank", options=["stable", "stable"])),
         ("schema", question(kind="json", schema={"type": "object", "maxProperties": 1})),
@@ -85,17 +92,17 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
     run("colliding-wait", [question(), step("event", "system/wait-for", {"name": "approval#1"}, ("review",))],
         error="human_task_request_invalid address_conflict")
 
-    primary = [question("deploy#🚢", "rank", options=["canary", "stable"], allowedPrincipals=[reviewer],
+    primary = [question("task-review#🚢", "rank", options=["canary", "stable"], allowedPrincipals=[reviewer],
                         maxAttempts=4, timeoutMs=30000),
                step("after", "summarize", None, ("review",))]
     first = run("happy", primary)
     token = first["waitingToken"]
     due = first["wakeAt"]
     assert first == {"status": "suspended", "outputs": [], "waitingToken": token, "wakeAt": due}
-    assert parts(token) == [flow, "happy", "WaitFor/deploy#🚢#1"]
+    assert parts(token) == [flow, "happy", "WaitFor/task-review#🚢#1"]
     stored = snapshot("happy")
     assert stored[:4] == ("suspended", "approval", token, due) and stored[5] is None
-    assert json.loads(stored[4]) == {"task": "human", "name": "deploy#🚢", "kind": "rank", "prompt": "Ready?",
+    assert json.loads(stored[4]) == {"task": "human", "name": "task-review#🚢", "kind": "rank", "prompt": "Ready?",
                                      "options": ["canary", "stable"], "allowedPrincipals": [reviewer],
                                      "attempt": 1, "maxAttempts": 4}
     assert "happy" not in ready()
@@ -115,13 +122,13 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
     run("happy", error="persistence_failed")
     with sqlite3.connect(state) as db:
         assert db.execute("""SELECT deferred_name,consumed_at_ms FROM flows_deferred_completions
-            WHERE execution_id = 'happy'""").fetchall() == [("WaitFor/deploy#🚢#1", None)]
+            WHERE execution_id = 'happy'""").fetchall() == [("WaitFor/task-review#🚢#1", None)]
         db.execute("DROP TRIGGER reject_review_journal")
     assert snapshot("happy")[:3] == ("suspended", "released", None)
-    second = run("happy")
+    second = run("happy", host_id="replacement-host")
     next_token = second["waitingToken"]
     assert second["wakeAt"] == due
-    assert parts(next_token) == [flow, "happy", "WaitFor/deploy#🚢#2"]
+    assert parts(next_token) == [flow, "happy", "WaitFor/task-review#🚢#2"]
     assert json.loads(snapshot("happy")[4])["attempt"] == 2
     assert answer(token, ["canary", "stable"]) == "NotWaiting"
     assert "happy" not in ready()
@@ -134,15 +141,16 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
                 {"id": "after", "value": [{"id": "review", "value": ["canary", "stable"]}]}]}
     assert run("happy") == expected
     assert snapshot("happy") == ("completed", None, None, None, None, None)
-    assert clocks("happy")[0][:2] == ("HumanTask/deploy#🚢/timeout", due)
+    assert clocks("happy")[0][:2] == ("HumanTask/task-review#🚢/timeout", due)
     assert clocks("happy")[0][2] is not None
     with sqlite3.connect(state) as db:
         evidence = db.execute("""SELECT payload_json FROM flows_journal_events
             WHERE run_id = 'happy' AND event_type = 'flows.blood.human-task-rejected'""").fetchall()
         assert len(evidence) == 1
         assert json.loads(evidence[0][0])["attempt"] == 1 and "stable" not in evidence[0][0]
+        assert json.loads(evidence[0][0])["deferredName"] == "WaitFor/task-review#🚢#1"
         race = db.execute("""SELECT exit_json FROM flows_deferred_completions WHERE execution_id = 'happy'
-            AND deferred_name = 'raceAll/HumanTask/deploy#🚢#2'""").fetchone()[0]
+            AND deferred_name = 'raceAll/HumanTask/task-review#🚢#2'""").fetchone()[0]
         assert json.loads(race)["value"] == {"_tag": "answered", "value": ["canary", "stable"]}
 
     rejected = run("reject", [question(maxAttempts=2)])
@@ -157,22 +165,99 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-review-") as scratch:
                                  "message": '"approval" was asked 2 times without an answer it could accept.'}
     assert run("reject") == rejected and clocks("reject") == []
 
+    replay = run("replay-verdict", [question(maxAttempts=2)])
+    assert answer(replay["waitingToken"], "wrong") == "Completed"
+    replay = run("replay-verdict")
+    prior_reason = "the recorded refusal from the first validator"
+    with sqlite3.connect(state) as db:
+        changed = db.execute("""UPDATE flows_deferred_completions SET exit_json = json_set(exit_json,'$.value.rejection',?)
+            WHERE execution_id = 'replay-verdict' AND deferred_name LIKE 'blood/approval-verdict/%'""", (prior_reason,))
+        assert changed.rowcount == 1
+    assert answer(replay["waitingToken"], "also wrong") == "Completed"
+    replay = run("replay-verdict")
+    assert replay["cause"]["rejections"] == ["attempt 1: " + prior_reason, "attempt 2: The answer must be a boolean."]
+    assert run("replay-verdict") == replay
+
+    over_budget = run("over-budget", [question(kind="ask", maxAttempts=2)])
+    inject_completion(over_budget["waitingToken"], {"_id": "Exit", "_tag": "Success", "value": "x" * 131073})
+    reasked = run("over-budget")
+    assert reasked["status"] == "suspended" and parts(reasked["waitingToken"])[-1] == "WaitFor/approval#2"
+    assert answer(reasked["waitingToken"], "short") == "Completed"
+    assert run("over-budget") == {"status": "completed", "outputs": [{"id": "review", "value": "short"}]}
+
+    corrupt = run("corrupt-approval", [question()])
+    inject_completion(corrupt["waitingToken"], {"_id": "Exit", "_tag": "Failure",
+                                                "cause": {"_id": "Cause", "reasons": []}})
+    assert ready()["corrupt-approval"] == "approval"
+    run("corrupt-approval", error="invalid_result")
+    assert snapshot("corrupt-approval")[:3] == ("suspended", "quarantine", None)
+    assert "corrupt-approval" not in ready()
+
     shared_question = question("shared")
     shared = run("shared", [shared_question, step("second", "system/human-task", shared_question["input"], ("review",))])
     assert answer(shared["waitingToken"], False) == "Completed"
     assert run("shared") == {"status": "completed", "outputs": [
         {"id": "review", "value": False}, {"id": "second", "value": False}]}
 
+    nullable = run("nullable", [question(kind="json", schema={"type": "string", "nullable": True})])
+    assert answer(nullable["waitingToken"], None) == "Completed"
+    assert run("nullable") == {"status": "completed", "outputs": [{"id": "review", "value": None}]}
+
     timeout = run("timeout", [question(timeoutMs=300)])
     wait_until = timeout["wakeAt"]
     if time.time_ns() // 1_000_000 < wait_until:
         time.sleep(max(0, (wait_until - time.time_ns() // 1_000_000) / 1000) + 0.02)
+    assert answer(timeout["waitingToken"], True) == "NotWaiting"
+    inject_completion(timeout["waitingToken"], {"_id": "Exit", "_tag": "Success", "value": True}, at=wait_until)
     assert ready()["timeout"] == "approval"
     expired = run("timeout")
     assert expired["status"] == "failed" and expired["cause"]["code"] == "timeout"
     assert expired["cause"]["attempts"] == 1 and expired["cause"]["rejections"] == []
     assert answer(timeout["waitingToken"], True) == "NotWaiting"
     assert run("timeout") == expired and clocks("timeout")[0][2] >= wait_until
+    with sqlite3.connect(state) as db:
+        late = db.execute("""SELECT consumed_at_ms FROM flows_deferred_completions WHERE execution_id = 'timeout'
+            AND deferred_name = 'WaitFor/approval#1'""").fetchone()
+        assert late[0] >= wait_until
+
+    future = run("future-approval", [question(timeoutMs=30000)])
+    inject_completion(future["waitingToken"], {"_id": "Exit", "_tag": "Success", "value": True}, at=future["wakeAt"])
+    assert "future-approval" not in ready()
+
+    watch = run("watch", [question(timeoutMs=6000)])
+    assert answer(watch["waitingToken"], "refused") == "Completed"
+    reasked_by_watch = run("watch")
+    assert reasked_by_watch["wakeAt"] == watch["wakeAt"]
+    watcher_log = home / "watch.log"
+    watcher_errors = home / "watch.err"
+
+    def timeout_reported():
+        lines = watcher_log.read_text().split("\n")[:-1]
+        return any(row == {"runId": "watch", "reason": "approval", "status": "failed"}
+                   for line in lines if line for row in json.loads(line)["runs"])
+
+    with watcher_log.open("wb") as output, watcher_errors.open("wb") as errors:
+        watcher = subprocess.Popen([binary, "workflow-watch", state, observations], stdin=subprocess.PIPE,
+                                   stdout=output, stderr=errors)
+        try:
+            watcher.stdin.write(json.dumps({"hostId": host, "pollMillis": 50}).encode())
+            watcher.stdin.close()
+            limit = time.monotonic() + 15
+            while time.monotonic() < limit and not timeout_reported():
+                assert watcher.poll() is None, watcher_errors.read_text()
+                time.sleep(0.025)
+            assert snapshot("watch")[0] == "failed"
+            assert timeout_reported()
+        finally:
+            if watcher.poll() is None:
+                watcher.terminate()
+                try:
+                    watcher.wait(3)
+                except subprocess.TimeoutExpired:
+                    watcher.kill()
+                    watcher.wait(3)
+    assert run("watch")["cause"]["attempts"] == 2
+    assert run("watch")["cause"]["rejections"] == ["attempt 1: The answer must be a boolean."]
     immediate = run("zero", [question(timeoutMs=0)])
     assert immediate["status"] == "failed" and immediate["cause"]["code"] == "timeout"
 
