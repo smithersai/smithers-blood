@@ -3,6 +3,8 @@ namespace smithers.journal;
 pub service AttemptJournal {
     fn started(db: smithers.sqlite.Connection, id: smithers.run_store.AttemptId,
         request: smithers.run_store.AttemptStart, now: u64) -> u64 fails { smithers.sqlite.Error, JournalError };
+    fn finished(db: smithers.sqlite.Connection, id: smithers.run_store.AttemptId,
+        request: smithers.run_store.AttemptStart, state: str, now: u64) -> u64 fails { smithers.sqlite.Error, JournalError };
 }
 
 @derive(std.Json)
@@ -13,6 +15,16 @@ priv struct AttemptStarted {
     pub step_key_digest: str,
     pub attempt: u64,
     pub tier: str,
+}
+
+@derive(std.Json)
+priv struct AttemptFinished {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "stepKeyDigest")
+    pub step_key_digest: str,
+    pub attempt: u64,
+    pub state: str,
 }
 
 @derive(std.Json)
@@ -27,22 +39,48 @@ pub layer AttemptJournal.Sqlite: AttemptJournal needs { Redaction, smithers.sqli
     fn started(db: smithers.sqlite.Connection, id: smithers.run_store.AttemptId,
         request: smithers.run_store.AttemptStart, now: u64) -> u64 fails { smithers.sqlite.Error, JournalError } {
         require_append_schema(db)?
-        let source = request.source_id
-        let attempt = id.attempt
-        let digest = id.step_key_digest
-        let body = std.json.encode(AttemptStarted {
-            run_id: id.run_id.clone(), step_key_digest: digest.clone(), attempt, tier: request.tier.clone(),
-        })
-        let meta = std.json.encode(AttemptJournalMeta { lineage_id: request.lineage_id.clone(), cache_key: request.cache_key.clone() })
-        let event = try {
-            prepare_event(id.run_id, EventInput {
-                source_id: "$source:attempt:$digest:$attempt:started", source_seq: .Some(0),
-                event_type: "flows.engine.attempt-started", payload: std.json.Value.parse(body)?, meta: std.json.Value.parse(meta)?,
-            })?
-        } catch { std.json.Bad { .. } => fail JournalError.InvalidEvent, _ => ? }
-        let receipt = append_in(db, event, now)?
-        // A fresh row cannot reuse an earlier publication for this identity.
-        if receipt.tag != "Accepted" { fail JournalError.IdempotencyConflict }
-        receipt.seq
+        publish_attempt_event(db, attempt_started_event(id, request)?, now)?
     }
+
+    fn finished(db: smithers.sqlite.Connection, id: smithers.run_store.AttemptId,
+        request: smithers.run_store.AttemptStart, state: str, now: u64) -> u64 fails { smithers.sqlite.Error, JournalError } {
+        require_append_schema(db)?
+        let started = attempt_started_event(id, request)?
+        let receipt = existing_receipt(db, started, 0, event_id(started.run_id, started.source_id, 0))?
+        if receipt.is_none() { fail JournalError.IdempotencyConflict }
+        let body = std.json.encode(AttemptFinished {
+            run_id: id.run_id.clone(), step_key_digest: id.step_key_digest.clone(), attempt: id.attempt, state: state.clone(),
+        })
+        publish_attempt_event(db, attempt_event(id, request, "finished", "flows.engine.attempt-finished", body)?, now)?
+    }
+}
+
+priv fn attempt_started_event(id: smithers.run_store.AttemptId, request: smithers.run_store.AttemptStart) -> PreparedEvent
+    needs { Redaction } fails { JournalError } {
+    let body = std.json.encode(AttemptStarted {
+        run_id: id.run_id.clone(), step_key_digest: id.step_key_digest.clone(), attempt: id.attempt, tier: request.tier.clone(),
+    })
+    attempt_event(id, request, "started", "flows.engine.attempt-started", body)?
+}
+
+priv fn attempt_event(id: smithers.run_store.AttemptId, request: smithers.run_store.AttemptStart, phase: str,
+    kind: str, body: str) -> PreparedEvent needs { Redaction } fails { JournalError } {
+    let source = request.source_id
+    let attempt = id.attempt
+    let digest = id.step_key_digest
+    let meta = std.json.encode(AttemptJournalMeta { lineage_id: request.lineage_id.clone(), cache_key: request.cache_key.clone() })
+    try {
+        prepare_event(id.run_id, EventInput {
+            source_id: "$source:attempt:$digest:$attempt:$phase", source_seq: .Some(0), event_type: kind.clone(),
+            payload: std.json.Value.parse(body)?, meta: std.json.Value.parse(meta)?,
+        })?
+    } catch { std.json.Bad { .. } => fail JournalError.InvalidEvent, _ => ? }
+}
+
+priv fn publish_attempt_event(db: smithers.sqlite.Connection, event: PreparedEvent, now: u64) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let receipt = append_in(db, event, now)?
+    // A new state transition cannot reuse an earlier publication for this identity.
+    if receipt.tag != "Accepted" { fail JournalError.IdempotencyConflict }
+    receipt.seq
 }

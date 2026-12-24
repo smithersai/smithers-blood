@@ -439,6 +439,18 @@ try {
       meta: { lineageId: admission.lineageId, cacheKey: admission.cacheKey },
     }), owner)
     assert.deepEqual(reused, { _tag: "Duplicate", seq: admitted.seq, sourceSeq: 0, status: "committed" })
+    const settled = invoke("settle", attemptId, { admission, outcome: { recorded: true } })
+    assert.equal(settled._tag, "Settled")
+    const terminal = yield* attempts.get(attemptId)
+    assert.equal(terminal._tag, "Some")
+    assert.equal(terminal.value.state, "succeeded")
+    assert.deepEqual(JSON.parse(JSON.stringify(terminal.value.outcome)), { recorded: true })
+    const duplicatedSettlement = yield* journal.emitDurable(new modules.journalEvent.Input({
+      runId, sourceId: `${admission.sourceId}:attempt:${attemptId.stepKeyDigest}:1:finished`, sourceSeq: 0,
+      eventType: "flows.engine.attempt-finished", payload: { ...attemptId, state: "succeeded" },
+      meta: { lineageId: admission.lineageId, cacheKey: admission.cacheKey },
+    }), owner)
+    assert.deepEqual(duplicatedSettlement, { _tag: "Duplicate", seq: settled.seq, sourceSeq: 0, status: "committed" })
     for (const [stepKeyDigest, numbers] of [
       ["fresh-survivor", []], ["gapped-survivor", [2, 3, 9]], ["retained-survivor", [32, 33]],
       ["pruned-survivor", [33, 34]],

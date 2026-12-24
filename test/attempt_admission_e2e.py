@@ -31,6 +31,11 @@ def admit(step, *, attempt=1, body=request, run_id=run, error=None):
     return call("attempts", "admit", run_id, args=("--step", step, "--attempt", str(attempt)), body=body, error=error)
 
 
+def settle(step, *, attempt=1, admission=request, error=None, **fields):
+    return call("attempts", "settle", run, args=("--step", step, "--attempt", str(attempt)),
+                body={"admission": admission, **fields}, error=error)
+
+
 def digest(text):
     return sha256(text.encode()).hexdigest()
 
@@ -107,4 +112,61 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempt-admission-") as direct
         assert peer.execute("SELECT count(*) FROM flows_attempts WHERE step_key_digest = ?", (duplicate,)).fetchone() == (0,)
         assert peer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (run,)).fetchone() == (3,)
 
-print("Fresh attempt admission passed ownership, contention, WAL visibility, and journal rollback checks.")
+        assert settle(digest("missing"), outcome=None) == {"_tag": "NotFound"}
+        assert settle(step, admission={**request, "owner": {**owner, "nonce": "foreign"}}, outcome=None) == {"_tag": "FenceLost"}
+        settle(step, error="invalid_attempt")
+        settle(step, admission={**request, "lineageId": "wrong-lineage"}, outcome=None, error="persistence_failed")
+        peer.executescript("""
+            CREATE TRIGGER refuse_attempt_finish BEFORE INSERT ON flows_journal_events
+            WHEN NEW.event_type = 'flows.engine.attempt-finished'
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects the completion entry'); END;
+        """)
+        failure = settle(step, outcome=None, error="persistence_failed")
+        assert failure["stage"] == "journal" and failure["sqliteCode"] & 255 == 19
+        assert call("attempts", "get", run, args=("--step", step, "--attempt", "1"))["attempt"] == row
+        peer.execute("DROP TRIGGER refuse_attempt_finish")
+        peer.commit()
+        peer.execute("BEGIN")
+        assert peer.execute("SELECT state FROM flows_attempts WHERE step_key_digest = ?", (step,)).fetchone() == ("running",)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            finishes = list(pool.map(lambda _: settle(step, outcome=None), range(16)))
+        assert finishes.count({"_tag": "Settled", "seq": 3}) == 1
+        assert finishes.count({"_tag": "StateChanged"}) == 15
+        assert peer.execute("SELECT state FROM flows_attempts WHERE step_key_digest = ?", (step,)).fetchone() == ("running",)
+        assert peer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = ?", (run,)).fetchone() == (3,)
+        peer.rollback()
+        terminal = call("attempts", "get", run, args=("--step", step, "--attempt", "1"))["attempt"]
+        assert terminal["state"] == "succeeded" and terminal["outcome"] is None and "error" not in terminal
+        fact = peer.execute("SELECT source_id, payload_json, emitted_at_ms FROM flows_journal_events WHERE run_id = ? AND seq = 3",
+                            (run,)).fetchone()
+        assert fact[0] == f'{request["sourceId"]}:attempt:{step}:1:finished'
+        assert json.loads(fact[1]) == {"runId": run, "stepKeyDigest": step, "attempt": 1, "state": "succeeded"}
+        assert fact[2] == terminal["finishedAtMs"]
+
+        call("journal", "save-checkpoint", run, body={"owner": owner, "seq": 2, "state": {}})
+        assert call("journal", "compact", run, body={"owner": owner, "upTo": 2})["deleted"] == 2
+        action_error = {"_tag": "FixtureFailure", "reason": "typed"}
+        failed = call("attempts", "settle", run, args=("--step", rejected, "--attempt", "2"), body={
+            "admission": {**request, "tier": "irreversible", "keyed": True}, "error": action_error,
+        })
+        assert failed == {"_tag": "Settled", "seq": 4}
+        failed_row = call("attempts", "get", run, args=("--step", rejected, "--attempt", "2"))["attempt"]
+        assert failed_row["state"] == "failed" and "outcome" not in failed_row
+        assert failed_row["error"] == {"reasons": [{"_tag": "Fail", "error": action_error}]}
+
+        crossing = digest("retained-crossing")
+        assert admit(crossing) == {"_tag": "Started", "seq": 5}
+        call("attempts", "patch", run, args=("--step", crossing, "--attempt", "1"), body={
+            "owner": owner, "patch": {"outcome": {"crossing": "retained"}},
+        })
+        assert settle(crossing, outcome={"crossing": "overwritten"}) == {"_tag": "StateChanged"}
+        unadopted = digest("unadopted")
+        assert admit(unadopted) == {"_tag": "Started", "seq": 6}
+        successor = {"hostId": "next", "pid": 24, "nonce": "successor"}
+        assert call("runs", "claim-and-own", run, body={
+            "owner": successor, "nowMs": 40050, "expected": {"status": "running", "owner": owner, "heartbeatAtMs": 10},
+            "evidence": {"kind": "lease-expired", "expectedOwner": owner, "checkedAtMs": 40050},
+        }) == {"_tag": "Activated"}
+        assert settle(unadopted, admission={**request, "owner": successor}, outcome=None) == {"_tag": "FenceLost"}
+
+print("Attempt admission and settlement passed ownership, contention, WAL, archived receipts, and rollback checks.")
