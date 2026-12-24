@@ -1,0 +1,101 @@
+namespace smithers.run_store;
+
+@derive(Copy, Eq)
+priv enum WakePhase { Terminal, Invalid, Claimed { at: u64 }, Owned { at: u64 }, Immediate, Parked }
+
+priv fn wake_phase(status: str, claim: Option<u64>, heartbeat: Option<u64>, cancelled: bool) -> WakePhase {
+    if terminal_status(status) { return .Terminal }
+    if claim is .Some(at) { return .Claimed { at } }
+    if status == "running" {
+        if heartbeat is .Some(at) { return .Owned { at } }
+        return .Invalid
+    }
+    if status == "pending" || cancelled { return .Immediate }
+    .Parked
+}
+
+priv fn anticipated_lease_wake(stamp: u64, now: u64) -> u64 {
+    std.num.max(now, std.num.min(stamp + heartbeat_stale_ms, max_safe))
+}
+
+priv fn waiting_reason(db: smithers.sqlite.Connection, run_id: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT waiting_reason FROM main.flows_runs WHERE run_id = ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    let reason = smithers.sqlite.text(stmt, 0, 128)?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    move reason
+}
+
+priv fn pending_wake(db: smithers.sqlite.Connection, run_id: str, now: u64) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let reason = waiting_reason(db, run_id)?
+    if reason == .Some("quarantine") { return .None }
+    if reason == .Some("released") { return .Some(now) }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT EXISTS (
+            SELECT 1 FROM main.flows_deferred_completions WHERE execution_id = ?1 AND consumed_at_ms IS NULL
+        ), (
+            SELECT MIN(due_at_ms) FROM main.flows_clock_deadlines WHERE execution_id = ?1 AND completed_at_ms IS NULL
+        )
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail location_failure() }
+    let reply = smithers.sqlite.natural(stmt, 0)?
+    let clock = smithers.sqlite.natural(stmt, 1)?
+    if !(reply == .Some(0) || reply == .Some(1)) || (clock ?? 0) > max_safe || smithers.sqlite.next(stmt)? {
+        fail RunStoreError.DecodeFailed
+    }
+    if reply == .Some(1) { return .Some(now) }
+    if clock is .Some(due) { return .Some(std.num.max(due, now)) }
+    .None
+}
+
+priv fn next_wake_in(db: smithers.sqlite.Connection, run_id: str, now: u64) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let .Some(row) = ownership_row(db, run_id)? else { return .None }
+    match wake_phase(row.status, row.claimed_at_ms, row.heartbeat_at_ms, row.cancel_requested_at_ms.is_some()) {
+        .Terminal => .None,
+        .Invalid => fail RunStoreError.DecodeFailed,
+        .Claimed { at } | .Owned { at } => .Some(anticipated_lease_wake(at, now)),
+        .Immediate => .Some(now),
+        .Parked => pending_wake(db, run_id, now)?,
+    }
+}
+
+priv fn read_next_wake(path: str, run_id: str, now: u64) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let wake = next_wake_in(db, run_id, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    wake
+}
+
+test "next wake phase preserves claim and owner precedence and a safe epoch" (seed: u64, mut tape: std.Tape) {
+    let state = tape.pick(6)
+    let status = ["completed", "failed", "cancelled", "pending", "running", "suspended"][state]
+    let mask = tape.pick(4)
+    let stamp = tape.draw<u64>() & max_safe
+    let now = tape.draw<u64>() & max_safe
+    let claim: Option<u64> = if mask & 1 != 0 { .Some(stamp) } else { .None }
+    let heartbeat: Option<u64> = if state == 4 { .Some(stamp) } else { .None }
+    let expected: WakePhase = match (state, mask) {
+        (0 | 1 | 2, _) => .Terminal,
+        (_, 1 | 3) => .Claimed { at: stamp },
+        (4, _) => .Owned { at: stamp },
+        (3, _) | (5, 2) => .Immediate,
+        (5, _) => .Parked,
+        _ => .Terminal,
+    }
+    assert wake_phase(status, claim, heartbeat, mask & 2 != 0) == expected
+    let mathematical = stamp + 30000
+    let want = if mathematical > max_safe { max_safe } else if mathematical < now { now } else { mathematical }
+    assert anticipated_lease_wake(stamp, now) == want
+    assert anticipated_lease_wake(max_safe, 0) == max_safe
+}
