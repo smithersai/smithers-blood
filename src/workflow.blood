@@ -22,6 +22,7 @@ pub struct Definition {
 pub enum WorkflowError {
     InvalidDefinition, PlanChanged, UnknownAction, Busy, FenceLost, UnresolvedAttempt,
     InvalidResult, OutputLimit, PersistenceFailed, ClockUnavailable,
+    WaitForRequestInvalid { code: WaitFailure },
 }
 
 @derive(std.Json)
@@ -89,6 +90,8 @@ pub struct RunResult {
     pub failed_step: Option<str> = .None,
     @std.Json(raw: true, omit_empty: true)
     pub cause: str = "",
+    @std.Json(rename: "waitingToken", omit_empty: true)
+    pub waiting_token: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -113,13 +116,14 @@ priv struct Prepared {
     graph: smithers.scheduling.Graph,
     declarations: Vec<ActionDeclaration>,
     inputs: Vec<str>,
+    waits: Vec<Option<smithers.deferred.Address>>,
     key: str,
     positions: std.SecureMap<str, u64>,
 }
 
 const result_budget: u64 = 2 * 1024 * 1024;
 
-priv fn prepare(definition: Definition) -> Prepared needs { Actions, smithers.keys.Digest, std.sys.Random }
+priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions, smithers.keys.Digest, std.sys.Random }
     fails { WorkflowError, std.sys.IoError } {
     if !smithers.run_store.durable_identifier(definition.name) || definition.steps.len() > smithers.scheduling.maximum_plan_nodes {
         fail WorkflowError.InvalidDefinition
@@ -127,24 +131,31 @@ priv fn prepare(definition: Definition) -> Prepared needs { Actions, smithers.ke
     let nodes: Vec<smithers.scheduling.PlanNode> = []
     let declarations: Vec<ActionDeclaration> = []
     let inputs: Vec<str> = []
+    let waits: Vec<Option<smithers.deferred.Address>> = []
     let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
     for index in 0..definition.steps.len() {
         let step = definition.steps[index]
         if !smithers.run_store.durable_identifier(step.node.id) || !smithers.run_store.durable_identifier(step.action) {
             fail WorkflowError.InvalidDefinition
         }
-        let .Some(declaration) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
+        let declaration = if step.action == wait_for_action {
+            ActionDeclaration { version: "1", replayable: true }
+        } else {
+            let .Some(found) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
+            move found
+        }
         if !smithers.run_store.durable_identifier(declaration.version) { fail WorkflowError.InvalidDefinition }
         if declaration.effect_kind is .Some(kind) &&
             (declaration.replayable || !smithers.run_store.effect_kind_allowed(kind, "irreversible", false)) {
             fail WorkflowError.InvalidDefinition
         }
-        if step.retry is .Some(policy) && (!declaration.replayable || !smithers.retry.valid(policy)) {
+        if step.retry is .Some(policy) && (step.action == wait_for_action || !declaration.replayable || !smithers.retry.valid(policy)) {
             fail WorkflowError.InvalidDefinition
         }
         let input = try { smithers.canonical.encode(smithers.canonical.parse(step.input)?)? } catch {
             _ => fail WorkflowError.InvalidDefinition,
         }
+        waits.push(if step.action == wait_for_action { .Some(wait_target(input, definition.name, run_id)?) } else { .None })
         positions.insert(step.node.id.clone(), index)
         nodes.push(step.node.clone())
         declarations.push(move declaration)
@@ -158,7 +169,7 @@ priv fn prepare(definition: Definition) -> Prepared needs { Actions, smithers.ke
         smithers.scheduling.PlanError { .. } => fail WorkflowError.InvalidDefinition,
         _ => ?,
     }
-    Prepared { graph: move graph, declarations: move declarations, inputs: move inputs, key: move key, positions: move positions }
+    Prepared { graph: move graph, declarations: move declarations, inputs: move inputs, waits: move waits, key: move key, positions: move positions }
 }
 
 priv fn load_or_create(run_id: str, state: RunState) -> smithers.run_store.RunDocument needs { smithers.run_store.RunStore }
@@ -196,9 +207,9 @@ priv fn claim(request: RunRequest, row: smithers.run_store.Metadata) needs { smi
 
 pub fn run(request: RunRequest) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
-    let prepared = prepare(request.definition)?
+    let prepared = prepare(request.definition, request.run_id)?
     let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
         definition: request.definition.clone() }
     let record = load_or_create(request.run_id, state)?
@@ -247,6 +258,7 @@ priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> s
             workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), result: .Some(result.clone()) })),
         guard: .Some(move guard),
         acknowledge_cancellation: result.status == "cancelled",
+        clear_waiting: if has_event_wait(state.definition) { .Some(true) } else { .None },
     })?
 }
 
@@ -263,7 +275,7 @@ priv fn finish(request: RunRequest, state: RunState, move result: RunResult) -> 
 
 priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, ActionLease, std.tasks.Tasks, std.sys.Clock }
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, ActionLease, std.tasks.Tasks, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let graph = prepared.graph
     let policy = try { smithers.scheduling.make(smithers.scheduling.Concurrency { steps: .Some(1), agents: .Some(1) })? }
@@ -287,7 +299,13 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
             let .Some(item) = slots[index] else { fail WorkflowError.InvalidDefinition }
             dependencies.push(item.clone())
         }
-        match dispatch(request, step, prepared.declarations[order], prepared.inputs[order], dependencies, result_budget - bytes)? {
+        let remaining = result_budget - bytes
+        let dispatched = if prepared.waits[order] is .Some(address) {
+            await_workflow_event(request.owner, address, step.node.id, remaining)?
+        } else {
+            dispatch(request, step, prepared.declarations[order], prepared.inputs[order], dependencies, remaining)?
+        }
+        match move dispatched {
             .Succeeded { value } => {
                 let artifact = StepValue { id: step.node.id.clone(), value: move value }
                 bytes += std.json.encode(artifact).len()
@@ -298,6 +316,9 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
                 return finish(request, state, RunResult { status: "failed", failed_step: .Some(step.node.id.clone()),
                     cause: move error, outputs: move outputs })?
             },
+            .Parked { token } => {
+                return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token) }
+            },
             .Cancelled => {
                 return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })?
             },
@@ -307,7 +328,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
     finish(request, state, RunResult { status: "completed", outputs: move outputs })?
 }
 
-priv enum DispatchResult { Succeeded { value: str }, Failed { error: str }, Cancelled }
+priv enum DispatchResult { Succeeded { value: str }, Failed { error: str }, Parked { token: str }, Cancelled }
 
 priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration, input: str,
     dependencies: Vec<StepValue>, remaining: u64) -> DispatchResult

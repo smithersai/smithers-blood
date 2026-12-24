@@ -4,7 +4,7 @@ namespace smithers.run_store;
 priv enum CancelGuard { Allow, Absent, Present }
 
 priv fn validate_transition(input: Transition) -> CancelGuard fails { RunStoreError } {
-    if !status_valid(input.to_status) { fail RunStoreError.InvalidRun }
+    if !status_valid(input.to_status) || (input.clear_waiting == .Some(true) && !terminal_status(input.to_status)) { fail RunStoreError.InvalidRun }
     if input.state_json is .Some(state) { validate_state(state)? }
     let guard = input.guard ?? TransitionGuard {}
     if guard.restore_pending == .Some(false) ||
@@ -46,8 +46,11 @@ priv fn update_owned_run(db: smithers.sqlite.Connection, run_id: str, input: Tra
     let clearing = if input.to_status == "running" { "" } else {
         "owner_host_id = NULL, owner_pid = NULL, owner_nonce = NULL, heartbeat_at_ms = NULL, $clear_claim_columns,"
     }
+    let waiting = if input.clear_waiting == .Some(true) {
+        "waiting_reason = NULL, waiting_token = NULL, waiting_wake_at_ms = NULL, waiting_request = NULL,"
+    } else { "" }
     let finished: Option<u64> = if terminal_status(input.to_status) { .Some(now) } else { .None }
-    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET $clearing
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET $clearing $waiting
         status = ?5, finished_at_ms = ?6, state_json = coalesce(?7, state_json) WHERE $owned_run RETURNING 1")?
     defer smithers.sqlite.finalize(move stmt)?
     bind_fence(stmt, run_id, input.owner)?
@@ -73,17 +76,20 @@ priv fn transition_run(path: str, run_id: str, input: Transition, guard: CancelG
     let previous = read_position(db)?
     if input.acknowledge_cancellation && !write_acknowledgement(db, run_id, input.owner, timestamp()?)? { fail location_failure() }
     update_owned_run(db, run_id, input, now)?
-    if input.to_status != "running" {
-        Consensus.release(db, run_id, input.owner, .None)?
-        record_ownership(db, run_id, .Released, input.owner, .None, now)?
-        if row.claim is .Some(claimant) {
-            Consensus.release(db, run_id, claimant, .None)?
-            record_ownership(db, run_id, .Released, claimant, row.claimed_at_ms, now)?
-        }
-    }
+    if input.to_status != "running" { release_transition(db, run_id, row, input.owner, now)? }
     let _ = revision_published(db, run_id, previous)?
     smithers.sqlite.execute(db, "COMMIT")?
     .Transitioned
+}
+
+priv fn release_transition(db: smithers.sqlite.Connection, run_id: str, row: Metadata, owner: Owner, now: u64)
+    needs { Consensus, smithers.journal.OwnershipJournal } fails { smithers.sqlite.Error, RunStoreError } {
+    Consensus.release(db, run_id, owner, .None)?
+    record_ownership(db, run_id, .Released, owner, .None, now)?
+    if row.claim is .Some(claimant) {
+        Consensus.release(db, run_id, claimant, .None)?
+        record_ownership(db, run_id, .Released, claimant, row.claimed_at_ms, now)?
+    }
 }
 
 test "owned transition cancellation guard uses request presence, including time zero" (seed: u64, mut tape: std.Tape) {

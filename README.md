@@ -53,6 +53,8 @@ The SQLite worker renews the run's lease during a compiled action. A scoped task
 
 Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to stop at a safe boundary after cancellation or lost ownership. The worker records a cancellation acknowledgement and retains previously completed outputs. An interrupted attempt remains in its last recorded state. The settlement transaction checks cancellation and both owner fences before writing a new result or completion entry. Outside effects that require exclusive ownership need their own fence.
 
+A step with action `system/wait-for` accepts input `{"name":"review"}` or an absolute `{"token":"…"}` addressed to the same flow and execution. At an unresolved wait, the worker commits the waiting token and releases its lease in the same transaction. The workflow command returns `status: "suspended"` and `waitingToken`. Submit that token with `deferred signal`, then call the workflow command again with the same run ID and host ID to resume. The first recorded value feeds dependent steps, including after a restart. A stored failure ends the workflow with its cause. This path requires the pinned engine migrations that include deferred consumption.
+
 A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
 
 ## Run Blood Code Mode
@@ -453,6 +455,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowRetry.lean` checks the integer-millisecond schedule in `retry_window`, wake classification in `await_retry`, and expiration admission in `start_attempt`. The fixture kills a worker during backoff, then checks that the replacement keeps the original schedule and the retry expires if the replacement starts too late. A separate SQLite lock fixture checks that a blocked admission cannot use a timestamp sampled before acquiring its write lock.
 
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
+
+`WorkflowWait.lean` models the fence and cancellation decisions in `wait_route` and the park, replay, and lease updates in `await_event`. It assumes serialized SQLite writers and atomic commit. The native tests restart an execution across two waits, race a signal with a fresh driver, replay a recorded interruption, and recover from an injected failure to journal consumption.
 
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
 

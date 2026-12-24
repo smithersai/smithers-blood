@@ -1,7 +1,7 @@
 // Run from the pinned Smithers checkout after installing its dependencies.
 import assert from "node:assert/strict"
 import { Database } from "bun:sqlite"
-import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -82,10 +82,40 @@ try {
     assert.deepEqual(native("signal", { token: token(reverse), value: "cannot overwrite" }), {
       _tag: "Existing", completion: encoded(original.row),
     })
+    const observations = join(scratch, "observations")
+    mkdirSync(observations)
+    const request = { runId: "engine-migrated-park", hostId: "local", definition: {
+      name: address.flowName,
+      steps: [{ node: { id: "review", kind: "step", priority: 0, dependsOn: [] },
+        action: "system/wait-for", input: { name: "review" } }],
+    } }
+    const drive = (input: object) => {
+      const result = Bun.spawnSync([binary, "workflow-example", filename, observations], {
+        stdin: Buffer.from(JSON.stringify(input)),
+      })
+      assert.equal(result.exitCode, 0, result.stderr.toString())
+      return JSON.parse(result.stdout.toString())
+    }
+    const waiting = drive(request)
+    const parkedAddress = { ...address, executionId: request.runId }
+    assert.equal(waiting.waitingToken, token(parkedAddress))
+    const upstreamPark = await engine((state) => state.waiting(request.runId))
+    assert.deepEqual(Option.getOrThrow(upstreamPark), { runId: request.runId, reason: "event", token: waiting.waitingToken, wakeAt: null })
+    const upstreamSignal = await engine((state) => state.completeDeferred({
+      ...parkedAddress, exit: Exit.succeed({ through: "JavaScript" }), completedAtMs: 47,
+    }))
+    assert.equal(upstreamSignal._tag, "Completed")
+    assert.deepEqual(drive({ runId: request.runId, hostId: request.hostId }), {
+      status: "completed", outputs: [{ id: "review", value: { through: "JavaScript" } }],
+    })
+    const consumed = db.query(`SELECT consumed_at_ms FROM flows_deferred_completions
+      WHERE execution_id = ?`).get(request.runId) as { consumed_at_ms: number | null }
+    assert.equal(typeof consumed.consumed_at_ms, "number")
+
   } finally {
     db.close()
   }
-  console.log("Pinned DurableEngineState read the native winner and the native CLI read the JavaScript completion.")
+  console.log("Pinned DurableEngineState read the native winner and the native runner resumed on a JavaScript completion after a process restart.")
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

@@ -1,0 +1,153 @@
+namespace smithers.run_store;
+
+pub enum WaitOutcome {
+    Parked { token: str },
+    Resolved { result: smithers.deferred.Replay },
+    CancelRequested, FenceLost,
+}
+
+/// A native workflow can release its lease at a durable event rendezvous.
+pub service EventWait {
+    fn await_or_park(owner: Owner, address: smithers.deferred.Address) -> WaitOutcome fails { RunStoreError };
+}
+
+pub layer EventWait.Sqlite(move path: str): EventWait needs {
+    Consensus, smithers.journal.OwnershipJournal, smithers.journal.DeferredJournal,
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn await_or_park(owner: Owner, address: smithers.deferred.Address) -> WaitOutcome fails { RunStoreError } {
+        validate_owner(owner)?
+        let token = try { smithers.deferred.encode_token(address)? } catch { _ => fail RunStoreError.InvalidRun }
+        let now = timestamp()?
+        try { await_event(path, owner, address, token, now)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            smithers.deferred.DeferredError.DecodeFailed => fail RunStoreError.DecodeFailed,
+            smithers.deferred.DeferredError.PersistenceError { stage, code } =>
+                fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+            smithers.deferred.DeferredError.TokenInvalid | smithers.deferred.DeferredError.InvalidInput => fail RunStoreError.InvalidRun,
+            _ => ?,
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum WaitRoute { FenceLost, CancelRequested, Resolve, Park }
+
+priv fn wait_route(held: bool, cancelled: bool, complete: bool) -> WaitRoute {
+    if !held { return .FenceLost }
+    if cancelled { return .CancelRequested }
+    if complete { return .Resolve }
+    .Park
+}
+
+priv fn await_event(path: str, owner: Owner, address: smithers.deferred.Address, token: str, now: u64) -> WaitOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.journal.DeferredJournal,
+        smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, smithers.deferred.DeferredError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, address.run_id)? else { return .FenceLost }
+    let held = row.status == "running" && row.owner == .Some(owner.clone()) && Consensus.holds(db, address.run_id, owner)?
+    let cancelled = row.cancel_requested_at_ms.is_some()
+    match wait_route(held, cancelled, false) {
+        .FenceLost => return .FenceLost,
+        .CancelRequested => return .CancelRequested,
+        _ => (),
+    }
+    if !matches_flow(db, address)? { fail RunStoreError.InvalidRun }
+    let completion = smithers.deferred.read_in(db, address)?
+    let previous = read_position(db)?
+    let outcome: WaitOutcome = match wait_route(held, cancelled, completion.is_some()) {
+        .Resolve => {
+            let .Some(completion) = move completion else { fail location_failure() }
+            let value = smithers.deferred.replay(completion)?
+            record_consumption(db, address, now)?
+            if clear_event_wait(db, address, owner, token)? { let _ = revision_published(db, address.run_id, previous)? }
+            .Resolved { result: move value }
+        },
+        .Park => {
+            park_event_wait(db, address, owner, token)?
+            release_transition(db, address.run_id, row, owner, now)?
+            let _ = revision_published(db, address.run_id, previous)?
+            .Parked { token: token.clone() }
+        },
+        _ => fail location_failure(),
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move outcome
+}
+
+priv fn matches_flow(db: smithers.sqlite.Connection, address: smithers.deferred.Address) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.flows_runs
+        WHERE run_id = ?1 AND json_extract(state_json, '$.flowName') = ?2 COLLATE BINARY")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(address.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(address.flow.clone()))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    true
+}
+
+priv fn park_event_wait(db: smithers.sqlite.Connection, address: smithers.deferred.Address, owner: Owner, token: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET status = 'suspended',
+        owner_host_id = NULL, owner_pid = NULL, owner_nonce = NULL, heartbeat_at_ms = NULL, $clear_claim_columns,
+        finished_at_ms = NULL, waiting_reason = 'event', waiting_wake_at_ms = NULL, waiting_token = ?5, waiting_request = NULL
+        WHERE $owned_run RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, address.run_id, owner)?
+    smithers.sqlite.bind_text(stmt, 5, .Some(token.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn clear_event_wait(db: smithers.sqlite.Connection, address: smithers.deferred.Address, owner: Owner, token: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET
+        waiting_reason = NULL, waiting_wake_at_ms = NULL, waiting_token = NULL, waiting_request = NULL
+        WHERE $owned_run AND waiting_reason = 'event' AND waiting_token = ?5 COLLATE BINARY RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, address.run_id, owner)?
+    smithers.sqlite.bind_text(stmt, 5, .Some(token.clone()))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    true
+}
+
+priv fn mark_consumed(db: smithers.sqlite.Connection, address: smithers.deferred.Address, now: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_deferred_completions SET consumed_at_ms = ?4
+        WHERE flow_name = ?1 AND execution_id = ?2 AND deferred_name = ?3 AND consumed_at_ms IS NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(address.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(address.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(address.name.clone()))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(now))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    true
+}
+
+priv fn record_consumption(db: smithers.sqlite.Connection, address: smithers.deferred.Address, now: u64)
+    needs { smithers.journal.DeferredJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    if !mark_consumed(db, address, now)? { return }
+    try { smithers.journal.DeferredJournal.record_consumption(db, address, now)? } catch {
+        smithers.sqlite.Error { code, .. } => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+        smithers.journal.JournalError.SinkFailed { stage, code } => fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+        _ => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+    }
+}
+
+test "park and replay share one ownership and cancellation decision table" (seed: u64, mut tape: std.Tape) {
+    let flags = tape.pick(8)
+    let oracle: Vec<WaitRoute> = [.FenceLost, .Park, .FenceLost, .CancelRequested,
+        .FenceLost, .Resolve, .FenceLost, .CancelRequested]
+    assert wait_route(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0) == oracle[flags]
+}
