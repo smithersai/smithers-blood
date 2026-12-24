@@ -113,4 +113,29 @@ with tempfile.TemporaryDirectory(prefix="smithers-submit-") as scratch:
     assert success(call(submit, cancel))["status"] == "cancelled"
     assert sorted(file.read_text() for file in observations.iterdir()) == actions
 
-print("Workflow submit passed concurrent idempotence, plan conflicts, attachment, cancellation, and separate native dispatch.")
+    submit_child = [binary, "workflow-child-submit", db, observations]
+    callee = {**definition("child\nresult"), "name": "child/child"}
+    child = {"parentRunId": "child-parent-1", "nodeId": "root.flow.map",
+             "payload": {"value": 4}, "definition": callee}
+    missing = call(submit_child, child)
+    refused(missing, "not_found_row")
+    success(call(submit, {"runId": "child-parent-1", "definition": {"name": "ChildParent", "steps": []}}))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        children = list(pool.map(lambda _: success(call(submit_child, child)), range(5)))
+    child_id = "de42e9de2118e15f0849d62ff3dd52fdb48ceec24692f9caef86b023d35af875"
+    assert all(row == children[0] for row in children)
+    assert children[0]["runId"] == child_id and children[0]["status"] == "pending"
+    refused(call(submit_child, {**child, "definition": {**callee, "steps": []}}), "plan_changed")
+    assert success(call(submit_child, {**child, "payload": {"value": 5}}))["runId"] != child_id
+    assert success(call(submit_child, {**child, "nodeId": "root.flow.child"}))["runId"] != child_id
+    pair = success(call(submit_child, {**child, "payload": {"x": 1, "y": 2}}))
+    assert success(call(submit_child, {**child, "payload": {"y": 2, "x": 1}})) == pair
+    with sqlite3.connect(db) as sql:
+        assert sql.execute("SELECT parent_run_id, owner_pid, status FROM flows_runs WHERE run_id = ?", (child_id,)).fetchone() == (
+            "child-parent-1", None, "pending")
+    assert success(call(drive, {"runId": child_id, "hostId": "submit-fixture"})) == {
+        "status": "completed", "outputs": [{"id": "count", "value": 2}],
+    }
+    assert success(call(submit_child, child)) == {**children[0], "status": "completed"}
+
+print("Workflow submit passed concurrent idempotence, plan conflicts, child identity, cancellation, and separate native dispatch.")
