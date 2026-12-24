@@ -49,10 +49,7 @@ priv fn check_rewind_owner(db: smithers.sqlite.Connection, run: str, owner: Opti
         if attached { return }
         fail SnapshotStoreError.FenceLost
     }
-    // Blood workflow rows have additional execution projections. Those
-    // projections need their own rewind transaction before this entry point
-    // can accept a native run with a compiled workflow.
-    if smithers.sqlite.natural(stmt, 4)? == .Some(1) { fail SnapshotStoreError.Invalid }
+    if attached && smithers.sqlite.natural(stmt, 4)? == .Some(1) { fail SnapshotStoreError.Invalid }
     if attached && smithers.sqlite.natural(stmt, 0)? == .Some(1) { return }
     let .Some(expected) = owner else { fail SnapshotStoreError.FenceLost }
     if smithers.sqlite.text(stmt, 1, max_field)? != .Some(expected.host_id.clone()) ||
@@ -119,12 +116,62 @@ priv fn archive_rewind_tail(db: smithers.sqlite.Connection, run: str, cut: i64, 
 priv fn rewind_run_state(db: smithers.sqlite.Connection, run: str, frame: Frame)
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, SnapshotStoreError } {
-    let .Some(state) = state_in(db, run, frame)? else { return }
+    let current = {
+        let stmt = smithers.sqlite.prepare(db, "SELECT state_json FROM main.flows_runs WHERE run_id=?1")?
+        defer smithers.sqlite.finalize(move stmt)?
+        smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+        if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.FenceLost }
+        let .Some(raw) = smithers.sqlite.text(stmt, 0, smithers.run_store.maximum_state_bytes)? else {
+            fail SnapshotStoreError.DecodeFailed
+        }
+        let value = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 128)? } catch {
+            std.json.Bad { .. } => fail SnapshotStoreError.DecodeFailed,
+        }
+        move value
+    }
+    let stored = state_in(db, run, frame)?
+    let state = if current.get_view("bloodWorkflow") is .Some(.Str { .. }) {
+        let .Some(found) = stored else { fail SnapshotStoreError.NotFound }
+        let history = parse_fork_json(found)?
+        let native = try { smithers.workflow.rewind_workflow_state(current, history)? } catch {
+            smithers.workflow.WorkflowError.PlanChanged => fail SnapshotStoreError.DecodeFailed,
+            _ => fail SnapshotStoreError.Invalid,
+        }
+        require_native_rewind_effects(db, run, frame)?
+        move native
+    } else {
+        let .Some(found) = stored else { return }
+        move found
+    }
     let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET state_json=?2 WHERE run_id=?1 RETURNING 1")?
     defer smithers.sqlite.finalize(move stmt)?
     smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
     smithers.sqlite.bind_text(stmt, 2, .Some(state.clone()))?
     if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+}
+
+priv fn require_native_rewind_effects(db: smithers.sqlite.Connection, run: str, frame: Frame)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let lineage: Option<str> = if fork_state_in(db, run)?.is_some() { .None } else { .Some(frame.lineage_id.clone()) }
+    stage_attempt_refs(db, run, frame.seq, "flows.engine.attempt-finished", lineage)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 FROM main.flows_journal_events e WHERE e.run_id=?1 AND (
+          (e.event_type='flows.engine.attempt-started' AND json_extract(e.payload_json,'$.tier')='irreversible'
+            AND (e.seq>?2 OR NOT EXISTS (
+              SELECT 1 FROM temp.frame_attempts f WHERE
+                f.key=json_extract(e.payload_json,'$.stepKeyDigest') AND f.attempt=json_extract(e.payload_json,'$.attempt')
+            ))
+          ) OR (
+            e.seq>?2 AND e.event_type='flows.time-travel.effect-boundary'
+            AND json_extract(e.payload_json,'$.effect.tier')='irreversible'
+          )
+        ) LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(frame.seq))?
+    if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.AlreadyCrossed }
 }
 
 priv fn rewind_attempts(db: smithers.sqlite.Connection, run: str, frame: Frame)

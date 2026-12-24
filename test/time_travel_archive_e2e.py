@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix="blood-rewind-archive-") as scratch:
     travel("archive-and-truncate", {**command, "runId": "compacted", "frame": {"lineageId": "own", "seq": 0}},
            error="not_found")
     travel("archive-and-truncate", {**command, "runId": "native-envelope", "frame": {"lineageId": "own", "seq": 0}},
-           error="invalid")
+           error="not_found")
     travel("archive-and-truncate", {**command, **child_fences, "receipts": [receipt]}, error="persistence_failed")
     with sqlite3.connect(path) as sql:
         assert sql.execute("SELECT COUNT(*) FROM flows_time_travel_archive").fetchone() == (0,)
