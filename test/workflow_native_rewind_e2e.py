@@ -68,6 +68,8 @@ with tempfile.TemporaryDirectory(prefix="blood-native-rewind-") as directory:
     request, owner, cut, kept, tail = pause("rewound-native", "summarize")
     run = request["runId"]
     frame = {"lineageId": run, "seq": cut}
+    history(run, "rewind-workflow", {"auditId": "owned-rewind", "frame": frame,
+        "expected": {"generation": 0, "tail": tail}}, error="busy")
     assert history(run, "archive-and-truncate", {"owner": owner, "frame": frame}) == {
         "archived": tail - cut, "orphaned": []}
     assert history(run, "archived-at", {"seq": tail, "generation": 0}) is True

@@ -1,0 +1,237 @@
+namespace smithers.time_travel;
+
+const native_rewind_protocol: str = "blood/native-rewind/v1";
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct NativeRewindHead {
+    pub generation: u64,
+    pub tail: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct NativeRewind {
+    @std.Json(rename: "auditId")
+    pub audit: str,
+    @std.Json(rename: "runId")
+    pub run: str,
+    pub frame: Frame,
+    pub expected: NativeRewindHead,
+}
+
+@derive(std.Json)
+pub struct NativeRewindResult {
+    @std.Json(rename: "auditId")
+    pub audit: str,
+    pub frame: Frame,
+    pub archived: u64,
+    pub generation: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct NativeRewindEvidence {
+    pub protocol: str,
+    pub prior: NativeRewindHead,
+    pub archived: u64,
+    @std.Json(rename: "originalStatus")
+    pub original_status: str,
+}
+
+pub service NativeRewinds {
+    fn head(run: str) -> NativeRewindHead fails { SnapshotStoreError };
+    fn rewind(request: NativeRewind) -> NativeRewindResult fails { SnapshotStoreError };
+}
+
+priv fn native_rewind_marker(raw: str) -> bool fails { SnapshotStoreError } {
+    if raw.is_empty() { return false }
+    let value = parse_fork_json(raw)?
+    let .Some(.Str { value: protocol }) = value.get_view("protocol") else { return false }
+    protocol == native_rewind_protocol
+}
+
+priv fn native_rewind_status(status: str) -> bool {
+    status == "pending" || status == "suspended" || status == "completed" || status == "failed"
+}
+
+priv fn native_rewind_coordinates(request: NativeRewind) -> bool {
+    text_valid(request.audit) && frame_valid(request.run, request.frame) &&
+        request.expected.generation < max_seq && request.expected.tail <= max_seq &&
+        request.frame.seq < request.expected.tail
+}
+
+priv fn native_rewind_matches(first: NativeRewindHead, next: NativeRewindHead) -> bool {
+    first.generation == next.generation && first.tail == next.tail
+}
+
+priv fn native_head_in(db: smithers.sqlite.Connection, run: str) -> NativeRewindHead
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT COALESCE((SELECT generation FROM main.flows_journal_generations WHERE run_id=?1),0),
+               COALESCE((SELECT MAX(seq) FROM main.flows_journal_events WHERE run_id=?1),0),
+               json_type(state_json,'$.bloodWorkflow')='text'
+        FROM main.flows_runs WHERE run_id=?1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.NotFound }
+    if smithers.sqlite.natural(stmt, 2)? != .Some(1) { fail SnapshotStoreError.Invalid }
+    let .Some(generation) = smithers.sqlite.natural(stmt, 0)? else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(tail) = smithers.sqlite.natural(stmt, 1)? else { fail SnapshotStoreError.DecodeFailed }
+    NativeRewindHead { generation, tail }
+}
+
+priv fn read_native_rewind_head(path: str, run: str) -> NativeRewindHead
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !text_valid(run) { fail SnapshotStoreError.Invalid }
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    native_head_in(db, run)?
+}
+
+priv fn require_idle_native_rewind(db: smithers.sqlite.Connection, request: NativeRewind) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT status, owner_host_id IS NOT NULL OR claim_host_id IS NOT NULL
+                OR cancel_requested_at_ms IS NOT NULL
+                OR (waiting_reason IS NOT NULL AND waiting_reason!='released')
+                OR waiting_token IS NOT NULL OR waiting_wake_at_ms IS NOT NULL OR waiting_request IS NOT NULL
+                OR EXISTS (SELECT 1 FROM main.flows_consensus_leases WHERE run_id=?1
+                   AND (owner_host_id IS NOT NULL OR owner_pid IS NOT NULL OR owner_nonce IS NOT NULL
+                        OR granted_at_ms IS NOT NULL OR heartbeat_at_ms IS NOT NULL
+                        OR claim_host_id IS NOT NULL OR claim_pid IS NOT NULL OR claim_nonce IS NOT NULL OR claimed_at_ms IS NOT NULL))
+                OR EXISTS (SELECT 1 FROM main.flows_time_travel_audits WHERE status='in_progress' AND run_id=?1),
+               parent_run_id IS NOT NULL
+                OR EXISTS (SELECT 1 FROM main.flows_run_parents WHERE child_id=?1)
+                OR EXISTS (SELECT 1 FROM main.flows_time_travel_edges WHERE child_run_id=?1 AND attached=1)
+                OR EXISTS (SELECT 1 FROM main.flows_time_travel_fork_intents WHERE child_run_id=?1)
+                OR EXISTS (SELECT 1 FROM main.flows_time_travel_snapshots WHERE run_id=?1),
+               EXISTS (SELECT 1 FROM main.flows_journal_events WHERE run_id=?1 AND seq>?2
+                 AND event_type='flows.time-travel.effect-boundary')
+        FROM main.flows_runs WHERE run_id=?1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(request.run.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(request.frame.seq))?
+    if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.NotFound }
+    let .Some(status) = smithers.sqlite.text(stmt, 0, 16)? else { fail SnapshotStoreError.DecodeFailed }
+    if !native_rewind_status(status) || smithers.sqlite.natural(stmt, 1)? != .Some(0) {
+        fail SnapshotStoreError.Busy
+    }
+    if smithers.sqlite.natural(stmt, 2)? != .Some(0) { fail SnapshotStoreError.Invalid }
+    if smithers.sqlite.natural(stmt, 3)? != .Some(0) { fail SnapshotStoreError.AlreadyCrossed }
+    move status
+}
+
+priv fn prior_native_rewind(db: smithers.sqlite.Connection, request: NativeRewind, audit: RewindAudit) -> NativeRewindResult
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    if audit.run != request.run || audit.frame.lineage_id != request.frame.lineage_id ||
+        audit.frame.seq != request.frame.seq || audit.status != "completed" || !native_rewind_marker(audit.detail)? {
+        fail SnapshotStoreError.Invalid
+    }
+    let evidence = try { std.json.decode<NativeRewindEvidence>(audit.detail)? } catch {
+        std.json.Bad { .. } => fail SnapshotStoreError.DecodeFailed,
+    }
+    if !native_rewind_matches(evidence.prior, request.expected) { fail SnapshotStoreError.Invalid }
+    if !native_rewind_status(evidence.original_status) ||
+        evidence.archived == 0 || evidence.archived > request.expected.tail - request.frame.seq {
+        fail SnapshotStoreError.DecodeFailed
+    }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT COUNT(*),MAX(seq), (SELECT generation FROM main.flows_journal_generations WHERE run_id=?1)
+        FROM main.flows_time_travel_archive WHERE run_id=?1 AND generation=?2 AND seq>?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(request.run.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(request.expected.generation))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(request.frame.seq))?
+    let generation = request.expected.generation + 1
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.natural(stmt, 0)? != .Some(evidence.archived) ||
+        smithers.sqlite.natural(stmt, 1)? != .Some(request.expected.tail) ||
+        (smithers.sqlite.natural(stmt, 2)? ?? 0) < generation {
+        fail SnapshotStoreError.DecodeFailed
+    }
+    NativeRewindResult { audit: request.audit.clone(), frame: request.frame.clone(), archived: evidence.archived, generation }
+}
+
+priv fn park_native_rewind(db: smithers.sqlite.Connection, run: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_runs SET status='suspended',finished_at_ms=NULL,waiting_reason='released',
+           waiting_wake_at_ms=NULL,waiting_token=NULL,waiting_request=NULL WHERE run_id=?1 RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+}
+
+priv fn rewind_idle_workflow(path: str, request: NativeRewind) -> NativeRewindResult
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !native_rewind_coordinates(request) { fail SnapshotStoreError.Invalid }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    if read_rewind_audit_in(db, request.audit)? is .Some(prior) {
+        let result = prior_native_rewind(db, request, prior)?
+        smithers.sqlite.execute(db, "COMMIT")?
+        return move result
+    }
+    let observed = native_head_in(db, request.run)?
+    if !native_rewind_matches(request.expected, observed) { fail SnapshotStoreError.Busy }
+    require_copyable_frame(db, request.run, request.frame)?
+    require_complete_fork_history(db, request.run)?
+    let original_status = require_idle_native_rewind(db, request)?
+    let crossing = descendants_from(db, request.run, request.frame)?
+    if crossing.attached.len() != 0 || crossing.detached.len() != 0 { fail SnapshotStoreError.Invalid }
+    let count = rewind_tail_count(db, request.run, request.frame.seq.to_i64())?
+    if count > history_row_budget { fail SnapshotStoreError.ResourceLimit }
+    let archived = rewind_root(db, request.run, request.frame, fork_time()?)?
+    if archived != count || archived == 0 { fail SnapshotStoreError.PersistenceFailed }
+    park_native_rewind(db, request.run)?
+    let evidence = NativeRewindEvidence { protocol: native_rewind_protocol, prior: request.expected,
+        archived, original_status: move original_status }
+    insert_rewind_audit(db, RewindAudit { id: request.audit.clone(), run: request.run.clone(),
+        frame: request.frame.clone(), status: "completed", detail: std.json.encode(evidence) })?
+    smithers.sqlite.execute(db, "COMMIT")?
+    NativeRewindResult { audit: request.audit.clone(), frame: request.frame.clone(), archived,
+        generation: request.expected.generation + 1 }
+}
+
+pub layer NativeRewinds.Sqlite(move path: str): NativeRewinds
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn head(run: str) -> NativeRewindHead fails { SnapshotStoreError } {
+        try { read_native_rewind_head(path, run)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed, _ => ?,
+        }
+    }
+
+    fn rewind(request: NativeRewind) -> NativeRewindResult fails { SnapshotStoreError } {
+        try { rewind_idle_workflow(path, request)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed, _ => ?,
+        }
+    }
+}
+
+test "idle rewind coordinates and journal head comparisons reject stale generations" (seed: u64, mut tape: std.Tape) {
+    let delta = tape.pick(5)
+    let cut = tape.pick(5) + 1
+    let generation = max_seq - tape.pick(5)
+    let tail = cut + delta
+    let change_tail = tape.pick(2) == 1
+    let change_generation = tape.pick(2) == 1
+    let request = NativeRewind { audit: "audit", run: "run", frame: Frame { lineage_id: "run", seq: cut },
+        expected: NativeRewindHead { generation, tail } }
+    let current = NativeRewindHead { generation: generation + (if change_generation { 1 } else { 0 }),
+        tail: tail + (if change_tail { 1 } else { 0 }) }
+    assert native_rewind_coordinates(request) == (delta > 0 && generation < max_seq)
+    assert native_rewind_matches(request.expected, current) == (!change_tail && !change_generation)
+}
