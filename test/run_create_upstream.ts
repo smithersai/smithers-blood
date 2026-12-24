@@ -321,9 +321,16 @@ try {
     assert.deepEqual(yield* store.transitionOwned(run, owner, "completed", undefined, { cancelRequested: "absent" }), {
       _tag: "GuardFailed",
     })
-    assert.deepEqual(yield* store.transitionOwned(run, owner, "cancelled", undefined, { cancelRequested: "present" }), {
-      _tag: "Transitioned",
+    const cancelled = Bun.spawnSync([binary, "runs", "transition-owned", run, "--state", filename, "--json"], {
+      stdin: Buffer.from(JSON.stringify({ owner, toStatus: "cancelled", guard: { cancelRequested: "present" } })),
     })
+    assert.equal(cancelled.exitCode, 0, cancelled.stderr.toString())
+    assert.deepEqual(JSON.parse(cancelled.stdout.toString()), { _tag: "Transitioned" })
+    const terminal = yield* store.get(run)
+    assert.equal(terminal.status, "cancelled")
+    assert.equal(terminal.owner, null)
+    const release = yield* journal.entries({ runId: companion, eventTypes: ["flows.consensus.released"], limit: 1 })
+    assert.deepEqual(release.entries.map((entry) => entry.payload), [{ runId: run, owner, grantedAtMs: null }])
   }).pipe(Effect.provide(runStore)))
   console.log("Pinned Smithers migrator and RunStore interoperated with the Blood CLI in both directions.")
 } finally {

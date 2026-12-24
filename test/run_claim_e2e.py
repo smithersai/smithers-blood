@@ -75,7 +75,14 @@ with tempfile.TemporaryDirectory(prefix="smithers-run-claim-") as directory:
         assert events(peer, "stale") == facts("stale", ["claimed", "released"])
         assert peer.execute("SELECT claim_host_id FROM flows_runs WHERE run_id = 'stale'").fetchone() == (None,)
         assert peer.execute("SELECT 1 FROM flows_consensus_leases WHERE run_id = 'stale'").fetchone() is None
-        assert command(db, "claim", "stale", {**request, "expected": {**pending, "status": "suspended"}})["_tag"] == "Claimed"
+        suspended = {**pending, "status": "suspended"}
+        assert command(db, "claim", "stale", {**request, "expected": suspended})["_tag"] == "Claimed"
+        assert command(db, "activate", "stale", {**activation, "expected": suspended})["_tag"] == "Activated"
+        assert command(db, "transition-owned", "stale", {"owner": owner, "toStatus": "suspended"}) == {
+            "_tag": "Transitioned",
+        }
+        assert peer.execute("SELECT owner_pid, finished_at_ms FROM flows_runs WHERE run_id = 'stale'").fetchone() == (None, None)
+        assert command(db, "claim", "stale", {**request, "expected": suspended})["_tag"] == "Claimed"
 
         assert command(db, "claim", "abandon", request)["_tag"] == "Claimed"
         assert command(db, "abandon-claim", "abandon", {**abandon, "claimedAtMs": 50}) == {"_tag": "ClaimLost"}
@@ -160,5 +167,59 @@ with tempfile.TemporaryDirectory(prefix="smithers-run-claim-") as directory:
                 None, owner["hostId"], 51,
             )
         assert events(peer, "rollback") == facts("rollback", ["claimed"])
+        peer.execute("DROP TRIGGER reject_fact")
+        peer.commit()
 
-print("Run claim passed activation, abandon, contention, rollback and 64 generated ownership cases (seed 62983).")
+        run = "explicit-🚀"
+        transition = {"owner": owner, "toStatus": "running", "stateJson": '{"step":1}'}
+        assert command(db, "transition-owned", "absent", transition) == {"_tag": "NotFound"}
+        command(db, "transition-owned", run, {**transition, "stateJson": '{"step":1e999}'}, error="invalid_run")
+        assert command(db, "transition-owned", run, {**transition, "owner": {**owner, "nonce": "old"}}) == {
+            "_tag": "FenceLost",
+        }
+        assert command(db, "transition-owned", run, transition) == {"_tag": "Transitioned"}
+        assert events(peer, run) == facts(run, ["claimed", "activated"])
+        assert peer.execute("SELECT state_json FROM flows_runs WHERE run_id = ?", (run,)).fetchone() == ('{"step":1}',)
+        command(db, "transition-owned", run, {**transition, "toStatus": "pending"}, error="invalid_run")
+        restore = {**transition, "toStatus": "pending", "guard": {"restorePending": True}}
+        assert command(db, "transition-owned", run, {**restore, "stateJson": '{"step": 1}'}) == {"_tag": "GuardFailed"}
+        assert command(db, "transition-owned", run, restore) == {"_tag": "Transitioned"}
+        assert events(peer, run)[-1] == ("flows.consensus.released", {"runId": run, "owner": owner, "grantedAtMs": None}, {"runId": run})
+        assert peer.execute("SELECT status, owner_host_id, finished_at_ms FROM flows_runs WHERE run_id = ?", (run,)).fetchone() == (
+            "pending", None, None,
+        )
+        assert peer.execute("SELECT 1 FROM flows_consensus_leases WHERE run_id = ?", (run,)).fetchone() is None
+        assert command(db, "claim", run, request)["_tag"] == "Claimed"
+        assert command(db, "activate", run, activation)["_tag"] == "Activated"
+        assert command(db, "cancel", run, {})["_tag"] == "CancelRequested"
+        assert command(db, "transition-owned", run, {"owner": owner, "toStatus": "completed", "guard": {"cancelRequested": "absent"}}) == {
+            "_tag": "GuardFailed",
+        }
+
+        claimant = {**owner, "pid": 941}
+        for table in ("flows_runs", "flows_consensus_leases"):
+            peer.execute(f"""UPDATE {table} SET claim_host_id = ?, claim_pid = ?, claim_nonce = ?, claimed_at_ms = 60
+                WHERE run_id = ?""", (*claimant.values(), run))
+        peer.executescript("""
+            CREATE TRIGGER reject_claim_release AFTER INSERT ON flows_journal_events
+            WHEN NEW.event_type = 'flows.consensus.released' AND json_extract(NEW.payload_json, '$.grantedAtMs') = 60
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects claim release'); END;
+        """)
+        before = events(peer, run)
+        cancel = {"owner": owner, "toStatus": "cancelled", "guard": {"cancelRequested": "present"}}
+        command(db, "transition-owned", run, cancel, error="persistence_failed (journal")
+        assert events(peer, run) == before
+        for table in ("flows_runs", "flows_consensus_leases"):
+            assert peer.execute(f"SELECT owner_pid, claim_pid FROM {table} WHERE run_id = ?", (run,)).fetchone() == (18, 941)
+        peer.execute("DROP TRIGGER reject_claim_release")
+        peer.commit()
+        assert command(db, "transition-owned", run, cancel) == {"_tag": "Transitioned"}
+        assert peer.execute("SELECT owner_pid, claim_pid, status, finished_at_ms IS NOT NULL FROM flows_runs WHERE run_id = ?",
+                            (run,)).fetchone() == (None, None, "cancelled", 1)
+        assert peer.execute("SELECT 1 FROM flows_consensus_leases WHERE run_id = ?", (run,)).fetchone() is None
+        assert events(peer, run)[-2:] == [
+            ("flows.consensus.released", {"runId": run, "owner": owner, "grantedAtMs": None}, {"runId": run}),
+            ("flows.consensus.released", {"runId": run, "owner": claimant, "grantedAtMs": 60}, {"runId": run}),
+        ]
+
+print("Run ownership passed claim, activate, abandon, guarded transitions, rollback and 64 generated cases (seed 62983).")

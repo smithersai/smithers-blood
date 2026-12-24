@@ -75,6 +75,18 @@ dist/smithers-blood runs abandon-claim RUN_ID --state /absolute/path/to/engine.s
 
 `claim.json` contains `claimant` with `hostId`, `pid`, and `nonce`, and `expected` with the last observed `status`, `owner`, and `heartbeatAtMs`. For a pending or suspended run, the expected owner and heartbeat are both null. A successful claim returns `claimedAtMs`. Send that value with the same claimant and expected snapshot to `activate`. To give up a reservation, send the claimant and `claimedAtMs` to `abandon-claim`. Blood commits the lease, run row, revision, and companion journal fact together.
 
+## Transition an owned run
+
+```sh
+dist/smithers-blood runs transition-owned RUN_ID --state /absolute/path/to/engine.sqlite --json < transition.json
+```
+
+```json
+{"owner":{"hostId":"worker","pid":123,"nonce":"incarnation"},"toStatus":"cancelled","guard":{"cancelRequested":"present"}}
+```
+
+Set `guard.cancelRequested` to `present` or `absent` to require that cancellation state at commit. Supply optional `stateJson` as a JSON string containing the new run state. Restoring `pending` requires `guard.restorePending: true` and an exact match with the stored `stateJson`. Leaving `running` releases both the owner and any pending claim in the same transaction as the run update and release facts.
+
 ## Renew an existing lease or acknowledge cancellation
 
 ```sh
@@ -134,6 +146,8 @@ blood test -k 'journal durable sequence allocator reserves the upstream sentinel
 blood test -k 'journal durable sequence allocator reserves the upstream sentinel' --seeds 62591:1000
 blood test -k 'claim freshness matches the signed comparison at the cutoff' --fuzz 10000
 blood test -k 'claim freshness matches the signed comparison at the cutoff' --seeds 62983:1000
+blood test -k 'owned transition cancellation guard uses request presence, including time zero' --fuzz 10000
+blood test -k 'owned transition cancellation guard uses request presence, including time zero' --seeds 63107:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -165,6 +179,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `RunOwnership.lean` models timestamp admission in `lease_time_valid`, the paired `max` updates in the SQLite consensus strategy and `mirror_heartbeat`, and first-receipt preservation in `write_acknowledgement`. It proves monotonicity, equal timestamps from a consistent starting pair, and preservation on a refused fence or publication. The model assumes SQLite rolls back an uncommitted write transaction. Native tests exercise concurrent pulses, losing a fence, reserved claims, mismatched mirrors and failed revision publication.
 
 `RunClaim.lean` models `heartbeat_fresh`, the claim admission guards in `claim_run` and the two comparisons in `activate_run`. It proves that two claimants cannot acquire the same reservation, the wrong grant cannot activate, a changed snapshot preserves the previous owner, and a failed commit leaves the original state and journal intact. The model assumes SQLite serializes writers, returns the stored tuples and rolls back uncommitted writes. Native fixtures use competing processes, generated snapshot and lease combinations, and a trigger that forces journal publication to fail.
+
+`RunTransition.lean` models the outcome order in `transition_run`, cancellation presence, exact state comparison for pending restore, and atomic release. The model assumes the injected strategy supplies the lease result and SQLite provides bytewise comparison and transaction isolation. Native fixtures test a suspended claim, a terminal transition with two release facts, and rollback when SQLite rejects the second fact.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 
