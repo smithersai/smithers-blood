@@ -1,0 +1,160 @@
+namespace smithers.time_travel;
+
+pub const effect_event: str = "flows.time-travel.effect-boundary";
+priv const max_safe: u64 = 9007199254740991;
+
+@derive(Copy)
+pub enum TimeTravelError { InvalidEvidence, EvidenceLimit }
+
+@derive(std.Json)
+pub struct EffectRecord {
+    pub id: str,
+    pub kind: str,
+    pub tier: str,
+    pub status: str,
+    pub seq: u64 = 0,
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "lineageId")
+    pub lineage_id: str,
+    @std.Json(rename: "durableBoundary")
+    pub durable_boundary: bool = true,
+    @std.Json(rename: "providerStream")
+    pub provider_stream: bool = false,
+    @std.Json(rename: "cacheKey", omit_empty: true)
+    pub cache_key: Option<str> = .None,
+    @std.Json(rename: "changeId", omit_empty: true)
+    pub change_id: Option<str> = .None,
+    @std.Json(rename: "idempotencyKey", omit_empty: true)
+    pub idempotency_key: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub compensation: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub residue: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub attempt: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub nonce: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    pub input: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    pub output: str = "",
+}
+
+@derive(std.Json)
+priv struct BoundaryPayload {
+    pub version: u64,
+    @std.Json(raw: true)
+    pub effect: str,
+}
+
+priv fn validated_text(text: Option<str>) -> bool { text != .Some("") }
+
+priv fn strip_payload_seq(effect: std.json.Value, source: str) -> str {
+    if effect.get_view("seq").is_none() { return source.clone() }
+    let .Object { keys, values } = effect else { return source.clone() }
+    let copy = std.json.object()
+    for index in 0..keys.len() {
+        if keys[index] != "seq" { copy.push(keys[index].clone(), values[index].clone()) }
+    }
+    copy.finish().encode()
+}
+
+pub fn decode_entry(entry: smithers.journal.Entry) -> Option<EffectRecord> fails { TimeTravelError } {
+    if entry.event_type != effect_event { return .None }
+    let decoded = try { std.json.decode<BoundaryPayload>(entry.payload)? } catch { _ => fail TimeTravelError.InvalidEvidence }
+    if decoded.version != 1 { fail TimeTravelError.InvalidEvidence }
+    let object = try { std.json.Value.parse(decoded.effect)? } catch { _ => fail TimeTravelError.InvalidEvidence }
+    // The journal supplies ordering; the wire effect's additive fields cannot assign it.
+    let body = strip_payload_seq(object, decoded.effect)
+    let effect = try { std.json.decode<EffectRecord>(body)? } catch { _ => fail TimeTravelError.InvalidEvidence }
+    if effect.id.is_empty() || effect.kind.is_empty() || effect.run_id.is_empty() || effect.lineage_id.is_empty() ||
+        entry.seq >= max_safe || (effect.attempt ?? 0) > max_safe {
+        fail TimeTravelError.InvalidEvidence
+    }
+    if effect.tier != "sealed" && effect.tier != "compensable" && effect.tier != "irreversible" { fail TimeTravelError.InvalidEvidence }
+    if effect.status != "intended" && effect.status != "succeeded" && effect.status != "unknown" { fail TimeTravelError.InvalidEvidence }
+    if !validated_text(effect.cache_key) || !validated_text(effect.change_id) ||
+        !validated_text(effect.idempotency_key) || !validated_text(effect.compensation) || !validated_text(effect.nonce) {
+        fail TimeTravelError.InvalidEvidence
+    }
+    for key in ["cacheKey", "changeId", "idempotencyKey", "compensation", "residue", "attempt", "nonce"] {
+        if object.get_view(key) is .Some(.Null) { fail TimeTravelError.InvalidEvidence }
+    }
+    effect.seq = entry.seq
+    .Some(move effect)
+}
+
+priv fn same_identity(left: EffectRecord, right: EffectRecord) -> bool {
+    left.kind == right.kind && left.tier == right.tier && left.run_id == right.run_id && left.lineage_id == right.lineage_id &&
+        left.durable_boundary == right.durable_boundary && left.provider_stream == right.provider_stream &&
+        left.cache_key == right.cache_key && left.change_id == right.change_id && left.idempotency_key == right.idempotency_key &&
+        left.compensation == right.compensation && left.attempt == right.attempt && left.nonce == right.nonce
+}
+
+priv fn same_json(left: str, right: str) -> bool fails { TimeTravelError } {
+    if left == right { return true }
+    if left.is_empty() || right.is_empty() { return false }
+    try {
+        smithers.canonical.encode(smithers.canonical.parse(left)?)? == smithers.canonical.encode(smithers.canonical.parse(right)?)?
+    } catch { _ => fail TimeTravelError.InvalidEvidence }
+}
+
+@derive(Copy, Eq)
+priv enum Merge { Duplicate, Advance, Conflict }
+
+priv fn merge_route(identity: bool, same_seq: bool, latest_intended: bool, next_intended: bool, exact: bool) -> Merge {
+    if !identity { return .Conflict }
+    if same_seq { return if exact { .Duplicate } else { .Conflict } }
+    if latest_intended && !next_intended { return .Advance }
+    .Conflict
+}
+
+pub fn from_entries(entries: Vec<smithers.journal.Entry>) -> Vec<EffectRecord> needs { std.sys.Random }
+    fails { TimeTravelError, std.sys.IoError } {
+    let records: Vec<EffectRecord> = []
+    for entry in entries {
+        if decode_entry(entry)? is .Some(record) { records.push(record.clone()) }
+    }
+    records.sort_by_key { record => record.seq }
+    let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let folded: Vec<EffectRecord> = []
+    for next in records {
+        let .Some(index) = positions.get_cloned_str(next.id) else {
+            positions.insert(next.id.clone(), folded.len())
+            folded.push(next.clone())
+            continue
+        }
+        let latest = folded[index]
+        let same_seq = latest.seq == next.seq
+        let exact = same_seq && latest.status == next.status && latest.residue == next.residue &&
+            same_json(latest.input, next.input)? && same_json(latest.output, next.output)?
+        match merge_route(same_identity(latest, next), same_seq, latest.status == "intended", next.status == "intended", exact) {
+            .Duplicate => (),
+            .Advance => { folded[index] = next.clone() },
+            .Conflict => fail TimeTravelError.InvalidEvidence,
+        }
+    }
+    folded.sort_by_key { record => record.seq }
+    folded
+}
+
+pub fn inspect(run_id: str, after: Option<u64>) -> Vec<EffectRecord> needs { smithers.journal.Journal, std.sys.Random }
+    fails { TimeTravelError, smithers.journal.JournalError, std.sys.IoError } {
+    let page = smithers.journal.Journal.entries(smithers.journal.EntriesOptions {
+        run_id: run_id.clone(), after, event_types: [effect_event], limit: smithers.journal.max_page,
+    })?
+    if page.has_more { fail TimeTravelError.EvidenceLimit }
+    from_entries(page.entries)?
+}
+
+test "effect evidence merges only exact duplicates or one terminal transition" (seed: u64, mut tape: std.Tape) {
+    let flags = tape.pick(32)
+    let actual = merge_route(flags & 16 != 0, flags & 8 != 0, flags & 4 != 0, flags & 2 != 0, flags & 1 != 0)
+    let oracle: Merge = match flags {
+        20 | 21 => .Advance,
+        25 | 27 | 29 | 31 => .Duplicate,
+        _ => .Conflict,
+    }
+    assert actual == oracle
+}
