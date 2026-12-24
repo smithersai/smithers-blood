@@ -1,0 +1,100 @@
+namespace smithers.journal;
+
+@derive(std.Json)
+pub struct WorkflowDecision {
+    pub decision: str,
+    pub status: str,
+    @std.Json(raw: true)
+    pub state: str,
+    @std.Json(rename: "stateUnavailable", omit_empty: true)
+    pub unavailable: Option<str> = .None,
+}
+
+pub service WorkflowDecisionJournal {
+    fn record(db: smithers.sqlite.Connection, run: str, decision: WorkflowDecision, now: u64)
+        fails { smithers.sqlite.Error, JournalError };
+}
+
+@derive(std.Json)
+priv struct WorkflowDecisionMeta {
+    @std.Json(rename: "lineageId")
+    pub lineage: str,
+}
+
+priv fn encode_workflow_decision(run: str, fact: WorkflowDecision) -> PreparedEvent
+    needs { Redaction } fails { JournalError } {
+    let meta = WorkflowDecisionMeta { lineage: run.clone() }
+    try {
+        prepare_event(run, EventInput {
+            source_id: "blood.engine:run-decisions", source_seq: .None, event_type: "flows.engine.run-decision",
+            payload: std.json.Value.parse(std.json.encode(fact))?,
+            meta: std.json.Value.parse(std.json.encode(meta))?,
+        })?
+    } catch {
+        std.json.Bad { .. } => fail JournalError.InvalidEvent,
+        _ => ?,
+    }
+}
+
+priv fn workflow_decision_event(run: str, fact: WorkflowDecision, state: std.json.Value) -> PreparedEvent
+    needs { Redaction } fails { JournalError } {
+    let canonical = try { smithers.canonical.encode(state)? } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail JournalError.EntryLimit,
+        _ => fail JournalError.InvalidEvent,
+    }
+    let masked = event_field(state)?
+    let preserved = masked == canonical
+    let publication = WorkflowDecision { decision: fact.decision.clone(), status: fact.status.clone(),
+        state: if preserved { canonical.clone() } else { "null" },
+        unavailable: if preserved { .None } else { .Some("redacted") } }
+    encode_workflow_decision(run, publication)?
+}
+
+pub layer WorkflowDecisionJournal.Sqlite: WorkflowDecisionJournal
+    needs { Redaction, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn record(db: smithers.sqlite.Connection, run: str, decision: WorkflowDecision, now: u64)
+        fails { smithers.sqlite.Error, JournalError } {
+        let state = try { std.json.decode_value_bytes(std.bytes.of_str(decision.state), 128)? } catch {
+            std.json.Bad { .. } => fail JournalError.InvalidEvent,
+        }
+        // The standalone run store also accepts imported application state.
+        // This channel belongs to submissions of compiled Blood workflows.
+        if !(state.get_view("bloodWorkflow") is .Some(.Str { .. })) { return }
+        require_append_schema(db)?
+        if Redaction.text(run) != run { fail JournalError.InvalidEvent }
+        let event = try { workflow_decision_event(run, decision, state)? } catch {
+            JournalError.EntryLimit | JournalError.InvalidEvent => {
+                let limited = WorkflowDecision { decision: decision.decision.clone(), status: decision.status.clone(),
+                    state: "null", unavailable: .Some("entry_limit") }
+                encode_workflow_decision(run, limited)?
+            },
+            _ => ?,
+        }
+        let _ = publish_attempt_event(db, event, now)?
+    }
+}
+
+test "workflow state decisions preserve safe state and omit a redacted projection" (seed: u64, mut tape: std.Tape) {
+    provide { Redaction.Durable } {
+        let sample = tape.pick(100000)
+        let restricted = tape.pick(2) == 0
+        let document = if restricted {
+            "{\"bloodWorkflow\":\"compiled\",\"password\":\"fixture-dummy\",\"value\":$sample}"
+        } else {
+            "{\"bloodWorkflow\":\"compiled\",\"value\":$sample}"
+        }
+        let value = smithers.canonical.parse(document)?
+        let event = workflow_decision_event("workflow-test", WorkflowDecision {
+            decision: "created", status: "pending", state: document.clone(),
+        }, value)?
+        let prepared = std.json.decode<WorkflowDecision>(event.payload)?
+        assert event.event_type == "flows.engine.run-decision"
+        assert event.meta == "{\"lineageId\":\"workflow-test\"}"
+        if restricted {
+            assert prepared.state == "null" && prepared.unavailable == .Some("redacted")
+            assert !event.payload.contains("fixture-dummy")
+        } else {
+            assert prepared.state == document && prepared.unavailable.is_none()
+        }
+    }
+}

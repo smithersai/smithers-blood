@@ -159,6 +159,12 @@ try {
   assert.deepEqual(actual, native(blood, ["time-travel", "descendants"], {runId: root, frame}))
   assert.deepEqual(actual.detached.map(edge => edge.childRunId), [parked.waitingToken])
   assert.deepEqual(actual.attached, [])
+  for (const runId of [root, parked.waitingToken]) {
+    const frame = {lineageId: runId, seq: 0}
+    const encoded = await store(store => store.stateAt(runId, frame))
+    assert.equal(typeof encoded, "string")
+    assert.deepEqual(native(blood, ["time-travel", "state-at"], {runId, frame}), {state: JSON.parse(encoded)})
+  }
   {
     using sql = new Database(blood)
     sql.run("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES ('fork-attempt','pending',0,'{}')")
