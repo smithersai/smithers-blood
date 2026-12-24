@@ -111,6 +111,8 @@ pub struct RunRequest {
     pub owner: smithers.run_store.Owner,
     pub evidence: Option<smithers.run_store.LivenessEvidence>,
     pub definition: Definition,
+    @std.Json(raw: true, omit_empty: true)
+    pub payload: str = "",
     @std.Json(omit_empty: true)
     pub recovery: Option<smithers.run_store.Snapshot> = .None,
     pub resume_existing: bool = false,
@@ -139,6 +141,8 @@ priv struct RunState {
     @std.Json(rename: "bloodWorkflow")
     pub workflow_key: str,
     pub definition: Definition,
+    @std.Json(raw: true, omit_empty: true)
+    pub payload: str = "",
     @std.Json(omit_empty: true)
     pub result: Option<RunResult> = .None,
 }
@@ -148,6 +152,8 @@ priv struct PlanMaterial {
     pub kind: str = "blood-workflow/v1",
     pub definition: Definition,
     pub declarations: Vec<ActionDeclaration>,
+    @std.Json(raw: true, omit_empty: true)
+    pub payload: str = "",
 }
 
 priv struct Prepared {
@@ -159,17 +165,17 @@ priv struct Prepared {
     branches: Vec<Option<BranchCondition>>,
     conditional: bool,
     key: str,
+    payload: str,
     positions: std.SecureMap<str, u64>,
 }
 
 const result_budget: u64 = 2 * 1024 * 1024;
 
-priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions, smithers.keys.Digest, std.sys.Random }
-    fails { WorkflowError, std.sys.IoError } {
-    prepare_at_depth(definition, run_id, 0)?
+priv fn canonical_value(raw: str) -> str fails { WorkflowError } {
+    try { smithers.canonical.encode(smithers.canonical.parse(raw)?)? } catch { _ => fail WorkflowError.InvalidDefinition }
 }
 
-priv fn prepare_at_depth(definition: Definition, run_id: str, depth: u64) -> Prepared
+priv fn prepare_at_depth(definition: Definition, run_id: str, payload: str, depth: u64) -> Prepared
     needs { Actions, smithers.keys.Digest, std.sys.Random } fails { WorkflowError, std.sys.IoError } {
     if depth > 32 || !smithers.run_store.durable_identifier(definition.name) ||
         definition.steps.len() > smithers.scheduling.maximum_plan_nodes {
@@ -189,7 +195,7 @@ priv fn prepare_at_depth(definition: Definition, run_id: str, depth: u64) -> Pre
         }
         let declaration = if step.action == smithers.human_task.tag {
             ActionDeclaration { version: smithers.human_task.workflow_version, replayable: true }
-        } else if system_wait(step.action) {
+        } else if system_action(step.action) {
             ActionDeclaration { version: "1", replayable: true }
         } else {
             let .Some(found) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
@@ -200,13 +206,15 @@ priv fn prepare_at_depth(definition: Definition, run_id: str, depth: u64) -> Pre
             (declaration.replayable || !smithers.run_store.effect_kind_allowed(kind, "irreversible", false)) {
             fail WorkflowError.InvalidDefinition
         }
-        if step.retry is .Some(policy) && (system_wait(step.action) || !declaration.replayable || !smithers.retry.valid(policy)) {
+        if step.retry is .Some(policy) && (system_action(step.action) || !declaration.replayable || !smithers.retry.valid(policy)) {
             fail WorkflowError.InvalidDefinition
         }
-        let input = try { smithers.canonical.encode(smithers.canonical.parse(step.input)?)? } catch {
-            _ => fail WorkflowError.InvalidDefinition,
-        }
+        let input = canonical_value(step.input)?
         let suspension: Option<Suspension> = match step.action {
+            "system/input" => {
+                if payload.is_empty() || input != "null" { fail WorkflowError.InvalidDefinition }
+                .None
+            },
             "system/wait-for" => .Some(Suspension.Event { address: wait_target(input, definition.name, run_id)? }),
             "system/sleep" => .Some(Suspension.Timer { timer: timer_target(input, TimerSite { flow: definition.name.clone(),
                 run_id: run_id.clone(), step: step.node.id.clone() })? }),
@@ -243,7 +251,7 @@ priv fn prepare_at_depth(definition: Definition, run_id: str, depth: u64) -> Pre
         branches.push(move branch)
     }
     let key = try { smithers.keys.derive_key(std.json.encode(PlanMaterial {
-        definition: definition.clone(), declarations: declarations.clone(),
+        definition: definition.clone(), declarations: declarations.clone(), payload: payload.clone(),
     }))? } catch { _ => fail WorkflowError.InvalidDefinition }
     let plan = smithers.scheduling.Plan { plan_id: key.clone(), flow: definition.name.clone(), nodes: move nodes }
     let graph = try { smithers.scheduling.Graph.make(plan)? } catch {
@@ -251,7 +259,7 @@ priv fn prepare_at_depth(definition: Definition, run_id: str, depth: u64) -> Pre
         _ => ?,
     }
     Prepared { graph: move graph, policy, declarations: move declarations, inputs: move inputs, waits: move waits,
-        branches: move branches, conditional, key: move key, positions: move positions }
+        branches: move branches, conditional, key: move key, payload: payload.clone(), positions: move positions }
 }
 
 priv fn load_or_create(run_id: str, state: RunState, parent: Option<str>) -> smithers.run_store.RunDocument needs { smithers.run_store.RunStore }
@@ -272,13 +280,15 @@ priv fn load_or_create(run_id: str, state: RunState, parent: Option<str>) -> smi
     record
 }
 
-priv fn same_submission(flow: str, key: str, stored: RunState) -> bool {
-    stored.flow_name == flow && stored.workflow_key == key
+priv fn same_submission(flow: str, key: str, payload: str, stored: RunState) -> bool {
+    stored.flow_name == flow && stored.workflow_key == key && stored.payload == payload
 }
 
 priv fn verify_submission(raw: str, state: RunState) -> RunState fails { WorkflowError } {
     let recorded = try { std.json.decode<RunState>(raw)? } catch { _ => fail WorkflowError.PlanChanged }
-    if !same_submission(state.flow_name, state.workflow_key, recorded) { fail WorkflowError.PlanChanged }
+    if !same_submission(state.flow_name, state.workflow_key, state.payload, recorded) {
+        fail WorkflowError.PlanChanged
+    }
     move recorded
 }
 
@@ -290,6 +300,8 @@ pub struct Submission {
     @std.Json(rename: "parentRunId")
     pub parent: Option<str> = .None,
     pub definition: Definition,
+    @std.Json(raw: true, omit_empty: true)
+    pub payload: str = "",
 }
 
 @derive(std.Json)
@@ -308,9 +320,10 @@ pub fn submit(input: Submission) -> Submitted
     if !smithers.run_store.durable_identifier(input.run_id) { fail WorkflowError.InvalidDefinition }
     if input.parent is .Some(parent) &&
         (!smithers.run_store.durable_identifier(parent) || parent == input.run_id) { fail WorkflowError.InvalidDefinition }
-    let prepared = prepare(input.definition, input.run_id)?
+    let payload = if input.payload.is_empty() { "" } else { canonical_value(input.payload)? }
+    let prepared = prepare_at_depth(input.definition, input.run_id, payload, 0)?
     let state = RunState { flow_name: input.definition.name.clone(), workflow_key: prepared.key.clone(),
-        definition: input.definition.clone() }
+        definition: input.definition.clone(), payload: move payload }
     let record = load_or_create(input.run_id, state, input.parent)?
     let _ = verify_submission(record.state, state)?
     if record.metadata.parent_run_id != input.parent { fail WorkflowError.PlanChanged }
@@ -337,9 +350,10 @@ pub fn run(request: RunRequest) -> RunResult
         smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
         smithers.run_store.ReviewWait, smithers.run_store.ChildWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
-    let prepared = prepare(request.definition, request.run_id)?
+    let payload = if request.payload.is_empty() { "" } else { canonical_value(request.payload)? }
+    let prepared = prepare_at_depth(request.definition, request.run_id, payload, 0)?
     let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
-        definition: request.definition.clone() }
+        definition: request.definition.clone(), payload: move payload }
     let record = if request.resume_existing || request.recovery.is_some() {
         let .Some(existing) = smithers.run_store.RunStore.document(request.run_id)? else {
             fail smithers.run_store.RunStoreError.NotFoundRow
@@ -406,11 +420,12 @@ priv fn release_failed_drive(request: RunRequest, quarantine: bool) needs { smit
 }
 
 /// Re-open the previously submitted graph and payload with the current compiled host.
-pub fn saved_definition(run_id: str) -> Definition needs { smithers.run_store.RunStore }
+pub fn saved_submission(run_id: str) -> Submission needs { smithers.run_store.RunStore }
     fails { WorkflowError, smithers.run_store.RunStoreError } {
     let .Some(record) = smithers.run_store.RunStore.document(run_id)? else { fail smithers.run_store.RunStoreError.NotFoundRow }
     let stored = try { std.json.decode<RunState>(record.state)? } catch { _ => fail WorkflowError.PlanChanged }
-    stored.definition.clone()
+    Submission { run_id: run_id.clone(), parent: record.metadata.parent_run_id.clone(),
+        definition: stored.definition.clone(), payload: stored.payload.clone() }
 }
 
 priv fn terminal(status: str) -> bool { status == "completed" || status == "failed" || status == "cancelled" }
@@ -430,7 +445,8 @@ priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> s
     smithers.run_store.RunStore.transition_owned(request.run_id, smithers.run_store.Transition {
         owner: request.owner.clone(), to_status: result.status.clone(),
         state_json: .Some(std.json.encode(RunState { flow_name: state.flow_name.clone(),
-            workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), result: .Some(result.clone()) })),
+            workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), payload: state.payload.clone(),
+            result: .Some(result.clone()) })),
         guard: .Some(move guard),
         acknowledge_cancellation: result.status == "cancelled",
         clear_waiting: .Some(true),
@@ -469,7 +485,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
     let blocking = false
     for index in 0..request.definition.steps.len() {
         let step = request.definition.steps[index]
-        let ordinary = parallel_step(prepared.declarations[index].replayable, step.retry.is_some(), system_wait(step.action))
+        let ordinary = parallel_step(prepared.declarations[index].replayable, step.retry.is_some(), system_action(step.action))
         if !ordinary { blocking = true }
         runnable.push(ordinary)
     }
@@ -755,5 +771,16 @@ test "workflow submission replay preserves both flow and canonical plan identity
     let requested_flow = tape.pick(5)
     let requested_plan = tape.pick(7)
     let requested = [requested_flow, requested_plan]
-    assert same_submission("flow-$requested_flow", "plan-$requested_plan", stored) == (requested == pairs)
+    assert same_submission("flow-$requested_flow", "plan-$requested_plan", "", stored) == (requested == pairs)
+}
+
+test "workflow payload replay compares canonical JSON and distinguishes absence" (seed: u64, mut tape: std.Tape) {
+    let original = tape.pick(8)
+    let proposed = tape.pick(8)
+    let forms = ["", "null", "false", "0", "[]", "{}", "[0]", "{\"a\":0,\"z\":true}"]
+    let inputs = ["", " null ", " false ", "0.0", "[ ]", "{ }", "[ -0 ]", "{\"z\":true,\"a\":0.0}"]
+    let candidate = if proposed == 0 { "" } else { canonical_value(inputs[proposed])? }
+    let stored = RunState { flow_name: "flow", workflow_key: "plan", payload: forms[original].clone(),
+        definition: Definition { name: "flow", steps: [] } }
+    assert same_submission("flow", "plan", candidate, stored) == (original == proposed)
 }

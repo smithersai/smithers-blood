@@ -6,6 +6,7 @@ structure Identity where
   flow : String
   key : String
   parent : Option String
+  payload : Option String
   deriving DecidableEq
 
 structure Stored where
@@ -20,7 +21,7 @@ inductive Result where
   deriving DecidableEq
 
 /-- The first successful RunStore create inserts a pending record. An existing
-    row is compared with the submitted plan and parent and is returned without
+    row is compared with the submitted plan, parent and payload and is returned without
     modifying ownership, including after another worker wins a create race. -/
 def submit (requested : Identity) (existing : Option Stored) : Result :=
   match existing with
@@ -48,5 +49,27 @@ theorem another_parent_conflicts_even_if_flow_and_plan_match (record : Stored) (
   apply another_plan_cannot_replace_reserved_execution
   intro identical
   exact changed (congrArg Identity.parent identical)
+
+
+theorem another_payload_conflicts_even_if_parent_and_plan_match (record : Stored) (payload : Option String)
+    (changed : record.identity.payload ≠ payload) :
+    submit { record.identity with payload } (some record) = .conflict := by
+  apply another_plan_cannot_replace_reserved_execution
+  intro identical
+  exact changed (congrArg Identity.payload identical)
+
+theorem null_payload_and_missing_payload_differ (identity : Identity) :
+    { identity with payload := some "null" } ≠ { identity with payload := none } := by
+  intro identical
+  have impossible := congrArg Identity.payload identical
+  cases impossible
+
+/-- The state replacement in workflow.transition carries the admitted identity
+    into the result document. The ownership store protects this replacement. -/
+def terminalDocument (record : Stored) (result : String) : Identity × String :=
+  (record.identity, result)
+
+theorem terminal_document_preserves_payload (record : Stored) (result : String) :
+    (terminalDocument record result).1.payload = record.identity.payload := rfl
 
 end Smithers.WorkflowSubmission

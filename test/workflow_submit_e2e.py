@@ -114,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="smithers-submit-") as scratch:
     assert sorted(file.read_text() for file in observations.iterdir()) == actions
 
     submit_child = [binary, "workflow-child-submit", db, observations]
-    callee = {**definition("child\nresult"), "name": "child/child"}
+    callee = {**definition(None, "system/input"), "name": "child/child"}
     child = {"parentRunId": "child-parent-1", "nodeId": "root.flow.map",
              "payload": {"value": 4}, "definition": callee}
     missing = call(submit_child, child)
@@ -134,8 +134,35 @@ with tempfile.TemporaryDirectory(prefix="smithers-submit-") as scratch:
         assert sql.execute("SELECT parent_run_id, owner_pid, status FROM flows_runs WHERE run_id = ?", (child_id,)).fetchone() == (
             "child-parent-1", None, "pending")
     assert success(call(drive, {"runId": child_id, "hostId": "submit-fixture"})) == {
-        "status": "completed", "outputs": [{"id": "count", "value": 2}],
+        "status": "completed", "outputs": [{"id": "count", "value": {"value": 4}}],
     }
     assert success(call(submit_child, child)) == {**children[0], "status": "completed"}
+
+    root = {"runId": "payload-root", "definition": definition(None, "system/input")}
+    refused(call(submit, root), "invalid_definition")
+    source = {"z": ["snow", -0.0], "a": {"🍁": [True, None]}}
+    admitted = success(call(submit, {**root, "payload": source}))
+    equiv = {"a": {"🍁": [True, None]}, "z": ["snow", 0]}
+    assert success(call(submit, {**root, "payload": equiv})) == admitted
+    refused(call(submit, {**root, "payload": {**equiv, "extra": True}}), "plan_changed")
+    owner = {"runId": root["runId"], "hostId": "submit-fixture"}
+    supplied = call(drive, {**owner, "payload": equiv})
+    assert supplied.returncode == 1 and supplied.stderr == b"invalid_definition\n", supplied
+    expected = {"status": "completed", "outputs": [{"id": "count", "value": equiv}]}
+    assert success(call(drive, owner)) == expected
+    assert success(call(drive, owner)) == expected
+    assert success(call(submit, {**root, "payload": equiv})) == {**admitted, "status": "completed"}
+    with sqlite3.connect(db) as sql:
+        assert sql.execute("SELECT json_extract(state_json, '$.payload') FROM flows_runs WHERE run_id=?",
+                           (root["runId"],)).fetchone()[0] == '{"a":{"🍁":[true,null]},"z":["snow",0]}'
+        attempts = sql.execute("SELECT count(*) FROM flows_attempts WHERE run_id=?", (root["runId"],)).fetchone()
+        assert attempts == (0,), attempts
+    invalid_step = {**root, "runId": "payload-static", "definition": definition(4, "system/input")}
+    refused(call(submit, {**invalid_step, "payload": 4}), "invalid_definition")
+    null_root = {"runId": "payload-null", "definition": definition(None, "system/input"), "payload": None}
+    assert success(call(submit, null_root))["status"] == "pending"
+    assert success(call(drive, {"runId": "payload-null", "hostId": "submit-fixture"})) == {
+        "status": "completed", "outputs": [{"id": "count", "value": None}],
+    }
 
 print("Workflow submit passed concurrent idempotence, plan conflicts, child identity, cancellation, and separate native dispatch.")

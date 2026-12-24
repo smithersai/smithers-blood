@@ -66,7 +66,8 @@ try {
   }).pipe(Effect.provide(runs)))
   const joinedParent = "joined-blood-parent"
   const nested = { name: "ChildNative/Interop", steps: [
-    { node: { id: "gate", kind: "step", priority: 0, dependsOn: [] },
+    { node: { id: "payload", kind: "step", priority: 0, dependsOn: [] }, action: "system/input" },
+    { node: { id: "gate", kind: "step", priority: 0, dependsOn: ["payload"] },
       action: "system/wait-for", input: { name: "release" } },
   ] }
   const payload = { "snow": "🚀雪", count: 7 }
@@ -90,7 +91,9 @@ try {
   assert.equal(completed._tag, "Completed")
   assert.equal(invoke("workflow-example", { runId: joinedId, hostId: "native-child-interop" }).status, "completed")
   assert.deepEqual(invoke("workflow-example", { runId: joinedParent, hostId: "native-child-interop" }), {
-    status: "completed", outputs: [{ id: "root.flow", value: [{ id: "gate", value: { release: true } }] }],
+    status: "completed", outputs: [{ id: "root.flow", value: [
+      { id: "payload", value: payload }, { id: "gate", value: { release: true } },
+    ] }],
   })
   console.log(`Matched ${ids.length} pinned child execution IDs and read their parent links with seed ${seed}. The pinned JavaScript store also resumed a native child and its parent.`)
 } finally {
