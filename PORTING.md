@@ -48,7 +48,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/harness-detect` | | Installed harness detection, account probes, and model constraints |
 | `@smthrs/integrations` | | GitHub and Telegram adapters, including authenticated integration contract tests |
 | `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |
-| `@smthrs/model` | Bounded SSE and NDJSON framing with a streaming host boundary | Model event and tool decoding, request schemas, provider routes, credentials, and HTTP transport |
+| `@smthrs/model` | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding | Provider wire and live tool decoding, request schemas, provider routes, credentials, and HTTP transport |
 | `@smthrs/model-host` | | Provider-neutral execution, durable chat, streaming and cancellation |
 | `@smthrs/plugin` | | Native plugin resolution, injected hooks, and configuration execution |
 | `@smthrs/registry` | Local descriptor discovery preview | Module descriptors, schema publishing, and registry resolution |

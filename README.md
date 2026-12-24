@@ -104,6 +104,8 @@ Use `recovery-plan` to read pending audits and the evidence for completing or ro
 
 `model frames sse` and `model frames ndjson` read raw bytes from stdin and emit one JSON string per frame as it arrives. SSE handling supports multiline data, CRLF, and `[DONE]`. Use `--require-frame` for SSE streams that must contain a complete event. The defaults allow 4 MiB per record and 64 MiB per response. Use `--record-bytes` and `--response-bytes` to set limits, and `--chunk-bytes` to set the input read size up to 64 KiB. Errors carry a typed label without provider response content.
 
+`model transcript` reads normalized model events as NDJSON and returns the assistant message and usage. It preserves the first settlement after the most recent retry and merges later usage. A stream that closes before settlement returns an `aborted` message with its partial text and argument evidence.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -651,6 +653,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `ArtifactStore.lean` models the read bound, digest check, mutation claim, and descriptor identity cleanup in the filesystem adapter. It assumes atomic filesystem links and rename, stable writes, and the pinned Smithers lease protocol for peers. Seed 80431 checks signed file bounds and binary payloads. Native tests cover concurrent puts, partial-write refusal, corruption and healing, and symlink and FIFO confinement. The pinned Smithers fixture reads and publishes 24 blobs in the shared layout and holds a real JS lease over a competing Blood put.
 
 `ModelFraming.lean` models the raw byte and record counters in `charge_chunk`, CRLF normalization, emission after chunk admission, and the SSE completion sentinel. Seed 80513 varies chunk boundaries around complete events and UTF-8 code points. Native tests cover live delivery, cutoff, malformed UTF-8, and typed failures. The pinned Smithers and Effect stream fixture compares 136 framing cases.
+
+`ModelTranscript.lean` models the first-settlement rule, retry reset, partial usage updates, type-consistent deltas, and preservation of incomplete argument text. Seed 80587 exercises retry histories and settlement conflicts. The native CLI checks bounded admission, and the pinned Effect fixture compares 98 message folds and seven invalid events.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
