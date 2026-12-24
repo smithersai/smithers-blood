@@ -161,6 +161,37 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempts-") as directory:
             step, number = keys[-1]
             after = ("--after-step", step, "--after-attempt", str(number))
         assert got == want
+
+        survivor_shapes = [[], [0, 1], [1, 2, 3], [2, 3, 9], [32, 33, 34], [33, 34], [9007199254740991]]
+        survivor_shapes.append(list(range(1, 2049)))
+        for _ in range(64):
+            start = rng.randrange(41)
+            stop = start + rng.randrange(10)
+            survivor_shapes.append(list(range(start, stop)) + sorted(rng.sample(range(stop + 1, stop + 20), 5)))
+        for index, numbers in enumerate(survivor_shapes):
+            step = f"survivors-雪-{index}"
+            coordinates = {num: (index + 1) * 100 + num % 13 for num in numbers}
+            rows = [(run, step, num, coordinates[num]) for num in numbers]
+            rng.shuffle(rows)
+            peer.executemany("""
+                INSERT INTO flows_attempts (run_id, step_key_digest, attempt, state, started_at_ms, meta_json)
+                VALUES (?, ?, ?, 'failed', ?, '{}')
+            """, rows)
+            peer.commit()
+            expected_survivors = None
+            first = min(numbers, default=33)
+            if first <= 32:
+                missing = next(num for num in range(first, max(numbers) + 2) if num not in coordinates)
+                expected_survivors = {
+                    "earliestAttempt": first, "earliestStartedAtMs": coordinates[first], "latest": missing - 1,
+                }
+            reply = invoke("attempts", "survivors", run, args=("--step", step))
+            assert reply == {"survivors": expected_survivors}, (seed, index, reply)
+        peer.execute("UPDATE flows_attempts SET started_at_ms = 999 WHERE step_key_digest = 'survivors-雪-2' AND attempt = 1")
+        assert invoke("attempts", "survivors", run, args=("--step", "survivors-雪-2"))["survivors"]["earliestStartedAtMs"] == 301
+        peer.commit()
+        assert invoke("attempts", "survivors", run, args=("--step", "survivors-雪-2"))["survivors"]["earliestStartedAtMs"] == 999
+
         snapshot = Path(directory).resolve() / "snapshot.sqlite"
         with closing(sqlite3.connect(snapshot)) as copy:
             peer.backup(copy)
@@ -184,4 +215,5 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempts-") as directory:
         assert attempt("patch", "race", body={"owner": owner, "patch": {"meta": None}}) == {"_tag": "FenceLost"}
         assert attempt("get", "race")["attempt"] == winner
 
-print(f"AttemptStore passed fenced writes, rollback, lifecycle contention and {len(want)} replay keys (seed {seed}).")
+print(f"AttemptStore passed fenced writes, rollback, lifecycle contention, {len(want)} replay keys, and "
+      f"{len(survivor_shapes)} survivor scans (seed {seed}).")

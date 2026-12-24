@@ -17,6 +17,7 @@ const modules = {
   writer: await import(join(flows, "database/src/DurableWriter.ts")),
   runs: await import(join(flows, "run-store/src/RunStore.ts")),
   attempts: await import(join(flows, "run-store/src/AttemptStore.ts")),
+  attemptProbe: await import(join(flows, "engine-store/src/internal/AttemptProbe.ts")),
   journal: await import(join(flows, "journal/src/Journal.ts")),
   journalEvent: await import(join(flows, "journal/src/JournalEvent.ts")),
   sqlJournal: await import(join(flows, "journal/src/SqlJournal.ts")),
@@ -422,6 +423,23 @@ try {
     assert.deepEqual(JSON.parse(nativePage.stdout.toString()), {
       attempts: JSON.parse(JSON.stringify(jsPage)), hasMore: true,
     })
+    for (const [stepKeyDigest, numbers] of [
+      ["fresh-survivor", []], ["gapped-survivor", [2, 3, 9]], ["retained-survivor", [32, 33]],
+      ["pruned-survivor", [33, 34]],
+    ] as const) {
+      for (const attempt of numbers) {
+        assert.deepEqual(yield* attempts.put({
+          runId, stepKeyDigest, attempt, state: "failed", startedAtMs: 100 + attempt, meta: {},
+        }, owner), { _tag: "Inserted" })
+      }
+      const probed = yield* modules.attemptProbe.probeAttempts(attempts, undefined, runId, stepKeyDigest)
+      const survivors = Bun.spawnSync([binary, "attempts", "survivors", runId, "--state", filename, "--json",
+        "--step", stepKeyDigest])
+      assert.equal(survivors.exitCode, 0, survivors.stderr.toString())
+      assert.deepEqual(JSON.parse(survivors.stdout.toString()), {
+        survivors: probed._tag === "Some" ? probed.value : null,
+      })
+    }
   }).pipe(Effect.provide(runStore)))
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* modules.runs.RunStore

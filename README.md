@@ -119,6 +119,7 @@ An acknowledgement requires a running run, matching owner fields, and an outstan
 dist/smithers-blood attempts put RUN_ID --step STEP_DIGEST --attempt 0 --state engine.sqlite --json < attempt.json
 dist/smithers-blood attempts get RUN_ID --step STEP_DIGEST --attempt 0 --state engine.sqlite --json
 dist/smithers-blood attempts list RUN_ID --state engine.sqlite --json --limit 100
+dist/smithers-blood attempts survivors RUN_ID --step STEP_DIGEST --state engine.sqlite --json
 ```
 
 ```json
@@ -129,7 +130,9 @@ Each mutation checks the running run's persisted owner in the same transaction a
 
 Use the same command options for `heartbeat`, `finish`, and `patch`. A heartbeat reads `owner`, `nowMs`, and optional `checkpoint`. A finish reads `owner`, terminal `state`, `finishedAtMs`, and optional `error`, `outcome`, and `meta`. A patch reads `owner` and a `patch` object with any of `checkpoint`, `error`, `outcome`, and `meta`. An omitted field retains its prior value on edits. Explicit JSON `null` persists as a value. Checkpoints default to 1 MiB per write, configurable up to 16 MiB with `--checkpoint-bytes`. Each other JSON field can store up to 32 MiB per write.
 
-The read cursor uses the last returned `stepKeyDigest` and `attempt` as `--after-step` and `--after-attempt`. Follow `hasMore`, including after a short page. A page holds up to 256 rows and 128 MiB of JSON text. Both read commands accept `--snapshot`. Rows above the native size ceiling return an error.
+The read cursor uses the last returned `stepKeyDigest` and `attempt` as `--after-step` and `--after-attempt`. Follow `hasMore`, including after a short page. A page holds up to 256 rows and 128 MiB of JSON text. The read commands accept `--snapshot`. Rows above the native size ceiling return an error.
+
+`attempts survivors` reports the earliest remaining attempt, its original start time, and the last attempt before the first gap. It reads one SQLite snapshot, so retry timing and numbering come from the same history. When no attempt survives within Smithers' cutoff of 32, it returns `{"survivors":null}`.
 
 ## Replay committed journal entries
 
@@ -208,6 +211,8 @@ blood test -k 'owned transition cancellation guard uses request presence, includ
 blood test -k 'owned transition cancellation guard uses request presence, including time zero' --seeds 63107:1000
 blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --fuzz 10000
 blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --seeds 65927:1000
+blood test -k 'attempt survivor continuation agrees with a checked successor' --fuzz 10000
+blood test -k 'attempt survivor continuation agrees with a checked successor' --seeds 70163:1000
 blood test -k 'checkpoint publication excludes every sequence at or below the retained floor' --fuzz 10000
 blood test -k 'checkpoint publication excludes every sequence at or below the retained floor' --seeds 66371:1000
 blood test -k 'takeover evidence requires the exact owner time and host relationship' --fuzz 10000
@@ -254,6 +259,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `RunTransition.lean` models the outcome order in `transition_run`, cancellation presence, exact state comparison for pending restore, and atomic release. The model assumes the injected strategy supplies the lease result and SQLite provides bytewise comparison and transaction isolation. Native fixtures test a suspended claim, a terminal transition with two release facts, and rollback when SQLite rejects the second fact.
 
 `AttemptStore.lean` models the owner and state checks in `put_attempt_in` and `edit_attempt_in`, monotonic heartbeat and field preservation in `write_attempt_edit`, and the exclusive cursor and lookahead in `read_attempts`. The model assumes SQLite's write isolation, atomic commit, and the strict order of the composite attempt key. The native fixture exercises competing writers, rollback, stored JSON null, and generated pages checked against an independent sorted-key oracle.
+
+`AttemptSurvivors.lean` models the prefix cutoff and contiguous scan in `read_attempt_survivors`. It assumes SQLite supplies attempts in their stored numeric order from one snapshot. Native tests compare the scan with a first-missing-attempt oracle and exercise uncommitted updates and a long contiguous history. The interop fixture compares the result with the pinned JavaScript point-probe fallback for positive attempt numbers.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 

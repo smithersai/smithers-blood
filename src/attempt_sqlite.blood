@@ -37,6 +37,20 @@ pub layer AttemptStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode, mo
         }
     }
 
+    fn survivors(run_id: str, step_key_digest: str) -> Option<AttemptSurvivors> fails { AttemptStoreError } {
+        if !durable_identifier(run_id) || !durable_identifier(step_key_digest) { fail AttemptStoreError.InvalidAttempt }
+        try {
+            let db = smithers.sqlite.open(path, mode)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+            read_attempt_survivors(db, run_id, step_key_digest)?
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+            std.sys.IoError { .. } => fail attempt_filesystem_error(),
+            _ => ?,
+        }
+    }
+
     fn put(input: Attempt, owner: Owner) -> AttemptPut fails { AttemptStoreError } {
         if !(mode is .Writer) || !attempt_owner_valid(owner) { fail AttemptStoreError.InvalidAttempt }
         validate_attempt_policy(policy)?
@@ -81,6 +95,7 @@ pub layer AttemptStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode, mo
 }
 
 const attempt_row_limit: i32 = 129 * 1024 * 1024;
+const pruned_prefix_scan_limit: u64 = 32;
 const attempt_key: str = "run_id = ?1 AND step_key_digest = ?2 AND attempt = ?3";
 const attempt_columns: str = """
     run_id, step_key_digest, attempt, state, started_at_ms, finished_at_ms, heartbeat_at_ms,
@@ -100,6 +115,41 @@ priv fn attempt_sql_error(stage: smithers.sqlite.Stage, code: i32) -> AttemptSto
 
 priv fn attempt_filesystem_error() -> AttemptStoreError {
     .PersistenceFailed { stage: .Filesystem, sqlite_code: .None }
+}
+
+priv fn survivor_extends(latest: u64, next: u64) -> bool {
+    next > latest && next - latest == 1
+}
+
+priv fn read_attempt_survivors(db: smithers.sqlite.Connection, run_id: str, step_key_digest: str)
+    -> Option<AttemptSurvivors> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, AttemptStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT attempt, started_at_ms FROM main.flows_attempts
+        WHERE run_id = ?1 AND step_key_digest = ?2 ORDER BY attempt
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(step_key_digest.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(first) = smithers.sqlite.natural(stmt, 0)? else { fail AttemptStoreError.DecodeFailed }
+    if first > pruned_prefix_scan_limit { return .None }
+    let .Some(started_at_ms) = smithers.sqlite.natural(stmt, 1)? else { fail AttemptStoreError.DecodeFailed }
+    let latest = first
+    while smithers.sqlite.next(stmt)? {
+        let .Some(next) = smithers.sqlite.natural(stmt, 0)? else { fail AttemptStoreError.DecodeFailed }
+        if !survivor_extends(latest, next) { break }
+        latest = next
+    }
+    .Some(AttemptSurvivors { earliest_attempt: first, earliest_started_at_ms: started_at_ms, latest })
+}
+
+test "attempt survivor continuation agrees with a checked successor" (seed: u64, mut tape: std.Tape) {
+    let latest = if tape.pick(3) == 0 { std.u64.MAX - tape.pick(5) } else { tape.draw<u64>() }
+    let next = match tape.pick(4) {
+        0 => latest, 1 => latest.wrapping_add(1), 2 => latest.wrapping_sub(1), _ => tape.draw<u64>(),
+    }
+    assert survivor_extends(latest, next) == (latest < std.u64.MAX && next == latest + 1)
 }
 
 priv fn bind_attempt_id(stmt: smithers.sqlite.Statement, id: AttemptId)
