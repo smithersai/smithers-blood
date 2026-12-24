@@ -1,0 +1,87 @@
+namespace smithers.model;
+
+priv const max_http_headers: u64 = 32768;
+
+priv struct ProviderHeaders {
+    status: u64 = 0,
+    sse: Option<bool> = .None,
+    ready: bool = false,
+    read: u64 = 0,
+    line: std.bytes.Bytes,
+}
+
+priv fn new_provider_headers() -> ProviderHeaders { ProviderHeaders { line: std.bytes.Bytes.new() } }
+
+priv fn parse_http_status(line: str) -> u64 fails { ModelError } {
+    if line.len() < 12 || !(line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 ")) ||
+        (line.len() > 12 && line.byte(12) != ' ') { fail ModelError.InvalidProviderOutput }
+    let code = line[9..12]
+    if !ascii_digits(code) { fail ModelError.InvalidProviderOutput }
+    let number = try { std.num.parse_u64(code)? } catch { _ => fail ModelError.InvalidProviderOutput }
+    if number < 100 || number > 599 || number == 101 { fail ModelError.InvalidProviderOutput }
+    number
+}
+
+priv fn header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let punctuation = std.bytes.ByteSet.of(std.bytes.of_str("!#$%&'*+-.^_`|~"))
+    for byte in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(byte) && !punctuation.contains(byte) { return false }
+    }
+    true
+}
+
+priv fn ProviderHeaders.accept_line(mut headers: ProviderHeaders) fails { ModelError } {
+    let length = headers.line.len()
+    if length == 0 || headers.line.view_of()[length - 1] != '\r' { fail ModelError.InvalidProviderOutput }
+    // Header values are opaque bytes. Only status and one ASCII media type are interpreted.
+    let line = std.text.from_utf8_lossy(headers.line.view_of()[..length - 1])
+    if line.contains("\r") || line.contains("\0") { fail ModelError.InvalidProviderOutput }
+    if headers.status == 0 {
+        headers.status = parse_http_status(line)?
+    } else if line.is_empty() {
+        if headers.status < 200 {
+            headers.status = 0
+            headers.sse = .None
+        } else {
+            headers.ready = true
+        }
+    } else {
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => fail ModelError.InvalidProviderOutput }
+        let name = line[..colon].clone()
+        if !header_name(name) { fail ModelError.InvalidProviderOutput }
+        if std.text.ascii_lower_str(name) == "content-type" {
+            if headers.sse.is_some() { fail ModelError.InvalidProviderOutput }
+            let media = line[colon + 1..line.len()].clone()
+            let stop = try { media.find(";")? } catch { std.NotFound { .. } => media.len() }
+            headers.sse = .Some(std.text.ascii_lower_str(media[..stop].trim()) == "text/event-stream")
+        }
+    }
+    headers.line.clear()
+}
+
+/// Consumes only the HTTP header prefix. Any remaining bytes are body data.
+priv fn feed_provider_headers(mut headers: ProviderHeaders, chunk: [u8]) -> u64 fails { ModelError } {
+    let at = 0u64
+    while at < chunk.len() && !headers.ready {
+        if headers.read == max_http_headers { fail ModelError.InvalidProviderOutput }
+        headers.read += 1
+        let byte = chunk[at]
+        at += 1
+        if byte == '\n' { headers.accept_line()? } else { headers.line.push_byte(byte) }
+    }
+    at
+}
+
+test "provider HTTP headers stop at the first body byte across arbitrary splits" (seed: u64, mut tape: std.Tape) {
+    let preface = if tape.pick(2) == 0 { "HTTP/1.1 103 Early Hints\r\nLink: preload\r\n\r\n" } else { "" }
+    let mime = if tape.pick(2) == 0 { "Text/Event-Stream; charset=utf-8" } else { "text/plain" }
+    let header = "${preface}HTTP/1.1 200 OK\r\nContent-Type: $mime\r\n\r\n"
+    let payload = "$header\nraw\n"
+    let split = tape.pick(header.len() + 1)
+    let headers = new_provider_headers()
+    assert feed_provider_headers(mut headers, std.bytes.of_str(payload)[..split])? == split
+    assert feed_provider_headers(mut headers, std.bytes.of_str(payload)[split..payload.len()])? == header.len() - split
+    assert headers.ready && headers.status == 200
+    assert headers.sse == .Some(mime != "text/plain")
+}

@@ -1,0 +1,218 @@
+namespace smithers.model;
+
+priv const anthropic_url: str = "https://api.anthropic.com/v1/messages";
+priv const provider_elapsed_ns: u64 = 300000000000;
+priv const max_curl_config: u64 = 9 * 1024 * 1024;
+priv const max_provider_error: u64 = 65536;
+
+pub service AnthropicCredential {
+    fn api_key() -> str fails { ModelError };
+}
+
+pub layer AnthropicCredential.Environment: AnthropicCredential needs { std.sys.Env } {
+    fn api_key() -> str fails { ModelError } {
+        let value = try { std.sys.Env.var_strict("ANTHROPIC_API_KEY")? } catch {
+            std.Malformed { .. } => fail ModelError.Authentication,
+        }
+        let .Some(key) = move value else { fail ModelError.Authentication }
+        move key
+    }
+}
+
+pub service AnthropicTransport {
+    fn send(body: AnthropicRequestBody) fails { ModelError };
+}
+
+pub fn send_anthropic(request: ModelRequest, native_deferred: bool)
+    needs { AnthropicTransport, std.sys.Random } fails { ModelError } {
+    AnthropicTransport.send(anthropic_request(request, native_deferred)?)?
+}
+
+pub layer AnthropicTransport.Curl(move executable: str): AnthropicTransport
+    needs { AnthropicCredential, ModelEventSink, std.sys.Process, std.sys.Clock } {
+    fn send(body: AnthropicRequestBody) fails { ModelError } {
+        if !executable.starts_with("/") || executable.contains("\0") { fail ModelError.InvalidRequest }
+        let wire = std.json.encode(body)
+        let key = AnthropicCredential.api_key()?
+        let config = curl_request_config(wire, key)?
+        send_anthropic_curl(executable, config.view_of())?
+    }
+}
+
+priv fn valid_api_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 512 { return false }
+    for byte in std.bytes.of_str(key) {
+        if !(std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_' || byte == '.') { return false }
+    }
+    true
+}
+
+priv fn curl_request_config(body: str, key: str) -> std.bytes.Bytes fails { ModelError } {
+    if !valid_api_key(key) { fail ModelError.Authentication }
+    if !body.starts_with("{") || body.len() > max_curl_config { fail ModelError.InvalidRequest }
+    let config = std.bytes.Bytes.new()
+    config.push_str("header = \"x-api-key: $key\"\ndata-binary = \"")
+    // curl's config parser consumes one layer of quoting. The serialized JSON
+    // lives entirely on one option line and records its own escapes separately.
+    for byte in std.bytes.of_str(body) {
+        if byte < 32 { fail ModelError.InvalidRequest }
+        if byte == '"' || byte == '\\' { config.push_byte('\\') }
+        config.push_byte(byte)
+        if config.len() > max_curl_config - 2 { fail ModelError.InvalidRequest }
+    }
+    config.push_str("\"\n")
+    move config
+}
+
+test "curl credential and request encoding occupy exactly their stdin option lines" (seed: u64, mut tape: std.Tape) {
+    let slices: Vec<str> = ["text", "\"", "\\", "\n", "\r", "\t", "雪", "--url=anything"]
+    let prompt = std.bytes.Bytes.new()
+    for _ in 0..tape.pick(48) { prompt.push_str(slices[tape.pick(slices.len())]) }
+    let encoded = std.json.encode(std.text.from_utf8_lossy(prompt.view_of()))
+    let wire = "{\"prompt\":${encoded}}"
+    let config = curl_request_config(wire, "valid-key.fixture")?
+    let text = config.into_str()?
+    let lines = text.split("\n")
+    assert lines.len() == 3 && lines[0] == "header = \"x-api-key: valid-key.fixture\"" && lines[2].is_empty()
+    let prefix = "data-binary = \""
+    assert lines[1].starts_with(prefix) && lines[1].ends_with("\"")
+    let source = std.bytes.of_str(lines[1])
+    let result = std.bytes.Bytes.new()
+    let cursor = prefix.len()
+    while cursor + 1 < source.len() {
+        if source[cursor] == '\\' {
+            cursor += 1
+            assert source[cursor] == '\\' || source[cursor] == '"'
+        } else {
+            assert source[cursor] != '"'
+        }
+        result.push_byte(source[cursor])
+        cursor += 1
+    }
+    assert result.into_str()? == wire
+    let key = try curl_request_config(wire, "invalid\nheader")
+    assert key is .Err(ModelError.Authentication)
+}
+
+priv fn curl_command(executable: str) -> std.sys.Command {
+    let command = std.sys.command(executable)
+    command.env = .Some([])
+    command.timeout_ns = provider_elapsed_ns
+    for arg in ["-q", "--silent", "--no-buffer", "--include", "--http1.1", "--proto", "=https", "--noproxy", "*",
+        "--globoff", "--connect-timeout", "10", "--max-time", "300", "--request", "POST",
+        "--header", "anthropic-version: 2023-06-01", "--header", "content-type: application/json",
+        "--header", "accept: text/event-stream", "--header", "expect:", "--url", anthropic_url, "--config", "-"] {
+        std.sys.arg(mut command, arg)
+    }
+    command
+}
+
+priv fn provider_remaining(start: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    provider_elapsed_ns - std.num.min(now - std.num.min(now, start), provider_elapsed_ns)
+}
+
+priv fn send_curl_config(mut child: std.sys.IoChild, config: [u8], start: u64)
+    needs { std.sys.Clock, std.sys.Process } fails { ModelError } {
+    let at = 0u64
+    while at < config.len() {
+        if provider_remaining(start) == 0 { fail ModelError.Transport }
+        try { at += child.write_some(config[at..config.len()])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.millis(1)),
+            std.sys.IoError { .. } => fail ModelError.Transport,
+        }
+    }
+    child.close_stdin()
+}
+
+@derive(std.Json)
+priv struct AnthropicHttpDetails { pub error_code: str = "" }
+
+@derive(std.Json)
+priv struct AnthropicHttpFault {
+    @std.Json(rename: "type") pub kind: Option<str> = .None,
+    pub message: Option<str> = .None,
+    pub details: Option<AnthropicHttpDetails> = .None,
+}
+
+@derive(std.Json)
+priv struct AnthropicHttpError {
+    pub error: Option<AnthropicHttpFault> = .None,
+    pub code: Option<str> = .None,
+    pub message: Option<str> = .None,
+}
+
+priv fn anthropic_http_error(status: u64, bytes: [u8]) -> ModelError {
+    let reported: Option<AnthropicHttpError> = try { .Some(std.json.decode_bytes<AnthropicHttpError>(bytes)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if reported is .Some(decoded) && decoded.error is .Some(fault) &&
+        fault.details is .Some(details) && details.error_code == "enforced_spend_limit_reached" { return .QuotaExceeded }
+    if status == 401 || status == 403 { return .Authentication }
+    if status == 402 { return .QuotaExceeded }
+    let error = if reported is .Some(decoded) {
+        let fault = if decoded.error is .Some(nested) { AnthropicFault { kind: nested.kind.clone(), message: nested.message.clone() } }
+            else { AnthropicFault { kind: decoded.code.clone(), message: decoded.message.clone() } }
+        anthropic_fault(.Some(move fault))
+    } else { ModelError.Unknown }
+    if error is .QuotaExceeded { return error }
+    if status == 429 || status == 529 { return .RateLimited }
+    if error is .ContextOverflow || error is .ContentPolicy || error is .RateLimited ||
+        (error is .Authentication && status < 500) { return error }
+    if status >= 500 { return .ProviderInternal }
+    if status >= 400 && status != 408 { return .InvalidRequest }
+    .Transport
+}
+
+priv fn receive_anthropic_http(mut child: std.sys.IoChild, mut receiver: AnthropicReceiver, start: u64) -> bool
+    needs { std.sys.Clock, ModelEventSink } fails { ModelError } {
+    let headers = new_provider_headers()
+    let error = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let remaining = provider_remaining(start)
+        if remaining == 0 { fail ModelError.Transport }
+        bytes.clear()
+        let count = try { child.read_stdout_within(mut bytes, remaining)? } catch { std.sys.IoError { .. } => fail ModelError.Transport }
+        if count == 0 {
+            if !headers.ready { fail ModelError.Transport }
+            if headers.status != 200 { fail anthropic_http_error(headers.status, error.view_of()) }
+            return false
+        }
+        let body_start = feed_provider_headers(mut headers, bytes.view_of())?
+        if !headers.ready { continue }
+        let body = bytes.view_of()[body_start..bytes.len()]
+        if headers.status == 200 {
+            if headers.sse != .Some(true) { fail ModelError.InvalidProviderOutput }
+            feed_anthropic_receiver(mut receiver, body)?
+            if received_anthropic_terminal(receiver) { return true }
+        } else {
+            let take = std.num.min(body.len(), max_provider_error - error.len())
+            error.push_bytes(body[..take])
+            if error.len() == max_provider_error { fail anthropic_http_error(headers.status, error.view_of()) }
+        }
+    }
+}
+
+priv fn send_anthropic_curl(executable: str, config: [u8]) needs { std.sys.Process, std.sys.Clock, ModelEventSink } fails { ModelError } {
+    let receiver = new_anthropic_receiver()?
+    let start = std.sys.Clock.now()
+    let child = try {
+        std.sys.spawn_io(curl_command(executable), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+    } catch { std.sys.IoError { .. } => fail ModelError.Transport }
+    let terminal = try {
+        send_curl_config(mut child, config, start)?
+        receive_anthropic_http(mut child, mut receiver, start)?
+    } catch {
+        error => { child.abort(); fail error },
+    }
+    if terminal {
+        child.abort()
+    } else {
+        let exit = try { child.wait()? } catch { std.sys.IoError { .. } => fail ModelError.Transport }
+        if !(exit is .Code { code: 0 }) { fail ModelError.Transport }
+    }
+    finish_anthropic_receiver(mut receiver)?
+}
