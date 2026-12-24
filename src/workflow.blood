@@ -7,6 +7,8 @@ pub struct Step {
     pub action: str,
     @std.Json(raw: true)
     pub input: str = "null",
+    @std.Json(omit_empty: true)
+    pub retry: Option<smithers.retry.RetryPolicy> = .None,
 }
 
 @derive(std.Json)
@@ -40,6 +42,7 @@ pub struct Call {
     pub run_id: str,
     pub step: str,
     pub action: str,
+    pub attempt: u64,
     pub input: str,
     pub dependencies: Vec<StepValue>,
 }
@@ -116,6 +119,9 @@ priv fn prepare(definition: Definition) -> Prepared needs { Actions, smithers.ke
         }
         let .Some(declaration) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
         if !smithers.run_store.durable_identifier(declaration.version) { fail WorkflowError.InvalidDefinition }
+        if step.retry is .Some(policy) && (!declaration.replayable || !smithers.retry.valid(policy)) {
+            fail WorkflowError.InvalidDefinition
+        }
         let input = try { smithers.canonical.encode(smithers.canonical.parse(step.input)?)? } catch {
             _ => fail WorkflowError.InvalidDefinition,
         }
@@ -235,7 +241,8 @@ priv fn finish(request: RunRequest, state: RunState, move result: RunResult) -> 
 }
 
 priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> RunResult
-    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore }
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let graph = prepared.graph
     let policy = try { smithers.scheduling.make(smithers.scheduling.Concurrency { steps: .Some(1), agents: .Some(1) })? }
@@ -259,7 +266,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
             let .Some(item) = slots[index] else { fail WorkflowError.InvalidDefinition }
             dependencies.push(item.clone())
         }
-        match dispatch(request, step, prepared.declarations[order], prepared.inputs[order], move dependencies, result_budget - bytes)? {
+        match dispatch(request, step, prepared.declarations[order], prepared.inputs[order], dependencies, result_budget - bytes)? {
             .Succeeded { value } => {
                 let artifact = StepValue { id: step.node.id.clone(), value: move value }
                 bytes += std.json.encode(artifact).len()
@@ -270,16 +277,22 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
                 return finish(request, state, RunResult { status: "failed", failed_step: .Some(step.node.id.clone()),
                     cause: move error, outputs: move outputs })?
             },
+            .Cancelled => {
+                return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })?
+            },
         }
         try { graph.settle(order)? } catch { _ => fail WorkflowError.InvalidDefinition }
     }
     finish(request, state, RunResult { status: "completed", outputs: move outputs })?
 }
 
+priv enum DispatchResult { Succeeded { value: str }, Failed { error: str }, Cancelled }
+
 priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration, input: str,
-    move dependencies: Vec<StepValue>, remaining: u64)
-    -> ActionResult needs { Actions, smithers.keys.Digest, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore }
-    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    dependencies: Vec<StepValue>, remaining: u64) -> DispatchResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore,
+        smithers.run_store.RunStore, std.sys.Clock }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
     let tier = if declaration.replayable { "compensable" } else { "irreversible" }
     let key = try {
         let scope = smithers.keys.allocation_scope(smithers.keys.AllocationIdentity { kind: "action", name: step.action.clone(),
@@ -291,28 +304,67 @@ priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration
     let id = smithers.run_store.AttemptId { run_id: request.run_id.clone(), step_key_digest: move key, attempt: 1 }
     let admission = smithers.run_store.AttemptStart { owner: request.owner.clone(), source_id: "blood-workflow",
         lineage_id: request.run_id.clone(), cache_key: .None, tier: move tier }
-    if smithers.run_store.AttemptStore.get(id)? is .Some(row) {
-        match route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), declaration.replayable) {
-            .ReplayValue => return .Succeeded { value: bounded_result(step.node.id, row.outcome, remaining)? },
-            .ReplayFailure => return .Failed { error: bounded_result(step.node.id, row.error, remaining)? },
-            .Refuse => fail WorkflowError.UnresolvedAttempt,
-            .Adopt => {
-                match smithers.run_store.AttemptAdmission.adopt_replayable(id, admission)? {
-                    .Adopted => (),
-                    .FenceLost => fail WorkflowError.FenceLost,
-                    _ => fail WorkflowError.UnresolvedAttempt,
-                }
-            },
-        }
-    } else {
-        match smithers.run_store.AttemptAdmission.start(id, admission)? {
-            .Started { .. } => (),
-            .FenceLost | .RunNotFound => fail WorkflowError.FenceLost,
-            _ => fail WorkflowError.UnresolvedAttempt,
-        }
+    let origin: Option<u64> = .None
+    let retry_cause: Option<str> = .None
+    if step.retry.is_some() && smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? is .Some(history) {
+        if history.earliest_attempt == 0 { fail WorkflowError.PersistenceFailed }
+        id.attempt = history.latest
+        origin = .Some(history.earliest_started_at_ms)
     }
-    let result = Actions.invoke(Call { run_id: request.run_id.clone(), step: step.node.id.clone(),
-        action: step.action.clone(), input: input.clone(), dependencies: move dependencies })?
+    loop {
+        if cancelled(request)? { return .Cancelled }
+        if smithers.run_store.AttemptStore.get(id)? is .Some(row) {
+            match route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), declaration.replayable) {
+                .ReplayValue => return .Succeeded { value: bounded_result(step.node.id, row.outcome, remaining)? },
+                .ReplayFailure => {
+                    if step.retry is .Some(policy) && next_retry(policy, row, origin ?? row.started_at_ms)? is .Some(window) {
+                        match await_retry(request, window)? {
+                            .Cancelled => return .Cancelled,
+                            .Ready => {
+                                origin = .Some(origin ?? row.started_at_ms)
+                                admission.latest_start_ms = .Some(window.expires_at)
+                                retry_cause = .Some(row.error.clone())
+                                id.attempt += 1
+                                continue
+                            },
+                            .Expired => (),
+                        }
+                    }
+                    return .Failed { error: bounded_result(step.node.id, row.error, remaining)? }
+                },
+                .Refuse => fail WorkflowError.UnresolvedAttempt,
+                .Adopt => {
+                    match smithers.run_store.AttemptAdmission.adopt_replayable(id, admission)? {
+                        .Adopted => (),
+                        .FenceLost => fail WorkflowError.FenceLost,
+                        _ => fail WorkflowError.UnresolvedAttempt,
+                    }
+                },
+            }
+        } else {
+            match smithers.run_store.AttemptAdmission.start(id, admission)? {
+                .Started { .. } => (),
+                .FenceLost | .RunNotFound => fail WorkflowError.FenceLost,
+                .RetryExpired => {
+                    let .Some(cause) = retry_cause else { fail WorkflowError.PersistenceFailed }
+                    return .Failed { error: bounded_result(step.node.id, cause, remaining)? }
+                },
+                _ => fail WorkflowError.UnresolvedAttempt,
+            }
+        }
+        if cancelled(request)? { return .Cancelled }
+        if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
+            fail WorkflowError.FenceLost
+        }
+        invoke_and_settle(id, step, admission, input, dependencies, remaining)?
+    }
+}
+
+priv fn invoke_and_settle(id: smithers.run_store.AttemptId, step: Step, admission: smithers.run_store.AttemptStart,
+    input: str, dependencies: Vec<StepValue>, remaining: u64) needs { Actions, smithers.run_store.AttemptAdmission }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    let result = Actions.invoke(Call { run_id: id.run_id.clone(), step: step.node.id.clone(),
+        action: step.action.clone(), attempt: id.attempt, input: input.clone(), dependencies: dependencies.clone() })?
     let patch = match result {
         .Succeeded { value } => smithers.run_store.AttemptSettlement {
             admission: admission.clone(), outcome: bounded_result(step.node.id, value, remaining)?,
@@ -325,14 +377,6 @@ priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration
         },
     }
     if !(smithers.run_store.AttemptAdmission.settle(id, patch)? is .Settled { .. }) { fail WorkflowError.FenceLost }
-    let .Some(committed) = smithers.run_store.AttemptStore.get(id)? else { fail WorkflowError.PersistenceFailed }
-    if committed.state == "failed" && !committed.error.is_empty() {
-        return .Failed { error: bounded_result(step.node.id, committed.error, remaining)? }
-    }
-    if committed.state == "succeeded" && !committed.outcome.is_empty() {
-        return .Succeeded { value: bounded_result(step.node.id, committed.outcome, remaining)? }
-    }
-    fail WorkflowError.PersistenceFailed
 }
 
 @derive(Copy, Eq)

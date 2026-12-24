@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 binary = Path(sys.argv[1]).resolve()
 fixtures = Path(__file__).with_name("fixtures")
@@ -65,6 +66,16 @@ with tempfile.TemporaryDirectory(prefix="smithers-attempt-admission-") as direct
         admit(step.upper(), error="invalid_attempt")
         admit(step, attempt=0, error="invalid_attempt")
         admit(step, body={**request, "tier": "sealed"}, error="invalid_attempt")
+        assert peer.execute("SELECT count(*) FROM flows_attempts").fetchone() == (0,)
+
+        peer.execute("BEGIN IMMEDIATE")
+        deadline = time.time_ns() // 1_000_000 + 350
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(admit, step, body={**request, "latestStartMs": deadline})
+            while time.time_ns() // 1_000_000 <= deadline:
+                time.sleep(0.01)
+            peer.rollback()
+            assert pending.result() == {"_tag": "RetryExpired"}
         assert peer.execute("SELECT count(*) FROM flows_attempts").fetchone() == (0,)
 
         peer.execute("BEGIN")

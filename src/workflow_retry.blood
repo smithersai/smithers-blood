@@ -1,0 +1,95 @@
+namespace smithers.workflow;
+
+const max_retry_time: u64 = 9007199254740991;
+
+@derive(std.Json)
+priv struct CauseReason {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    @std.Json(raw: true)
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct AttemptCause { pub reasons: Vec<CauseReason> }
+
+@derive(Copy)
+priv struct RetryWindow { ready_at: u64, expires_at: u64 }
+
+priv fn retry_window(origin: u64, finished: u64, delay: f64, expiration: Option<f64>) -> Option<RetryWindow> {
+    let current = std.num.max(origin, finished)
+    let ready = std.f64.ceil(delay)
+    if !(ready >= 0.0) || ready > (max_retry_time - current).to_f64() { return .None }
+    let ready_at = current + ready.to_u64()
+    let expires_at = if expiration is .Some(limit) {
+        std.f64.min(limit, (max_retry_time - origin).to_f64()).to_u64() + origin
+    } else { max_retry_time }
+    if ready_at > expires_at { return .None }
+    .Some(RetryWindow { ready_at, expires_at })
+}
+
+priv fn jitter(digest: str, attempt: u64) -> f64 needs { smithers.keys.Digest } fails { WorkflowError } {
+    let hex = try { smithers.keys.sha256_hex("blood-workflow/v1/retry/$digest/$attempt")? } catch {
+        _ => fail WorkflowError.PersistenceFailed,
+    }
+    let bits = 0u64
+    for n in 0..13u64 {
+        let byte = hex.byte(n)
+        let value = if byte <= '9' { byte - '0' } else { byte - 'a' + 10 }
+        bits = (bits << 4) | value.to_u64()
+    }
+    bits.to_f64() / 4503599627370496.0
+}
+
+priv fn next_retry(policy: smithers.retry.RetryPolicy, row: smithers.run_store.Attempt, origin: u64) -> Option<RetryWindow>
+    needs { smithers.keys.Digest } fails { WorkflowError } {
+    if row.attempt >= max_retry_time { return .None }
+    let .Some(finished) = row.finished_at_ms else { fail WorkflowError.PersistenceFailed }
+    let cause = try { std.json.decode<AttemptCause>(row.error)? } catch { _ => fail WorkflowError.PersistenceFailed }
+    let .Some(reason) = cause.reasons.get_cloned(0) else { return .None }
+    if cause.reasons.len() != 1 || reason.tag != "Fail" { return .None }
+    let failure = try { smithers.decode_retry_failure(reason.error)? } catch { _ => fail WorkflowError.PersistenceFailed }
+    let elapsed = std.num.max(origin, finished) - origin
+    let sample: Option<f64> = if (policy.jitter_ratio ?? 0.0) > 0.0 { .Some(jitter(row.step_key_digest, row.attempt)?) } else { .None }
+    let decision = smithers.retry.decide(policy, row.attempt.to_f64(), failure, .Some(elapsed.to_f64()), sample)
+    let .RetryAfter { delay_ms } = decision else { return .None }
+    retry_window(origin, finished, delay_ms, policy.expiration_ms)
+}
+
+@derive(Copy)
+priv enum RetryWake { Ready, Expired, Cancelled }
+
+priv fn await_retry(request: RunRequest, window: RetryWindow) -> RetryWake
+    needs { smithers.run_store.RunStore, std.sys.Clock } fails { smithers.run_store.RunStoreError, WorkflowError } {
+    loop {
+        if cancelled(request)? { return .Cancelled }
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail WorkflowError.ClockUnavailable }
+        let now = ns.to_u64() / 1000000
+        if now > window.expires_at { return .Expired }
+        if now >= window.ready_at { return .Ready }
+        if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
+            fail WorkflowError.FenceLost
+        }
+        let interval = std.num.min(window.ready_at - now, 1000u64)
+        std.sys.Clock.sleep(std.time.millis(interval.to_i64()))
+    }
+}
+
+test "retry wake is derived from the recorded finish and respects expiration" (seed: u64, mut tape: std.Tape) {
+    let origin = if tape.pick(2) == 0 { max_retry_time - tape.pick(10000) } else { tape.pick(10000) }
+    let finished = std.num.min(origin + tape.pick(20000), max_retry_time)
+    let whole_delay = tape.pick(8000)
+    let has_fraction = tape.pick(2) == 0
+    let expiration = tape.pick(20000)
+    let rounded = whole_delay + (if has_fraction { 1u64 } else { 0u64 })
+    let target = finished + rounded
+    let admitted = target <= origin + expiration && target <= max_retry_time
+    let result = retry_window(origin, finished, whole_delay.to_f64() + (if has_fraction { 0.25 } else { 0.0 }),
+        .Some(expiration.to_f64()))
+    assert result.is_some() == admitted
+    if result is .Some(window) {
+        assert window.ready_at == target
+        assert window.expires_at == std.num.min(origin + expiration, max_retry_time)
+    }
+}

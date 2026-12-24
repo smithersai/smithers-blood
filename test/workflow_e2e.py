@@ -68,7 +68,7 @@ def start_paused(db, observations, request, action):
     proc.stdin.write(json.dumps(request).encode())
     proc.stdin.close()
     for _ in range(600):
-        if (observations / f"{proc.pid}-{action}").exists():
+        if list(observations.glob(f"{proc.pid}-*-{action}")):
             break
         if proc.poll() is not None:
             raise AssertionError((proc.returncode, proc.stdout.read(), proc.stderr.read(),
@@ -93,6 +93,32 @@ def kill(proc):
     assert proc.wait(10) == -signal.SIGKILL
     proc.stdout.close()
     proc.stderr.close()
+
+
+def interrupt_backoff(db, observations, run, initial, expiration=None):
+    step = node("download", "flaky")
+    step["retry"] = {"initialMs": initial, "factor": 2, "maxMs": initial * 4, "maxAttempts": 2}
+    if expiration is not None:
+        step["retry"]["expirationMs"] = expiration
+    request = {"runId": run, "hostId": host, "definition": {"name": "RetryBuild", "steps": [step]}}
+    proc = subprocess.Popen(argv(db, observations), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc.stdin.write(json.dumps(request).encode())
+    proc.stdin.close()
+    for _ in range(600):
+        history = attempts(db, run)
+        if len(history) == 1 and history[0][0] == "failed":
+            with sqlite3.connect(db) as reader:
+                pid, nonce = reader.execute(
+                    "SELECT owner_pid, owner_nonce FROM flows_runs WHERE run_id = ?", (run,)
+                ).fetchone()
+            assert pid == proc.pid
+            kill(proc)
+            return {"hostId": host, "pid": pid, "nonce": nonce}, history[0][2]
+        if proc.poll() is not None:
+            raise AssertionError((proc.returncode, proc.stdout.read(), proc.stderr.read(), history))
+        time.sleep(0.01)
+    kill(proc)
+    raise AssertionError("worker did not enter retry backoff")
 
 
 with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
@@ -185,4 +211,20 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
     with sqlite3.connect(db) as reader:
         assert reader.execute("SELECT count(*) FROM flows_runs WHERE run_id = 'cycle'").fetchone() == (0,)
 
-print("Blood workflow passed real SIGKILL recovery, terminal replay, plan fencing, typed failure, and cancellation.")
+    owner, failed_at = interrupt_backoff(db, observations, "restart-retry", 1800)
+    retry_result = call(db, observations, {"runId": "restart-retry", "hostId": host, "evidence": evidence(owner)})
+    assert retry_result == {"status": "completed", "outputs": [{"id": "download", "value": 2}]}
+    history = attempts(db, "restart-retry")
+    assert [row[0] for row in history] == ["failed", "succeeded"]
+    assert history[1][1] >= failed_at + 1800, (history[1][1], failed_at)
+    assert len(list(observations.glob("*-1-flaky"))) == 1
+    assert len(list(observations.glob("*-2-flaky"))) == 1
+
+    owner, _ = interrupt_backoff(db, observations, "expired-retry", 1200, expiration=1450)
+    time.sleep(1.55)
+    result = call(db, observations, {"runId": "expired-retry", "hostId": host, "evidence": evidence(owner)})
+    assert result["status"] == "failed" and result["failedStep"] == "download"
+    assert len(attempts(db, "expired-retry")) == 1
+    assert len(list(observations.glob("*-2-flaky"))) == 1
+
+print("Blood workflow passed SIGKILL recovery, durable retries, plan fencing, typed failure, and cancellation.")
