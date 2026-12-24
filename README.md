@@ -112,15 +112,10 @@ python3 test/run_create_e2e.py dist/smithers-blood
 python3 test/run_cancel_e2e.py dist/smithers-blood
 python3 test/run_ownership_e2e.py dist/smithers-blood
 python3 test/journal_e2e.py dist/smithers-blood
-lean -DwarningAsError=true verify/CatalogBudget.lean
-lean -DwarningAsError=true verify/DiscoveryBounds.lean
-lean -DwarningAsError=true verify/Scheduling.lean
-lean -DwarningAsError=true verify/RunMetadata.lean
-lean -DwarningAsError=true verify/RunCreate.lean
-lean -DwarningAsError=true verify/RunCancel.lean
-lean -DwarningAsError=true verify/RunOwnership.lean
-lean -DwarningAsError=true verify/JournalEntries.lean
+bash verify/check.sh
 ```
+
+The verification script checks every model with Lean warnings treated as errors. It inspects the transitive axiom dependencies of each local declaration and accepts only `propext`, `Classical.choice` and `Quot.sound`. An intentional axiom in a temporary fixture must fail the audit. Set `LEAN_BIN` to use a specific Lean 4.35.0 installation.
 
 The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
 
