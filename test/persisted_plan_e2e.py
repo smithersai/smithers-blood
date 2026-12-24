@@ -196,9 +196,14 @@ for field, value, issue in (
     corrupted["nodes"][0]["material"][field] = value
     call(["plan", "verify"], corrupted, error=f"invalid_plan {issue}")
 
-unsupported = copy.deepcopy(base)
-unsupported["nodes"][0]["material"]["layers"].append("compilé")
-call(["plan", "verify"], unsupported, error="unsupported_plan")
+unicode_source = {"planId": "unicode", "flow": "UnicodeInputs", "nodes": [draft(root)]}
+unicode_source["nodes"][0]["material"]["layers"] = ["café", "cafe\u0301", "𐐨", "\ue000"]
+unicode_a = call(["plan", "compile"], unicode_source)
+unicode_source["nodes"][0]["material"]["layers"] = ["\ue000", "𐐨", "cafe\u0301"]
+unicode_b = call(["plan", "compile"], unicode_source)
+assert unicode_a["nodes"][0]["key"] == unicode_b["nodes"][0]["key"]
+assert unicode_a["digest"] == unicode_b["digest"]
+assert call(["plan", "verify"], unicode_b) == unicode_b
 
 with tempfile.TemporaryDirectory(prefix="blood-persisted-plan-") as scratch:
     path = Path(scratch) / "plans.sqlite"

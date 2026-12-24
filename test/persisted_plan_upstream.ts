@@ -195,7 +195,23 @@ try {
     assert.deepEqual(actual, wire(expected))
     assert.deepEqual(invoke(["plan", "verify"], actual), wire(expected))
   }
-  console.log(`Matched 32 pinned compile and elaboration results, 12 literal and structured file-effect plans, and bidirectional plan writes with seed ${seed}.`)
+  const layerNames = ["e\u0301", "é", "𐐨", "\ue000", "z"]
+  const mixed = {
+    planId: "unicode-effects", flow: "Unicode/雪", nodes: [
+      { ...structured("writer", [], ["Fichiers\\Straße/é"]), material: {
+        ...draft("writer", 3, []).material, layers: layerNames, capabilities: ["cafe\u0301", "café", "𐐀", "\ue000"],
+      } },
+      structured("reader", [glob(["fichiers/STRASSE/e\u0301"])], []),
+      structured("tree", [], [tree("Kelvin")]),
+      structured("descendant", ["KELVIN/value"], []),
+    ],
+  }
+  const unicode = await Effect.runPromise(Plan.compile(mixed).pipe(Effect.provide(NodeCrypto.layer)))
+  const nativeUnicode = invoke(["plan", "compile"], mixed)
+  assert.deepEqual(nativeUnicode, wire(unicode))
+  assert.deepEqual(invoke(["plan", "verify"], nativeUnicode), wire(unicode))
+
+  console.log(`Matched 32 pinned compile and elaboration results, 13 literal, structured, and Unicode file-effect plans, and bidirectional plan writes with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
