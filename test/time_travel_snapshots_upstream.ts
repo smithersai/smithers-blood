@@ -1,0 +1,113 @@
+// Run from the pinned Smithers source with bun --preload vibelang/bun.
+import assert from "node:assert/strict"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const flows = resolve("packages/smithers/flows")
+const require = createRequire(join(flows, "time-travel/package.json"))
+const url = (id: string) => pathToFileURL(require.resolve(id)).href
+const Effect: typeof import("effect/Effect") = await import(url("effect/Effect"))
+const Compose = await import(join(flows, "database/src/Migrations.ts"))
+const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
+const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
+const Travel = await import(join(flows, "time-travel/src/Migrations.ts"))
+const SqlStore = await import(join(flows, "time-travel/src/SqlTimeTravelStore.ts"))
+const binary = resolve(process.argv[2])
+const scratch = mkdtempSync(join(realpathSync(tmpdir()), "blood-travel-upstream-"))
+
+function native(path: string, args: string[], input?: unknown) {
+  const result = Bun.spawnSync([binary, ...args, "--state", path, "--json", ...(args[0] === "database" ? ["--time-travel"] : [])], {
+    stdin: input === undefined ? undefined : Buffer.from(JSON.stringify(input)),
+  })
+  assert.equal(result.exitCode, 0, result.stderr.toString())
+  assert.equal(result.stderr.toString(), "")
+  return JSON.parse(result.stdout.toString())
+}
+
+const database = (filename: string) => BunDatabase.layer({ filename, settings: {} })
+const prior = Travel.sets.map(set => set.namespace === "time-travel"
+  ? {...set, migrations: Object.fromEntries(Object.entries(set.migrations).filter(([key]) => key.startsWith("0001_")))}
+  : set)
+const migrate = (path: string, sets = Travel.sets) =>
+  Effect.runPromise(Compose.run(sets).pipe(Effect.provide(database(path))))
+const seed = 79801
+let state = seed
+const sample = () => {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+  return state >>> 12
+}
+
+function legacyRows(path: string) {
+  using db = new Database(path)
+  db.run(`INSERT INTO flows_time_travel_archive
+    VALUES ('prior',9,'archived','source',0,1,'event','{"legacy":true}','{}',20)`)
+  db.run(`INSERT INTO flows_time_travel_archive
+    VALUES ('no-tail',7,'archived-2','source',0,1,'event','"yes"','{}',20)`)
+  db.run(`INSERT INTO flows_journal_events
+    (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+    VALUES ('prior',3,'kept','source',0,1,'event','null','{}')`)
+}
+
+function inspect(path: string) {
+  using db = new Database(path)
+  return {
+    ddl: db.query("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all()
+      .map(({name, sql}) => [name, sql.replace(/\s+/g, " ").trim()]),
+    ledger: db.query("SELECT migration_id,name FROM flows_migrations ORDER BY migration_id").all(),
+    archive: db.query("SELECT * FROM flows_time_travel_archive ORDER BY run_id,generation,seq").all(),
+    generations: db.query("SELECT * FROM flows_journal_generations ORDER BY run_id").all(),
+  }
+}
+
+try {
+  const js = join(scratch, "upgraded-js.sqlite")
+  const blood = join(scratch, "upgraded-blood.sqlite")
+  await migrate(js, prior)
+  await migrate(blood, prior)
+  legacyRows(js)
+  legacyRows(blood)
+  const expected = await migrate(js)
+  assert.deepEqual(native(blood, ["database", "migrate"]), expected.map(([id, name]) => ({id, name})))
+  assert.deepEqual(inspect(blood), inspect(js))
+  assert.deepEqual(await migrate(blood), [])
+
+  const store = <A>(effect: (store: Awaited<ReturnType<typeof openStore>>) => Effect.Effect<A, unknown>) =>
+    Effect.runPromise(Effect.flatMap(SqlStore.make, effect).pipe(
+      Effect.provide(DurableWriter.layer()), Effect.provide(database(blood)),
+    ))
+  const openStore = () => Effect.runPromise(SqlStore.make.pipe(
+    Effect.provide(DurableWriter.layer()), Effect.provide(database(blood)),
+  ))
+  const anchors = Array.from({length: 64}, (_, i) => ({
+    runId: i % 5 === 0 ? "other" : "travel",
+    frame: {lineageId: ["main", "雪", "🚀"][sample() % 3], seq: sample() % 21},
+    changeId: `change-${i}`,
+    ...(i % 2 ? {operationId: `operation-${i}`} : {}),
+    ...(i % 3 ? {planDigest: `plan-${i}`} : {}),
+  }))
+  await store(store => store.recordSnapshots(anchors.slice(0, 32)))
+  assert.equal(native(blood, ["time-travel", "record-snapshots"], anchors.slice(32)), 32)
+  const queries = await store(store => Effect.gen(function*() {
+    const expected = []
+    for (let index = 0; index < 48; index++) {
+      const runId = index % 3 ? "travel" : "other"
+      const frame = {lineageId: ["main", "雪", "🚀", "missing"][index % 4], seq: sample() % 24}
+      expected.push({query: {runId, frame}, answer: (yield* store.snapshotAt(runId, frame)) ?? null})
+    }
+    return expected
+  }))
+  for (const {query, answer} of queries) {
+    assert.deepEqual(native(blood, ["time-travel", "snapshot-at"], query), answer)
+  }
+  for (const runId of ["travel", "other", "missing"]) {
+    assert.deepEqual(native(blood, ["time-travel", "snapshots"], {runId}),
+      await store(store => store.latestSnapshots(runId)))
+  }
+  console.log(`Matched the pinned time-travel schema and archive upgrade, and 51 snapshot queries over JS and Blood writes with seed ${seed}.`)
+} finally {
+  rmSync(scratch, { recursive: true })
+}

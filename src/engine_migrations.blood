@@ -9,6 +9,9 @@ pub enum MigrationError {
     Skipped { id: u64 },
 }
 
+@derive(Copy)
+pub enum Scope { Engine, TimeTravel }
+
 priv struct Migration {
     id: u64,
     name: str,
@@ -38,10 +41,15 @@ priv fn route(id: u64, recorded: bool, high_water: u64, block_head: Option<u64>,
 }
 
 priv fn pending(plan: Vec<Migration>, recorded: Vec<Entry>) -> Vec<u64> fails { MigrationError } {
-    // The engine owns the five fixed blocks. The global cursor still includes
-    // every recorded package, including callers outside the engine.
-    let known: Vec<bool> = [false, false, false, false, false]
-    let heads: Vec<Option<u64>> = [.None, .None, .None, .None, .None]
+    // The global cursor includes recorded packages outside the selected
+    // composition. The block heads govern only selected additions.
+    let known: Vec<bool> = []
+    let heads: Vec<Option<u64>> = []
+    let last = plan[plan.len() - 1].id / block_size
+    for _ in 0..last + 1 {
+        known.push(false)
+        heads.push(.None)
+    }
     let installed: Vec<bool> = []
     for _ in plan { installed.push(false) }
     let high_water = 0u64
@@ -166,7 +174,30 @@ priv fn create_database(path: str) needs { std.sys.Fs } fails { std.sys.IoError,
     }
 }
 
-pub fn run(path: str) -> Vec<Entry>
+priv fn column_exists(db: smithers.sqlite.Connection, table: str, column: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM pragma_table_info(?1, 'main') WHERE name=?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(table.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(column.clone()))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn apply_schema(db: smithers.sqlite.Connection, migration: Migration)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    if migration.id == 5004 && column_exists(db, "flows_time_travel_snapshots", "plan_digest")? { return }
+    if migration.id == 5005 && column_exists(db, "flows_time_travel_snapshots", "operation_id")? { return }
+    if migration.id == 5006 && column_exists(db, "flows_time_travel_fork_intents", "forgotten_at_ms")? { return }
+    for index in 0..migration.statements.len() {
+        // The first two steps ensure the generations and archive tables
+        // exist. Only a legacy archive needs the subsequent rebuild.
+        if migration.id == 5002 && index == 2 &&
+            column_exists(db, "flows_time_travel_archive", "generation")? { break }
+        smithers.sqlite.execute(db, migration.statements[index])?
+    }
+}
+
+pub fn run(path: str, scope: Scope) -> Vec<Entry>
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest, std.sys.Random }
     fails { smithers.sqlite.Error, std.sys.IoError, MigrationError, smithers.keys.Sha256Error } {
     create_database(path)?
@@ -175,11 +206,14 @@ pub fn run(path: str) -> Vec<Entry>
     smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
     install_ledger(db)?
     let plan = engine_migrations()
+    if scope is .TimeTravel {
+        for migration in time_travel_migrations() { plan.push(migration.clone()) }
+    }
     let additions = pending(plan, read_ledger(db)?)?
     let applied: Vec<Entry> = []
     for index in additions {
         let entry = plan[index]
-        for sql in entry.statements { smithers.sqlite.execute(db, sql)? }
+        apply_schema(db, entry)?
         if entry.id == 6 { migrate_consensus_leases(db)? }
         if entry.id == 3009 { smithers.journal.backfill_deferred_clock_facts(db)? }
         write_ledger(db, entry)?
@@ -190,7 +224,7 @@ pub fn run(path: str) -> Vec<Entry>
 }
 
 test "engine migration routing never backfills holes or unowned blocks" (seed: u64, mut tape: std.Tape) {
-    let block = tape.pick(5)
+    let block = tape.pick(6)
     let id = block * block_size + tape.pick(1000)
     let size = tape.pick(30)
     let recorded = tape.pick(2) == 0

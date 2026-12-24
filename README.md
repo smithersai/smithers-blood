@@ -68,6 +68,14 @@ The command installs the pinned SQLite schema for the journal, run store, step c
 
 The SQLite definitions in `src/engine_schema.blood` come from the pinned Smithers migration sets run through the Effect Bun SQLite driver. From that checkout, regenerate the file with `bun --preload vibelang/bun /path/to/smithers-blood/verify/schema/generate.ts`. The runtime uses Blood and SQLite directly.
 
+Use `database migrate --state state.sqlite --json --time-travel` to include the pinned time-travel schema. The upgrade assigns existing legacy archive entries to generation zero and initializes the current generation where needed. The time-travel SQL definitions use the same generator with its `time-travel` argument.
+
+## Read and record time-travel snapshots
+
+Pass `{"runId":"RUN","frame":{"lineageId":"LINEAGE","seq":20}}` to `smithers-blood time-travel snapshot-at --state state.sqlite --json`. It returns the latest anchor at or before the sequence on that run and lineage, or JSON `null`. The `snapshots` command accepts `{"runId":"RUN"}` and returns the latest anchor from each lineage.
+
+Pass an array of snapshots to `record-snapshots` using the same state flags. Each snapshot adds a `changeId` and may include `operationId` and `planDigest`. A repeated coordinate replaces its anchor metadata. The batch commits together and returns the number of submitted snapshots.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
@@ -601,6 +609,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`TimeTravelSnapshots.lean` models the inclusive frame filter and per-lineage maximum in `at_frame` and `latest_per_lineage`, tuple replacement in `record_in`, and the legacy archive generation in migration 5002. It assumes SQLite orders the selected coordinates and publishes transactions atomically. Seed 79801 exercises frame validation. Native tests cover concurrent snapshots, uncommitted writes, batch rollback, and an archive upgrade. The pinned JS fixture compares the full upgraded schema and 51 queries through the Blood and Effect stores.
 
 `WorkflowActionContract.lean` models the version, schema digest, and replayability checks in `contract_matches` and the legacy key projection in `prepare_at_depth`. Seed 79781 exercises contract mismatches. The native fixture checks that rejected contracts create neither runs nor attempts, and that a matching action replays one recorded attempt. The pinned fixture adds 16 authored action plans and compares their outputs with the same version registered in Smithers JS.
 

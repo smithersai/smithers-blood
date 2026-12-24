@@ -1,0 +1,203 @@
+namespace smithers.time_travel;
+
+const max_seq: u64 = 9007199254740991;
+const max_field: u64 = 8192;
+const max_snapshots: u64 = 4096;
+
+@derive(Copy)
+pub enum SnapshotStoreError { InvalidFrame, InvalidSnapshot, DecodeFailed, PersistenceFailed, ResourceLimit }
+
+pub fn SnapshotStoreError.label(error: SnapshotStoreError) -> str {
+    match error {
+        .InvalidFrame => "invalid_frame",
+        .InvalidSnapshot => "invalid_snapshot",
+        .DecodeFailed => "decode_failed",
+        .PersistenceFailed => "persistence_failed",
+        .ResourceLimit => "resource_limit",
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Frame {
+    @std.Json(rename: "lineageId")
+    pub lineage_id: str,
+    pub seq: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Snapshot {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub frame: Frame,
+    @std.Json(rename: "changeId")
+    pub change_id: str,
+    @std.Json(rename: "operationId", omit_empty: true)
+    pub operation_id: Option<str> = .None,
+    @std.Json(rename: "planDigest", omit_empty: true)
+    pub plan_digest: Option<str> = .None,
+}
+
+pub service Snapshots {
+    fn at(run_id: str, frame: Frame) -> Option<Snapshot> fails { SnapshotStoreError };
+    fn latest(run_id: str) -> Vec<Snapshot> fails { SnapshotStoreError };
+    fn record(batch: Vec<Snapshot>) fails { SnapshotStoreError };
+}
+
+priv fn text_valid(text: str) -> bool {
+    !text.is_empty() && text.len() <= max_field && !text.contains("\0")
+}
+
+priv fn optional_valid(text: Option<str>) -> bool {
+    if text is .Some(value) { text_valid(value) } else { true }
+}
+
+priv fn frame_valid(run_id: str, frame: Frame) -> bool {
+    text_valid(run_id) && text_valid(frame.lineage_id) && frame.seq <= max_seq
+}
+
+priv fn anchor_valid(anchor: Snapshot) -> bool {
+    frame_valid(anchor.run_id, anchor.frame) && text_valid(anchor.change_id) &&
+        optional_valid(anchor.operation_id) && optional_valid(anchor.plan_digest)
+}
+
+priv fn decode_snapshot(stmt: smithers.sqlite.Statement, run_id: str) -> Snapshot
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let .Some(lineage) = smithers.sqlite.text(stmt, 0, max_field)? else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(seq) = smithers.sqlite.natural(stmt, 1)? else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(change) = smithers.sqlite.text(stmt, 2, max_field)? else { fail SnapshotStoreError.DecodeFailed }
+    let operation = smithers.sqlite.text(stmt, 3, max_field)?
+    let plan = smithers.sqlite.text(stmt, 4, max_field)?
+    let anchor = Snapshot { run_id: run_id.clone(), frame: Frame { lineage_id: move lineage, seq },
+        change_id: move change, operation_id: move operation, plan_digest: move plan }
+    if !anchor_valid(anchor) { fail SnapshotStoreError.DecodeFailed }
+    move anchor
+}
+
+priv fn at_frame(path: str, run_id: str, frame: Frame) -> Option<Snapshot>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !frame_valid(run_id, frame) { fail SnapshotStoreError.InvalidFrame }
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT lineage_id, seq, change_id, operation_id, plan_digest
+          FROM main.flows_time_travel_snapshots
+          WHERE run_id=? AND lineage_id=? AND seq<=?
+          ORDER BY seq DESC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(frame.lineage_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(frame.seq))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(decode_snapshot(stmt, run_id)?)
+}
+
+priv fn latest_per_lineage(path: str, run_id: str) -> Vec<Snapshot>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !text_valid(run_id) { fail SnapshotStoreError.InvalidFrame }
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT lineage_id, seq, change_id, operation_id, plan_digest
+          FROM main.flows_time_travel_snapshots
+          WHERE run_id=?1 AND (lineage_id, seq) IN (
+            SELECT lineage_id, MAX(seq) FROM main.flows_time_travel_snapshots
+            WHERE run_id=?1 GROUP BY lineage_id
+          )
+          ORDER BY seq ASC, lineage_id ASC LIMIT 4097
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    let anchors: Vec<Snapshot> = []
+    let remaining = smithers.canonical.max_input_bytes
+    while smithers.sqlite.next(stmt)? {
+        if anchors.len() == max_snapshots { fail SnapshotStoreError.ResourceLimit }
+        let anchor = decode_snapshot(stmt, run_id)?
+        let cost = std.json.encode(anchor).len() + 1
+        if cost > remaining { fail SnapshotStoreError.ResourceLimit }
+        remaining -= cost
+        anchors.push(move anchor)
+    }
+    move anchors
+}
+
+priv fn record_in(path: str, anchors: Vec<Snapshot>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if anchors.len() > max_snapshots { fail SnapshotStoreError.ResourceLimit }
+    if anchors.is_empty() { return }
+    for anchor in anchors {
+        if !anchor_valid(anchor) { fail SnapshotStoreError.InvalidSnapshot }
+    }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    {
+        let stmt = smithers.sqlite.prepare(db, """
+          INSERT INTO main.flows_time_travel_snapshots (run_id, lineage_id, seq, change_id, operation_id, plan_digest)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(run_id, lineage_id, seq) DO UPDATE SET
+            change_id=excluded.change_id, operation_id=excluded.operation_id, plan_digest=excluded.plan_digest
+          RETURNING 1
+          """)?
+        defer smithers.sqlite.finalize(move stmt)?
+        for anchor in anchors {
+            smithers.sqlite.bind_text(stmt, 1, .Some(anchor.run_id.clone()))?
+            smithers.sqlite.bind_text(stmt, 2, .Some(anchor.frame.lineage_id.clone()))?
+            smithers.sqlite.bind_natural(stmt, 3, .Some(anchor.frame.seq))?
+            smithers.sqlite.bind_text(stmt, 4, .Some(anchor.change_id.clone()))?
+            smithers.sqlite.bind_text(stmt, 5, anchor.operation_id)?
+            smithers.sqlite.bind_text(stmt, 6, anchor.plan_digest)?
+            if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+            smithers.sqlite.reset(stmt)?
+        }
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+}
+
+priv fn store_error(stage: smithers.sqlite.Stage) -> SnapshotStoreError {
+    if stage is .Decode { .DecodeFailed } else { .PersistenceFailed }
+}
+
+pub layer Snapshots.Sqlite(move path: str): Snapshots
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena } {
+    fn at(run_id: str, frame: Frame) -> Option<Snapshot> fails { SnapshotStoreError } {
+        try { at_frame(path, run_id, frame)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+    fn latest(run_id: str) -> Vec<Snapshot> fails { SnapshotStoreError } {
+        try { latest_per_lineage(path, run_id)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+    fn record(batch: Vec<Snapshot>) fails { SnapshotStoreError } {
+        try { record_in(path, batch)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+}
+
+test "time travel frame and anchor admit safe sequence and coherent identifiers" (seed: u64, mut tape: std.Tape) {
+    let offset = tape.pick(6)
+    let bits = tape.pick(16)
+    let fields = ["run", "lineage", "change", "plan"]
+    let run = if bits & 1 == 0 { fields[0].clone() } else { "" }
+    let lineage = if bits & 2 == 0 { fields[1].clone() } else { "a\0b" }
+    let change = if bits & 4 == 0 { fields[2].clone() } else { "" }
+    let plan: Option<str> = if bits & 8 == 0 { .None } else { .Some("") }
+    let seq = max_seq - 3 + offset
+    let anchor = Snapshot { run_id: move run, frame: Frame { lineage_id: move lineage, seq },
+        change_id: move change, plan_digest: move plan }
+    assert anchor_valid(anchor) == (bits == 0 && offset <= 3)
+}
