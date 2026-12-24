@@ -1,0 +1,59 @@
+namespace smithers.time_travel;
+
+// Validate the body of every finished receipt before using any of them to
+// authorize a result. The per-connection set is also used by the write.
+priv fn stage_finished_attempts(db: smithers.sqlite.Connection, parent: str, seq: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    smithers.sqlite.execute(db, """
+        CREATE TEMP TABLE fork_attempts (key TEXT NOT NULL, attempt INTEGER NOT NULL,
+          PRIMARY KEY (key,attempt)) WITHOUT ROWID
+        """)?
+    let read = smithers.sqlite.prepare(db, """
+        SELECT payload_json FROM main.flows_journal_events
+        WHERE run_id=?1 AND seq<=?2 AND event_type='flows.engine.attempt-finished'
+        ORDER BY seq LIMIT 100001
+        """)?
+    defer smithers.sqlite.finalize(move read)?
+    smithers.sqlite.bind_text(read, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_natural(read, 2, .Some(seq))?
+    let insert = smithers.sqlite.prepare(db, "INSERT INTO temp.fork_attempts VALUES (?,?) ON CONFLICT DO NOTHING")?
+    defer smithers.sqlite.finalize(move insert)?
+    let count = 0u64
+    while smithers.sqlite.next(read)? {
+        if count == history_row_budget { fail SnapshotStoreError.ResourceLimit }
+        count += 1
+        let .Some(body) = smithers.sqlite.text(read, 0, smithers.canonical.max_input_bytes)? else {
+            fail SnapshotStoreError.DecodeFailed
+        }
+        if !smithers.run_store.paired_json_escapes(body) { fail SnapshotStoreError.DecodeFailed }
+        let ref = try { std.json.decode<AttemptRef>(body)? } catch { _ => fail SnapshotStoreError.DecodeFailed }
+        if !smithers.run_store.durable_identifier(ref.key) || ref.attempt > max_seq { fail SnapshotStoreError.DecodeFailed }
+        smithers.sqlite.bind_text(insert, 1, .Some(ref.key.clone()))?
+        smithers.sqlite.bind_natural(insert, 2, .Some(ref.attempt))?
+        if smithers.sqlite.next(insert)? { fail SnapshotStoreError.PersistenceFailed }
+        smithers.sqlite.reset(insert)?
+    }
+}
+
+priv fn require_resolved_crossings(db: smithers.sqlite.Connection, parent: str, seq: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 FROM main.flows_attempts AS a
+        WHERE a.run_id=?1
+          AND NOT EXISTS (SELECT 1 FROM temp.fork_attempts f WHERE f.key=a.step_key_digest AND f.attempt=a.attempt)
+          AND EXISTS (
+            SELECT 1 FROM main.flows_journal_events e
+            WHERE e.run_id=a.run_id AND e.seq<=?2 AND e.event_type='flows.time-travel.effect-boundary'
+              AND json_extract(e.payload_json,'$.effect.tier')='irreversible'
+              AND json_extract(e.payload_json,'$.effect.id')=
+                json_extract(e.payload_json,'$.effect.runId') || ':' || a.step_key_digest || ':' || a.attempt
+          )
+        LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(seq))?
+    if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.AlreadyCrossed }
+}

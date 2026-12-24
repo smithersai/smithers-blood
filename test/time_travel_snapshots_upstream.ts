@@ -255,7 +255,64 @@ try {
       }
     }
   }
-  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, and cross-runtime fork reservations with seed ${seed}.`)
+  const forkParent = "root-fork-diff"
+  {
+    using sql = new Database(blood)
+    sql.query("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES (?,'completed',0,?)")
+      .run(forkParent, JSON.stringify({...runState(200), forkKeyRunIds: ["old-origin"]}))
+    const events = sql.query(`INSERT INTO flows_journal_events
+      (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+      VALUES (?,?,?,'fork-test',?,0,?,?,?)`)
+    const attempts = sql.query(`INSERT INTO flows_attempts
+      (run_id,step_key_digest,attempt,state,started_at_ms,finished_at_ms,outcome_json,meta_json)
+      VALUES (?,?,?,'succeeded',0,0,?,'{}')`)
+    const anchors = sql.query(`INSERT INTO flows_time_travel_snapshots (run_id,lineage_id,seq,change_id,operation_id)
+      VALUES (?,'lineage',?,?,'operation')`)
+    for (let seq = 1; seq <= 16; seq++) {
+      let kind = "flows.engine.run-decision"
+      let body: unknown = {state: runState(seq)}
+      if (seq % 2 === 0) {
+        const stepKeyDigest = `attempt:${seq}`
+        kind = "flows.engine.attempt-finished"
+        body = {stepKeyDigest, attempt: seq, state: "succeeded"}
+        attempts.run(forkParent, stepKeyDigest, seq, JSON.stringify({value: seq}))
+      }
+      events.run(forkParent, seq, `event:${seq}`, seq, kind, JSON.stringify(body), JSON.stringify({lineageId: "lineage"}))
+      anchors.run(forkParent, seq, `change:${seq}`)
+    }
+  }
+  const receipts = (child: string) => {
+    using sql = new Database(blood)
+    const one = sql.query("SELECT status,parent_run_id,round_ordinal,state_json FROM flows_runs WHERE run_id=?").get(child)
+    const events = sql.query(`SELECT seq,event_id,source_id,source_seq,event_type,payload_json,meta_json
+      FROM flows_journal_events WHERE run_id=? ORDER BY seq`).all(child)
+      .map(row => {
+        const payload = JSON.parse(row.payload_json)
+        if (row.event_type === "flows.time-travel.fork-created" && payload.childRunId === child) payload.childRunId = "<child>"
+        return {...row, event_id: row.event_id.replace(`fork:${child}:`, "fork:<child>:"), payload_json: payload}
+      })
+    return {
+      run: {...one, state_json: JSON.parse(one.state_json)},
+      attempts: sql.query("SELECT step_key_digest,attempt,state,outcome_json FROM flows_attempts WHERE run_id=? ORDER BY attempt")
+        .all(child).map(row => ({...row, outcome_json: JSON.parse(row.outcome_json)})),
+      anchors: sql.query("SELECT lineage_id,seq,change_id,operation_id FROM flows_time_travel_snapshots WHERE run_id=? ORDER BY seq")
+        .all(child),
+      events,
+    }
+  }
+  for (const seq of [0, 1, 2, 5, 8, 12, 15, 16]) {
+    const frame = {lineageId: "lineage", seq}
+    const override = seq >= 2 ? {stepKeyDigest: "attempt:2", result: {replacement: seq}} : undefined
+    const rebinding = seq % 2 ? {payload: null} : undefined
+    const left = `fork-blood:${seq}`
+    const right = `fork-js:${seq}`
+    const committed = native(blood, ["time-travel", "create-root-fork"],
+      {runId: forkParent, frame, childRunId: left, override, rebinding})
+    const expected = await store(store => store.createFork(forkParent, frame, right, override, rebinding))
+    assert.deepEqual(committed, {...expected, runId: left, edge: {...expected.edge, childRunId: left}})
+    assert.deepEqual(receipts(left), receipts(right))
+  }
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork publications, and cross-runtime fork reservations with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

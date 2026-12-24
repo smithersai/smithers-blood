@@ -1,0 +1,111 @@
+namespace smithers.time_travel;
+
+// The UNION visits each distinct ancestor at most once, including cycles.
+// The control-plane migration may omit the engine's spawn-edge table.
+priv fn require_quiescent_parent(db: smithers.sqlite.Connection, parent: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let has_spawns = {
+        let stmt = smithers.sqlite.prepare(db, """
+            SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='flows_run_parents'
+            """)?
+        defer smithers.sqlite.finalize(move stmt)?
+        smithers.sqlite.next(stmt)?
+    }
+    let spawn_edges = if has_spawns {
+        "UNION SELECT e.parent_id FROM ancestors a JOIN main.flows_run_parents e ON e.child_id=a.id"
+    } else { "" }
+    let stmt = smithers.sqlite.prepare(db, """
+        WITH RECURSIVE ancestors(id) AS (
+          SELECT ?1
+          UNION
+          SELECT r.parent_run_id FROM ancestors a JOIN main.flows_runs r ON r.run_id=a.id
+          WHERE r.parent_run_id IS NOT NULL
+          UNION
+          SELECT e.parent_run_id FROM ancestors a JOIN main.flows_time_travel_edges e ON e.child_run_id=a.id
+          $spawn_edges
+          LIMIT 100001
+        )
+        SELECT r.run_id IS NULL, (r.status='running' OR r.owner_host_id IS NOT NULL OR r.claim_host_id IS NOT NULL)
+        FROM ancestors a LEFT JOIN main.flows_runs r ON r.run_id=a.id
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    let count = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if count == history_row_budget { fail SnapshotStoreError.ResourceLimit }
+        count += 1
+        if smithers.sqlite.natural(stmt, 0)? == .Some(1) { fail SnapshotStoreError.NotFound }
+        if smithers.sqlite.natural(stmt, 1)? == .Some(1) { fail SnapshotStoreError.LiveParent }
+    }
+}
+
+priv fn require_copyable_frame(db: smithers.sqlite.Connection, parent: str, frame: Frame)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 WHERE ?2=0 OR EXISTS (
+          SELECT 1 FROM main.flows_journal_events WHERE run_id=?1 AND seq=?2
+            AND (json_extract(meta_json,'$.lineageId') IS NULL
+                 OR json_extract(meta_json,'$.lineageId')=?3)
+        )
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(frame.seq))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(frame.lineage_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail SnapshotStoreError.NotFound }
+}
+
+priv fn require_complete_fork_history(db: smithers.sqlite.Connection, parent: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 FROM main.flows_journal_checkpoints WHERE run_id=?1 AND compacted_at_ms IS NOT NULL LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.NotFound }
+}
+
+priv fn require_new_fork(db: smithers.sqlite.Connection, child: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 WHERE EXISTS (SELECT 1 FROM main.flows_runs WHERE run_id=?1)
+            OR EXISTS (SELECT 1 FROM main.flows_journal_events WHERE run_id=?1)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.Invalid }
+}
+
+priv fn require_fork_intent_scope(db: smithers.sqlite.Connection, child: str, parent: str, seq: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 FROM main.flows_time_travel_fork_intents
+        WHERE child_run_id=?1 AND (parent_run_id!=?2 OR parent_seq!=?3)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(parent.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(seq))?
+    if smithers.sqlite.next(stmt)? { fail SnapshotStoreError.Invalid }
+}
+
+priv fn reopen_reclaimed_fork(db: smithers.sqlite.Connection, child: str, now: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_time_travel_fork_intents SET forgotten_at_ms=NULL,
+          reclaimed_at_ms=CASE WHEN reclaimed_at_ms>=?2 THEN reclaimed_at_ms+1 ELSE ?2 END
+        WHERE child_run_id=?1 AND reclaimed_at_ms IS NOT NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(now))?
+    let reopened = smithers.sqlite.next(stmt)?
+    if reopened && smithers.sqlite.next(stmt)? { fail SnapshotStoreError.PersistenceFailed }
+    reopened
+}
