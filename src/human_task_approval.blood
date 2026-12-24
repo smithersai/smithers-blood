@@ -1,0 +1,197 @@
+namespace smithers.human_task;
+
+const task_prefix: str = "WaitFor/";
+const max_allowed_principals: u64 = 64;
+const max_attempt_budget: u64 = 1000;
+const max_approval_document: u64 = 2 * 1024 * 1024;
+
+@derive(Copy)
+pub enum ApprovalError {
+    TokenInvalid, PrincipalInvalid, QuestionInvalid,
+    PersistenceError { stage: smithers.sqlite.Stage, code: Option<i32> },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Answer {
+    pub token: str,
+    @std.Json(raw: true)
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct AnswerOutcome {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    @std.Json(omit_empty: true)
+    pub complaint: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ParkedQuestion {
+    pub task: str,
+    pub name: str,
+    pub kind: str,
+    pub attempt: u64,
+    @std.Json(rename: "maxAttempts")
+    pub max_attempts: u64,
+    @std.Json(rename: "allowedPrincipals", raw: true)
+    pub allowed_principals: str = "",
+}
+
+priv struct TaskPoint { pub name: str, pub attempt: u64 }
+
+pub service ApprovalStore {
+    fn answer(input: Answer) -> AnswerOutcome fails {
+        ApprovalError, HumanAnswerInvalid, smithers.deferred.DeferredError,
+    };
+}
+
+/// The host binds an authenticated principal when composing the service.
+pub layer ApprovalStore.Sqlite(move path: str, move principal: str): ApprovalStore needs {
+    smithers.sqlite.Native, smithers.journal.DeferredJournal, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn answer(input: Answer) -> AnswerOutcome fails {
+        ApprovalError, HumanAnswerInvalid, smithers.deferred.DeferredError,
+    } {
+        if !valid_principal(principal) { fail ApprovalError.PrincipalInvalid }
+        let value = parse_value(input.value)?
+        if admit_json(value) is .Some(problem) {
+            return AnswerOutcome { tag: "InvalidAnswer", complaint: .Some(truncated(problem)) }
+        }
+        let .Some(address) = smithers.deferred.decode_token(input.token) else { fail ApprovalError.TokenInvalid }
+        if !smithers.deferred.valid(address) { fail ApprovalError.TokenInvalid }
+        let .Some(point) = task_point(address.name) else { fail ApprovalError.TokenInvalid }
+        let cooked = try { smithers.canonical.encode(value)? } catch { _ => fail HumanAnswerInvalid.InvalidJson }
+        try { deliver_approval(path, input.token, address, point, principal, cooked)? } catch {
+            smithers.sqlite.Error { stage, code } => fail ApprovalError.PersistenceError { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail ApprovalError.PersistenceError { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn valid_principal(principal: str) -> bool {
+    !principal.is_empty() && principal.len() + 2 <= max_option_bytes &&
+        smithers.canonical.encoded_text_bytes(principal) <= max_option_bytes
+}
+
+priv fn task_point(deferred: str) -> Option<TaskPoint> {
+    if !deferred.starts_with(task_prefix) { return .None }
+    let end = deferred.len()
+    let separator = end
+    while separator > task_prefix.len() && deferred.byte(separator - 1) != '#' { separator -= 1 }
+    if separator <= task_prefix.len() || separator == end { return .None }
+    let suffix = deferred[separator..end]
+    let attempt = try { std.num.parse_u64(suffix)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if attempt == 0 || attempt > 9007199254740991 || "$attempt" != suffix { return .None }
+    .Some(TaskPoint { name: deferred[task_prefix.len()..separator - 1].clone(), attempt })
+}
+
+priv fn parked_question(conn: smithers.sqlite.Connection, address: smithers.deferred.Address, token: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ApprovalError } {
+    let stmt = smithers.sqlite.prepare(conn, """
+        SELECT waiting_request FROM main.flows_runs
+        WHERE run_id = ?1 AND json_extract(state_json, '$.flowName') = ?2 COLLATE BINARY
+          AND status IN ('pending', 'running', 'suspended')
+          AND waiting_reason = 'approval' AND waiting_token = ?3 COLLATE BINARY
+          AND cancel_requested_at_ms IS NULL
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(address.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(address.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(token.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(raw) = smithers.sqlite.text(stmt, 0, max_approval_document)? else { fail ApprovalError.QuestionInvalid }
+    if smithers.sqlite.next(stmt)? { fail ApprovalError.QuestionInvalid }
+    .Some(move raw)
+}
+
+priv fn allowed_to_answer(raw: str, point: TaskPoint, principal: str) -> bool fails { ApprovalError } {
+    if !smithers.canonical.value_starts_at_most(raw, max_transport_values) ||
+        !smithers.run_store.paired_json_escapes(raw) { fail ApprovalError.QuestionInvalid }
+    let parked = try { std.json.decode<ParkedQuestion>(raw)? } catch {
+        std.json.Bad { .. } => fail ApprovalError.QuestionInvalid,
+    }
+    let _ = try { Kind.parse(parked.kind)? } catch { _ => fail ApprovalError.QuestionInvalid }
+    if parked.task != "human" || parked.name != point.name || parked.attempt != point.attempt ||
+        parked.max_attempts < parked.attempt || parked.max_attempts > max_attempt_budget {
+        fail ApprovalError.QuestionInvalid
+    }
+    if parked.allowed_principals.is_empty() { return true }
+    let principals = try { std.json.decode<Vec<str>>(parked.allowed_principals)? } catch {
+        std.json.Bad { .. } => fail ApprovalError.QuestionInvalid,
+    }
+    if principals.is_empty() || principals.len() > max_allowed_principals { fail ApprovalError.QuestionInvalid }
+    let allowed = false
+    for candidate in principals {
+        if !valid_principal(candidate) { fail ApprovalError.QuestionInvalid }
+        if candidate == principal { allowed = true }
+    }
+    allowed
+}
+
+priv fn deliver_approval(path: str, token: str, address: smithers.deferred.Address,
+    point: TaskPoint, principal: str, value: str) -> AnswerOutcome needs {
+    smithers.sqlite.Native, smithers.journal.DeferredJournal, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} fails { ApprovalError, smithers.deferred.DeferredError, smithers.sqlite.Error, std.sys.IoError } {
+    let conn = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move conn)?
+    smithers.sqlite.execute(conn, "BEGIN IMMEDIATE")?
+    let .Some(raw) = parked_question(conn, address, token)? else { return AnswerOutcome { tag: "NotWaiting" } }
+    if !allowed_to_answer(raw, point, principal)? { return AnswerOutcome { tag: "Forbidden" } }
+    if smithers.deferred.read_in(conn, address)?.is_some() { return AnswerOutcome { tag: "Existing" } }
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail ApprovalError.PersistenceError { stage: .Execute, code: .None } }
+    let entry = smithers.deferred.successful_completion(address, value, "", now.to_u64() / 1000000)
+    smithers.deferred.append_completion(conn, entry, address)?
+    smithers.sqlite.execute(conn, "COMMIT")?
+    AnswerOutcome { tag: "Completed" }
+}
+
+test "human task approval point accepts only a canonical safe positive attempt" (seed: u64, mut tape: std.Tape) {
+    let sample = tape.draw<u64>() & 9007199254740991
+    let ordinal = if tape.pick(4) == 0 { 0u64 } else { sample }
+    let variant = tape.pick(9)
+    let suffix = match variant {
+        0 | 1 => "$ordinal",
+        2 => "+$ordinal",
+        3 => "0$ordinal",
+        4 => "$ordinal.0",
+        5 => "1e0",
+        6 => "9007199254740992",
+        7 => "",
+        _ => "$ordinal\n",
+    }
+    let prefix = if tape.pick(4) == 0 { "foreign/" } else { "WaitFor/" }
+    let label = if tape.pick(3) == 0 { "" } else { "gate#with separator 🚢" }
+    let actual = task_point("$prefix$label#$suffix")
+    if prefix == "WaitFor/" && ordinal > 0 && variant < 2 {
+        let .Some(point) = actual else { assert false; return }
+        assert point.name == label && point.attempt == ordinal
+    } else { assert actual.is_none() }
+}
+
+test "human task approval rejection uses the published exact principal and task" (seed: u64, mut tape: std.Tape) {
+    let variant = tape.pick(6)
+    let input = match variant {
+        0 => "",
+        1 => ",\"allowedPrincipals\":[\"Reviewer\"]",
+        2 => ",\"allowedPrincipals\":[\"reviewer\"]",
+        3 => ",\"allowedPrincipals\":[\"someone\",\"Reviewer\"]",
+        4 => ",\"allowedPrincipals\":[\"someone\"]",
+        _ => ",\"allowedPrincipals\":[\"Reviewer\",\"\"]",
+    }
+    let attempt = tape.pick(3) + 1
+    let raw = "{\"task\":\"human\",\"name\":\"review\",\"kind\":\"confirm\",\"attempt\":$attempt,\"maxAttempts\":3$input}"
+    let point = TaskPoint { name: "review", attempt: if tape.pick(2) == 0 { attempt } else { attempt + 1 } }
+    let allowed: Option<bool> = try { .Some(allowed_to_answer(raw, point, "Reviewer")?) } catch {
+        ApprovalError.QuestionInvalid => .None,
+        _ => ?,
+    }
+    if point.attempt != attempt || variant == 5 { assert allowed.is_none() }
+    else { assert allowed == .Some(variant == 0 || variant == 1 || variant == 3) }
+}

@@ -20,6 +20,8 @@ const EngineState = await import(join(flows, "engine-store/src/DurableEngineStat
 const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
 const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
 const JournalEvent = await import(join(flows, "journal/src/JournalEvent.ts"))
+const HumanTask = await import(join(flows, "flow/src/HumanTask.ts"))
+const DurableDeferred = await import(join(flows, "flow/src/DurableDeferred.ts"))
 const binary = resolve(process.argv[2])
 const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-deferred-upstream-"))
 
@@ -79,6 +81,35 @@ try {
     })
     assert.equal(JSON.parse(event.payload_json).exitDigest, duplicate.digest.exit)
     assert.equal(JSON.parse(event.payload_json).metadataDigest, duplicate.digest.metadata)
+
+    const reviewer = "release-reviewer"
+    const question = { task: "human", name: "release#🚢", kind: "confirm", prompt: "Release?",
+      attempt: 2, maxAttempts: 8, allowedPrincipals: [reviewer] }
+    const approval = {
+      flowName: address.flowName,
+      executionId: "blood-approval-on-pinned-schema",
+      deferredName: HumanTask.deferred(question.name, question.attempt).name,
+    }
+    const approvalToken = new DurableDeferred.TokenParsed(approval).asToken
+    const requested = JSON.stringify(question)
+    db.query(`INSERT INTO flows_runs (run_id, status, created_at_ms, state_json, waiting_reason, waiting_token, waiting_request)
+      VALUES (?, 'suspended', 1, ?, 'approval', ?, ?)`).run(
+      approval.executionId, JSON.stringify({ flowName: approval.flowName }), approvalToken, requested,
+    )
+    const readPark = Option.getOrThrow(await engine((state) => state.waiting(approval.executionId)))
+    assert.deepEqual(readPark.request, question)
+    assert.equal(readPark.token, approvalToken)
+    const answer = Bun.spawnSync(
+      [binary, "human-task", "answer", "--state", filename, "--principal", reviewer, "--json"],
+      { stdin: Buffer.from(JSON.stringify({ token: approvalToken, value: true })) },
+    )
+    assert.equal(answer.exitCode, 0, answer.stderr.toString())
+    assert.deepEqual(JSON.parse(answer.stdout.toString()), { _tag: "Completed" })
+    const approvalWinner = Option.getOrThrow(await engine((state) => state.deferred(approval)))
+    assert.deepEqual(encoded(approvalWinner.exit), encoded(Schema.encodeSync(exitSchema)(Exit.succeed(true))))
+    const repeated = await engine((state) => state.completeDeferred({ ...approval, exit: Exit.succeed(false), completedAtMs: 44 }))
+    assert.equal(repeated._tag, "Existing")
+    assert.deepEqual(encoded(repeated.row), encoded(approvalWinner))
 
     const original = await engine((state) => state.completeDeferred({
       ...reverse, exit: Exit.fail({ issue: "rejected" }), completedAtMs: 33,
@@ -158,7 +189,7 @@ try {
   } finally {
     db.close()
   }
-  console.log("Pinned DurableEngineState read the native winner and the native runner resumed on a JavaScript completion after a process restart. The pinned clock fold reproduced the native timer state.")
+  console.log("Pinned DurableEngineState read native event and approval winners. The native runner resumed on a JavaScript completion and the pinned clock fold reproduced the native timer state.")
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

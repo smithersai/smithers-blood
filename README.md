@@ -77,6 +77,15 @@ printf '%s\n' '{"type":"object","required":["approved"],"properties":{"approved"
 
 Validation returns JSON with `accepted` and a `complaint` when the input fails the question or schema. It supports `ask`, `confirm`, `select`, `rank`, and `json` with the same bounded schema subset as Smithers. Both commands are read-only.
 
+For an existing approval in a pinned Smithers engine database, a trusted local operator can record an answer with the exact token and their principal identifier.
+
+```sh
+printf '%s\n' '{"token":"…","value":true}' \
+  | smithers-blood human-task answer --state state.sqlite --principal release-reviewer --json
+```
+
+The store checks the parked question's allow-list and token under the writer lock, then commits the first answer and its digest-only journal record together. Hosts composing the service supply a principal from their own authentication. The command records bounded JSON for the waiting engine to validate and resume.
+
 ## Run Blood Code Mode
 
 Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
