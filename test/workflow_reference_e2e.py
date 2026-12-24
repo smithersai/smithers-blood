@@ -103,15 +103,71 @@ with tempfile.TemporaryDirectory(prefix="blood-reference-") as directory:
         {"id": "source", "value": payload}, {"id": "arraySize", "value": 2}, {"id": "copy", "value": payload},
     ]}
 
+    bindings = [
+        {"at": ["雪", "1"], "from": "source", "path": ["files", "0"]},
+        {"at": ["__proto__", "field"], "from": "source", "path": ["__proto__", "notes"]},
+        {"at": ["雪", "0"], "from": "source", "path": ["files", "1"]},
+        {"at": ["01"], "from": "extra", "path": []},
+    ]
+    template = {"雪": [None, None], "__proto__": {"field": None}, "01": None,
+                "\u0000/🚀": [-0.0, "\n", "null", "\u2028"], "static": None}
+    expected = {**template, "雪": [None, "build\nlog"], "__proto__": {"field": "root-local"}, "01": {"value": 7}}
+    for parallelism in (1, 4):
+        run = f"bindings-{parallelism}"
+        submission = request(run, [
+            step("source", "echo-input", payload), step("extra", "echo-input", {"value": 7}),
+            step("format", "echo-input", template, needs=("source", "extra"), inputBindings=bindings),
+        ], concurrency=parallelism)
+        observed = call(drive, submission)
+        assert observed["outputs"][-1] == {"id": "format", "value": expected}
+        unchanged = read("SELECT count(*) FROM flows_attempts WHERE run_id=?", run)
+        assert unchanged == [(3,)]
+        assert call(drive, {"runId": run, "hostId": host_id}) == observed
+        assert read("SELECT count(*) FROM flows_attempts WHERE run_id=?", run) == unchanged
+
+    invalid_targets = [
+        [{"at": [], "from": "source", "path": []}],
+        [{"at": ["雪", "01"], "from": "source", "path": []}],
+        [{"at": ["\u0000/🚀", "2"], "from": "source", "path": []}],
+        [{"at": ["missing"], "from": "source", "path": []}],
+        [bindings[0], bindings[0]],
+        [bindings[0]] * 257,
+    ]
+    for case in invalid_targets:
+        call(drive, request("invalid-template", [
+            step("source", "echo-input", payload),
+            step("format", "echo-input", template, needs=("source",), inputBindings=case),
+        ]), error="invalid_definition")
+    assert read("SELECT count(*) FROM flows_runs WHERE run_id='invalid-template'") == [(0,)]
+
+    missing_leaf = request("missing-binding", [
+        step("source", "system/input"),
+        step("format", "echo-input", [None], needs=("source",),
+             inputBindings=[{"at": ["0"], "from": "source", "path": ["missing"]}]),
+    ], payload=payload)
+    call(drive, missing_leaf, error="unresolved_reference")
+    assert read("SELECT waiting_reason FROM flows_runs WHERE run_id='missing-binding'") == [("quarantine",)]
+    assert read("SELECT count(*) FROM flows_attempts WHERE run_id='missing-binding'") == [(0,)]
+
+    large = "z" * 750000
+    expanded = request("binding-overflow", [
+        step("source", "system/input"),
+        step("format", "echo-input", [None, None, None], needs=("source",),
+             inputBindings=[{"at": [str(index)], "from": "source", "path": []} for index in range(3)]),
+    ], payload=large)
+    call(drive, expanded, error="output_limit")
+    assert read("SELECT count(*) FROM flows_attempts WHERE run_id='binding-overflow'") == [(0,)]
+
     batch = request("parallel", [
         step("source", "system/input"),
-        step("first", "echo-input", needs=("source",), binding=("source", ("files", "0"))),
+        step("first", "echo-input", {"data": None}, needs=("source",),
+             inputBindings=[{"at": ["data"], "from": "source", "path": ["files", "0"]}]),
         step("second", "echo-input", needs=("source",), binding=("source", ("files", "1"))),
         step("hold", "system/wait-for", {"name": "release"}, needs=("first", "second")),
     ], concurrency=4, payload=payload)
     parked = call(drive, batch)
     assert parked["status"] == "suspended" and parked["outputs"][-2:] == [
-        {"id": "first", "value": "build\nlog"}, {"id": "second", "value": None},
+        {"id": "first", "value": {"data": "build\nlog"}}, {"id": "second", "value": None},
     ]
     signaled = call([binary, "deferred", "signal", "--state", db, "--json"],
                     {"token": parked["waitingToken"], "value": "released"})
@@ -120,4 +176,4 @@ with tempfile.TemporaryDirectory(prefix="blood-reference-") as directory:
         "status": "completed", "outputs": parked["outputs"] + [{"id": "hold", "value": "released"}],
     }
 
-print("Workflow reference projection passed serial, batch, streaming, replay, quarantine, and skipped dependency checks.")
+print("Workflow references passed nested materialization, serial and parallel dispatch, replay, quarantine, and byte-budget checks.")

@@ -1,0 +1,120 @@
+namespace smithers.workflow;
+
+const maximum_input_bindings: u64 = 256;
+const max_action_input: u64 = smithers.canonical.max_input_bytes;
+
+priv struct TemplateLayout {
+    offset: u64,
+    path: Vec<str>,
+    edits: Vec<PreparedBinding>,
+}
+
+priv fn compile_bindings(step: Step, input: str, positions: std.SecureMap<str, u64>) -> Vec<PreparedBinding>
+    needs { std.sys.Random } fails { WorkflowError, std.sys.IoError } {
+    if step.input_bindings.len() > maximum_input_bindings { fail WorkflowError.InvalidDefinition }
+    let paths: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let references: Vec<PreparedReference> = []
+    for binding in step.input_bindings {
+        if binding.at.is_empty() || binding.at.len() > 128 { fail WorkflowError.InvalidDefinition }
+        let path = std.json.encode(binding.at)
+        if paths.contains_str(path) { fail WorkflowError.InvalidDefinition }
+        paths.insert(move path, references.len())
+        references.push(prepare_reference(step, binding.from, binding.path, positions)?)
+    }
+    let tree = try { smithers.canonical.parse(input)? } catch { _ => fail WorkflowError.InvalidDefinition }
+    let layout = TemplateLayout { offset: 0, path: [], edits: [] }
+    locate_bindings(tree, paths, references, mut layout)?
+    if layout.edits.len() != references.len() || layout.offset != input.len() {
+        fail WorkflowError.InvalidDefinition
+    }
+    let TemplateLayout { edits, .. } = move layout
+    move edits
+}
+
+// The input has already gone through canonical.encode. The parser retains
+// its object order, so each member advances by exactly its encoded byte
+// width. A destination is only an existing null leaf below the root.
+priv fn locate_bindings(value: std.json.Value, paths: std.SecureMap<str, u64>,
+    references: Vec<PreparedReference>, mut layout: TemplateLayout) fails { WorkflowError } {
+    match value {
+        .Null => {
+            if paths.get_cloned_str(std.json.encode(layout.path)) is .Some(index) {
+                layout.edits.push(PreparedBinding { offset: layout.offset, reference: references[index].clone() })
+            }
+            layout.offset += 4
+        },
+        .Object { keys, values } => {
+            let names = std.buf.view_of(keys)
+            let fields = std.buf.view_of(values)
+            layout.offset += 1
+            for index in 0..names.len() {
+                if index > 0 { layout.offset += 1 }
+                layout.offset += smithers.canonical.encoded_text_bytes(names[index]) + 1
+                layout.path.push(names[index].clone())
+                locate_bindings(fields[index], paths, references, mut layout)?
+                let _ = try { layout.path.pop()? } catch { _ => fail WorkflowError.InvalidDefinition }
+            }
+            layout.offset += 1
+        },
+        .List { items } => {
+            let values = std.buf.view_of(items)
+            layout.offset += 1
+            for index in 0..values.len() {
+                if index > 0 { layout.offset += 1 }
+                layout.path.push("$index")
+                locate_bindings(values[index], paths, references, mut layout)?
+                let _ = try { layout.path.pop()? } catch { _ => fail WorkflowError.InvalidDefinition }
+            }
+            layout.offset += 1
+        },
+        _ => {
+            let encoded = try { smithers.canonical.encode(value)? } catch { _ => fail WorkflowError.InvalidDefinition }
+            layout.offset += encoded.len()
+        },
+    }
+}
+
+priv fn append_input_fragment(mut output: std.bytes.Bytes, fragment: str) fails { WorkflowError } {
+    if fragment.len() > max_action_input - output.len() { fail WorkflowError.OutputLimit }
+    output.push_str(fragment)
+}
+
+priv fn append_binding(mut output: std.bytes.Bytes, input: str, mut cursor: u64, offset: u64, value: str)
+    fails { WorkflowError } {
+    if offset < cursor || offset > input.len() || input.len() - offset < 4 ||
+        input[offset..offset + 4] != "null" { fail WorkflowError.InvalidDefinition }
+    append_input_fragment(mut output, input[cursor..offset])?
+    append_input_fragment(mut output, value)?
+    cursor = offset + 4
+}
+
+test "workflow input bindings replace only disjoint null placeholders" (seed: u64, mut tape: std.Tape) {
+    let width = tape.pick(12) + 1
+    let input = "["
+    let expected = "["
+    let offsets: Vec<u64> = []
+    let values: Vec<str> = []
+    for index in 0..width {
+        if index > 0 {
+            input.push(",")
+            expected.push(",")
+        }
+        if tape.pick(2) == 0 {
+            offsets.push(input.len())
+            let value = std.json.encode(tape.pick(50))
+            values.push(value.clone())
+            input.push("null")
+            expected.push(value)
+        } else {
+            input.push("\"null🚀\"")
+            expected.push("\"null🚀\"")
+        }
+    }
+    input.push("]")
+    expected.push("]")
+    let out = std.bytes.Bytes.new()
+    let cursor = 0u64
+    for index in 0..offsets.len() { append_binding(mut out, input, mut cursor, offsets[index], values[index])? }
+    append_input_fragment(mut out, input[cursor..input.len()])?
+    assert out.into_str()? == expected
+}

@@ -7,21 +7,39 @@ pub struct InputReference {
     pub path: Vec<str> = [],
 }
 
-priv struct PreparedReference { source: u64, path: Vec<str> }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct InputBinding {
+    pub at: Vec<str>,
+    pub from: str,
+    pub path: Vec<str> = [],
+}
 
-priv fn prepare_reference(step: Step, input: str, positions: std.SecureMap<str, u64>) -> Option<PreparedReference>
-    fails { WorkflowError } {
-    let .Some(reference) = step.input_from else { return .None }
-    if system_action(step.action) || input != "null" || reference.path.len() > 128 {
-        fail WorkflowError.InvalidDefinition
-    }
+priv struct PreparedReference { source: u64, path: Vec<str> }
+priv struct PreparedBinding { offset: u64, reference: PreparedReference }
+
+priv fn prepare_reference(step: Step, from: str, path: Vec<str>, positions: std.SecureMap<str, u64>)
+    -> PreparedReference fails { WorkflowError } {
+    if path.len() > 128 { fail WorkflowError.InvalidDefinition }
     for dependency in step.node.depends_on {
-        if dependency == reference.from {
+        if dependency == from {
             let .Some(source) = positions.get_cloned_str(dependency) else { fail WorkflowError.UnresolvedReference }
-            return .Some(PreparedReference { source, path: reference.path.clone() })
+            return PreparedReference { source, path: path.clone() }
         }
     }
     fail WorkflowError.UnresolvedReference
+}
+
+priv fn prepare_references(step: Step, input: str, positions: std.SecureMap<str, u64>) -> Vec<PreparedBinding>
+    needs { std.sys.Random } fails { WorkflowError, std.sys.IoError } {
+    if step.input_from.is_none() && step.input_bindings.is_empty() { return [] }
+    if system_action(step.action) { fail WorkflowError.InvalidDefinition }
+    if step.input_from is .Some(reference) {
+        if input != "null" || !step.input_bindings.is_empty() { fail WorkflowError.InvalidDefinition }
+        return [PreparedBinding { offset: 0,
+            reference: prepare_reference(step, reference.from, reference.path, positions)? }]
+    }
+    compile_bindings(step, input, positions)?
 }
 
 priv fn array_index(key: str, count: u64) -> Option<u64> {
@@ -73,9 +91,29 @@ priv fn project_result(raw: str, path: Vec<str>) -> Option<str> fails { Workflow
 
 priv fn resolve_action_input(prepared: Prepared, slots: Vec<Option<StepValue>>, order: u64) -> str
     fails { WorkflowError } {
-    let .Some(reference) = prepared.references[order] else { return prepared.inputs[order].clone() }
-    let .Some(source) = slots[reference.source] else { fail WorkflowError.UnresolvedReference }
-    let .Some(value) = project_result(source.value, reference.path)? else { fail WorkflowError.UnresolvedReference }
+    let bindings = prepared.references[order]
+    let input = prepared.inputs[order]
+    if bindings.is_empty() { return input.clone() }
+    let output = std.bytes.Bytes.new()
+    let cursor = 0u64
+    for binding in bindings {
+        let .Some(source) = slots[binding.reference.source] else { fail WorkflowError.UnresolvedReference }
+        let .Some(value) = project_result(source.value, binding.reference.path)? else { fail WorkflowError.UnresolvedReference }
+        append_binding(mut output, input, mut cursor, binding.offset, value)?
+    }
+    append_input_fragment(mut output, input[cursor..input.len()])?
+    let value = try { output.into_str()? } catch { _ => fail WorkflowError.InvalidResult }
+    // Splicing a nested result can raise the combined depth or token count
+    // even though both the original template and the result were valid.
+    let _ = try {
+        if !smithers.canonical.value_starts_at_most(value, 100000) { fail WorkflowError.OutputLimit }
+        smithers.canonical.parse(value)?
+    } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail WorkflowError.OutputLimit,
+        smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+            smithers.canonical.CanonicalError.NonFinite => fail WorkflowError.InvalidResult,
+        _ => ?,
+    }
     move value
 }
 
