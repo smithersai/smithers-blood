@@ -1,0 +1,244 @@
+namespace smithers.persisted_plan;
+
+@derive(Copy)
+pub enum WorkflowPlanError { Disconnected, UnsupportedNode, UnsupportedPayload }
+
+@derive(std.Json)
+pub struct WorkflowProjection {
+    @std.Json(rename: "planId")
+    pub plan_id: str,
+    @std.Json(rename: "planDigest")
+    pub plan_digest: str,
+    @std.Json(rename: "resultNode")
+    pub result_node: str,
+    pub definition: smithers.workflow.Definition,
+}
+
+@derive(std.Json)
+priv struct AuthoredNode {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    pub mode: Option<str> = .None,
+    pub members: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PlannedInput {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    pub input: u64,
+    pub path: Vec<str>,
+}
+
+priv struct LoweredPayload {
+    json: std.bytes.Bytes,
+    path: Vec<str>,
+    bindings: Vec<smithers.workflow.InputBinding>,
+    next: u64,
+}
+
+priv fn permits_pure_effects(raw: str) -> bool {
+    if raw.is_empty() { return true }
+    let effect = try { std.json.decode<Effects>(raw)? } catch { std.json.Bad { .. } => return false }
+    if !effect.reads.is_empty() || !effect.writes.is_empty() { return false }
+    if effect.removes.is_empty() { return true }
+    let removes = try { std.json.decode<Vec<std.json.Value>>(effect.removes)? } catch { std.json.Bad { .. } => return false }
+    removes.is_empty()
+}
+
+priv fn pure_step(node: Node) -> bool {
+    node.kind == "step" && node.material.kind == "sealed" &&
+        node.material.nondeterministic.is_empty() && node.material.placement.is_empty() &&
+        node.material.layers.is_empty() && node.material.capabilities.is_empty() &&
+        permits_pure_effects(node.effects) && permits_pure_effects(node.material.effects)
+}
+
+priv fn canonical_piece(value: std.json.Value) -> str fails { WorkflowPlanError } {
+    try { smithers.canonical.encode(value)? } catch { _ => fail WorkflowPlanError.UnsupportedPayload }
+}
+
+priv fn material_ref(input: Input) -> Reference fails { PlanStoreError, WorkflowPlanError } {
+    let .Some(ref) = reference(input)? else { fail WorkflowPlanError.UnsupportedPayload }
+    if ref.tag == "pending" { fail WorkflowPlanError.UnsupportedPayload }
+    move ref
+}
+
+priv fn dense_slot(slot: u64, next: u64, inputs: u64) -> bool {
+    slot < inputs && slot == next
+}
+
+priv fn read_slot(value: std.json.Value, inputs: Vec<Input>, mut layout: LoweredPayload)
+    fails { PlanStoreError, WorkflowPlanError } {
+    let slot = try { std.json.decode<PlannedInput>(canonical_piece(value)?)? } catch {
+        std.json.Bad { .. } => fail WorkflowPlanError.UnsupportedPayload,
+        _ => ?,
+    }
+    if inputs.is_empty() || !dense_slot(slot.input, layout.next, inputs.len() - 1) ||
+        layout.next >= 256 || layout.path.len() > 128 || slot.path.len() > 128 {
+        fail WorkflowPlanError.UnsupportedPayload
+    }
+    let ref = material_ref(inputs[layout.next + 1])?
+    let path = ref.path.unwrap_or([])
+    if path != slot.path { fail WorkflowPlanError.UnsupportedPayload }
+    layout.json.push_str("null")
+    layout.bindings.push(smithers.workflow.InputBinding { at: layout.path.clone(), from: ref.from.clone(), path: move path })
+    layout.next += 1
+}
+
+priv fn is_planned_input(keys: [str], fields: [std.json.Value]) -> bool {
+    for index in 0..keys.len() {
+        if keys[index] != "_tag" { continue }
+        return fields[index] is .Str { value } && value == "PlannedInput"
+    }
+    false
+}
+
+// Graph.payloadInputs puts the literal template first, followed by one Ref
+// per PlannedInput in UTF-16 key order. Pending prerequisites follow them.
+priv fn lower_payload(value: std.json.Value, inputs: Vec<Input>, mut layout: LoweredPayload)
+    fails { PlanStoreError, WorkflowPlanError } {
+    match value {
+        .Object { keys, values } => {
+            let keys = std.buf.view_of(keys)
+            let fields = std.buf.view_of(values)
+            if is_planned_input(keys, fields) {
+                read_slot(value, inputs, mut layout)?
+                return
+            }
+            layout.json.push_byte('{')
+            for index in 0..keys.len() {
+                if index > 0 { layout.json.push_byte(',') }
+                layout.json.push_str(std.json.encode(keys[index]))
+                layout.json.push_byte(':')
+                layout.path.push(keys[index].clone())
+                lower_payload(fields[index], inputs, mut layout)?
+                let _ = try { layout.path.pop()? } catch { _ => fail WorkflowPlanError.UnsupportedPayload }
+            }
+            layout.json.push_byte('}')
+        },
+        .List { items } => {
+            let members = std.buf.view_of(items)
+            layout.json.push_byte('[')
+            for index in 0..members.len() {
+                if index > 0 { layout.json.push_byte(',') }
+                layout.path.push("$index")
+                lower_payload(members[index], inputs, mut layout)?
+                let _ = try { layout.path.pop()? } catch { _ => fail WorkflowPlanError.UnsupportedPayload }
+            }
+            layout.json.push_byte(']')
+        },
+        _ => layout.json.push_str(canonical_piece(value)?),
+    }
+}
+
+priv fn lower_literal(node: Node, mut step: smithers.workflow.Step)
+    fails { PlanStoreError, WorkflowPlanError } {
+    let inputs = node.material.inputs
+    if inputs.is_empty() || inputs[0].tag != "Literal" || inputs[0].value.is_empty() {
+        fail WorkflowPlanError.UnsupportedPayload
+    }
+    let payload = try { smithers.canonical.parse(inputs[0].value)? } catch { _ => fail WorkflowPlanError.UnsupportedPayload }
+    let layout = LoweredPayload { json: std.bytes.Bytes.new(), path: [], bindings: [], next: 0 }
+    lower_payload(payload, inputs, mut layout)?
+    for index in layout.next + 1..inputs.len() {
+        if inputs[index].tag != "Pending" { fail WorkflowPlanError.UnsupportedPayload }
+    }
+    let LoweredPayload { json, bindings, .. } = move layout
+    step.input = try { json.into_str()? } catch { _ => fail WorkflowPlanError.UnsupportedPayload }
+    if bindings.len() == 1 && bindings[0].at.is_empty() {
+        let binding = bindings[0]
+        step.input_from = .Some(smithers.workflow.InputReference { from: binding.from.clone(), path: binding.path.clone() })
+    } else {
+        step.input_bindings = move bindings
+    }
+}
+
+priv fn reads_whole(node: Node, source: str) -> bool fails { PlanStoreError } {
+    for input in node.material.inputs {
+        if reference(input)? is .Some(ref) && ref.tag == "ref" && ref.from == source { return true }
+    }
+    false
+}
+
+priv fn lower_group(node: Node, body: AuthoredNode, mut step: smithers.workflow.Step)
+    needs { std.sys.Random } fails { WorkflowPlanError, PlanStoreError, std.sys.IoError } {
+    if body.members.len() > 256 { fail WorkflowPlanError.UnsupportedNode }
+    let members: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let json = std.bytes.Bytes.new()
+    json.push_byte('{')
+    for member in body.members {
+        if members.contains_str(member) { fail WorkflowPlanError.UnsupportedNode }
+        let source = "${node.id}.all.$member"
+        if !reads_whole(node, source)? { fail WorkflowPlanError.UnsupportedNode }
+        if !members.is_empty() { json.push_byte(',') }
+        members.insert(member.clone(), true)
+        json.push_str(std.json.encode(member))
+        json.push_str(":null")
+        step.input_bindings.push(smithers.workflow.InputBinding { at: [member.clone()], from: move source, path: [] })
+    }
+    json.push_byte('}')
+    step.input = try { json.into_str()? } catch { _ => fail WorkflowPlanError.UnsupportedPayload }
+}
+
+priv fn lower_node(node: Node) -> smithers.workflow.Step
+    needs { std.sys.Random } fails { WorkflowPlanError, PlanStoreError, std.sys.IoError } {
+    if !pure_step(node) { fail WorkflowPlanError.UnsupportedNode }
+    let body = try { std.json.decode<AuthoredNode>(node.material.body)? } catch {
+        _ => fail WorkflowPlanError.UnsupportedNode,
+    }
+    let step = smithers.workflow.Step { node: smithers.scheduling.PlanNode { id: node.id.clone(),
+        kind: node.kind.clone(), priority: node.priority, depends_on: node.depends_on.clone() }, action: "system/succeed" }
+    match body.tag {
+        "Succeed" => lower_literal(node, mut step)?,
+        "Fail" => {
+            step.action = "system/fail"
+            lower_literal(node, mut step)?
+        },
+        "All" => lower_group(node, body, mut step)?,
+        "AndThen" | "FlowCall" => {
+            let source = if body.tag == "FlowCall" {
+                if body.mode != .Some("inline") { fail WorkflowPlanError.UnsupportedNode }
+                "${node.id}.flow"
+            } else {
+                if !reads_whole(node, "${node.id}.andThen")? { fail WorkflowPlanError.UnsupportedNode }
+                "${node.id}.then"
+            }
+            if !reads_whole(node, source)? { fail WorkflowPlanError.UnsupportedNode }
+            step.input_from = .Some(smithers.workflow.InputReference { from: move source })
+        },
+        _ => fail WorkflowPlanError.UnsupportedNode,
+    }
+    move step
+}
+
+pub fn workflow_projection(plan: Plan, root: str) -> WorkflowProjection
+    needs { smithers.keys.Digest, std.sys.Random } fails { WorkflowPlanError, PlanStoreError, std.sys.IoError } {
+    verify(plan)?
+    if plan.generation != 0 || plan.nodes.is_empty() || plan.nodes[plan.nodes.len() - 1].id != root {
+        fail WorkflowPlanError.Disconnected
+    }
+    let reachable: std.SecureMap<str, bool> = std.SecureMap.new()?
+    reachable.insert(root.clone(), true)
+    for offset in 0..plan.nodes.len() {
+        let node = plan.nodes[plan.nodes.len() - offset - 1]
+        if !reachable.contains_str(node.id) { fail WorkflowPlanError.Disconnected }
+        for dependency in node.depends_on { reachable.insert(dependency.clone(), true) }
+    }
+    let steps: Vec<smithers.workflow.Step> = []
+    for node in plan.nodes { steps.push(lower_node(node)?) }
+    WorkflowProjection { plan_id: plan.id.clone(), plan_digest: plan.digest.clone(), result_node: root.clone(),
+        definition: smithers.workflow.Definition { name: plan.flow.clone(), steps: move steps } }
+}
+
+test "pure plan lowering binds each planned input ordinal exactly once" (seed: u64, mut tape: std.Tape) {
+    let count = tape.pick(32)
+    let chosen = tape.pick(37)
+    let seen: Vec<u64> = []
+    for index in 0..count {
+        let slot = if index == chosen { tape.pick(36) } else { index }
+        if dense_slot(slot, seen.len(), count) { seen.push(slot) }
+    }
+    for index in 0..seen.len() { assert seen[index] == index && seen[index] < count }
+    assert dense_slot(seen.len(), seen.len(), count) == (seen.len() < count)
+}

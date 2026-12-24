@@ -40,6 +40,7 @@ smithers-blood plan compile < drafts.json
 smithers-blood plan elaborate < elaboration.json
 smithers-blood plan verify < plan.json
 smithers-blood plan diff < comparison.json
+smithers-blood plan workflow [ROOT] < plan.json
 smithers-blood plan get ID --state state.sqlite --json
 smithers-blood plan record --state state.sqlite --json < record.json
 smithers-blood plan append --state state.sqlite --json < appended-plan.json
@@ -52,6 +53,8 @@ These commands normalize workspace paths, layer names, and capability names with
 `plan record` reads `{"plan":{...},"createdAtMs":0}` and records a verified generation-zero plan. Repeating the same admission returns `ExistingSame` even if the plan has grown. A competing base returns `Conflict` with the current digest. `plan append` reads the full next-generation plan and checks the existing envelope and verified prefix before committing the new nodes, edges, and digest together. Writes require the pinned plan migrations through 4004.
 
 `plan diff` reads `{"previous":{...},"next":{...}}` and verifies both plans for the same flow. It pairs exact identities first, then moved content keys in earlier-plan order, then remaining matches by node ID. The report lists added, removed, rekeyed, and unchanged nodes. A rekeyed node includes the material fields that changed, including inputs whose referenced node acquired a different key.
+
+`plan workflow` verifies a generation-zero plan and projects a connected pure graph into a Blood workflow definition. It supports JSON success and failure values, named joins, sequences, inline calls, and planned inputs. It returns `planId`, `planDigest`, `resultNode`, and `definition`. The result node defaults to `root` and can be named explicitly. Put the returned `definition` in a normal workflow submission, then find `resultNode` in the completed outputs. The importer refuses action calls, JavaScript closures, effects, capability or layer declarations, and ambiguous input markers. A referenced property must exist in the returned JSON data.
 
 ## Initialize or upgrade an engine database
 
@@ -596,6 +599,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`PersistedPlanWorkflow.lean` models effect and authority admission in `pure_step`, slot ordering in `read_slot`, and the connected-plan check in `workflow_projection`. It assumes the verified plan's topological order and the pinned graph compiler's literal and reference encoding. The native fixture starts a workflow from a verified plan recovered from SQLite and tests forged keys, unsupported actions, disconnected nodes, and ambiguous slots. Seed 79739 exercises slot ordering. The pinned fixture builds and compiles 24 authored graphs, then compares Blood's results with the JS interpreter.
 
 `WorkflowValue.lean` models the output budget and channel selection in `dispatch_value` and the attempt boundary in `dispatch_one`. Seed 79711 checks the JSON frame against an independent byte count. Native tests cover replay and recovery of typed null. The pinned interpreter fixture compares 48 `Node.succeed` and `Node.fail` outcomes.
 
