@@ -67,6 +67,15 @@ dist/smithers-blood code-mode /usr/bin/docker /var/run/docker.sock "$image_id" <
 
 The source defines `cell.main` in a package with standard I/O and clock capabilities. The host accepts up to 64 KiB of UTF-8 source and captures up to 64 KiB of raw combined output. The guest has a read-only image, bounded writable scratch, and no network or host directory mounts. The guest timer covers compilation and execution. A separate host watchdog also removes the container if the client exits or stops responding, while the Docker daemon remains reachable. The command reports completion, compile or program failure, output overflow, or termination as JSON. Pass `--tools` after the image ID to enable the example read-only tool channel. A cell can create `cell.ctx.Client.new()` and call `client.call("echo", value)` or `client.call("count-lines", value)` in order. Replies carry either a JSON value or a typed refusal. A compiled host injects `ReadOnlyTools` and supplies the cell's explicit grants. The channel accepts at most 16 calls with 8 KiB per frame, under the same guest timer and total output budget. Add `--journal /absolute/path/to/tool-replies.sqlite --chain ID --link N` to pin the source, the host catalog revision, and the exact grants for a link. The host commits each bounded reply in a private SQLite file before returning it to the cell. A retry of the same link reuses recorded replies in order and refuses a different request at an occupied ordinal. The journal contains plaintext results and requires a private database file in an operator-controlled directory. Use tools whose replies may be persisted. A process crash before commit can repeat read-only work. Transient tool failures leave the slot open, and a resource-killed replay can be retried. Full agent catalog integration remains open. [Docker attach streams](https://docs.docker.com/reference/cli/docker/container/run/#attach)
 
+## Derive a Control health status
+
+```sh
+dist/smithers-blood control health --json < observation.json
+dist/smithers-blood control incarnation --json < run-summary.json
+```
+
+Pass the authoritative subject state, incarnation, current time and update time together with the latest observation or a list of recorded observations. The projection applies the pinned Control precedence rules and selects evidence by evidence sequence, then by journal sequence. The result carries observation provenance and distinguishes stale evidence from a current reading. The incarnation command derives the same opaque identity from a Control run summary as Smithers JS. This command derives a status from supplied evidence. Live probe scheduling and remote Control transport remain open.
+
 ## Inspect engine runs
 
 ```sh
@@ -427,6 +436,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
 
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
+
+`ControlHealth.lean` models evidence ordering in `newer_probe`, the authority and validity window in `is_fresh`, and when `rollup` may derive activity. `test/control_health_upstream.ts` compares Control output with the pinned JavaScript projection on generated evidence.
 
 `CodeModeJournal.lean` models the prefix decisions in `route_call`, exact request matching in `read_call`, and the write and completion rules in `settle_call` and `finish_link`. It assumes stable digests and serialized SQLite writers. Native tests kill and replace a process after the first persisted reply, force a reply insert to fail, and exercise concurrent replay, plan changes, malformed evidence, and a closed link.
 
