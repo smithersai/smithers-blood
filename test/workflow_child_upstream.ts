@@ -95,7 +95,32 @@ try {
       { id: "payload", value: payload }, { id: "gate", value: { release: true } },
     ] }],
   })
-  console.log(`Matched ${ids.length} pinned child execution IDs and read their parent links with seed ${seed}. The pinned JavaScript store also resumed a native child and its parent.`)
+  for (let index = 0; index < 16; index++) {
+    const runId = `bound-child-${index}`
+    const input = { value: { count: sample(), text: "雪🚀" } }
+    const whole = (index & 1) === 0
+    const result = whole ? input.value : { nested: [input.value, null] }
+    const callee = { name: "Bound/Interop", steps: [nested.steps[0]] }
+    const expected = await Effect.runPromise(
+      Interpreter.childExecutionId(runId, "child", callee.name, result).pipe(Effect.provide(NodeCrypto.layer)),
+    )
+    const paused = invoke("workflow-example", { runId, hostId: "native-child-interop",
+      definition: { name: "BoundParent", steps: [
+        { node: { id: "argument", kind: "step", priority: 0, dependsOn: [] }, action: "echo-input", input },
+        { node: { id: "child", kind: "step", priority: 0, dependsOn: ["argument"] }, action: "system/child",
+          input: { definition: callee, payload: whole ? null : { nested: [null, null] } },
+          inputBindings: [{ at: whole ? ["payload"] : ["payload", "nested", "0"], from: "argument", path: ["value"] }],
+        },
+      ] },
+    })
+    assert.equal(paused.status, "suspended")
+    assert.equal(paused.waitingToken, expected)
+    assert.deepEqual(invoke("workflow-example", { runId: expected, hostId: "native-child-interop" }).outputs,
+      [{ id: "payload", value: result }])
+    assert.deepEqual(invoke("workflow-example", { runId, hostId: "native-child-interop" }).outputs[1],
+      { id: "child", value: [{ id: "payload", value: result }] })
+  }
+  console.log(`Matched ${ids.length} pinned child execution IDs and 16 dynamically bound addresses and child payloads with seed ${seed}. The pinned JavaScript store also resumed a native child and its parent.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

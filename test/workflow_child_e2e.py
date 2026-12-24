@@ -1,5 +1,6 @@
 """Exercise nested native workflows, durable suspension and child cancellation."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -94,6 +95,49 @@ with tempfile.TemporaryDirectory(prefix="blood-native-child-") as scratch:
     ]}
     assert call(drive, parent) == expected
     assert read("SELECT status FROM flows_blood_child_receipts WHERE parent_id = ?", "parent-main") == [("completed",)]
+
+    # A parked parent replays the predecessor result that determined the
+    # child's payload, keeping the same address after either worker exits.
+    bound = child_parent("parent-bound", step("payload", "system/input", None))
+    bound["definition"]["steps"][0]["input"]["payload"] = {"files": [None], "label": "stable"}
+    bound["definition"]["steps"][0]["node"]["dependsOn"] = ["source"]
+    bound["definition"]["steps"][0]["inputBindings"] = [
+        {"at": ["payload", "files", "0"], "from": "source", "path": ["artifact"]},
+    ]
+    bound["definition"]["steps"].insert(0, step("source", "echo-input", {"artifact": "雪🚀"}))
+    bound_payload = {"files": ["雪🚀"], "label": "stable"}
+
+    def content_digest(value):
+        return sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+    bound_id = content_digest(["parent-bound", "child", "NestedBuild", "key1_" + content_digest(bound_payload)])
+    bound_parked = call(drive, bound)
+    assert bound_parked == {
+        "status": "suspended", "outputs": [{"id": "source", "value": {"artifact": "雪🚀"}}], "waitingToken": bound_id,
+    }
+    assert call(drive, {"runId": bound_id, "hostId": host}) == {
+        "status": "completed", "outputs": [{"id": "payload", "value": bound_payload}],
+    }
+    bound_result = call(drive, {"runId": "parent-bound", "hostId": host})
+    assert bound_result == {"status": "completed", "outputs": [
+        bound_parked["outputs"][0], {"id": "child", "value": [{"id": "payload", "value": bound_payload}]},
+    ]}
+    assert call(drive, bound) == bound_result
+    assert read("SELECT run_id FROM flows_runs WHERE parent_run_id='parent-bound'") == [(bound_id,)]
+    assert read("SELECT count(*) FROM flows_attempts WHERE run_id='parent-bound'") == [(1,)]
+
+    bad = json.loads(json.dumps(bound))
+    bad["runId"] = "parent-mutated-child-definition"
+    bad["definition"]["steps"][1]["inputBindings"][0]["at"] = ["definition", "steps", "0", "input"]
+    call(drive, bad, error="invalid_definition")
+    assert read("SELECT count(*) FROM flows_runs WHERE run_id=?", bad["runId"]) == [(0,)]
+
+    unresolved = json.loads(json.dumps(bound))
+    unresolved["runId"] = "parent-unresolved-child-payload"
+    unresolved["definition"]["steps"][1]["inputBindings"][0]["path"] = ["missing"]
+    call(drive, unresolved, error="unresolved_reference")
+    assert read("SELECT count(*) FROM flows_runs WHERE parent_run_id=?", unresolved["runId"]) == [(0,)]
+    assert read("SELECT waiting_reason FROM flows_runs WHERE run_id=?", unresolved["runId"]) == [("quarantine",)]
 
     cancelled_request = child_parent("parent-cancel", step("hold", "system/wait-for", {"name": "hold"}))
     cancel_child = call(drive, cancelled_request)["waitingToken"]
