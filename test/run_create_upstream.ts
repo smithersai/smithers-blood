@@ -175,13 +175,30 @@ try {
     assert.equal(replay.exitCode, 0, replay.stderr.toString())
     assert.deepEqual(JSON.parse(replay.stdout.toString()), JSON.parse(JSON.stringify(activated)))
     const sourceId = "fixture-checkpoint"
-    yield* journal.emitDurable(new modules.journalEvent.Input({ runId: run, sourceId, eventType: "fixture.before", payload: 0 }), owner)
-    const before = yield* journal.emitDurable(new modules.journalEvent.Input({ runId: run, sourceId, eventType: "fixture.base", payload: 1 }), owner)
+    const firstInput = new modules.journalEvent.Input({
+      runId: run, sourceId, sourceSeq: 37, eventType: "fixture.before", payload: { fixture: true },
+    })
+    const first = yield* journal.emitDurable(firstInput, owner)
+    const duplicate = yield* journal.emitDurable(firstInput, owner)
+    assert.equal(duplicate._tag, "Duplicate")
+    const conflict = yield* Effect.flip(journal.emitDurable(new modules.journalEvent.Input({
+      runId: run, sourceId, sourceSeq: 37, eventType: "fixture.before", payload: { fixture: false },
+    }), owner))
+    assert.equal(conflict.code, "idempotency_conflict")
+    const before = yield* journal.emitDurable(new modules.journalEvent.Input({
+      runId: run, sourceId, sourceSeq: 38, eventType: "fixture.base", payload: 1,
+    }), owner)
+    assert(before.seq > first.seq + 1)
     const saved = yield* journal.checkpoint({ runId: run, seq: before.seq, state: { pending: ["雪", 42] } }, owner)
     assert.equal(saved.seq, before.seq)
     const compacted = yield* journal.compact({ runId: run, upTo: saved.seq }, owner)
     assert.equal(compacted.deleted, 1)
-    yield* journal.emitDurable(new modules.journalEvent.Input({ runId: run, sourceId, eventType: "fixture.after", payload: 2 }), owner)
+    const retired = yield* journal.emitDurable(firstInput, owner)
+    assert.equal(retired._tag, "Duplicate")
+    const tail = yield* journal.emitDurable(new modules.journalEvent.Input({
+      runId: run, sourceId, eventType: "fixture.after", payload: 2,
+    }), owner)
+    assert.equal(tail.sourceSeq, 39)
     const checkpoint = Bun.spawnSync([binary, "journal", "checkpoint", run, "--state", filename, "--json"])
     assert.equal(checkpoint.exitCode, 0, checkpoint.stderr.toString())
     const latest = yield* journal.latestCheckpoint(run)
