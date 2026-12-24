@@ -171,13 +171,31 @@ try {
   const successor = await Effect.runPromise(Plan.append(prefix, appendedWriter).pipe(Effect.provide(NodeCrypto.layer)))
   assert.deepEqual(invoke(["plan", "elaborate"], { plan: wire(prefix), nodes: appendedWriter }), wire(successor))
 
-  const globDraft = draft("glob", 0, [])
-  globDraft.effects.writes.push({ _tag: "Glob", include: ["out/**"] })
-  const scoped = await Effect.runPromise(Plan.compile({ planId: "glob", flow: "glob", nodes: [globDraft] }).pipe(
-    Effect.provide(NodeCrypto.layer),
-  ))
-  invoke(["plan", "verify"], scoped, "unsupported_plan")
-  console.log(`Matched 32 pinned compile and elaboration results, 7 literal file-effect plans, and bidirectional plan writes with seed ${seed}.`)
+  const glob = (include: string[], exclude: string[] = []) => ({ _tag: "Glob", include, exclude })
+  const tree = (path: string) => ({ _tag: "TreeArtifact", path })
+  const group = (name: string, entries: unknown[]) => ({ _tag: "Filegroup", name, entries })
+  const structured = (id: string, reads: unknown[], writes: unknown[], removes: string[] = []) => ({
+    ...draft(id, 0, []), effects: { reads, writes, removes, boundaryMode: "hard" },
+  })
+  const declarations = [
+    [structured("reader", [group("sources", [glob(["src/**/result", "src/*.ts"], ["src/skip.ts"])])], []),
+      structured("root", [], ["SRC"]), structured("writer", [], ["SRC/skip.ts"])],
+    [structured("tree", [], [group("out", [tree("artifact"), "metadata"])]),
+      structured("descendant", [], ["ARTIFACT/sub/leaf"]), structured("reader", ["ARTIFACT/sub/leaf"], [])],
+    [structured("a", [], [tree("tree")]), structured("b", [], [tree("tree/nested")]),
+      structured("other", [], [tree("treehouse")])],
+    [structured("glob", [], [glob(["src/**/*.h"], ["src/test/**"])]),
+      structured("removes", [], [], ["SRC/test/nested/self.h"])],
+    [structured("globs", [], [glob(["one/**"])]), structured("second", [], [glob(["two/**"])])],
+  ]
+  for (let index = 0; index < declarations.length; index++) {
+    const request = { planId: `structured-${index}`, flow: "StructuredEffects", nodes: declarations[index] }
+    const expected = await Effect.runPromise(Plan.compile(request).pipe(Effect.provide(NodeCrypto.layer)))
+    const actual = invoke(["plan", "compile"], wire(request))
+    assert.deepEqual(actual, wire(expected))
+    assert.deepEqual(invoke(["plan", "verify"], actual), wire(expected))
+  }
+  console.log(`Matched 32 pinned compile and elaboration results, 12 literal and structured file-effect plans, and bidirectional plan writes with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

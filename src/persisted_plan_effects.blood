@@ -1,68 +1,34 @@
 namespace smithers.persisted_plan;
 
-priv struct LiteralPath { written: str, folded: str }
-priv struct PathEffects { reads: Vec<LiteralPath>, produces: Vec<LiteralPath> }
+priv struct PathEffects { reads: Vec<FileEntry>, produces: Vec<FileEntry> }
 
-priv fn path_segment_valid(segment: str, first: bool) -> bool {
-    if segment.is_empty() || segment == "." || segment == ".." { return false }
-    if !first { return true }
-    if segment.ends_with(":") { return false }
-    if segment.len() > 1 && segment.byte(1) == ':' {
-        let letter = segment.byte(0)
-        if (letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z') { return false }
-    }
-    true
-}
-
-priv fn literal_path(value: std.json.Value) -> LiteralPath fails { PlanStoreError } {
-    if value is .Object { fail PlanStoreError.UnsupportedPlan }
-    let path = try { std.json.decode<str>(std.json.encode(value))? } catch {
-        std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
-    }
-    if path.len() > 3072 { fail PlanStoreError.ResourceLimit }
-    let start = 0u64
-    let folded = std.bytes.Bytes.new()
-    for index in 0..path.len() {
-        let byte = path.byte(index)
-        if byte < 32 || byte == 127 { fail PlanStoreError.InvalidPlan { check: .Effects } }
-        if byte >= 128 { fail PlanStoreError.UnsupportedPlan }
-        if byte == '/' || byte == 92 {
-            if !path_segment_valid(path[start..index], start == 0) { fail PlanStoreError.InvalidPlan { check: .Effects } }
-            folded.push_byte('/')
-            start = index + 1
-        } else { folded.push_byte(if byte >= 'a' && byte <= 'z' { byte - 32 } else { byte }) }
-    }
-    if !path_segment_valid(path[start..path.len()], start == 0) { fail PlanStoreError.InvalidPlan { check: .Effects } }
-    let normalized = try { folded.into_str()? } catch { std.Malformed { .. } => fail PlanStoreError.InvalidPlan { check: .Effects } }
-    LiteralPath { written: move path, folded: move normalized }
-}
-
-priv fn effect_paths(node: Node) -> PathEffects needs { std.sys.Random } fails { PlanStoreError, std.sys.IoError } {
+priv fn effect_paths(node: Node, mut budget: EffectBudget) -> PathEffects fails { PlanStoreError, PlanError } {
     let effects = try { std.json.decode<Effects>(node.effects)? } catch {
         std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
     }
-    let reads: Vec<LiteralPath> = []
-    let produces: Vec<LiteralPath> = []
-    for value in effects.reads { reads.push(literal_path(value)?) }
-    for value in effects.writes { produces.push(literal_path(value)?) }
+    let reads = expand_files(effects.reads, true)?
+    let produces = expand_files(effects.writes, false)?
+    let mutations: Vec<FileEntry> = []
     if !effects.removes.is_empty() {
         let removes = try { std.json.decode<Vec<std.json.Value>>(effects.removes)? } catch {
             std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Effects },
         }
-        if !removes.is_empty() {
-            let writes: std.SecureMap<str, bool> = std.SecureMap.new()?
-            for path in produces { writes.insert(path.folded.clone(), true) }
-            for value in removes {
-                let path = literal_path(value)?
-                if writes.contains_str(path.folded) { fail PlanStoreError.InvalidPlan { check: .Effects } }
-                produces.push(move path)
-            }
+        for value in removes {
+            let path = FileEntry.Path { leaf: literal_path(value)? }
+            if overlaps_any([path.clone()], produces, mut budget)? { fail PlanStoreError.InvalidPlan { check: .Effects } }
+            mutations.push(move path)
         }
     }
+    for removal in mutations { produces.push(removal.clone()) }
     PathEffects { reads: move reads, produces: move produces }
 }
 
-priv struct WriterIndex { positions: std.SecureMap<str, u64>, lists: Vec<Vec<u64>> }
+priv struct WriterIndex {
+    positions: std.SecureMap<str, u64>,
+    lists: Vec<Vec<u64>>,
+    structured: Vec<u64>,
+    all: Vec<u64>,
+}
 priv struct EffectBudget { work: u64 = 10000000, pairs: u64 = 250000 }
 
 priv fn charge(mut budget: EffectBudget, work: u64) fails { PlanError } {
@@ -79,26 +45,44 @@ priv fn charge_pair(mut budget: EffectBudget, left: u64, right: u64) fails { Pla
 priv fn writer_index(paths: Vec<PathEffects>) -> WriterIndex needs { std.sys.Random } fails { std.sys.IoError } {
     let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
     let lists: Vec<Vec<u64>> = []
+    let structured: Vec<u64> = []
+    let all: Vec<u64> = []
     for index in 0..paths.len() {
-        for path in paths[index].produces {
-            if positions.get_cloned_str(path.folded) is .Some(slot) {
-                let list = lists[slot]
-                if list[list.len() - 1] != index { lists[slot].push(index) }
-            } else {
-                positions.insert(path.folded.clone(), lists.len())
-                lists.push([index])
-            }
+        if paths[index].produces.is_empty() { continue }
+        all.push(index)
+        let nonliteral = false
+        for entry in paths[index].produces {
+            if entry is .Path { leaf } {
+                if positions.get_cloned_str(leaf.folded) is .Some(slot) {
+                    let list = lists[slot]
+                    if list[list.len() - 1] != index { lists[slot].push(index) }
+                } else {
+                    positions.insert(leaf.folded.clone(), lists.len())
+                    lists.push([index])
+                }
+            } else { nonliteral = true }
         }
+        if nonliteral { structured.push(index) }
     }
-    WriterIndex { positions: move positions, lists: move lists }
+    WriterIndex { positions: move positions, lists: move lists, structured: move structured, all: move all }
 }
 
-priv fn candidates(paths: Vec<LiteralPath>, writers: WriterIndex, mut reach: Reach, mut budget: EffectBudget)
+priv fn candidates(paths: Vec<FileEntry>, writers: WriterIndex, mut reach: Reach, mut budget: EffectBudget)
     -> Vec<u64> fails { PlanError } {
+    if paths.is_empty() { return [] }
     let matches: Vec<u64> = []
     reach.epoch += 1
-    for path in paths {
-        let .Some(slot) = writers.positions.get_cloned_str(path.folded) else { continue }
+    charge(mut budget, writers.structured.len())?
+    for index in writers.structured {
+        reach.marks[index] = reach.epoch
+        matches.push(index)
+    }
+    for entry in paths {
+        let .Path { leaf } = entry else {
+            charge(mut budget, writers.all.len())?
+            return writers.all.clone()
+        }
+        let .Some(slot) = writers.positions.get_cloned_str(leaf.folded) else { continue }
         let indices = writers.lists[slot]
         charge(mut budget, indices.len())?
         for index in indices {
@@ -111,31 +95,36 @@ priv fn candidates(paths: Vec<LiteralPath>, writers: WriterIndex, mut reach: Rea
     move matches
 }
 
-priv fn has_path(paths: Vec<LiteralPath>, target: str) -> bool {
-    for path in paths {
-        if path.folded == target { return true }
+priv fn overlaps_with(entry: FileEntry, others: Vec<FileEntry>, mut budget: EffectBudget) -> bool
+    fails { PlanError } {
+    for other in others {
+        charge(mut budget, 1)?
+        if file_overlaps(entry, other, mut budget)? { return true }
     }
     false
 }
 
-priv fn overlap_names(left: Vec<LiteralPath>, right: Vec<LiteralPath>) -> Vec<str> {
+priv fn overlap_names(left: Vec<FileEntry>, right: Vec<FileEntry>, mut budget: EffectBudget) -> Vec<str>
+    fails { PlanError } {
     let overlaps: Vec<str> = []
     for path in left {
-        if has_path(right, path.folded) { overlaps.push(path.written.clone()) }
+        if overlaps_with(path, right, mut budget)? { overlaps.push(describe_file(path)) }
     }
     move overlaps
 }
 
-priv fn overlaps_any(left: Vec<LiteralPath>, right: Vec<LiteralPath>) -> bool {
+priv fn overlaps_any(left: Vec<FileEntry>, right: Vec<FileEntry>, mut budget: EffectBudget) -> bool
+    fails { PlanError } {
     for path in left {
-        if has_path(right, path.folded) { return true }
+        if overlaps_with(path, right, mut budget)? { return true }
     }
     false
 }
 
-priv fn can_read_earlier(own: Vec<LiteralPath>, reads: Vec<LiteralPath>, produces: Vec<LiteralPath>) -> bool {
+priv fn can_read_earlier(own: Vec<FileEntry>, reads: Vec<FileEntry>, produces: Vec<FileEntry>, mut budget: EffectBudget)
+    -> bool fails { PlanError } {
     for output in produces {
-        if has_path(reads, output.folded) && !has_path(own, output.folded) { return false }
+        if overlaps_with(output, reads, mut budget)? && !overlaps_with(output, own, mut budget)? { return false }
     }
     true
 }
@@ -176,7 +165,7 @@ priv fn analyze_writers(mut nodes: Vec<Node>, mut graph: Vec<Vec<u64>>, paths: V
             if before >= index { break }
             let earlier = paths[before].produces
             charge_pair(mut budget, earlier.len(), later.len())?
-            let overlaps = overlap_names(earlier, later)
+            let overlaps = overlap_names(earlier, later, mut budget)?
             if overlaps.is_empty() || reaches(graph, index, before, mut reach, mut budget)? { continue }
             let left = nodes[before]
             let right = nodes[index]
@@ -205,13 +194,13 @@ priv fn analyze_readers(mut nodes: Vec<Node>, mut graph: Vec<Vec<u64>>, declared
             if writer >= end { break }
             let produces = paths[writer].produces
             charge_pair(mut budget, reads.len(), if index == writer { 0 } else { produces.len() })?
-            if writer == index || !overlaps_any(reads, produces) ||
+            if writer == index || !overlaps_any(reads, produces, mut budget)? ||
                 reaches(graph, index, writer, mut reach, mut budget)? { continue }
             if reaches(graph, writer, index, mut reach, mut budget)? {
                 if reaches(declared, writer, index, mut reach, mut budget)? { continue }
                 let own = paths[index].produces
                 charge_pair(mut budget, produces.len(), reads.len() + own.len())?
-                if can_read_earlier(own, reads, produces) { continue }
+                if can_read_earlier(own, reads, produces, mut budget)? { continue }
                 fail PlanError { code: .Cycle }
             }
             add_effect_edge(mut nodes, mut graph, index, writer)
@@ -224,9 +213,10 @@ priv fn annotate_effects(move nodes: Vec<Node>) -> Vec<Node>
     let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
     let paths: Vec<PathEffects> = []
     let marks: Vec<u64> = []
+    let budget = EffectBudget {}
     for index in 0..nodes.len() {
         ids.insert(nodes[index].id.clone(), index)
-        paths.push(effect_paths(nodes[index])?)
+        paths.push(effect_paths(nodes[index], mut budget)?)
         marks.push(0)
     }
     let graph: Vec<Vec<u64>> = []
@@ -245,7 +235,6 @@ priv fn annotate_effects(move nodes: Vec<Node>) -> Vec<Node>
     let declared = graph.clone()
     let writers = writer_index(paths)?
     let reach = Reach { marks: move marks }
-    let budget = EffectBudget {}
     let start = 0u64
     while start < nodes.len() {
         let end = start + 1
@@ -257,18 +246,3 @@ priv fn annotate_effects(move nodes: Vec<Node>) -> Vec<Node>
     move nodes
 }
 
-test "literal file effects fold only validated path aliases" (seed: u64, mut tape: std.Tape) {
-    let word = tape.pick(256)
-    let spelling = tape.pick(6)
-    let alternatives = ["SRC\\File-$word", "src/file-$word", "Src/File-${word + 1}",
-        "src/../File-$word", "C:src/File-$word", "src/**"]
-    let original = literal_path(smithers.canonical.parse("\"src/File-$word\"")?)?
-    let input = smithers.canonical.parse(std.json.encode(alternatives[spelling]))?
-    let actual: Result<LiteralPath, PlanStoreError> = try { .Ok(literal_path(input)?) } catch { error => .Err(error) }
-    if spelling == 3 || spelling == 4 {
-        assert actual is .Err(.InvalidPlan { check: .Effects })
-    } else if actual is .Ok(path) {
-        assert (original.folded == path.folded) == (spelling <= 1)
-        if spelling == 5 { assert path.folded == "SRC/**" }
-    } else { assert false }
-}

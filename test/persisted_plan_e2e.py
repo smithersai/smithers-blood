@@ -154,6 +154,31 @@ version_selected = call(["plan", "compile"], {**effects_source, "nodes": [reader
 assert version_selected["nodes"][0]["dependsOn"] == []
 assert version_selected["nodes"][1]["dependsOn"] == ["reader"]
 
+glob = {"_tag": "Glob", "include": ["src/*.ts", "src/**/value"], "exclude": ["src/ignore.ts"]}
+reread = file_draft("reread", reads=({"_tag": "Filegroup", "name": "sources", "entries": [glob, "README.md"]},))
+excluded = file_draft("excluded", writes=("SRC/ignore.ts",))
+base_path = file_draft("base-path", writes=("src",))
+tree = {"_tag": "TreeArtifact", "path": "Artifact"}
+tree_writer = file_draft("tree", writes=({"_tag": "Filegroup", "name": "result", "entries": [tree]},))
+descendant = file_draft("descendant", writes=("artifact/nested/value",))
+structured = call(["plan", "compile"], {"planId": "structured", "flow": "StructuredOutputs",
+    "nodes": [reread, excluded, base_path, tree_writer, descendant]})
+assert structured["nodes"][0]["dependsOn"] == ["excluded", "tree"]
+assert structured["nodes"][4]["dependsOn"] == ["tree"]
+assert structured["nodes"][4]["conflicts"][0]["paths"] == ["Artifact"]
+assert call(["plan", "verify"], structured) == structured
+
+slash = file_draft("slash", reads=({"_tag": "Glob", "include": ["src/**"]},))
+strict_glob = call(["plan", "compile"], {"planId": "trailing-glob", "flow": "TrailingGlob",
+    "nodes": [slash, base_path]})
+assert strict_glob["nodes"][0]["dependsOn"] == []
+call(["plan", "compile"], {"planId": "invalid-read", "flow": "InvalidRead",
+    "nodes": [file_draft("invalid", reads=(tree,))]}, error="invalid_plan effects")
+invalid_group = {"_tag": "Filegroup", "name": "outer",
+                 "entries": [{"_tag": "Filegroup", "name": "inner", "entries": ["data"]}]}
+call(["plan", "compile"], {"planId": "nested-group", "flow": "InvalidGroup",
+    "nodes": [file_draft("invalid", writes=(invalid_group,))]}, error="invalid_plan effects")
+
 for value, issue in (
     ({**advanced, "baseDigest": advanced["digest"]}, "approval"),
     ({**advanced, "nodes": [child, root]}, "reference"),

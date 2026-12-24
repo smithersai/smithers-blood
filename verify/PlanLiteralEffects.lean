@@ -6,7 +6,7 @@ namespace Smithers.PlanLiteralEffects
 def foldByte (byte : Nat) : Nat :=
   if byte = 92 then 47 else if 97 ≤ byte ∧ byte ≤ 122 then byte - 32 else byte
 
-/-- literal_path only folds ASCII letters and converts the separator. A second
+/-- normalize_path only folds ASCII letters and converts the separator. A second
     fold therefore preserves the exact key used in writer_index. -/
 theorem folding_is_idempotent (byte : Nat) : foldByte (foldByte byte) = foldByte byte := by
   by_cases slash : byte = 92
