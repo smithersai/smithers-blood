@@ -1,0 +1,80 @@
+namespace smithers;
+
+priv fn follow_sequence(after: Option<u64>, seq: u64) -> Option<u64> fails { journal.JournalError } {
+    if after is .Some(previous) && seq <= previous { fail journal.JournalError.DecodeFailed }
+    .Some(seq)
+}
+
+priv fn write_journal_line(entry: journal.Entry) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let encoded = std.json.encode(entry)
+    let line = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    // Journal reads validate raw payload and metadata as strict JSON. Any
+    // literal line endings in the encoding are therefore structural whitespace.
+    if encoded.contains("\n") || encoded.contains("\r") {
+        for index in 0..encoded.len() {
+            let byte = encoded.byte(index)
+            if byte != '\n' && byte != '\r' { line.push_byte(byte) }
+        }
+    } else {
+        line.push_str(encoded)
+    }
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line.view_of())?
+}
+
+@derive(Copy)
+priv struct FollowPage { after: Option<u64>, has_more: bool }
+
+priv fn follow_page(options: journal.EntriesOptions) -> FollowPage
+    needs { journal.Journal, std.sys.Stdio } fails { journal.JournalError, std.sys.IoError } {
+    let page = journal.Journal.entries(options)?
+    let after = options.after
+    if page.has_more && page.entries.is_empty() { fail journal.JournalError.DecodeFailed }
+    for entry in page.entries {
+        let seq = follow_sequence(after, entry.seq)?
+        write_journal_line(entry)?
+        after = seq
+    }
+    FollowPage { after, has_more: page.has_more }
+}
+
+priv fn follow_live_page(path: str, options: journal.EntriesOptions) -> FollowPage
+    needs { sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { journal.JournalError, std.sys.IoError } {
+    provide { std.mem.Arena } {
+        provide { journal.Journal.Sqlite(path.clone(), .Live) } { follow_page(options)? }
+    }
+}
+
+priv fn follow_journal(path: str, initial: journal.EntriesOptions)
+    needs { sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { journal.JournalError, std.sys.IoError } {
+    let options = journal.EntriesOptions {
+        run_id: initial.run_id.clone(), companion: initial.companion.clone(), after: initial.after, limit: initial.limit,
+    }
+    while true {
+        let page = try { follow_live_page(path, options)? } catch {
+            journal.JournalError.PageLimit => {
+                if options.limit <= 1 { fail journal.JournalError.PageLimit }
+                options.limit /= 2
+                continue
+            },
+            _ => ?,
+        }
+        options.after = page.after
+        if !page.has_more { std.sys.Clock.sleep(std.time.millis(1000)) }
+    }
+}
+
+test "journal following advances only for a strictly newer sequence" (seed: u64, mut tape: std.Tape) {
+    let cut = tape.draw<u64>() & 9007199254740991
+    let has_cursor = tape.pick(2) != 0
+    let seq = match tape.pick(4) { 0 => cut, 1 => cut + 1, 2 => if cut == 0 { 0 } else { cut - 1 }, _ => tape.draw<u64>() & 9007199254740991 }
+    let cursor: Option<u64> = if has_cursor { .Some(cut) } else { .None }
+    let signed_cursor = if has_cursor { cut.to_i64() } else { -1 }
+    let observed: Result<Option<u64>, journal.JournalError> = try { .Ok(follow_sequence(cursor, seq)?) } catch { error => .Err(error) }
+    if seq.to_i64() > signed_cursor {
+        assert observed is .Ok(.Some(value)) && value == seq
+    } else {
+        assert observed is .Err(.DecodeFailed)
+    }
+}

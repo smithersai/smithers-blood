@@ -283,6 +283,8 @@ The reader sees the events and compaction floor in one SQLite snapshot. Journal 
 
 `--companion` derives the same UTF-8 digest-based stream ID as Smithers JS. `--snapshot` uses the same stable-file mode as `runs get`.
 
+`journal follow RUN_ID --state PATH --json [--after SEQ] [--limit N] [--companion STREAM]` emits one JSON entry per line in ascending sequence order. It replays committed history, then polls the live database once per second. Reconnect with the last sequence you processed. When compaction makes that cursor too old, the command exits with `compacted` and `checkpointSeq` on standard error. Apply the checkpoint before following again. The command observes SQLite commits and compaction across processes. Smithers JS also detects in-process sink losses through its local subscription service.
+
 ## Inspect time-travel effect evidence
 
 ```sh
@@ -471,6 +473,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
 
+`JournalFollow.lean` models the exclusive cursor in `follow_sequence`, publication order in `follow_page`, and page budget reduction after a read fails before publishing. It assumes the reader returns committed, ordered records and the output writer reports failure. Native processes test sparse history, exact reconnect, uncommitted writes, compaction, multi-line payloads, and large-page retry.
+
 `EffectAssessment.lean` models `handler_route`, the sealed cache verdict and the workspace pointer guards. The model assumes the journal and cache services return validated evidence. Native tests exercise the sorted preflight, suffix inspection, typed handler refinement, and a failed cache lookup. `test/effect_assessment_upstream.ts` compares the plan with the pinned JavaScript preflight after the engine migrations.
 
 `EffectCrossing.lean` models the atomic admission and terminal writes in `start_attempt` and `settle_attempt`, and the two terminal receipt lookups in `finish_effect`. The model assumes SQLite holds the writer lock and permits rollback across both stores. The native fixture inspects intent while a real process is inside its handler, kills the process, exercises interruption, and injects failures into each commit. `test/effect_crossing_upstream.ts` compares emitted records with the pinned JavaScript producer after the full engine migrations.
@@ -547,4 +551,4 @@ bun /path/to/smithers-blood/test/retry_upstream.ts /path/to/smithers-blood/dist/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, long-lived journal streaming, and the full agent catalog remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, in-process journal subscriptions and projections, and the full agent catalog remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
