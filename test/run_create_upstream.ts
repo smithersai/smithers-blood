@@ -527,8 +527,25 @@ try {
     { node: { id: "summary", kind: "step", priority: 0, dependsOn: ["count"] }, action: "summarize" },
   ] }
   const observations = mkdtempSync(join(scratch, "workflow-"))
+  const submitted = Bun.spawnSync([binary, "workflow-submit", filename, observations], {
+    stdin: Buffer.from(JSON.stringify({ runId: workflowId, definition })),
+  })
+  assert.equal(submitted.exitCode, 0, submitted.stderr.toString())
+  const admission = JSON.parse(submitted.stdout.toString())
+  assert.equal(admission.status, "pending")
+  await Effect.runPromise(Effect.gen(function*() {
+    const runs = yield* modules.runs.RunStore
+    const row = yield* runs.get(workflowId)
+    assert.equal(row.status, "pending")
+    assert.equal(row.owner, null)
+    assert.equal(row.claim, null)
+    const stored = JSON.parse(row.stateJson)
+    assert.equal(stored.bloodWorkflow, admission.workflowKey)
+    assert.equal(stored.flowName, definition.name)
+  }).pipe(Effect.provide(runStore)))
+
   const summary = Bun.spawnSync([binary, "workflow-example", filename, observations], {
-    stdin: Buffer.from(JSON.stringify({ runId: workflowId, hostId: "interop-workflow", definition })),
+    stdin: Buffer.from(JSON.stringify({ runId: workflowId, hostId: "interop-workflow" })),
   })
   assert.equal(summary.exitCode, 0, summary.stderr.toString())
   const result = JSON.parse(summary.stdout.toString())
@@ -555,7 +572,7 @@ try {
       assert.deepEqual(JSON.parse(JSON.stringify(attempt.value.outcome)), result.outputs[(index - 1) / 2].value)
     }
   }).pipe(Effect.provide(runStore)))
-  console.log("Pinned Smithers migrations, ownership recovery, journal, step attempts, and workflow results interoperated with Blood.")
+  console.log("Pinned Smithers migrations, ownership recovery, journal, step attempts, workflow admission, and results interoperated with Blood.")
 } finally {
   rmSync(scratch, { recursive: true })
 }

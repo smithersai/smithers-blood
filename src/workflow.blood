@@ -238,12 +238,12 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
         branches: move branches, conditional, key: move key, positions: move positions }
 }
 
-priv fn load_or_create(run_id: str, state: RunState) -> smithers.run_store.RunDocument needs { smithers.run_store.RunStore }
+priv fn load_or_create(run_id: str, state: RunState, parent: Option<str>) -> smithers.run_store.RunDocument needs { smithers.run_store.RunStore }
     fails { WorkflowError, smithers.run_store.RunStoreError } {
     if smithers.run_store.RunStore.document(run_id)? is .Some(record) { return record }
     try {
         let _ = smithers.run_store.RunStore.create(smithers.run_store.Create {
-            run_id: run_id.clone(), state: std.json.encode(state), parent: .None, lineage: .None, round: .None,
+            run_id: run_id.clone(), state: std.json.encode(state), parent: parent.clone(), lineage: .None, round: .None,
         })?
     } catch {
         smithers.run_store.RunStoreError.Constraint { .. } => {
@@ -254,6 +254,51 @@ priv fn load_or_create(run_id: str, state: RunState) -> smithers.run_store.RunDo
     }
     let .Some(record) = smithers.run_store.RunStore.document(run_id)? else { fail WorkflowError.PersistenceFailed }
     record
+}
+
+priv fn same_submission(flow: str, key: str, stored: RunState) -> bool {
+    stored.flow_name == flow && stored.workflow_key == key
+}
+
+priv fn verify_submission(raw: str, state: RunState) -> RunState fails { WorkflowError } {
+    let recorded = try { std.json.decode<RunState>(raw)? } catch { _ => fail WorkflowError.PlanChanged }
+    if !same_submission(state.flow_name, state.workflow_key, recorded) { fail WorkflowError.PlanChanged }
+    move recorded
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Submission {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "parentRunId")
+    pub parent: Option<str> = .None,
+    pub definition: Definition,
+}
+
+@derive(std.Json)
+pub struct Submitted {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "workflowKey")
+    pub workflow_key: str,
+    pub status: str,
+}
+
+/// Persist a validated plan for normal watcher admission without claiming it.
+pub fn submit(input: Submission) -> Submitted
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError } {
+    if !smithers.run_store.durable_identifier(input.run_id) { fail WorkflowError.InvalidDefinition }
+    if input.parent is .Some(parent) &&
+        (!smithers.run_store.durable_identifier(parent) || parent == input.run_id) { fail WorkflowError.InvalidDefinition }
+    let prepared = prepare(input.definition, input.run_id)?
+    let state = RunState { flow_name: input.definition.name.clone(), workflow_key: prepared.key.clone(),
+        definition: input.definition.clone() }
+    let record = load_or_create(input.run_id, state, input.parent)?
+    let _ = verify_submission(record.state, state)?
+    if record.metadata.parent_run_id != input.parent { fail WorkflowError.PlanChanged }
+    Submitted { run_id: input.run_id.clone(), workflow_key: state.workflow_key.clone(), status: record.metadata.status.clone() }
 }
 
 priv fn claim(request: RunRequest, row: smithers.run_store.Metadata) needs { smithers.run_store.RunStore, std.sys.Clock }
@@ -284,12 +329,11 @@ pub fn run(request: RunRequest) -> RunResult
             fail smithers.run_store.RunStoreError.NotFoundRow
         }
         existing
-    } else { load_or_create(request.run_id, state)? }
+    } else { load_or_create(request.run_id, state, .None)? }
     if request.recovery is .Some(expected) &&
         (record.metadata.status != expected.status || record.metadata.owner != expected.owner ||
             record.metadata.heartbeat_at_ms != expected.heartbeat_at_ms) { fail WorkflowError.Busy }
-    let recorded = try { std.json.decode<RunState>(record.state)? } catch { _ => fail WorkflowError.PlanChanged }
-    if recorded.workflow_key != state.workflow_key || recorded.flow_name != state.flow_name { fail WorkflowError.PlanChanged }
+    let recorded = verify_submission(record.state, state)?
     if recorded.result is .Some(result) {
         if result.status != record.metadata.status || !terminal(result.status) { fail WorkflowError.PersistenceFailed }
         return result
@@ -684,4 +728,16 @@ priv fn bounded_result(id: str, raw: str, remaining: u64) -> str fails { Workflo
     let cooked = try { smithers.canonical.encode(smithers.canonical.parse(raw)?)? } catch { _ => fail WorkflowError.InvalidResult }
     if std.json.encode(StepValue { id: id.clone(), value: cooked.clone() }).len() > remaining { fail WorkflowError.OutputLimit }
     move cooked
+}
+
+test "workflow submission replay preserves both flow and canonical plan identity" (seed: u64, mut tape: std.Tape) {
+    let flow_code = tape.pick(5)
+    let plan_code = tape.pick(7)
+    let pairs = [flow_code, plan_code]
+    let stored = RunState { flow_name: "flow-$flow_code", workflow_key: "plan-$plan_code",
+        definition: Definition { name: "flow-$flow_code", steps: [] } }
+    let requested_flow = tape.pick(5)
+    let requested_plan = tape.pick(7)
+    let requested = [requested_flow, requested_plan]
+    assert same_submission("flow-$requested_flow", "plan-$requested_plan", stored) == (requested == pairs)
 }
