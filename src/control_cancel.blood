@@ -1,0 +1,187 @@
+namespace smithers.control;
+
+priv const cancellation_ancestry_limit: u64 = 512;
+priv const cancellation_event_limit: u64 = 256;
+
+@derive(std.Json)
+pub struct CancelPrincipal {
+    pub id: str,
+    pub kind: str,
+    @std.Json(rename: "stampedAt")
+    pub stamped_at: f64,
+}
+
+@derive(std.Json)
+pub struct Cancellation {
+    @std.Json(rename: "requestedAt")
+    pub requested_at: f64,
+    pub source: str,
+    @std.Json(omit_empty: true)
+    pub principal: Option<CancelPrincipal> = .None,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(rename: "cascadedFrom", omit_empty: true)
+    pub cascaded_from: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct CancelAttribution {
+    pub principal: Option<CancelPrincipal> = .None,
+    pub reason: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct EngineInterruption {
+    pub outcome: Option<str> = .None,
+    @std.Json(rename: "interruptedAtMs")
+    pub at: Option<f64> = .None,
+}
+
+priv struct CancelRequest {
+    at: f64,
+    attribution: CancelAttribution,
+}
+
+priv struct CancelEvidence {
+    run_id: str,
+    requested: Option<f64>,
+    interrupted: Option<f64> = .None,
+    request: Option<CancelRequest> = .None,
+}
+
+priv fn min_evidence(left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    if left is .Some(a) && right is .Some(b) { return .Some(std.f64.min(a, b)) }
+    if left.is_some() { return left }
+    right
+}
+
+priv fn earliest(evidence: CancelEvidence) -> Option<f64> {
+    let requested: Option<f64> = if evidence.request is .Some(own) { .Some(own.at) } else { .None }
+    min_evidence(requested, min_evidence(evidence.requested, evidence.interrupted))
+}
+
+priv fn attribute_cancel(evidence: CancelEvidence, ancestors: Vec<CancelEvidence>) -> Option<Cancellation> {
+    if evidence.request is .Some(own) {
+        return .Some(Cancellation { requested_at: own.at, source: "control", principal: own.attribution.principal.clone(),
+            reason: own.attribution.reason.clone() })
+    }
+    let stamp = if evidence.requested.is_some() { evidence.requested } else { evidence.interrupted }
+    let .Some(requested_at) = stamp else { return .None }
+    let .Some(first) = earliest(evidence) else { return .None }
+    let cutoff = first
+    let source: Option<str> = .None
+    let inherited = CancelAttribution {}
+    for ancestor in ancestors {
+        let .Some(at) = earliest(ancestor) else { continue }
+        if at > cutoff { continue }
+        if source.is_none() { source = .Some(ancestor.run_id.clone()) }
+        if ancestor.request is .Some(asked) && asked.at <= cutoff {
+            inherited = asked.attribution.clone()
+            break
+        }
+        cutoff = at
+    }
+    if source.is_some() {
+        return .Some(Cancellation { requested_at, source: "cascade", principal: move inherited.principal,
+            reason: move inherited.reason, cascaded_from: move source })
+    }
+    .Some(Cancellation { requested_at, source: "engine" })
+}
+
+priv fn cancel_facts(db: smithers.sqlite.Connection, run_id: str, requested: Option<u64>, has_journal: bool) -> CancelEvidence
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ControlError } {
+    let evidence = CancelEvidence { run_id: run_id.clone(),
+        requested: if requested is .Some(at) { .Some(at.to_f64()) } else { .None } }
+    if !has_journal { return move evidence }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT event_type, emitted_at_ms, payload_json FROM main.flows_journal_events
+        WHERE run_id = ?1 AND event_type IN ('control.run.cancel-requested', 'flows.engine.interrupted')
+        ORDER BY seq LIMIT ?2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(cancellation_event_limit + 1))?
+    let seen = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if seen >= cancellation_event_limit { fail ControlError.EvidenceLimit }
+        seen += 1
+        let .Some(kind) = smithers.sqlite.text(stmt, 0, 64)? else { fail ControlError.DecodeFailed }
+        if kind == "control.run.cancel-requested" && evidence.request.is_some() { continue }
+        let .Some(raw) = smithers.sqlite.text(stmt, 2, 131072)? else { fail ControlError.DecodeFailed }
+        if !smithers.run_store.paired_json_escapes(raw) { fail ControlError.DecodeFailed }
+        if kind == "control.run.cancel-requested" {
+            let .Some(at) = smithers.sqlite.natural(stmt, 1)? else { fail ControlError.DecodeFailed }
+            if at > counter_limit { fail ControlError.DecodeFailed }
+            let attribution = try { std.json.decode<CancelAttribution>(raw)? } catch { _ => fail ControlError.DecodeFailed }
+            if attribution.principal is .Some(principal) && !std.f64.is_finite(principal.stamped_at) { fail ControlError.DecodeFailed }
+            evidence.request = .Some(CancelRequest { at: at.to_f64(), attribution: move attribution })
+        } else {
+            let observed = try { std.json.decode<EngineInterruption>(raw)? } catch { _ => fail ControlError.DecodeFailed }
+            if observed.outcome == .Some("cancelled") {
+                let at = observed.at ?? 0.0
+                if !std.f64.is_finite(at) { fail ControlError.DecodeFailed }
+                evidence.interrupted = .Some(at)
+            }
+        }
+    }
+    move evidence
+}
+
+priv struct CancelParentRow { requested: Option<u64>, parent: Option<str> }
+
+priv fn cancel_parent_row(db: smithers.sqlite.Connection, run_id: str) -> Option<CancelParentRow>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT cancel_requested_at_ms, parent_run_id FROM main.flows_runs WHERE run_id = ?1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(CancelParentRow { requested: smithers.sqlite.natural(stmt, 0)?, parent: smithers.sqlite.text(stmt, 1, 3072)? })
+}
+
+@derive(Copy)
+priv struct CancelScope { has_spawn: bool, has_journal: bool }
+
+priv fn run_cancellation(db: smithers.sqlite.Connection, run: smithers.run_store.Metadata, parent: Option<str>, scope: CancelScope)
+    -> Option<Cancellation> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ControlError } {
+    let root = cancel_facts(db, run.run_id, run.cancel_requested_at_ms, scope.has_journal)?
+    let above: Vec<CancelEvidence> = []
+    if earliest(root).is_none() || root.request.is_some() { return attribute_cancel(root, above) }
+    let visited: Vec<str> = [run.run_id.clone()]
+    let current = parent.clone()
+    while current is .Some(id) {
+        if visited.contains(id) { break }
+        if above.len() >= cancellation_ancestry_limit { fail ControlError.EvidenceLimit }
+        let .Some(row) = cancel_parent_row(db, id)? else { break }
+        visited.push(id.clone())
+        above.push(cancel_facts(db, id, row.requested, scope.has_journal)?)
+        current = summary_parent(db, id, row.parent, scope.has_spawn)?
+    }
+    attribute_cancel(root, above)
+}
+
+test "Control cancellation inherits only the nearest causal chain and prefers a direct request" (seed: u64, mut tape: std.Tape) {
+    let child = tape.pick(40).to_f64()
+    let parent = tape.pick(40).to_f64()
+    let grand = tape.pick(40).to_f64()
+    let directed = tape.pick(4) == 0
+    let origin = CancelAttribution { reason: .Some("upstream") }
+    let child_request: Option<CancelRequest> = if directed {
+        .Some(CancelRequest { at: child + 1.0, attribution: CancelAttribution { reason: .Some("own") } })
+    } else { .None }
+    let evidence = CancelEvidence { run_id: "child", request: move child_request, requested: .Some(child) }
+    let ancestors: Vec<CancelEvidence> = [CancelEvidence { run_id: "parent", requested: .Some(parent) },
+        CancelEvidence { run_id: "grand", requested: .None, request: .Some(CancelRequest { at: grand, attribution: origin }) }]
+    let .Some(answer) = attribute_cancel(evidence, ancestors) else { assert false; return }
+    assert answer.requested_at == (if directed { child + 1.0 } else { child })
+    if directed {
+        assert answer.source == "control" && answer.reason == .Some("own") && answer.cascaded_from.is_none()
+    } else {
+        let nearest: Option<str> = if parent <= child { .Some("parent") } else if grand <= child { .Some("grand") } else { .None }
+        assert answer.source == (if nearest.is_some() { "cascade" } else { "engine" })
+        assert answer.cascaded_from == nearest
+        assert answer.reason == (if grand <= child && (parent > child || grand <= parent) { .Some("upstream") } else { .None })
+    }
+}
