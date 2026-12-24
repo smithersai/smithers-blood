@@ -1,0 +1,159 @@
+namespace smithers.run_store;
+
+const heartbeat_stale_ms: u64 = 30000;
+const clear_claim_columns: str = "claim_host_id = NULL, claim_pid = NULL, claim_nonce = NULL, claimed_at_ms = NULL";
+
+priv fn validate_snapshot(snapshot: Snapshot) fails { RunStoreError } {
+    if !status_valid(snapshot.status) || (snapshot.status == "running") != snapshot.owner.is_some() ||
+        snapshot.owner.is_some() != snapshot.heartbeat_at_ms.is_some() ||
+        (snapshot.heartbeat_at_ms ?? 0) > max_safe { fail RunStoreError.InvalidRun }
+    if snapshot.owner is .Some(owner) { validate_owner(owner)? }
+}
+
+priv fn snapshot_matches(row: Metadata, expected: Snapshot) -> bool {
+    row.status == expected.status && row.owner == expected.owner && row.heartbeat_at_ms == expected.heartbeat_at_ms
+}
+
+priv fn heartbeat_fresh(stamp: u64, now: u64) -> bool {
+    stamp >= now || now - stamp <= heartbeat_stale_ms
+}
+
+priv fn ownership_row(db: smithers.sqlite.Connection, run_id: str) -> Option<Metadata>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT $metadata_columns, lineage_id, round_ordinal
+        FROM main.flows_runs WHERE run_id = ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let row = metadata(stmt)?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    .Some(move row)
+}
+
+priv fn record_claim(db: smithers.sqlite.Connection, run_id: str, transition: smithers.journal.OwnershipTransition,
+    claimant: Owner, at: u64, wall: u64) needs { smithers.journal.OwnershipJournal }
+    fails { RunStoreError } {
+    try { smithers.journal.OwnershipJournal.record(db, run_id, transition, claimant, at, wall)? } catch {
+        smithers.sqlite.Error { stage, code } => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+        smithers.journal.JournalError.SinkFailed { stage, code } => fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+        _ => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+    }
+}
+
+priv fn mirror_claim(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_runs SET claim_host_id = ?2, claim_pid = ?3, claim_nonce = ?4, claimed_at_ms = ?5
+        WHERE run_id = ?1 RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_claim(stmt, run_id, claimant, at)?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn claim_run(path: str, run_id: str, expected: Snapshot, claimant: Owner, at: u64, wall: u64) -> ClaimOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, run_id)? else { return .NotFound }
+    if row.claim.is_some() { return .AlreadyClaimed }
+    if (row.status != "pending" && row.status != "suspended") || !snapshot_matches(row, expected) {
+        if row.status == "running" && row.heartbeat_at_ms is .Some(stamp) && heartbeat_fresh(stamp, at) {
+            return .HeartbeatFresh
+        }
+        return .SnapshotChanged
+    }
+    let previous = read_position(db)?
+    let grant = match Consensus.claim(db, run_id, claimant, at)? {
+        .AlreadyClaimed => return .AlreadyClaimed,
+        .OwnerHeld => return .HeartbeatFresh,
+        .Claimed { granted_at_ms } => granted_at_ms,
+    }
+    if grant > max_safe { fail location_failure() }
+    mirror_claim(db, run_id, claimant, grant)?
+    record_claim(db, run_id, .Claimed, claimant, grant, wall)?
+    let _ = revision_published(db, run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Claimed { claimed_at_ms: grant }
+}
+
+priv fn clear_mirrored_claim(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, grant: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET $clear_claim_columns WHERE $claim_tuple RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_claim(stmt, run_id, claimant, grant)?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    true
+}
+
+priv fn mirror_activation(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, grant: u64, wall: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_runs SET status = 'running',
+        started_at_ms = coalesce(started_at_ms, ?6), finished_at_ms = NULL,
+        owner_host_id = ?2, owner_pid = ?3, owner_nonce = ?4, heartbeat_at_ms = ?6, $clear_claim_columns
+        WHERE $claim_tuple RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_claim(stmt, run_id, claimant, grant)?
+    smithers.sqlite.bind_natural(stmt, 6, .Some(wall))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn activate_run(path: str, run_id: str, expected: Snapshot, claimant: Owner, grant: u64, wall: u64) -> ActivateOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, run_id)? else { return .ClaimLost }
+    if row.claim != .Some(claimant.clone()) || row.claimed_at_ms != .Some(grant) { return .ClaimLost }
+    let previous = read_position(db)?
+    let outcome: ActivateOutcome = if !snapshot_matches(row, expected) {
+        Consensus.release_claim(db, run_id, claimant, grant)?
+        record_claim(db, run_id, .Released, claimant, grant, wall)?
+        .SnapshotChanged
+    } else if Consensus.activate(db, run_id, claimant, grant, wall)? {
+        mirror_activation(db, run_id, claimant, grant, wall)?
+        record_claim(db, run_id, .Activated, claimant, grant, wall)?
+        .Activated
+    } else {
+        .ClaimLost
+    }
+    if !(outcome is .Activated) && !clear_mirrored_claim(db, run_id, claimant, grant)? { fail location_failure() }
+    let _ = revision_published(db, run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    outcome
+}
+
+priv fn abandon_run_claim(path: str, run_id: str, claimant: Owner, grant: u64, wall: u64) -> bool
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let previous = read_position(db)?
+    if !clear_mirrored_claim(db, run_id, claimant, grant)? { return false }
+    Consensus.release_claim(db, run_id, claimant, grant)?
+    record_claim(db, run_id, .Released, claimant, grant, wall)?
+    let _ = revision_published(db, run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    true
+}
+
+test "claim freshness matches the signed comparison at the cutoff" (seed: u64, mut tape: std.Tape) {
+    let now = if tape.pick(4) == 0 { tape.pick(30100) } else { tape.draw<u64>() & max_safe }
+    let stamp = match tape.pick(3) {
+        0 => now - std.num.min(now, 29996 + tape.pick(10)),
+        1 => now + tape.pick(30100),
+        _ => tape.draw<u64>() & max_safe,
+    }
+    assert heartbeat_fresh(stamp, now) == (stamp.to_i64() >= now.to_i64() - 30000)
+}

@@ -1,7 +1,7 @@
 namespace smithers;
 
 @derive(Copy)
-priv enum RunVerb { Get, List, Count, Create, Cancel, Heartbeat, Reconfirm, AcknowledgeCancel }
+priv enum RunVerb { Get, List, Count, Create, Cancel, Claim, Activate, AbandonClaim, Heartbeat, Reconfirm, AcknowledgeCancel }
 
 priv struct RunCommand {
     path: str,
@@ -37,6 +37,9 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
         "count" => .Count,
         "create" => .Create,
         "cancel" => .Cancel,
+        "claim" => .Claim,
+        "activate" => .Activate,
+        "abandon-claim" => .AbandonClaim,
         "heartbeat" => .Heartbeat,
         "reconfirm" => .Reconfirm,
         "acknowledge-cancel" => .AcknowledgeCancel,
@@ -164,6 +167,65 @@ priv struct LeaseReply {
 @derive(Copy, std.Json)
 priv struct AcknowledgementReply { pub acknowledged: bool }
 
+@derive(std.Json)
+priv struct ClaimRequest {
+    pub claimant: run_store.Owner,
+    pub expected: Option<std.json.Value> = .None,
+    @std.Json(rename: "nowMs")
+    pub now_ms: Option<u64> = .None,
+    @std.Json(rename: "claimedAtMs")
+    pub claimed_at_ms: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct ClaimReply {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    @std.Json(rename: "claimedAtMs", omit_empty: true)
+    pub claimed_at_ms: Option<u64> = .None,
+}
+
+priv fn decode_snapshot(value: std.json.Value) -> run_store.Snapshot fails { run_store.RunStoreError } {
+    let .Object { keys, .. } = value else { fail run_store.RunStoreError.InvalidRun }
+    let owner = false
+    let heartbeat = false
+    for key in std.buf.view_of(keys) {
+        if key == "owner" { owner = true }
+        if key == "heartbeatAtMs" { heartbeat = true }
+    }
+    if !owner || !heartbeat { fail run_store.RunStoreError.InvalidRun }
+    try { std.json.decode<run_store.Snapshot>(std.json.encode(value))? } catch {
+        std.json.Bad { .. } => fail run_store.RunStoreError.InvalidRun,
+    }
+}
+
+priv fn claim_reply(verb: RunVerb, run_id: str, request: ClaimRequest) -> ClaimReply
+    needs { run_store.RunStore } fails { run_store.RunStoreError } {
+    if verb is .Claim {
+        let .Some(expected) = request.expected else { fail run_store.RunStoreError.InvalidRun }
+        if request.claimed_at_ms.is_some() { fail run_store.RunStoreError.InvalidRun }
+        return match run_store.RunStore.claim(run_id, decode_snapshot(expected)?, request.claimant, request.now_ms)? {
+            .Claimed { claimed_at_ms } => ClaimReply { tag: "Claimed", claimed_at_ms: .Some(claimed_at_ms) },
+            .NotFound => ClaimReply { tag: "NotFound" },
+            .AlreadyClaimed => ClaimReply { tag: "AlreadyClaimed" },
+            .HeartbeatFresh => ClaimReply { tag: "HeartbeatFresh" },
+            .SnapshotChanged => ClaimReply { tag: "SnapshotChanged" },
+        }
+    }
+    let .Some(grant) = request.claimed_at_ms else { fail run_store.RunStoreError.InvalidRun }
+    if request.now_ms.is_some() { fail run_store.RunStoreError.InvalidRun }
+    if verb is .Activate {
+        let .Some(expected) = request.expected else { fail run_store.RunStoreError.InvalidRun }
+        let tag = match run_store.RunStore.activate(run_id, decode_snapshot(expected)?, request.claimant, grant)? {
+            .Activated => "Activated", .ClaimLost => "ClaimLost", .SnapshotChanged => "SnapshotChanged",
+        }
+        return ClaimReply { tag }
+    }
+    if request.expected.is_some() { fail run_store.RunStoreError.InvalidRun }
+    let abandoned = run_store.RunStore.abandon_claim(run_id, request.claimant, grant)?
+    ClaimReply { tag: if abandoned { "Abandoned" } else { "ClaimLost" } }
+}
+
 priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys.Stdio } {
     try {
         match command.verb {
@@ -186,6 +248,16 @@ priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys
                     run_store.RunStore.request_cancel_lineage(id)?
                 } else { run_store.RunStore.request_cancel(id)? }
                 write_document(cancel_reply(outcome))?
+            },
+            .Claim | .Activate | .AbandonClaim => {
+                let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
+                let bytes = read_input(32768)?
+                let text = try { bytes.into_str()? } catch { std.Malformed { .. } => fail run_store.RunStoreError.InvalidRun }
+                if !run_store.paired_json_escapes(text) { fail run_store.RunStoreError.InvalidRun }
+                let request = try { std.json.decode<ClaimRequest>(text)? } catch {
+                    std.json.Bad { .. } => fail run_store.RunStoreError.InvalidRun,
+                }
+                write_document(claim_reply(command.verb, id, request)?)?
             },
             .Heartbeat | .Reconfirm | .AcknowledgeCancel => {
                 let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }

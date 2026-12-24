@@ -1,7 +1,7 @@
 namespace smithers.run_store;
 
 pub layer RunStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): RunStore needs {
-    Consensus, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock
+    Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock
 } {
     fn create(input: Create) -> Created fails { RunStoreError } {
         if !(mode is .Writer) { fail RunStoreError.InvalidRun }
@@ -53,6 +53,43 @@ pub layer RunStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): RunSt
         let now = at ?? wall
         if !lease_time_valid(now, wall) { fail RunStoreError.InvalidRun }
         try { renew_ownership(path, run_id, owner, now, kind)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+
+    fn claim(run_id: str, expected: Snapshot, claimant: Owner, at: Option<u64>) -> ClaimOutcome fails { RunStoreError } {
+        if !(mode is .Writer) { fail RunStoreError.InvalidRun }
+        validate_fence(run_id, claimant)?
+        validate_snapshot(expected)?
+        let wall = timestamp()?
+        let now = at ?? wall
+        if !lease_time_valid(now, wall) { fail RunStoreError.InvalidRun }
+        try { claim_run(path, run_id, expected, claimant, now, wall)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+
+    fn activate(run_id: str, expected: Snapshot, claimant: Owner, grant: u64) -> ActivateOutcome fails { RunStoreError } {
+        if !(mode is .Writer) || grant > max_safe { fail RunStoreError.InvalidRun }
+        validate_fence(run_id, claimant)?
+        validate_snapshot(expected)?
+        let wall = timestamp()?
+        try { activate_run(path, run_id, expected, claimant, grant, wall)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+
+    fn abandon_claim(run_id: str, claimant: Owner, grant: u64) -> bool fails { RunStoreError } {
+        if !(mode is .Writer) || grant > max_safe { fail RunStoreError.InvalidRun }
+        validate_fence(run_id, claimant)?
+        let wall = timestamp()?
+        try { abandon_run_claim(path, run_id, claimant, grant, wall)? } catch {
             smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
             std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
             _ => ?,
@@ -134,6 +171,11 @@ priv fn bind_filters(stmt: smithers.sqlite.Statement, filters: Filters) -> i32 n
     index
 }
 
+priv const metadata_columns: str = """
+    run_id, status, created_at_ms, started_at_ms, finished_at_ms, owner_host_id, owner_pid, owner_nonce,
+    heartbeat_at_ms, claim_host_id, claim_pid, claim_nonce, claimed_at_ms, parent_run_id, cancel_requested_at_ms
+    """;
+
 priv fn has_lineage_columns(db: smithers.sqlite.Connection)
     -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
     let sql = """
@@ -157,12 +199,8 @@ priv fn read_page(path: str, mode: smithers.sqlite.OpenMode, filters: Filters, o
     smithers.sqlite.execute(db, "BEGIN")?
     let lineage = if has_lineage_columns(db)? { "lineage_id, round_ordinal" } else { "NULL, NULL" }
     let sorted = if order is .Newest { "created_at_ms DESC, run_id DESC" } else { "created_at_ms, run_id" }
-    let fields = """
-        run_id, status, created_at_ms, started_at_ms, finished_at_ms, owner_host_id, owner_pid, owner_nonce,
-        heartbeat_at_ms, claim_host_id, claim_pid, claim_nonce, claimed_at_ms, parent_run_id, cancel_requested_at_ms
-        """
     let where = predicates(filters)
-    let sql = "SELECT $fields, $lineage FROM main.flows_runs $where ORDER BY $sorted LIMIT ?"
+    let sql = "SELECT $metadata_columns, $lineage FROM main.flows_runs $where ORDER BY $sorted LIMIT ?"
     let runs: Vec<Metadata> = []
     let truncated = false
     let stmt = smithers.sqlite.prepare(db, sql)?

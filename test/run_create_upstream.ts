@@ -116,6 +116,50 @@ try {
 
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* modules.runs.RunStore
+    const journal = yield* modules.journal.Journal
+    const expected = { status: "pending", owner: null, heartbeatAtMs: null } as const
+    const claimant = { hostId: "fixture-cross-雪", pid: 19, nonce: "fixture-cross-incarnation" }
+    const invoke = (verb: string, runId: string, extra: object) => {
+      const command = Bun.spawnSync([binary, "runs", verb, runId, "--state", filename, "--json"], {
+        stdin: Buffer.from(JSON.stringify({ claimant, ...extra })),
+      })
+      assert.equal(command.exitCode, 0, command.stderr.toString())
+      return JSON.parse(command.stdout.toString())
+    }
+    for (const [runId, firstWriter] of [
+      ["blood-claims-🚀", "blood"], ["js-claims-🚁", "js"],
+    ] as const) {
+      yield* store.create(runId, "{}")
+      const claim = firstWriter === "blood"
+        ? invoke("claim", runId, { expected, nowMs: Date.now() })
+        : yield* store.claim(runId, expected, claimant, Date.now())
+      assert.equal(claim._tag, "Claimed")
+      const { claimedAtMs } = claim
+      const activate = firstWriter === "blood"
+        ? yield* store.activate(runId, claimant, claimedAtMs, expected)
+        : invoke("activate", runId, { expected, claimedAtMs })
+      assert.deepEqual(activate, { _tag: "Activated" })
+      const row = yield* store.get(runId)
+      assert.equal(row.status, "running")
+      assert.deepEqual(row.owner, claimant)
+      const facts = yield* journal.entries({ runId: modules.journalEvent.companionRunId("run-store", runId), limit: 10 })
+      assert.deepEqual(facts.entries.map(({ eventType, payload, meta }) => ({ eventType, payload, meta })),
+        ["claimed", "activated"].map((kind) => ({
+          eventType: "flows.consensus." + kind, payload: { runId, owner: claimant, grantedAtMs: claimedAtMs },
+          meta: { runId },
+        })))
+    }
+    const runId = "blood-abandons"
+    yield* store.create(runId, "{}")
+    const claim = yield* store.claim(runId, expected, claimant, Date.now())
+    assert.equal(claim._tag, "Claimed")
+    assert.deepEqual(invoke("abandon-claim", runId, { claimedAtMs: claim.claimedAtMs }), { _tag: "Abandoned" })
+    const resumed = yield* store.claim(runId, expected, claimant, Date.now())
+    assert.equal(resumed._tag, "Claimed")
+  }).pipe(Effect.provide(runStore)))
+
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
     const run = "live-owner-🚀"
     const expected = { status: "pending", owner: null, heartbeatAtMs: null } as const
     const owner = { hostId: "fixture-雪", pid: 23, nonce: "fixture-incarnation" }

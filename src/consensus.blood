@@ -1,12 +1,23 @@
 namespace smithers.run_store;
 
+@derive(Copy)
+pub enum Grant { Claimed { granted_at_ms: u64 }, AlreadyClaimed, OwnerHeld }
+
 // The run store supplies its open transaction to the strategy. A renewal
 // cannot be committed independently of the run row that mirrors it.
 pub service Consensus {
     fn holds(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> bool fails { smithers.sqlite.Error };
     fn renew(db: smithers.sqlite.Connection, run_id: str, owner: Owner, now: u64,
         kind: LeaseRenewal) -> Option<u64> fails { smithers.sqlite.Error, RunStoreError };
+    fn claim(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64)
+        -> Grant fails { smithers.sqlite.Error, RunStoreError };
+    fn activate(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64, now: u64)
+        -> bool fails { smithers.sqlite.Error, RunStoreError };
+    fn release_claim(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64)
+        fails { smithers.sqlite.Error };
 }
+
+priv const claim_tuple: str = "run_id = ?1 AND claim_host_id = ?2 AND claim_pid = ?3 AND claim_nonce = ?4 AND claimed_at_ms = ?5";
 
 pub layer Consensus.Sqlite: Consensus needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
     fn holds(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> bool fails { smithers.sqlite.Error } {
@@ -33,5 +44,67 @@ pub layer Consensus.Sqlite: Consensus needs { smithers.sqlite.Native, std.Unsafe
         let .Some(stamp) = smithers.sqlite.natural(stmt, 0)? else { fail RunStoreError.DecodeFailed }
         if smithers.sqlite.next(stmt)? { fail location_failure() }
         .Some(stamp)
+    }
+
+    fn claim(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64)
+        -> Grant fails { smithers.sqlite.Error, RunStoreError } {
+        let stmt = smithers.sqlite.prepare(db, """
+            INSERT INTO main.flows_consensus_leases (run_id, claim_host_id, claim_pid, claim_nonce, claimed_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT (run_id) DO UPDATE SET claim_host_id = excluded.claim_host_id,
+                claim_pid = excluded.claim_pid, claim_nonce = excluded.claim_nonce, claimed_at_ms = excluded.claimed_at_ms
+            WHERE flows_consensus_leases.claim_host_id IS NULL AND flows_consensus_leases.owner_host_id IS NULL
+            RETURNING 1
+            """)?
+        defer smithers.sqlite.finalize(move stmt)?
+        bind_claim(stmt, run_id, claimant, at)?
+        if smithers.sqlite.next(stmt)? {
+            if smithers.sqlite.next(stmt)? { fail location_failure() }
+            return .Claimed { granted_at_ms: at }
+        }
+        let held = smithers.sqlite.prepare(db, """
+            SELECT CASE WHEN claim_host_id IS NOT NULL THEN 1 WHEN owner_host_id IS NOT NULL THEN 2 ELSE 0 END
+            FROM main.flows_consensus_leases WHERE run_id = ?1
+            """)?
+        defer smithers.sqlite.finalize(move held)?
+        smithers.sqlite.bind_text(held, 1, .Some(run_id.clone()))?
+        if !smithers.sqlite.next(held)? { fail location_failure() }
+        let refusal = smithers.sqlite.natural(held, 0)?
+        if smithers.sqlite.next(held)? { fail location_failure() }
+        match refusal {
+            .Some(1) => .AlreadyClaimed,
+            .Some(2) => .OwnerHeld,
+            _ => fail location_failure(),
+        }
+    }
+
+    fn activate(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64, now: u64)
+        -> bool fails { smithers.sqlite.Error, RunStoreError } {
+        let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_consensus_leases SET
+            owner_host_id = ?2, owner_pid = ?3, owner_nonce = ?4, granted_at_ms = ?5, heartbeat_at_ms = ?6,
+            claim_host_id = NULL, claim_pid = NULL, claim_nonce = NULL, claimed_at_ms = NULL
+            WHERE $claim_tuple RETURNING 1")?
+        defer smithers.sqlite.finalize(move stmt)?
+        bind_claim(stmt, run_id, claimant, at)?
+        smithers.sqlite.bind_natural(stmt, 6, .Some(now))?
+        if !smithers.sqlite.next(stmt)? { return false }
+        if smithers.sqlite.next(stmt)? { fail location_failure() }
+        true
+    }
+
+    fn release_claim(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, at: u64)
+        fails { smithers.sqlite.Error } {
+        let clear = smithers.sqlite.prepare(db, "UPDATE main.flows_consensus_leases
+            SET claim_host_id = NULL, claim_pid = NULL, claim_nonce = NULL, claimed_at_ms = NULL WHERE $claim_tuple")?
+        defer smithers.sqlite.finalize(move clear)?
+        bind_claim(clear, run_id, claimant, at)?
+        let _ = smithers.sqlite.next(clear)?
+        let prune = smithers.sqlite.prepare(db, """
+            DELETE FROM main.flows_consensus_leases
+            WHERE run_id = ?1 AND owner_host_id IS NULL AND claim_host_id IS NULL
+            """)?
+        defer smithers.sqlite.finalize(move prune)?
+        smithers.sqlite.bind_text(prune, 1, .Some(run_id.clone()))?
+        let _ = smithers.sqlite.next(prune)?
     }
 }
