@@ -40,11 +40,11 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 
 | Package | Native behavior exercised | Work needed for switching |
 | --- | --- | --- |
-| `@smthrs/agent` | Claim authorization preview, settled model replies projected into sandboxed Blood cells, and durable tool calls | Model-driven multi-turn loop, typed workflow adapter, cell transitions, and Control sessions |
+| `@smthrs/agent` | Claim authorization preview, settled model replies projected into sandboxed Blood cells, durable tool calls, and typed single-frame outcomes | Model-driven multi-turn loop, applying transitions to a durable run, typed workflow adapter, and Control sessions |
 | `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay | Durable chain schedule, turn state, resumable model execution, and compaction |
 | `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |
-| `@smthrs/harness` | Authored Blood cell extraction, gVisor execution and bounded guest I/O, with replayable read-only calls | Agent turn controller, transitions, live model routing, and full flow/tool catalog in the sandbox broker |
+| `@smthrs/harness` | Authored Blood cell extraction, gVisor execution, replayable read-only calls, and completion or parking proposals | Agent turn controller, durable multi-frame context, live model routing, and full flow/tool catalog in the sandbox broker |
 | `@smthrs/harness-detect` | | Installed harness detection, account probes, and model constraints |
 | `@smthrs/integrations` | | GitHub and Telegram adapters, including authenticated integration contract tests |
 | `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |

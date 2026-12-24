@@ -57,6 +57,23 @@ with tempfile.TemporaryDirectory(prefix="real-code-replay-") as scratch:
     with sqlite3.connect(ledger) as db:
         assert db.execute("SELECT completed FROM code_links WHERE chain='model-gvisor'").fetchall() == [(3,)]
 
+    frame_source = Path(__file__).with_name("fixtures").joinpath("code_mode_agent_frame.blood.fixture").read_text()
+    frame_events = [
+        {"type": "text-delta", "id": "frame", "text": "```blood\n" + frame_source.strip("\n") + "\n```"},
+        {"type": "settle", "stopReason": "stop"},
+    ]
+    frame_args = ["--model-frame", "--journal", ledger, "--chain", "frame-gvisor", "--link", "0"]
+    frame_payload = b"\n".join(json.dumps(event).encode() for event in frame_events)
+    for _ in range(2):
+        frame = subprocess.run(prefix + frame_args, input=frame_payload, capture_output=True, timeout=50)
+        assert frame.returncode == 0 and not frame.stderr, frame
+        assert json.loads(frame.stdout) == {"status": "completed", "output": "frame resolved\n",
+            "transition": {"_tag": "complete", "output": "fixture finished", "value": {"verified": True}}}
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT completed FROM code_links WHERE chain='frame-gvisor'").fetchone() == (3,)
+        rows = db.execute("SELECT reply FROM code_calls WHERE chain='frame-gvisor' ORDER BY ordinal").fetchall()
+        assert [json.loads(row[0])["error"]["code"] for row in rows[1:]] == ["run_completed", "run_completed"]
+
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"
     opts = ["--system-tools", "--journal", ledger, "--chain", "real-system-tools", "--link", "0"]

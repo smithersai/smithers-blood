@@ -1,0 +1,92 @@
+namespace smithers.code_mode;
+
+priv const transition_tool: str = "cell/transition";
+priv const closed_frame_code: str = "run_completed";
+priv const closed_frame_message: str = "The cell already selected a transition.";
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum ParkReason { WaitingInput, WaitingEvent, WaitingQuota }
+
+@derive(std.Json)
+@std.Json(tag: "_tag", rename_all: "lowercase", deny_unknown_fields: true)
+pub enum CellTransition {
+    Continue,
+    Complete { output: str, @std.Json(raw: true, omit_empty) value: str = "" },
+    Park { reason: ParkReason, message: str },
+}
+
+@derive(Copy)
+priv enum FrameAccess { Disabled, Open, Closed }
+
+priv fn requested_transition(raw: str) -> Option<CellTransition> {
+    let decoded = try { std.json.decode<CellTransition>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if decoded is .Continue { return .None }
+    .Some(move decoded)
+}
+
+priv fn proposal_reply(ordinal: u64, request: ToolInput) -> ToolResponse {
+    let .Some(transition) = requested_transition(request.input) else {
+        return ToolResponse { wire: refusal(ordinal, "invalid_transition", "The cell transition is invalid.") }
+    }
+    ToolResponse { wire: bounded_tool_value(ordinal, std.json.encode(transition)) }
+}
+
+priv fn frame_tool_reply(request: ToolInput, catalog: Vec<str>, ordinal: u64, budget: u64, link: LinkAddress,
+    access: FrameAccess) -> ToolResponse needs { ReadOnlyTools } {
+    if access is .Closed {
+        return ToolResponse { wire: refusal(ordinal, closed_frame_code, closed_frame_message) }
+    }
+    if access is .Open && request.flow == transition_tool && is_allowed(catalog, transition_tool) {
+        return proposal_reply(ordinal, request)
+    }
+    invoke_tool(request, catalog, ordinal, budget, .Some(link.clone()))
+}
+
+priv fn verify_frame_reply(access: FrameAccess, ordinal: u64, reply: str) -> str fails { GuestError } {
+    if access is .Closed && reply != refusal(ordinal, closed_frame_code, closed_frame_message) {
+        fail GuestError.Journal { error: .ReplayDivergence }
+    }
+    reply.clone()
+}
+
+priv fn accepted_transition(request: ToolInput, wire: str) -> Option<CellTransition> fails { GuestError } {
+    let reply = try { std.json.decode<ToolReply>(wire)? } catch {
+        std.json.Bad { .. } => fail GuestError.Journal { error: .InvalidJournal },
+    }
+    if !reply.ok { return .None }
+    let .Some(requested) = requested_transition(request.input) else {
+        fail GuestError.Journal { error: .InvalidJournal }
+    }
+    let .Some(recorded) = requested_transition(reply.value) else {
+        fail GuestError.Journal { error: .InvalidJournal }
+    }
+    if std.json.encode(requested) != std.json.encode(recorded) {
+        fail GuestError.Journal { error: .ReplayDivergence }
+    }
+    .Some(move recorded)
+}
+
+test "cell transition replies accept exact terminal intent and refuse stale replay" (seed: u64, mut tape: std.Tape) {
+    let ordinal = tape.pick(max_tool_calls)
+    let example = tape.pick(6)
+    let raw = ["{\"_tag\":\"complete\",\"output\":\"done\",\"value\":null}",
+        "{\"_tag\":\"park\",\"reason\":\"waiting-event\",\"message\":\"later\"}",
+        "{\"_tag\":\"continue\"}", "{\"_tag\":\"complete\",\"output\":3}",
+        "{\"_tag\":\"park\",\"reason\":\"unknown\",\"message\":\"later\"}",
+        "{\"_tag\":\"complete\",\"output\":\"done\",\"unexpected\":true}"][example]
+    let request = ToolInput { flow: transition_tool, input: raw.clone() }
+    let reply = proposal_reply(ordinal, request)
+    let transition = accepted_transition(request, reply.wire)?
+    assert transition.is_some() == (example <= 1)
+    let closed = refusal(ordinal, closed_frame_code, closed_frame_message)
+    assert verify_frame_reply(.Closed, ordinal, closed)? == closed
+    let stale = try verify_frame_reply(.Closed, ordinal, reply.wire)
+    assert stale is .Err(GuestError.Journal { error: .ReplayDivergence })
+    let replaced = proposal_reply(ordinal, ToolInput { flow: transition_tool,
+        input: "{\"_tag\":\"complete\",\"output\":\"different\"}" })
+    let forged = try accepted_transition(request, replaced.wire)
+    assert forged.is_err()
+}

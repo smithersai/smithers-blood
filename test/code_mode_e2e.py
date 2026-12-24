@@ -106,6 +106,24 @@ elif args[0] == "run":
                 assert randomness["ok"] and randomness["ordinal"] == 1
                 assert type(clock["value"]) is int and 0 <= randomness["value"] < 1
                 send(json.dumps([clock["value"], randomness["value"]]).encode())
+            elif source == b"agent-frame":
+                assert args[-2] == "--system-tools"
+                assert request("echo", "before") == {"ordinal": 0, "ok": True, "value": "before"}
+                assert request("sys/now", None)["error"]["code"] == "tool_unavailable"
+                proposal = {"_tag": "complete", "output": "finished", "value": None}
+                assert request("cell/transition", proposal) == {"ordinal": 2, "ok": True, "value": proposal}
+                assert request("echo", "late")["error"]["code"] == "run_completed"
+                assert request("cell/transition", {"_tag": "park", "reason": "waiting-event", "message": "late"})[
+                    "error"]["code"] == "run_completed"
+                if (root / "agent-exit").exists():
+                    sys.exit(41)
+                send(b"frame logs")
+            elif source == b"agent-park":
+                assert request("cell/transition", {"_tag": "continue"})["error"]["code"] == "invalid_transition"
+                proposal = {"_tag": "park", "reason": "waiting-event", "message": "waiting for fixture"}
+                assert request("cell/transition", proposal) == {"ordinal": 1, "ok": True, "value": proposal}
+            elif source == b"agent-continue":
+                send(b"continue logs")
             elif source in (b"tools-durable", b"tools-durable-changed", b"tools-race"):
                 if (root / "tool-hot-wait").exists():
                     (root / "tool-hot-ready").touch()
@@ -544,6 +562,34 @@ else:
     assert (root / "calls").read_bytes() == before_rejections
     model_turn(proposal.replace("tools-durable", "tools-durable-changed"), error="replay_divergence")
     assert journal_rows("authored") == completed
+
+    def agent_frame(source, link):
+        args = durable_args(chain="frame", link=link)
+        args[5] = "--model-frame"
+        events = [{"type": "text-delta", "id": "assistant", "text": f"```blood\n{source}\n```"},
+                  {"type": "settle", "stopReason": "stop"}]
+        response = subprocess.run(args, input=b"\n".join(json.dumps(event).encode() for event in events),
+                                  capture_output=True, timeout=14)
+        assert response.returncode == 0 and not response.stderr, response
+        return json.loads(response.stdout)
+
+    (root / "agent-exit").touch()
+    assert agent_frame("agent-frame", 0) == {"status": "program_failed", "output": ""}
+    partial = journal_rows("frame", 0)
+    assert partial[1] == (None,) and len(partial[0]) == 5
+    (root / "agent-exit").unlink()
+    frame = {"status": "completed", "output": "frame logs\n",
+             "transition": {"_tag": "complete", "output": "finished", "value": None}}
+    assert agent_frame("agent-frame", 0) == frame
+    assert agent_frame("agent-frame", 0) == frame
+    assert journal_rows("frame", 0) == (partial[0], (5,))
+    assert agent_frame("agent-park", 1) == {"status": "completed", "output": "",
+        "transition": {"_tag": "park", "reason": "waiting-event", "message": "waiting for fixture"}}
+    assert journal_rows("frame", 1)[1] == (2,)
+    assert agent_frame("agent-continue", 2) == {"status": "completed", "output": "continue logs\n",
+        "transition": {"_tag": "continue"}}
+    assert journal_rows("frame", 2) == ([], (0,))
+    durable(b"agent-frame", chain="frame", link=0, error="replay_divergence")
 
     for variant in ("tool-short", "tool-long"):
         marker = root / variant

@@ -110,6 +110,8 @@ Use `recovery-plan` to read pending audits and the evidence for completing or ro
 
 `model cell` projects a settled reply's fenced Blood program from the same event stream. `code-mode DOCKER UNIX_SOCKET IMAGE_ID --model-turn --journal FILE --chain ID --link N` reads those events, validates the cell, and compiles and executes it through the gVisor boundary with the read-only tool catalog. Distinct Blood fences are joined in reply order. Identical blocks count toward the reply's block total and appear once in the program. An incomplete Blood fence or truncated reply fails before sandbox admission. Reusing the same chain and link reconciles the selected source and durable tool calls.
 
+Use `--model-frame` with the same journal and address flags to receive a typed `transition` after a successful cell. `cell.ctx.Client.done` proposes `complete`, and `cell.ctx.Client.park` proposes `park` with a waiting reason. The first valid proposal is recorded as a durable tool reply, and later calls receive `run_completed`. A successful cell with no proposal returns `continue`. The frame profile grants the read-only catalog and the transition operation under its own journal identity.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -663,6 +665,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `ModelToolStream.lean` models finite-object admission in `ToolStream.end`, preservation through `ToolStream.interrupt`, and the truncation policy in `settle_anthropic`. Seed 80641 exercises fragmented tools and malformed, empty, and non-finite inputs. Native tests pipe Anthropic events through `model transcript`; the pinned Effect fixture compares 85 provider streams.
 
 `AgentCell.lean` models settlement admission, complete fences, ordered deduplication, and the joined source byte bound. Seed 80731 exercises repeated blocks and incomplete replies. The pinned Smithers fence fixture compares 64 projections after adapting the language marker and separator. Code Mode tests exercise admission, replay, and source divergence through the host transport, and the Linux gVisor fixture compiles the projected Blood cell and verifies its journaled tool calls.
+
+`AgentFrame.lean` models the first valid proposal, the closed-frame dispatch guard, replay of the exact refusal, and publication after a successful sandbox exit. Seed 80819 checks typed proposal and replay evidence. The native fixture recovers after a guest failure with a recorded proposal, tests complete, park, and continue, and verifies that late calls retain their refusals across replay. The Linux gVisor fixture runs a Blood cell using the guest context API and checks the resulting transition and durable replies.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
