@@ -1,0 +1,199 @@
+namespace smithers.journal;
+
+@derive(std.Json)
+pub struct Compacted {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "checkpointSeq")
+    pub checkpoint_seq: u64,
+    pub deleted: u64,
+}
+
+pub service Compactor {
+    fn compact(run_id: str, owner: smithers.run_store.Owner, up_to: Option<u64>) -> Compacted fails { JournalError };
+}
+
+// Implementations close registration for a run and return the earliest live
+// reader's exclusive cursor. Acquisition follows SQLite writer admission.
+pub service CompactionReaders {
+    fn acquire(run_id: str) -> Option<i64> fails { JournalError };
+    fn release(run_id: str);
+}
+
+// The one-shot CLI has no registered streams. Other SQLite connections still
+// observe a consistent page and detect any new floor on the next read.
+pub layer CompactionReaders.OneShot: CompactionReaders {
+    fn acquire(_run_id: str) -> Option<i64> fails { JournalError } { .None }
+    fn release(_run_id: str) {}
+}
+
+pub layer Compactor.Sqlite(move path: str): Compactor needs {
+    CompactionReaders, smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn compact(run_id: str, owner: smithers.run_store.Owner, up_to: Option<u64>) -> Compacted fails { JournalError } {
+        if !smithers.run_store.durable_identifier(run_id) || !smithers.run_store.durable_identifier(owner.host_id) ||
+            !smithers.run_store.durable_identifier(owner.nonce) || owner.pid > max_seq || (up_to ?? 0) >= max_seq {
+            fail JournalError.InvalidEvent
+        }
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail JournalError.InvalidEvent }
+        let now = ns.to_u64() / 1000000
+        try { compact_run(path, run_id, owner, up_to, now)? } catch {
+            smithers.sqlite.Error { stage, code } => fail JournalError.SinkFailed { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail JournalError.SinkFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CompactionCheckpoint {
+    seq: u64,
+    compacted: bool,
+}
+
+priv fn compaction_checkpoint(db: smithers.sqlite.Connection, run_id: str, up_to: Option<u64>)
+    -> CompactionCheckpoint needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT seq, compacted_at_ms IS NOT NULL FROM main.flows_journal_checkpoints
+        WHERE run_id = ?1 AND (?2 IS NULL OR seq = ?2) ORDER BY seq DESC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, up_to)?
+    if !smithers.sqlite.next(stmt)? { fail JournalError.CheckpointInvalid { checkpoint_seq: .None } }
+    let .Some(seq) = sequence(stmt, 0)? else { fail JournalError.DecodeFailed }
+    CompactionCheckpoint { seq, compacted: smithers.sqlite.natural(stmt, 1)? == .Some(1) }
+}
+
+priv fn check_reader_floor(reader: Option<i64>, floor: u64) fails { JournalError } {
+    if reader is .Some(cursor) {
+        if cursor < -1 || cursor >= max_seq.to_i64() { fail JournalError.InvalidEvent }
+        if cursor < floor.to_i64() - 1 { fail JournalError.ReaderBehind { checkpoint_seq: floor } }
+    }
+}
+
+priv fn archive_identities(db: smithers.sqlite.Connection, run_id: str, floor: u64) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let rows = smithers.sqlite.prepare(db, """
+        SELECT seq, event_id, source_id, source_seq, event_type, payload_json, meta_json
+        FROM main.flows_journal_events WHERE run_id = ?1 AND seq < ?2 ORDER BY seq
+        """)?
+    defer smithers.sqlite.finalize(move rows)?
+    let put = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_journal_dedup (run_id, seq, event_id, source_id, source_seq, content_hash)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING seq
+        """)?
+    defer smithers.sqlite.finalize(move put)?
+    smithers.sqlite.bind_text(rows, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(rows, 2, .Some(floor))?
+    smithers.sqlite.bind_text(put, 1, .Some(run_id.clone()))?
+    let archived = 0u64
+    while smithers.sqlite.next(rows)? {
+        let .Some(seq) = sequence(rows, 0)? else { fail JournalError.DecodeFailed }
+        let .Some(id) = smithers.sqlite.text(rows, 1, max_entry_text)? else { fail JournalError.DecodeFailed }
+        let source = named(rows, 2)?
+        let .Some(source_seq) = sequence(rows, 3)? else { fail JournalError.DecodeFailed }
+        let kind = named(rows, 4)?
+        let .Some(payload) = smithers.sqlite.text(rows, 5, max_entry_text)? else { fail JournalError.DecodeFailed }
+        let .Some(meta) = smithers.sqlite.text(rows, 6, max_entry_text)? else { fail JournalError.DecodeFailed }
+        if id.is_empty() || id.contains("\0") || payload.contains("\0") || meta.contains("\0") { fail JournalError.DecodeFailed }
+        let hash = event_fingerprint(kind, payload, meta)?
+        smithers.sqlite.bind_natural(put, 2, .Some(seq))?
+        smithers.sqlite.bind_text(put, 3, .Some(move id))?
+        smithers.sqlite.bind_text(put, 4, .Some(move source))?
+        smithers.sqlite.bind_natural(put, 5, .Some(source_seq))?
+        smithers.sqlite.bind_text(put, 6, .Some(move hash))?
+        if !smithers.sqlite.next(put)? || sequence(put, 0)? != .Some(seq) || smithers.sqlite.next(put)? {
+            fail JournalError.SequenceConflict
+        }
+        smithers.sqlite.reset(put)?
+        archived += 1
+    }
+    archived
+}
+
+priv fn delete_below(db: smithers.sqlite.Connection, run_id: str, floor: u64, delete_events: bool)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let table = if delete_events { "flows_journal_events" } else { "flows_journal_checkpoints" }
+    let stmt = smithers.sqlite.prepare(db, "DELETE FROM main.$table WHERE run_id = ?1 AND seq < ?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(floor))?
+    if smithers.sqlite.next(stmt)? { fail JournalError.SequenceConflict }
+}
+
+priv fn advance_compaction_floor(db: smithers.sqlite.Connection, run_id: str, floor: u64, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_journal_checkpoints SET compacted_at_ms = ?3
+        WHERE run_id = ?1 AND seq = ?2 AND compacted_at_ms IS NULL RETURNING seq
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(floor))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(now))?
+    if !smithers.sqlite.next(stmt)? || sequence(stmt, 0)? != .Some(floor) || smithers.sqlite.next(stmt)? {
+        fail JournalError.SequenceConflict
+    }
+}
+
+priv fn compact_in(db: smithers.sqlite.Connection, run_id: str, floor: u64, now: u64) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    if !checkpoint_target(db, run_id, floor)? { fail JournalError.CheckpointInvalid { checkpoint_seq: .None } }
+    require_checkpoint_floor(floor, compaction_floor(db, run_id)?)?
+    let archived = archive_identities(db, run_id, floor)?
+    delete_below(db, run_id, floor, true)?
+    let changed = smithers.sqlite.prepare(db, "SELECT changes()")?
+    defer smithers.sqlite.finalize(move changed)?
+    if !smithers.sqlite.next(changed)? || smithers.sqlite.natural(changed, 0)? != .Some(archived) {
+        fail JournalError.SequenceConflict
+    }
+    delete_below(db, run_id, floor, false)?
+    let older = smithers.sqlite.prepare(db, "SELECT 1 FROM main.flows_journal_checkpoints WHERE run_id = ?1 AND seq < ?2 LIMIT 1")?
+    defer smithers.sqlite.finalize(move older)?
+    smithers.sqlite.bind_text(older, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(older, 2, .Some(floor))?
+    if smithers.sqlite.next(older)? { fail JournalError.SequenceConflict }
+    advance_compaction_floor(db, run_id, floor, now)?
+    if !checkpoint_target(db, run_id, floor)? { fail JournalError.SequenceConflict }
+    archived
+}
+
+priv fn compact_run(path: str, run_id: str, owner: smithers.run_store.Owner, up_to: Option<u64>, now: u64)
+    -> Compacted needs { CompactionReaders, smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let held = false
+    defer { if held { CompactionReaders.release(run_id) } }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 33 * 1024 * 1024)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_append_schema(db)?
+    if !smithers.run_store.Consensus.holds(db, run_id, owner)? { fail JournalError.FenceLost }
+    let checkpoint = compaction_checkpoint(db, run_id, up_to)?
+    if checkpoint.compacted {
+        return Compacted { run_id: run_id.clone(), checkpoint_seq: checkpoint.seq, deleted: 0 }
+    }
+    let oldest = CompactionReaders.acquire(run_id)?
+    held = true
+    check_reader_floor(oldest, checkpoint.seq)?
+    let deleted = compact_in(db, run_id, checkpoint.seq, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    Compacted { run_id: run_id.clone(), checkpoint_seq: checkpoint.seq, deleted }
+}
+
+test "compaction reader cutoff keeps the next unread event available" (seed: u64, mut tape: std.Tape) {
+    let floor = if tape.pick(3) == 0 { tape.pick(5) } else { tape.draw<u64>() & (max_seq - 1) }
+    let cursor: i64 = if tape.pick(4) == 0 { -1 } else {
+        std.num.max(-1i64, std.num.min(max_seq.to_i64() - 1, floor.to_i64() + tape.pick(11).to_i64() - 5))
+    }
+    let oldest: Option<i64> = if tape.pick(5) == 0 { .None } else { .Some(cursor) }
+    let outcome = try check_reader_floor(oldest, floor)
+    if oldest.is_some() && cursor + 1 < floor.to_i64() {
+        assert outcome is .Err(JournalError.ReaderBehind { checkpoint_seq }) && checkpoint_seq == floor
+    } else {
+        assert outcome is .Ok
+    }
+}

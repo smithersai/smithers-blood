@@ -329,7 +329,19 @@ try {
       runId: run, sourceId: "checkpoint-peer", eventType: "fixture.last", payload: null,
     }), owner)
     yield* journal.checkpoint({ runId: run, seq: latestEvent.seq, state: { fixture: true } }, owner)
-    yield* journal.compact({ runId: run, upTo: latestEvent.seq }, owner)
+    const compactedInBlood = Bun.spawnSync([binary, "journal", "compact", run, "--state", filename, "--json"], {
+      stdin: Buffer.from(JSON.stringify({ owner, upTo: latestEvent.seq })),
+    })
+    assert.equal(compactedInBlood.exitCode, 0, compactedInBlood.stderr.toString())
+    const receipt = JSON.parse(compactedInBlood.stdout.toString())
+    assert.equal(receipt.runId, run)
+    assert.equal(receipt.checkpointSeq, latestEvent.seq)
+    assert.ok(receipt.deleted >= 2)
+    assert.deepEqual(yield* journal.compact({ runId: run, upTo: latestEvent.seq }, owner), {
+      runId: run, checkpointSeq: latestEvent.seq, deleted: 0,
+    })
+    const retained = yield* journal.entries({ runId: run, after: latestEvent.seq - 1, limit: 100 })
+    assert.deepEqual(retained.entries.map((entry) => entry.seq), [latestEvent.seq])
     assert.deepEqual(append(changedSecret), jsDuplicate)
     assert.deepEqual(yield* journal.emitDurable(bloodInput, owner), bloodDuplicate)
 
