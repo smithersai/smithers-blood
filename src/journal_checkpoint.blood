@@ -1,0 +1,92 @@
+namespace smithers.journal;
+
+pub const checkpoint_byte_limit: u64 = max_entry_text;
+
+pub service Checkpointer {
+    fn save(run_id: str, owner: smithers.run_store.Owner, seq: u64, state: str) -> Checkpoint fails { JournalError };
+}
+
+pub layer Checkpointer.Sqlite(move path: str): Checkpointer needs {
+    smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn save(run_id: str, owner: smithers.run_store.Owner, seq: u64, state: str) -> Checkpoint fails { JournalError } {
+        if !smithers.run_store.durable_identifier(run_id) || !smithers.run_store.durable_identifier(owner.host_id) ||
+            !smithers.run_store.durable_identifier(owner.nonce) || owner.pid > max_seq || seq >= max_seq {
+            fail JournalError.InvalidEvent
+        }
+        if state.len() > checkpoint_byte_limit { fail JournalError.CheckpointLimit }
+        try { smithers.run_store.validate_state(state)? } catch { _ => fail JournalError.InvalidEvent }
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail JournalError.InvalidEvent }
+        let now = ns.to_u64() / 1000000
+        try { save_checkpoint(path, run_id, owner, seq, state, now)? } catch {
+            smithers.sqlite.Error { stage, code } => fail JournalError.SinkFailed { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail JournalError.SinkFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn checkpoint_target(db: smithers.sqlite.Connection, run_id: str, seq: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.flows_journal_events WHERE run_id = ?1 AND seq = ?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(seq))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail JournalError.DecodeFailed }
+    true
+}
+
+priv fn require_checkpoint_floor(seq: u64, floor: Option<u64>) fails { JournalError } {
+    if floor is .Some(boundary) && seq <= boundary {
+        fail JournalError.CheckpointInvalid { checkpoint_seq: .Some(boundary) }
+    }
+}
+
+priv fn write_checkpoint_in(db: smithers.sqlite.Connection, run_id: str, seq: u64, state: str, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    if !checkpoint_target(db, run_id, seq)? { fail JournalError.CheckpointInvalid { checkpoint_seq: .None } }
+    require_checkpoint_floor(seq, compaction_floor(db, run_id)?)?
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_journal_checkpoints (run_id, seq, state_json, created_at_ms)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT (run_id, seq) DO UPDATE SET state_json = excluded.state_json, created_at_ms = excluded.created_at_ms
+        RETURNING seq
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(seq))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(state.clone()))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(now))?
+    if !smithers.sqlite.next(stmt)? || sequence(stmt, 0)? != .Some(seq) || smithers.sqlite.next(stmt)? {
+        fail JournalError.SinkFailed { stage: .Execute, code: .None }
+    }
+}
+
+priv fn save_checkpoint(path: str, run_id: str, owner: smithers.run_store.Owner, seq: u64, state: str, now: u64) -> Checkpoint
+    needs { smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_append_schema(db)?
+    if !smithers.run_store.Consensus.holds(db, run_id, owner)? { fail JournalError.FenceLost }
+    // The state is executable replay input, so it keeps its admitted JSON bytes.
+    write_checkpoint_in(db, run_id, seq, state, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    Checkpoint { run_id: run_id.clone(), seq, state: state.clone(), created_at_ms: now, compacted_at_ms: .None }
+}
+
+test "checkpoint publication excludes every sequence at or below the retained floor" (seed: u64, mut tape: std.Tape) {
+    let floor = tape.draw<u64>() & max_seq
+    let distance = tape.pick(8)
+    let seq = if tape.pick(2) == 0 { floor + distance } else { floor - std.num.min(floor, distance) }
+    let retained: Option<u64> = if tape.pick(8) == 0 { .None } else { .Some(floor) }
+    let result = try require_checkpoint_floor(seq, retained)
+    if seq.to_i64() > (if retained.is_some() { floor.to_i64() } else { -1i64 }) {
+        assert result is .Ok
+    } else {
+        assert result is .Err(JournalError.CheckpointInvalid { checkpoint_seq }) && checkpoint_seq == .Some(floor)
+    }
+}

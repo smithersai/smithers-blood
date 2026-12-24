@@ -40,6 +40,20 @@ def stored(peer, seq):
         WHERE run_id = ? AND source_id = ? AND source_seq = ?""", (run, source, seq)).fetchone()
 
 
+def checkpoint(db, seq, state, *, identity=owner, error=None):
+    result = subprocess.run(
+        [binary, "journal", "save-checkpoint", run, "--state", db, "--json"],
+        input=json.dumps({"owner": identity, "seq": seq, "state": state}, ensure_ascii=False).encode(),
+        capture_output=True, timeout=15,
+    )
+    if error:
+        assert result.returncode == 1 and not result.stdout, result
+        assert json.loads(result.stderr) == error, result
+        return None
+    assert result.returncode == 0 and not result.stderr, result
+    return json.loads(result.stdout)
+
+
 with tempfile.TemporaryDirectory(prefix="smithers-journal-append-") as directory:
     db = Path(directory).resolve() / "engine.sqlite"
     with closing(sqlite3.connect(db)) as peer:
@@ -60,6 +74,21 @@ with tempfile.TemporaryDirectory(prefix="smithers-journal-append-") as directory
         assert event_id == f"flows:event:{run_length}:{run}{len(source)}:{source}7"
         assert contents == '{"2":"second","10":null,"budget":{"maxTokens":8000},"nested":{"apiKey":"[REDACTED]"},"text":["--token","[REDACTED]","✓"],"z":1}'
         assert meta == "null"
+        state = {"token": "fixture-private-state", "work": ["雪", 4]}
+        checkpoint(db, 44, state, error={"error": "checkpoint_invalid"})
+        checkpoint(db, 0, state, identity={**owner, "nonce": "stale"}, error={"error": "fence_lost"})
+        saved = checkpoint(db, 0, state)
+        assert saved == {"runId": run, "seq": 0, "state": state, "createdAtMs": saved["createdAtMs"], "compactedAtMs": None}
+        peer.executescript("""
+            CREATE TRIGGER reject_checkpoint AFTER UPDATE ON flows_journal_checkpoints
+            BEGIN SELECT RAISE(ABORT, 'fixture refuses checkpoint'); END;
+        """)
+        checkpoint(db, 0, None, error={"error": "sink_failed", "stage": "step", "sqliteCode": 1811})
+        assert json.loads(peer.execute("SELECT state_json FROM flows_journal_checkpoints WHERE run_id = ? AND seq = 0",
+                                      (run,)).fetchone()[0]) == state
+        peer.execute("DROP TRIGGER reject_checkpoint")
+        peer.commit()
+        assert checkpoint(db, 0, None)["state"] is None
         payload["nested"]["apiKey"] = "synthetic-value-changed"
         assert append(db, 7, payload) == {"_tag": "Duplicate", "seq": 0, "sourceSeq": 7, "status": "committed"}
         append(db, 7, {"changed": True}, error="idempotency_conflict")
@@ -72,8 +101,12 @@ with tempfile.TemporaryDirectory(prefix="smithers-journal-append-") as directory
                                                 separators=(",", ":")).encode()).hexdigest()
         peer.execute("INSERT INTO flows_journal_dedup VALUES (?, ?, 7, ?, ?, ?)", (run, source, event_id, first_seq, fingerprint))
         peer.execute("DELETE FROM flows_journal_events WHERE run_id = ?", (run,))
+        peer.execute("DELETE FROM flows_journal_checkpoints WHERE run_id = ?", (run,))
         peer.execute("INSERT INTO flows_journal_checkpoints VALUES (?, 12, '{}', 1, 1)", (run,))
+        peer.execute("INSERT INTO flows_journal_events VALUES (?, 12, 'fixture:survivor', 'fixture-floor', 0, 1, 'fixture.floor', 'null', 'null')", (run,))
         peer.commit()
+        checkpoint(db, 12, {"changed": True}, error={"error": "checkpoint_invalid", "checkpointSeq": 12})
+        checkpoint(db, 0, {"changed": True}, error={"error": "checkpoint_invalid"})
         assert append(db, 7, payload) == {"_tag": "Duplicate", "seq": 0, "sourceSeq": 7, "status": "committed"}
         append(db, 7, payload, event_type="different", error="idempotency_conflict")
         assert append(db, None, {"pinned": True}) == {"_tag": "Accepted", "seq": 13, "sourceSeq": 8}
@@ -99,6 +132,6 @@ with tempfile.TemporaryDirectory(prefix="smithers-journal-append-") as directory
         peer.commit()
         append(db, 44, None, error="sequence_conflict")
         assert stored(peer, 44) is None
-        assert peer.execute("SELECT COUNT(*) FROM flows_journal_events WHERE run_id = ?", (run,)).fetchone() == (18,)
+        assert peer.execute("SELECT COUNT(*) FROM flows_journal_events WHERE run_id = ?", (run,)).fetchone() == (19,)
 
 print("Durable journal append passed fence, deduplication, compaction floor, redaction and concurrent allocation fixtures.")

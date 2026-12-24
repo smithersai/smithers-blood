@@ -236,6 +236,13 @@ try {
       runId: run, sourceId, sourceSeq: 38, eventType: "fixture.base", payload: 1,
     }), owner)
     assert(before.seq > first.seq + 1)
+    const checkpointed = Bun.spawnSync([binary, "journal", "save-checkpoint", run, "--state", filename, "--json"], {
+      stdin: Buffer.from(JSON.stringify({ owner, seq: first.seq, state: { cursor: [1, "雪"], token: "fixture-state" } })),
+    })
+    assert.equal(checkpointed.exitCode, 0, checkpointed.stderr.toString())
+    const fromBloodCheckpoint = yield* journal.latestCheckpoint(run)
+    assert.equal(fromBloodCheckpoint._tag, "Some")
+    assert.deepEqual(JSON.parse(checkpointed.stdout.toString()), JSON.parse(JSON.stringify(fromBloodCheckpoint.value)))
     const saved = yield* journal.checkpoint({ runId: run, seq: before.seq, state: { pending: ["雪", 42] } }, owner)
     assert.equal(saved.seq, before.seq)
     const beforeCompaction = yield* journal.entries({ runId: run, limit: 100 })
@@ -244,6 +251,11 @@ try {
     })
     const compacted = yield* journal.compact({ runId: run, upTo: saved.seq }, owner)
     assert.equal(compacted.deleted, 1)
+    const refusedCheckpoint = Bun.spawnSync([binary, "journal", "save-checkpoint", run, "--state", filename, "--json"], {
+      stdin: Buffer.from(JSON.stringify({ owner, seq: saved.seq, state: { changed: true } })),
+    })
+    assert.equal(refusedCheckpoint.exitCode, 1)
+    assert.deepEqual(JSON.parse(refusedCheckpoint.stderr.toString()), { error: "checkpoint_invalid", checkpointSeq: saved.seq })
     const duringCompaction = yield* Effect.promise(async () => {
       const [code, output, error] = await Promise.all([
         racingReader.exited, new Response(racingReader.stdout).text(), new Response(racingReader.stderr).text(),

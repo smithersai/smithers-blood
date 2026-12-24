@@ -144,7 +144,19 @@ dist/smithers-blood journal append RUN_ID --state /absolute/path/to/engine.sqlit
 
 Use the current persisted ownership tuple. An omitted `sourceSeq` allocates the next durable sequence for the source. Use an explicit sequence for retryable writes. Reusing one with the same canonicalized, redacted content returns the original receipt, even after compaction. Content conflicts return `idempotency_conflict`. Set `dedupe` to `identity` only for a producer that defines retries by identity alone.
 
-The native redactor masks structured credential fields and conservatively masks whole strings that contain recognized credential markers. Matching the upstream redactor’s full free-text behavior remains open, so free-text events can persist differently across the two writers. Checkpoint publication and compaction are still handled by Smithers JS.
+The native redactor masks structured credential fields and conservatively masks whole strings that contain recognized credential markers. Matching the upstream redactor’s full free-text behavior remains open, so free-text events can persist differently across the two writers.
+
+## Publish a replay checkpoint
+
+```sh
+dist/smithers-blood journal save-checkpoint RUN_ID --state engine.sqlite --json < checkpoint.json
+```
+
+```json
+{"owner":{"hostId":"worker","pid":123,"nonce":"incarnation"},"seq":10,"state":{"cursor":10}}
+```
+
+The sequence must identify a committed event above the current compaction boundary. A valid repeat replaces that checkpoint's state before compaction. The writer preserves up to 16 MiB of admitted replay JSON and checks the lease, event, and compaction boundary in the same transaction. Use `journal checkpoint` to read the latest committed checkpoint. Compaction remains in Smithers JS.
 
 ## Verify
 
@@ -168,6 +180,8 @@ blood test -k 'owned transition cancellation guard uses request presence, includ
 blood test -k 'owned transition cancellation guard uses request presence, including time zero' --seeds 63107:1000
 blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --fuzz 10000
 blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --seeds 65927:1000
+blood test -k 'checkpoint publication excludes every sequence at or below the retained floor' --fuzz 10000
+blood test -k 'checkpoint publication excludes every sequence at or below the retained floor' --seeds 66371:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -209,7 +223,9 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JournalAppend.lean` models `next_sequence` and the decision order in `write_durable` and `append_in`. It proves monotonic allocation above active and retired floors, fence precedence, and preservation of stored content on retries, conflicts, and failed writes. The model assumes the SQL queries return the correct floors and identity match, the compacted fingerprint identifies the same canonical content, and SQLite provides atomic transactions. The native tests exercise competing writers, retention floors, and rollback after a trigger rejects publication.
 
-`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, step attempt persistence, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`JournalCheckpoint.lean` models the ordered lease, committed-event and compaction checks in `save_checkpoint` and `write_checkpoint_in`. It proves that a fenced writer may save a checkpoint above the retained floor and that a failed write preserves the prior state. Native tests cover replacement, a rejected replacement, and refusal of a checkpoint on the compaction boundary.
+
+`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, step attempt persistence, checkpoint publication, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
