@@ -134,7 +134,7 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `jj root|status|snapshot|restore --repo PATH --jj PATH [REVISION]` uses an explicitly selected Jujutsu executable, version 0.39.0 or later. `snapshot` returns the commit, change, and operation IDs for the same working-copy capture. `restore` accepts a commit ID, change ID, or working-copy alias. Commands that can snapshot or modify the checkout acquire the Smithers workspace and shared repository locks. The CLI currently targets local macOS and Linux workspaces.
 
-`time-travel project-snapshots --state PATH --json` reads a run ID and optional inclusive cutoff from stdin. It projects committed snapshot and plan events into frame anchors for each lineage. A refresh resumes from existing anchors and publishes its changes in one SQLite transaction.
+`time-travel project-snapshots --state PATH --json` reads a run ID and optional inclusive cutoff from stdin. It projects committed snapshot and plan events into frame anchors for each lineage. A refresh resumes from existing anchors and publishes its changes in one SQLite transaction. Forks refresh through the selected frame. When a fork opens a Jujutsu lane, publication checks that the frame anchor and journal generation still match the evidence used to open it.
 
 ## Store workflow artifacts
 
@@ -714,7 +714,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JujutsuRepository.lean` models revision admission, operation-pinned snapshots, lock publication and release, and same-host process reclamation. Seed 81631 covers identifier syntax, version admission, and lock owner parsing. The native fixture uses actual Jujutsu workspaces to test capture, restore, shared lock contention, and recovery. The differential fixture compares 18 snapshots against the pinned Node adapter.
 
-`SnapshotProjection.lean` models lineage isolation, carried and replaced pointers, inclusive frame cutoffs, and atomic publication. Seed 81689 checks the lineage fold against a separate state model. The differential fixture compares 432 journal rows with pinned Smithers. The end-to-end fixture captures a Jujutsu workspace, journals the pointer, projects its anchor, and restores the original bytes. It also checks resumption, concurrent refresh, and rollback after a later page fails.
+`SnapshotProjection.lean` models lineage isolation, carried and replaced pointers, inclusive frame cutoffs, atomic publication, and fork evidence fencing. Seed 81689 checks the lineage fold against a separate state model. Seed 81709 varies every field of the prepared fork evidence. The differential fixture compares 432 journal rows with pinned Smithers. The end-to-end fixtures cover capture and restore, projection resumption, concurrent refresh, rollback, and a frame anchor change while a provisional fork workspace opens.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

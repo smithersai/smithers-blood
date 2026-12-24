@@ -37,10 +37,12 @@ pub struct CreatedFork {
     pub edge: Edge,
 }
 
+pub struct ForkWorkspaceEvidence { pub snapshot: Option<Snapshot>, pub generation: u64 }
+
 pub service Forks {
-    fn preflight(parent: str, frame: Frame) fails { SnapshotStoreError };
+    fn preflight(parent: str, frame: Frame) -> ForkWorkspaceEvidence fails { SnapshotStoreError };
     fn published(parent: str, frame: Frame, child: str) -> Option<CreatedFork> fails { SnapshotStoreError };
-    fn create(request: ForkRequest) -> CreatedFork fails { SnapshotStoreError };
+    fn create(request: ForkRequest, expected: Option<ForkWorkspaceEvidence>) -> CreatedFork fails { SnapshotStoreError };
 }
 
 priv fn parse_fork_json(source: str) -> std.json.Value fails { SnapshotStoreError } {
@@ -256,7 +258,64 @@ priv fn publish_fork_marker(db: smithers.sqlite.Connection, parent: str, child: 
     if !smithers.sqlite.next(marker)? || smithers.sqlite.next(marker)? { fail SnapshotStoreError.PersistenceFailed }
 }
 
-priv fn create_fork(path: str, request: ForkRequest) -> CreatedFork
+priv fn refresh_fork_evidence(db: smithers.sqlite.Connection, parent: str, frame: Frame) -> ForkWorkspaceEvidence
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, SnapshotStoreError } {
+    try {
+        let _ = refresh_projection_in(db, SnapshotProjectRequest {
+            run_id: parent.clone(), up_to: .Some(frame.seq), max_entries: history_row_budget,
+        })?
+    } catch {
+        SnapshotProjectError.ResourceLimit | smithers.journal.JournalError.EntryLimit |
+        smithers.journal.JournalError.PageLimit | SnapshotStoreError.ResourceLimit => fail SnapshotStoreError.ResourceLimit,
+        smithers.journal.JournalError.Compacted { .. } => fail SnapshotStoreError.NotFound,
+        smithers.journal.JournalError.DecodeFailed | SnapshotProjectError.InvalidEvidence |
+        SnapshotStoreError.DecodeFailed | SnapshotStoreError.InvalidSnapshot => fail SnapshotStoreError.DecodeFailed,
+        SnapshotProjectError.InvalidInput => fail SnapshotStoreError.InvalidFrame,
+        smithers.journal.JournalError.InvalidEvent => fail SnapshotStoreError.DecodeFailed,
+        smithers.sqlite.Error { stage, code } => fail smithers.sqlite.Error { stage, code },
+        _ => fail SnapshotStoreError.PersistenceFailed,
+    }
+    let statement = smithers.sqlite.prepare(db,
+        "SELECT COALESCE((SELECT generation FROM main.flows_journal_generations WHERE run_id=?1),0)")?
+    defer smithers.sqlite.finalize(move statement)?
+    smithers.sqlite.bind_text(statement, 1, .Some(parent.clone()))?
+    if !smithers.sqlite.next(statement)? { fail SnapshotStoreError.DecodeFailed }
+    let .Some(generation) = smithers.sqlite.natural(statement, 0)? else { fail SnapshotStoreError.DecodeFailed }
+    ForkWorkspaceEvidence { generation, snapshot: snapshot_at_in(db, parent, frame)? }
+}
+
+priv fn same_workspace_evidence(first: ForkWorkspaceEvidence, current: ForkWorkspaceEvidence) -> bool {
+    if first.generation != current.generation { return false }
+    if first.snapshot is .Some(expected) && current.snapshot is .Some(actual) {
+        return expected.run_id == actual.run_id && expected.frame.lineage_id == actual.frame.lineage_id &&
+            expected.frame.seq == actual.frame.seq && expected.change_id == actual.change_id &&
+            expected.operation_id == actual.operation_id && expected.plan_digest == actual.plan_digest
+    }
+    first.snapshot.is_none() && current.snapshot.is_none()
+}
+
+test "fork publication requires the generation and exact workspace anchor observed before provisioning" (seed: u64, mut tape: std.Tape) {
+    let seq = tape.pick(2048)
+    let generation = tape.pick(256)
+    let fields = tape.pick(128)
+    let anchor = Snapshot { run_id: "parent", frame: Frame { lineage_id: "lineage", seq },
+        change_id: "original", operation_id: .Some("operation"), plan_digest: .Some("plan") }
+    let prior = ForkWorkspaceEvidence { snapshot: .Some(move anchor), generation }
+    let actual = Snapshot {
+        run_id: if fields & 1 == 0 { "parent" } else { "other" },
+        frame: Frame { lineage_id: if fields & 2 == 0 { "lineage" } else { "other" },
+            seq: if fields & 4 == 0 { seq } else { seq + 1 } },
+        change_id: if fields & 8 == 0 { "original" } else { "changed" },
+        operation_id: if fields & 16 == 0 { .Some("operation") } else { .None },
+        plan_digest: if fields & 32 == 0 { .Some("plan") } else { .Some("changed") },
+    }
+    let current = ForkWorkspaceEvidence { snapshot: .Some(move actual),
+        generation: if fields & 64 == 0 { generation } else { generation + 1 } }
+    assert same_workspace_evidence(prior, current) == (fields == 0)
+    assert !same_workspace_evidence(prior, ForkWorkspaceEvidence { snapshot: .None, generation })
+}
+
+priv fn create_fork(path: str, request: ForkRequest, expected: Option<ForkWorkspaceEvidence>) -> CreatedFork
     needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock, std.sys.Random }
     fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
     if !frame_valid(request.parent, request.frame) || !optional_valid(request.child) {
@@ -282,6 +341,8 @@ priv fn create_fork(path: str, request: ForkRequest) -> CreatedFork
     stage_finished_attempts(db, request.parent, request.frame.seq)?
     require_resolved_crossings(db, request.parent, request.frame.seq)?
     require_complete_fork_history(db, request.parent)?
+    let latest = refresh_fork_evidence(db, request.parent, request.frame)?
+    if expected is .Some(previous) && !same_workspace_evidence(previous, latest) { fail SnapshotStoreError.FenceLost }
     let child = if request.child is .Some(named) { named.clone() } else {
         mint_in(db, request.parent, request.frame.seq, now)?
     }
@@ -305,18 +366,20 @@ priv fn create_fork(path: str, request: ForkRequest) -> CreatedFork
     CreatedFork { run: move child, edge: move edge }
 }
 
-priv fn fork_workspace_preflight(path: str, parent: str, frame: Frame)
+priv fn fork_workspace_preflight(path: str, parent: str, frame: Frame) -> ForkWorkspaceEvidence
     needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
     fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
     if !frame_valid(parent, frame) { fail SnapshotStoreError.InvalidFrame }
     if frame.seq == max_seq { fail SnapshotStoreError.ResourceLimit }
-    let db = smithers.sqlite.open(path, .Live)?
+    let db = smithers.sqlite.open(path, .Writer)?
     defer smithers.sqlite.close(move db)?
-    smithers.sqlite.execute(db, "BEGIN")?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
     require_quiescent_parent(db, parent)?
     require_copyable_frame(db, parent, frame)?
     require_complete_fork_history(db, parent)?
+    let evidence = refresh_fork_evidence(db, parent, frame)?
     smithers.sqlite.execute(db, "COMMIT")?
+    move evidence
 }
 
 priv fn read_fork_publication(path: str, parent: str, frame: Frame, child: str) -> Option<CreatedFork>
@@ -351,7 +414,7 @@ priv fn read_fork_publication(path: str, parent: str, frame: Frame, child: str) 
 
 pub layer Forks.Sqlite(move path: str): Forks
     needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock, std.sys.Random } {
-    fn preflight(parent: str, frame: Frame) fails { SnapshotStoreError } {
+    fn preflight(parent: str, frame: Frame) -> ForkWorkspaceEvidence fails { SnapshotStoreError } {
         try { fork_workspace_preflight(path, parent, frame)? } catch {
             smithers.sqlite.Error { stage, .. } => fail store_error(stage),
             std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
@@ -365,8 +428,8 @@ pub layer Forks.Sqlite(move path: str): Forks
             _ => ?,
         }
     }
-    fn create(request: ForkRequest) -> CreatedFork fails { SnapshotStoreError } {
-        try { create_fork(path, request)? } catch {
+    fn create(request: ForkRequest, expected: Option<ForkWorkspaceEvidence>) -> CreatedFork fails { SnapshotStoreError } {
+        try { create_fork(path, request, expected)? } catch {
             smithers.sqlite.Error { stage, .. } => fail store_error(stage),
             std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
             _ => ?,

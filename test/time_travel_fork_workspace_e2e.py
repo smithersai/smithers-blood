@@ -95,12 +95,17 @@ with tempfile.TemporaryDirectory(prefix="blood-jj-fork-") as tmp:
                     (parent, json.dumps({"version": 1, "effect": {
                         "id": "warning-effect", "kind": "workspace/write", "runId": parent, "lineageId": "ref",
                         "tier": "compensable", "status": "succeeded"}})))
-        sql.execute("""INSERT INTO flows_time_travel_snapshots (run_id,lineage_id,seq,change_id)
-            VALUES (?,'ref',1,?)""", (parent, revision))
+        sql.execute("""INSERT INTO flows_journal_events
+          (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+          VALUES (?,0,'source:snapshot:0','snapshot-producer',0,0,'flows.engine.snapshot-identified',?,'{"lineageId":"ref"}')""",
+                    (parent, json.dumps({"version": 2, "snapshotId": revision})))
 
     assert native("provision-fork", fork(999), error="not_found") == {"error": "not_found"}
+    assert native("provision-fork", fork(), error="decode_failed") == {"error": "decode_failed"}
     with sqlite3.connect(state) as sql:
         assert sql.execute("SELECT COUNT(*) FROM flows_time_travel_fork_intents").fetchone() == (0,)
+        sql.execute("UPDATE flows_journal_events SET payload_json=? WHERE run_id=? AND seq=0",
+                    (json.dumps({"version": 1, "snapshotId": revision}), parent))
     opened = native("provision-fork", fork())
     child = f"{parent}:fork:1:1"
     assert opened["runId"] == child
@@ -111,6 +116,9 @@ with tempfile.TemporaryDirectory(prefix="blood-jj-fork-") as tmp:
     assert repo(["--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"]).strip() == latest
     assert lane in names()
     assert len(opened["warnings"]) == 1 and "warning-effect" in opened["warnings"][0]
+    with sqlite3.connect(state) as sql:
+        assert sql.execute("""SELECT run_id,seq,change_id FROM flows_time_travel_snapshots
+            WHERE run_id IN (?,?) ORDER BY run_id""", (parent, child)).fetchall() == [(parent, 0, revision), (child, 0, revision)]
 
     refused = f"{parent}:fork:1:2"
     with sqlite3.connect(state) as sql:
@@ -189,5 +197,30 @@ pathlib.Path({str(completed)!r}).touch()
     invalid_root.mkdir(mode=0o755)
     error = native("provision-fork", fork(), error="workspace_failed", target=invalid_root)
     assert error["detail"] == "invalid_config"
+
+    # An operator refreshes the anchor while the provisional lane is opening.
+    # Publication must reject the obsolete workspace and forget only that lane.
+    for marker in (ready, release, completed):
+        marker.unlink()
+    before = set(names())
+    with subprocess.Popen(native_args("provision-fork", executable=wrapper), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+        try:
+            job.stdin.write(json.dumps(fork()).encode())
+            job.stdin.close()
+            job.stdin = None
+            wait_for(ready, job)
+            provisional = set(names()) - before
+            assert len(provisional) == 1
+            command([binary, "time-travel", "record-snapshots", "--state", state, "--json"],
+                    [{"runId": parent, "frame": {"lineageId": "ref", "seq": 0}, "changeId": latest}])
+            release.touch()
+            stdout, stderr = job.communicate(timeout=15)
+            assert job.returncode == 1 and not stdout and json.loads(stderr) == {"error": "fence_lost"}
+        finally:
+            release.touch()
+            if job.poll() is None:
+                job.kill()
+    assert set(names()) == before and not (root / provisional.pop()).exists()
 
 print("Verified a real pinned Jujutsu checkout, refused commit cleanup, hard-kill recovery and foreign workspace protection.")

@@ -81,4 +81,36 @@ theorem failed_projection_does_not_publish_an_earlier_page (before pages : List 
 theorem successful_projection_publishes_all_staged_pages (before pages : List Nat) :
     finish true before pages = before ++ pages := rfl
 
+/-- `same_workspace_evidence` compares the generation and full anchor re-read
+    in the fork publication transaction against the preflight observation.
+    Anchor identity includes the run, lineage, frame, pointer, operation and
+    plan digest. -/
+structure AnchorIdentity where
+  run : Nat
+  lineage : Nat
+  seq : Nat
+  pointer : Nat
+  operation : Option Nat
+  plan : Option Nat
+  deriving DecidableEq
+
+structure ForkEvidence where
+  generation : Nat
+  anchor : Option AnchorIdentity
+  deriving DecidableEq
+
+def canPublish (before current : ForkEvidence) : Bool :=
+  decide (before.generation = current.generation) && decide (before.anchor = current.anchor)
+
+theorem unchanged_fork_anchor_can_publish (before : ForkEvidence) :
+    canPublish before before = true := by simp [canPublish]
+
+theorem fork_cannot_publish_in_a_different_generation (before current : ForkEvidence)
+    (changed : before.generation ≠ current.generation) :
+    canPublish before current = false := by simp [canPublish, changed]
+
+theorem absent_or_replaced_anchor_fences_provisional_workspace (before current : ForkEvidence)
+    (changed : before.anchor ≠ current.anchor) :
+    canPublish before current = false := by simp [canPublish, changed]
+
 end Smithers.SnapshotProjection
