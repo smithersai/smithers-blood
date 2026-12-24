@@ -1,6 +1,7 @@
 """Drive the host CLI with a recorded container transport, without executing guest source."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -52,7 +53,7 @@ else:
     def call(source, endpoint=socket, image_id=image):
         return subprocess.run([binary, "code-mode", driver, endpoint, image_id], input=source,
                               capture_output=True, timeout=12, check=False,
-                              env={"BLOOD_CODE_MODE_HOST_FIXTURE": "example"})
+                              env=dict(os.environ, BLOOD_CODE_MODE_HOST_FIXTURE="example"))
 
     for code in (b"", b"hello\0there", b"x" * 65537, b"\xff"):
         result = call(code)
