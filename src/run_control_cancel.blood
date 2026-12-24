@@ -1,0 +1,69 @@
+namespace smithers.run_store;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CancelActor {
+    pub id: str,
+    pub kind: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CancelByOperator {
+    pub principal: CancelActor,
+    pub reason: Option<str> = .None,
+}
+
+pub service ControlCancellation {
+    fn request(run_id: str, input: CancelByOperator) -> RequestCancelOutcome fails { RunStoreError };
+}
+
+priv fn validate_cancel_actor(input: CancelByOperator) fails { RunStoreError } {
+    if !durable_identifier(input.principal.id) || !durable_identifier(input.principal.kind) {
+        fail RunStoreError.InvalidRun
+    }
+    if input.reason is .Some(reason) && (reason.len() > 4096 || reason.contains("\0")) { fail RunStoreError.InvalidRun }
+}
+
+pub layer ControlCancellation.Sqlite(move path: str): ControlCancellation needs {
+    smithers.journal.ControlCancelJournal, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock
+} {
+    fn request(run_id: str, input: CancelByOperator) -> RequestCancelOutcome fails { RunStoreError } {
+        if !durable_identifier(run_id) || run_id.starts_with("flows.companion/") { fail RunStoreError.InvalidRun }
+        validate_cancel_actor(input)?
+        try { request_control_cancel(path, run_id, input)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn request_control_cancel(path: str, run_id: str, input: CancelByOperator) -> RequestCancelOutcome
+    needs { smithers.journal.ControlCancelJournal, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Clock }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    let at = timestamp()?
+    let receipt = cancel_in(db, run_id, at)?
+    if receipt is .CancelRequested {
+        try { smithers.journal.ControlCancelJournal.record(db, run_id, input, at)? } catch {
+            smithers.sqlite.Error { code, .. } => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+            smithers.journal.JournalError.SinkFailed { stage, code } => fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+            _ => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+        }
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move receipt
+}
+
+test "Control cancellation validates actor identity and reason before requesting a run" (seed: u64, mut tape: std.Tape) {
+    let flags = tape.pick(8)
+    let id = if flags & 1 != 0 { "" } else { "operator-雪" }
+    let kind = if flags & 2 != 0 { "" } else { "local" }
+    let reason: Option<str> = if flags & 4 != 0 { .Some("unsafe\0suffix") } else { .Some("reviewed") }
+    let payload = CancelByOperator { principal: CancelActor { id, kind }, reason }
+    assert ((try validate_cancel_actor(payload)) is .Ok(_)) == (flags == 0)
+}

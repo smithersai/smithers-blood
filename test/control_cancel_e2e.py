@@ -1,5 +1,6 @@
 """Project cancellation attribution from a pinned SQLite ancestry and journal stream."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sqlite3
@@ -92,6 +93,76 @@ with tempfile.TemporaryDirectory(prefix="blood-control-attribution-") as scratch
     summary(db, "malformed", error="decode_failed")
     summary(db, "too-many", error="control_evidence_limit")
 
+    def submit(id_, principal, reason=None, error=None):
+        result = subprocess.run([binary, "control", "cancel", id_, "--state", db, "--json"],
+                                input=json.dumps({"principal": principal, "reason": reason}).encode(),
+                                capture_output=True, timeout=18)
+        if error:
+            assert result.returncode == 1 and not result.stdout and json.loads(result.stderr)["error"] == error, result
+            return
+        assert result.returncode == 0 and not result.stderr, result
+        return json.loads(result.stdout)
+
+    with sqlite3.connect(db) as writer:
+        writer.executescript((fixtures / "journal_consensus_v6.sql").read_text())
+        writer.executescript((fixtures / "deferred_store.sql").read_text())
+        writer.executemany("""INSERT INTO flows_runs
+            (run_id, status, created_at_ms, state_json, cancel_requested_at_ms)
+            VALUES (?, 'pending', 1, '{"flowName":"Attribution"}', ?)""",
+                           [("race", None), ("anonymous-first", 0), ("rollback", None)])
+        writer.execute("""CREATE TRIGGER refuse_attributed_cancel BEFORE INSERT ON flows_journal_events
+            WHEN NEW.run_id = 'rollback' AND NEW.event_type = 'control.run.cancel-requested'
+            BEGIN SELECT RAISE(ABORT, 'journal failure'); END""")
+        before = writer.execute("SELECT revision FROM flows_run_source WHERE singleton = 1").fetchone()
+
+    submit("rollback", {"id": "operator", "kind": "local"}, "test", error="persistence_failed")
+    with sqlite3.connect(db) as writer:
+        assert writer.execute("SELECT revision FROM flows_run_source WHERE singleton = 1").fetchone() == before
+        assert writer.execute("SELECT cancel_requested_at_ms FROM flows_runs WHERE run_id = 'rollback'").fetchone() == (None,)
+        assert writer.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = 'rollback'").fetchone() == (0,)
+        writer.execute("DROP TRIGGER refuse_attributed_cancel")
+    assert submit("rollback", {"id": "operator", "kind": "local"})["_tag"] == "CancelRequested"
+
+    def contender(index):
+        return submit("race", {"id": f"operator-{index}", "kind": "local"}, f"reason-{index}")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        contenders = list(pool.map(contender, range(12)))
+    first = next(index for index, value in enumerate(contenders) if value["_tag"] == "CancelRequested")
+    assert sum(item["_tag"] == "CancelRequested" for item in contenders) == 1
+    assert sum(item["_tag"] == "AlreadyRequested" for item in contenders) == 11
+    at = contenders[first]["requestedAtMs"]
+    assert all(item["requestedAtMs"] == at for item in contenders)
+    assert cancel("race") == {"requestedAt": at, "source": "control", "reason": f"reason-{first}",
+                               "principal": {"id": f"operator-{first}", "kind": "local", "stampedAt": at}}
+    with sqlite3.connect(db) as sql:
+        assert sql.execute("SELECT count(*) FROM flows_journal_events WHERE run_id = 'race'").fetchone() == (1,)
+
+    actor = {"id": "operator", "kind": "local"}
+    assert submit("anonymous-first", actor) == {"_tag": "AlreadyRequested", "requestedAtMs": 0}
+    assert cancel("anonymous-first") == {"requestedAt": 0, "source": "engine"}
+    assert submit("direct", actor) == {"_tag": "Terminal", "status": "cancelled"}
+    assert submit("unknown", actor) == {"_tag": "NotFound"}
+    submit("unknown", {"id": "", "kind": "local"}, error="invalid_input")
+    submit("unknown", actor, "a" * 4097, error="invalid_input")
+
+    observations = root / "observations"
+    observations.mkdir()
+    start = subprocess.run([binary, "workflow-example", db, observations], input=json.dumps({
+        "runId": "live-wait", "hostId": "cancel-fixture", "definition": {"name": "Approval", "steps": [
+            {"node": {"id": "gate", "kind": "step", "priority": 0, "dependsOn": []},
+             "action": "system/wait-for", "input": {"name": "gate"}},
+        ]},
+    }).encode(), capture_output=True, timeout=18)
+    assert start.returncode == 0 and json.loads(start.stdout)["status"] == "suspended", start
+    newly_cancelled = submit("live-wait", actor, "operator requested")
+    assert newly_cancelled["_tag"] == "CancelRequested" and summary(db, "live-wait")["status"] == "parked"
+    driven = subprocess.run([binary, "workflow-example", db, observations], input=json.dumps({
+        "runId": "live-wait", "hostId": "cancel-fixture",
+    }).encode(), capture_output=True, timeout=18)
+    assert driven.returncode == 0 and json.loads(driven.stdout)["status"] == "cancelled", driven
+    assert cancel("live-wait")["reason"] == "operator requested"
+
     legacy = root / "legacy.sqlite"
     with sqlite3.connect(legacy) as writer:
         writer.executescript((fixtures / "run_store_v1001.sql").read_text())
@@ -99,4 +170,4 @@ with tempfile.TemporaryDirectory(prefix="blood-control-attribution-") as scratch
             VALUES ('legacy','cancelled',0,'{"flowName":"Legacy"}',0)""")
     assert summary(legacy, "legacy")["cancellation"] == {"requestedAt": 0, "source": "engine"}
 
-print("Control cancellation passed direct evidence, inherited causality, cycle handling, malformed data, and the original SQLite schema.")
+print("Control cancellation passed direct evidence, inherited causality, cycle handling, malformed data, legacy state, atomic write rollback, and concurrent operator requests.")

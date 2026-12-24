@@ -86,6 +86,15 @@ dist/smithers-blood control summary RUN_ID --state /absolute/path/to/engine.sqli
 
 The read-only projection accepts both Control-owned run summaries and engine-owned flow state. The snapshot includes persisted launcher, lineage, fork, wait, and resume facts where available. Attached approval waits can mark a nonterminal ancestor as waiting for approval. Detached spawn edges do not propagate that wait to the spawning run. Cancellation attribution uses the first named request or the nearest causally eligible ancestor. A run with anonymous evidence and no eligible ancestor reports an engine cancellation.
 
+## Request a Control cancellation
+
+```sh
+printf '%s\n' '{"principal":{"id":"operator","kind":"local"},"reason":"Stop this release"}' \
+  | smithers-blood control cancel RUN_ID --state state.sqlite --json
+```
+
+The local command records a durable request and its operator attribution in the same SQLite transaction. The caller supplies the local principal, and the store timestamps it. Existing requests retain their original attribution. A settled run returns its terminal status. An owner or the workflow watcher then acknowledges a new request through the normal run transition.
+
 ## Deliver a durable event
 
 ```sh
@@ -482,6 +491,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
 
 `DeferredDelivery.lean` models the exact event and token guard in `can_deliver` and the first-writer transaction in `deliver`. It assumes SQLite's serialized writers and atomic commit. The native fixture races separate signal processes, injects a failed journal insert, and checks that the journal has digests while the value remains in the completion row. `test/deferred_upstream.ts` verifies both directions using the pinned JavaScript store after its full engine migrations.
+
+`ControlCancelWrite.lean` models the first-writer rule in `cancel_in` and the atomic request and journal fact in `request_control_cancel`. It assumes SQLite serializes writers and rolls back both writes together. The native fixture races distinct operators, aborts the journal insert to verify rollback, and drives an attributed cancellation to settlement.
 
 `ControlCancellation.lean` models the nonincreasing causal cutoff and source precedence in `attribute_cancel`. The native fixtures cover ancestor chains, cycles, repeated requests, malformed evidence, cancellation at epoch zero, and schemas without a journal. The differential fixture projects the same generated ancestry and durable records with the pinned JavaScript implementation.
 
