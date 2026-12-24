@@ -100,6 +100,10 @@ For an idle standalone Blood action workflow, pass `{"runId":"RUN"}` to `time-tr
 
 Use `recovery-plan` to read pending audits and the evidence for completing or rolling them back. It checks the exact archive generation when one was recorded and uses the surviving journal for older audits. A live run that advanced beyond a committed rewind is reported as `advanced`. Pass `{"id":"AUDIT"}` to `recover-terminal` to resolve the audit for an already terminal run when the evidence permits and external recovery work is clear. Both commands take `--state state.sqlite --json`.
 
+## Frame provider streams
+
+`model frames sse` and `model frames ndjson` read raw bytes from stdin and emit one JSON string per frame as it arrives. SSE handling supports multiline data, CRLF, and `[DONE]`. Use `--require-frame` for SSE streams that must contain a complete event. The defaults allow 4 MiB per record and 64 MiB per response. Use `--record-bytes` and `--response-bytes` to set limits, and `--chunk-bytes` to set the input read size up to 64 KiB. Errors carry a typed label without provider response content.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -645,6 +649,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `TimeTravelIdleRewind.lean` models the journal head comparison in `native_rewind_matches`, atomic archive and audit publication in `rewind_idle_workflow`, and retry validation in `prior_native_rewind`. SQLite supplies the write lock and transaction rollback. Seed 80347 exercises head and generation bounds. The native fixture injects ignored generation and receipt writes, races matching and distinct audit IDs, checks old-generation bytes, resumes through the worker, and rejects a receipt whose archive evidence was removed.
 
 `ArtifactStore.lean` models the read bound, digest check, mutation claim, and descriptor identity cleanup in the filesystem adapter. It assumes atomic filesystem links and rename, stable writes, and the pinned Smithers lease protocol for peers. Seed 80431 checks signed file bounds and binary payloads. Native tests cover concurrent puts, partial-write refusal, corruption and healing, and symlink and FIFO confinement. The pinned Smithers fixture reads and publishes 24 blobs in the shared layout and holds a real JS lease over a competing Blood put.
+
+`ModelFraming.lean` models the raw byte and record counters in `charge_chunk`, CRLF normalization, emission after chunk admission, and the SSE completion sentinel. Seed 80513 varies chunk boundaries around complete events and UTF-8 code points. Native tests cover live delivery, cutoff, malformed UTF-8, and typed failures. The pinned Smithers and Effect stream fixture compares 136 framing cases.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

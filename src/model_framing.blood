@@ -1,0 +1,214 @@
+namespace smithers.model;
+
+pub const default_max_record_bytes: u64 = 4 * 1024 * 1024;
+pub const default_max_response_bytes: u64 = 64 * 1024 * 1024;
+const safe_integer: u64 = 9007199254740991;
+
+@derive(Copy, Eq)
+pub enum Framing { Ndjson, Sse }
+
+@derive(Copy)
+pub enum ModelError { InvalidRequest, InvalidProviderOutput, Transport }
+
+pub fn ModelError.label(error: ModelError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .InvalidProviderOutput => "invalid_provider_output",
+        .Transport => "transport",
+    }
+}
+
+@derive(Copy)
+pub struct FramingLimits {
+    pub max_record_bytes: u64 = default_max_record_bytes,
+    pub max_response_bytes: u64 = default_max_response_bytes,
+}
+
+@derive(Copy)
+priv struct Budget {
+    response: u64 = 0,
+    record: u64 = 0,
+    line_present: bool = false,
+    after_cr: bool = false,
+}
+
+@derive(Copy)
+priv enum Phase { Reading, Done, Failed }
+
+pub struct FrameDecoder {
+    format: Framing,
+    limits: FramingLimits,
+    require_frame: bool,
+    budget: Budget = Budget {},
+    line: std.bytes.Bytes,
+    event: std.bytes.Bytes,
+    after_cr: bool = false,
+    first_line: bool = true,
+    received: bool = false,
+    phase: Phase = .Reading,
+}
+
+pub fn FrameDecoder.new(format: Framing, limits: FramingLimits, require_frame: bool) -> FrameDecoder
+    fails { ModelError } {
+    if limits.max_record_bytes == 0 || limits.max_record_bytes > safe_integer ||
+        limits.max_response_bytes == 0 || limits.max_response_bytes > safe_integer {
+        fail ModelError.InvalidRequest
+    }
+    FrameDecoder { format, limits, require_frame, line: std.bytes.Bytes.new(), event: std.bytes.Bytes.new() }
+}
+
+pub fn FrameDecoder.finished(decoder: FrameDecoder) -> bool { decoder.phase is .Done }
+
+priv fn line_delimiter(byte: u8) -> bool { byte == 10 || byte == 13 }
+
+// Validate the entire transport chunk before decoding any of its frames.
+// A rejected chunk publishes no frames, even when its prefix was valid.
+priv fn charge_chunk(mut budget: Budget, format: Framing, limits: FramingLimits, bytes: [u8])
+    fails { ModelError } {
+    if bytes.len() > limits.max_response_bytes - budget.response { fail ModelError.InvalidProviderOutput }
+    budget.response += bytes.len()
+    for byte in bytes {
+        if byte == 10 && budget.after_cr {
+            budget.after_cr = false
+            continue
+        }
+        budget.after_cr = byte == 13
+        if line_delimiter(byte) {
+            budget.record = if format is .Sse && budget.line_present { budget.record + 1 } else { 0 }
+            budget.line_present = false
+        } else {
+            budget.record += 1
+            budget.line_present = true
+        }
+        if budget.record > limits.max_record_bytes { fail ModelError.InvalidProviderOutput }
+    }
+}
+
+priv fn blank_ndjson(text: str) -> bool {
+    for point in text.chars() {
+        if point != 0x20 && !(point >= 9 && point <= 13) && point != 0xa0 && point != 0x1680 &&
+            !(point >= 0x2000 && point <= 0x200a) && point != 0x2028 && point != 0x2029 &&
+            point != 0x202f && point != 0x205f && point != 0x3000 && point != 0xfeff {
+            return false
+        }
+    }
+    true
+}
+
+priv fn emit_line(mut decoder: FrameDecoder, mut frames: Vec<str>) {
+    let line = std.text.from_utf8_lossy(decoder.line.view_of())
+    decoder.line.clear()
+    if decoder.first_line {
+        decoder.first_line = false
+        if line.starts_with("\u{feff}") { line = line[3..].clone() }
+        if decoder.format is .Sse && line.starts_with("\u{feff}") { line = line[3..].clone() }
+    }
+    if decoder.format is .Ndjson {
+        if !blank_ndjson(line) { frames.push(move line) }
+        return
+    }
+    if line.is_empty() {
+        if decoder.event.len() == 0 { return }
+        let data = std.text.from_utf8_lossy(decoder.event.view_range(0, decoder.event.len() - 1))
+        decoder.event.clear()
+        if data.is_empty() { return }
+        decoder.received = true
+        if data == "[DONE]" { decoder.phase = .Done }
+        else { frames.push(move data) }
+        return
+    }
+    let field_end = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
+    if line[..field_end] != "data" { return }
+    let value_start = std.num.min(field_end + 1, line.len())
+    if value_start < line.len() && line.byte(value_start) == 32 { value_start += 1 }
+    decoder.event.push_str(line[value_start..])
+    decoder.event.push_byte(10)
+}
+
+pub fn FrameDecoder.feed(mut decoder: FrameDecoder, bytes: [u8]) -> Vec<str> fails { ModelError } {
+    match decoder.phase {
+        .Done => return [],
+        .Failed => fail ModelError.InvalidProviderOutput,
+        .Reading => (),
+    }
+    try { charge_chunk(mut decoder.budget, decoder.format, decoder.limits, bytes)? } catch {
+        error => { decoder.phase = .Failed; fail error },
+    }
+
+    let frames: Vec<str> = []
+    let start = 0u64
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        if byte == 10 && decoder.after_cr {
+            decoder.after_cr = false
+            start = index + 1
+            continue
+        }
+        decoder.after_cr = byte == 13
+        if !line_delimiter(byte) { continue }
+        decoder.line.push_bytes(bytes[start..index])
+        emit_line(mut decoder, mut frames)
+        if decoder.phase is .Done { return move frames }
+        start = index + 1
+    }
+    decoder.line.push_bytes(bytes[start..])
+    move frames
+}
+
+pub fn FrameDecoder.finish(mut decoder: FrameDecoder) -> Vec<str> fails { ModelError } {
+    if decoder.phase is .Failed { fail ModelError.InvalidProviderOutput }
+    if decoder.phase is .Done { return [] }
+    if decoder.format is .Sse && decoder.require_frame && !decoder.received {
+        decoder.phase = .Failed
+        fail ModelError.InvalidProviderOutput
+    }
+    let frames: Vec<str> = []
+    if decoder.format is .Ndjson && decoder.line.len() > 0 { emit_line(mut decoder, mut frames) }
+    decoder.line.clear()
+    decoder.event.clear()
+    decoder.phase = .Done
+    move frames
+}
+
+test "model framing is invariant under generated partitions of complete records" (seed: u64, mut tape: std.Tape) {
+    let format: Framing = if tape.pick(2) == 0 { .Sse } else { .Ndjson }
+    let terms = ["\n", "\r\n", "\r"]
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("\u{feff}")
+    let expected: Vec<str> = []
+    let count = tape.pick(7) + 1
+    for index in 0..count {
+        let token = tape.pick(1024)
+        let text = "{\"index\":$index,\"value\":\"雪-$token-🚀\"}"
+        if format is .Sse {
+            let term = terms[tape.pick(terms.len())]
+            wire.push_str("id: ignored$term")
+            wire.push_str("data: $text$term$term")
+        } else {
+            wire.push_str(text)
+            if index + 1 < count { wire.push_str(terms[tape.pick(terms.len())]) }
+        }
+        expected.push(move text)
+    }
+    let decoder = FrameDecoder.new(format, FramingLimits {}, true)?
+    let observed: Vec<str> = []
+    let at = 0u64
+    while at < wire.len() {
+        let next = std.num.min(at + tape.pick(11) + 1, wire.len())
+        for frame in decoder.feed(wire.view_range(at, next))? { observed.push(frame.clone()) }
+        at = next
+    }
+    for frame in decoder.finish()? { observed.push(frame.clone()) }
+    assert observed == expected
+}
+
+test "a rejected model chunk is terminal even with a valid frame before the overflow" {
+    let limits = FramingLimits { max_record_bytes: 2, max_response_bytes: 64 }
+    let decoder = FrameDecoder.new(.Ndjson, limits, false)?
+    let replayed = try decoder.feed(b"{}\n123")
+    assert replayed is .Err(ModelError.InvalidProviderOutput)
+    let again = try decoder.feed(b"{}\n")
+    assert again is .Err(ModelError.InvalidProviderOutput)
+    let finished = try decoder.finish()
+    assert finished is .Err(ModelError.InvalidProviderOutput)
+}
