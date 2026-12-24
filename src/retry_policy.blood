@@ -1,0 +1,158 @@
+namespace smithers.retry;
+
+const max_safe: f64 = 9007199254740991.0;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Retryable {
+    pub tag: str,
+    pub code: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RetryPolicy {
+    @std.Json(rename: "initialMs")
+    pub initial_ms: f64,
+    pub factor: f64,
+    @std.Json(rename: "maxMs")
+    pub max_ms: f64,
+    @std.Json(rename: "maxAttempts")
+    pub max_attempts: Option<f64>,
+    @std.Json(rename: "expirationMs")
+    pub expiration_ms: Option<f64>,
+    @std.Json(rename: "jitterRatio")
+    pub jitter_ratio: Option<f64>,
+    @std.Json(rename: "nonRetryable")
+    pub non_retryable: Vec<str> = [],
+    pub retryable: Option<Vec<Retryable>>,
+}
+
+pub struct Failure {
+    pub tag: Option<str> = .None,
+    pub code: Option<str> = .None,
+    pub hint_ms: Option<f64> = .None,
+}
+
+@derive(Copy)
+pub enum GiveUpReason { NonRetryable, Exhausted, Expired }
+
+@derive(Copy)
+pub enum RetryDecision { RetryAfter { delay_ms: f64 }, GiveUp { reason: GiveUpReason } }
+
+priv fn positive(value: f64) -> bool { std.f64.is_finite(value) && value > 0.0 }
+
+priv fn in_unit(value: f64) -> bool { value >= 0.0 && value <= 1.0 }
+
+priv fn attempt_number(value: f64) -> bool {
+    value >= 1.0 && value <= max_safe && value.to_u64().to_f64() == value
+}
+
+priv fn nonnegative(value: f64) -> bool { std.f64.is_finite(value) && value >= 0.0 }
+
+pub fn valid(policy: RetryPolicy) -> bool {
+    if !positive(policy.initial_ms) || !positive(policy.factor) || !std.f64.is_finite(policy.max_ms) ||
+        policy.max_ms < policy.initial_ms { return false }
+    if policy.max_attempts is .Some(count) && !attempt_number(count) { return false }
+    if policy.expiration_ms is .Some(time) && !positive(time) { return false }
+    if policy.jitter_ratio is .Some(ratio) && !in_unit(ratio) { return false }
+    if policy.retryable is .Some(allow) {
+        for entry in allow {
+            if entry.tag.is_empty() || entry.code == .Some("") { return false }
+        }
+    }
+    true
+}
+
+priv fn non_retryable(policy: RetryPolicy, failure: Failure) -> bool {
+    if failure.tag is .Some(tag) {
+        if tag == "@smthrs/engine-store/CacheCorruptionDetected" ||
+            tag == "@smthrs/engine-store/AttemptEvidenceQuarantined" { return true }
+        for blocked in policy.non_retryable { if tag == blocked { return true } }
+    }
+    if policy.retryable is .Some(allow) {
+        for entry in allow {
+            if failure.tag is .Some(tag) && tag == entry.tag && (entry.code.is_none() || entry.code == failure.code) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn ceiling(policy: RetryPolicy, elapsed_ms: Option<f64>) -> f64 {
+    if policy.expiration_ms is .Some(expiration) && elapsed_ms is .Some(elapsed) {
+        return std.f64.min(policy.max_ms, std.f64.max(0.0, expiration - elapsed))
+    }
+    policy.max_ms
+}
+
+pub fn next_delay(policy: RetryPolicy, attempt: f64, elapsed_ms: Option<f64>, random: Option<f64>) -> Option<f64> {
+    if !valid(policy) || !attempt_number(attempt) { return .None }
+    if elapsed_ms is .Some(elapsed) && !nonnegative(elapsed) { return .None }
+    if policy.max_attempts is .Some(maximum) && attempt >= maximum { return .None }
+    let raw = policy.initial_ms * std.f64.pow(policy.factor, attempt - 1.0)
+    if !(raw > 0.0) { return .None }
+    let delay = std.f64.min(raw, ceiling(policy, elapsed_ms))
+    if delay < std.f64.min(raw, policy.initial_ms) { return .None }
+    let ratio = policy.jitter_ratio ?? 0.0
+    if ratio == 0.0 { return .Some(delay) }
+    let sample = random ?? 1.0
+    if !in_unit(sample) { return .None }
+    .Some(std.f64.min(delay, delay * (1.0 - ratio) + sample * delay * ratio))
+}
+
+pub fn decide(policy: RetryPolicy, attempt: f64, failure: Failure, elapsed_ms: Option<f64>, random: Option<f64>)
+    -> RetryDecision {
+    if non_retryable(policy, failure) { return .GiveUp { reason: .NonRetryable } }
+    if next_delay(policy, attempt, elapsed_ms, random) is .Some(delay) {
+        let hint = failure.hint_ms ?? 0.0
+        let selected = if nonnegative(hint) {
+            std.f64.min(ceiling(policy, elapsed_ms), std.f64.max(delay, hint))
+        } else { delay }
+        return .RetryAfter { delay_ms: selected }
+    }
+    if policy.expiration_ms.is_some() && elapsed_ms is .Some(elapsed) && nonnegative(elapsed) &&
+        next_delay(policy, attempt, .None, random).is_some() {
+        return .GiveUp { reason: .Expired }
+    }
+    .GiveUp { reason: .Exhausted }
+}
+
+pub fn decide_effect(policy: RetryPolicy, attempt: f64, failure: Failure, elapsed_ms: Option<f64>)
+    -> RetryDecision needs { std.sys.Random } fails { std.os.Errno } {
+    let random: Option<f64> = if (policy.jitter_ratio ?? 0.0) > 0.0 {
+        let bits = 0u64
+        for byte in std.sys.Random.bytes(7)? { bits = (bits << 8) | byte.to_u64() }
+        .Some((bits >> 3).to_f64() / 9007199254740992.0)
+    } else { .None }
+    decide(policy, attempt, failure, elapsed_ms, random)
+}
+
+test "retry hints and jitter stay within the persisted expiration window" (seed: u64, mut tape: std.Tape) {
+    let initial = tape.pick(100) + 1
+    let attempt = tape.pick(8) + 1
+    let maximum = initial + tape.pick(10000)
+    let elapsed = tape.pick(10000)
+    let window = tape.pick(10000)
+    let hint = tape.pick(20000)
+    let ratio = tape.pick(5).to_f64() / 4.0
+    let sample = tape.pick(5).to_f64() / 4.0
+    let policy = RetryPolicy {
+        initial_ms: initial.to_f64(), factor: 2.0, max_ms: maximum.to_f64(),
+        max_attempts: .None, expiration_ms: .Some((elapsed + window).to_f64()), jitter_ratio: .Some(ratio), retryable: .None,
+    }
+    let outcome = decide(policy, attempt.to_f64(), Failure { hint_ms: .Some(hint.to_f64()) },
+        .Some(elapsed.to_f64()), .Some(sample))
+    if elapsed + window == 0 {
+        assert outcome is .GiveUp { reason: .Exhausted }
+    } else if window < initial {
+        assert outcome is .GiveUp { reason: .Expired }
+    } else {
+        let cap = std.num.min(window, maximum)
+        let before_jitter = std.num.min(initial << (attempt - 1), cap).to_f64()
+        let adjusted = std.f64.min(cap.to_f64(), std.f64.max(hint.to_f64(), before_jitter * (1.0 - ratio * (1.0 - sample))))
+        assert outcome is .RetryAfter { delay_ms } && delay_ms == adjusted
+    }
+}

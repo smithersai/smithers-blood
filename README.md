@@ -200,6 +200,18 @@ dist/smithers-blood keys invocation < invocation.json
 
 The key commands accept JSON on standard input. `scope` accepts `kind` (`action` or `internal`), `name`, and optional `idempotency` and `site`. `invocation` accepts `runId`, a nonnegative safe-integer `ordinal`, `tier` (`unsealed`, `compensable`, or `irreversible`), and optional `parentScope`. The canonicalizer sorts object keys by UTF-16 code units. `derive` hashes that canonical JSON using the version-one key format. Input is limited to 2 MiB, 128 levels and 100,000 value slots. This CLI works with JSON data. Compatibility with JavaScript-only input types and sealed-action declaration keys remains open.
 
+## Decide an attempt retry
+
+```sh
+dist/smithers-blood retry decide < failure.json
+```
+
+```json
+{"policy":{"initialMs":5000,"factor":2,"maxMs":300000,"expirationMs":7200000},"attempt":2,"elapsedMs":6000,"error":{"_tag":"ProviderError","code":"overloaded","retryAfterMillis":15000}}
+```
+
+Supply `elapsedMs` since the first surviving attempt to apply the durable expiration window. The decision returns `RetryAfter` with `delayMs`, or `GiveUp` with `nonRetryable`, `exhausted`, or `expired`. Provider hints can raise a delay up to the policy and expiration caps. Supply `random` for repeatable decisions or use `--jitter` to sample the injected random service. This command makes the decision without scheduling another attempt.
+
 ## Verify
 
 ```sh
@@ -232,6 +244,8 @@ blood test -k 'compaction reader cutoff keeps the next unread event available' -
 blood test -k 'compaction reader cutoff keeps the next unread event available' --seeds 69919:1000
 blood test -k 'canonical object order follows UTF-16 with last duplicate member retained' --fuzz 10000
 blood test -k 'canonical object order follows UTF-16 with last duplicate member retained' --seeds 70477:1000
+blood test -k 'retry hints and jitter stay within the persisted expiration window' --fuzz 10000
+blood test -k 'retry hints and jitter stay within the persisted expiration window' --seeds 70783:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -247,6 +261,7 @@ python3 test/journal_e2e.py dist/smithers-blood
 python3 test/journal_append_e2e.py dist/smithers-blood
 python3 test/journal_compaction_e2e.py dist/smithers-blood
 python3 test/keys_e2e.py dist/smithers-blood
+python3 test/retry_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
@@ -286,13 +301,16 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `KeyIdentity.lean` models the choice of the last occurrence in each equal-name group in `write_value`, value-slot charging, and the UTF-16 length frame in `frame`. It assumes the object fields are grouped in ascending key and source order before emission and that the native UTF-8 and UTF-16 conversions preserve valid text. Native fixtures use an independent serializer and digest implementation. `test/keys_upstream.ts` checks the pinned canonicalizer and Effect digest layer, including generated finite binary64 values and both idempotency forms.
 
+`RetryPolicy.lean` models the delay ceiling in `ceiling`, provider-hint selection and give-up order in `decide`. The arithmetic model uses natural milliseconds and assumes admitted, nonnegative inputs. Fuzzing and the pinned JavaScript fixture exercise fractional jitter and binary64 backoff, including zero-delay retries and overlapping refusal reasons.
+
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
 bun /path/to/smithers-blood/test/keys_upstream.ts /path/to/smithers-blood/dist/smithers-blood
+bun /path/to/smithers-blood/test/retry_upstream.ts /path/to/smithers-blood/dist/smithers-blood
 ```
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, plan rehearsal, run creation and owned transitions, cancellation, step attempt storage, lease renewal, claim recovery and takeover, checkpoint publication, journal reads, fenced journal append, and manual journal compaction. Remote Control, workflow execution and resumption, automatic journal compaction, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, plan rehearsal, run creation and owned transitions, cancellation, step attempt history, lease renewal, claim recovery and takeover, checkpoint publication, fenced journal writes and manual compaction, invocation keys, and retry decisions. Remote Control, workflow execution and resumption, automatic journal compaction, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
