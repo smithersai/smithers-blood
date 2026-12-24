@@ -156,6 +156,8 @@ priv struct RunState {
     pub payload: str = "",
     @std.Json(omit_empty: true)
     pub result: Option<RunResult> = .None,
+    @std.Json(rename: "forkKeyRunIds", omit_empty: true)
+    pub fork_key_run_ids: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -168,6 +170,7 @@ priv struct PlanMaterial {
 }
 
 priv struct Prepared {
+    key_origins: Vec<str> = [],
     graph: smithers.scheduling.Graph,
     policy: smithers.scheduling.Policy,
     declarations: Vec<ActionDeclaration>,
@@ -402,14 +405,16 @@ pub fn run(request: RunRequest) -> RunResult
         (record.metadata.status != expected.status || record.metadata.owner != expected.owner ||
             record.metadata.heartbeat_at_ms != expected.heartbeat_at_ms) { fail WorkflowError.Busy }
     let recorded = verify_submission(record.state, state)?
+    validate_key_origins(recorded.fork_key_run_ids)?
+    prepared.key_origins = recorded.fork_key_run_ids.clone()
     if recorded.result is .Some(result) {
         if result.status != record.metadata.status || !terminal(result.status) { fail WorkflowError.PersistenceFailed }
-        return result
+        return result.clone()
     }
     if record.metadata.status == "cancelled" { return RunResult { status: "cancelled", outputs: [] } }
     if terminal(record.metadata.status) { fail WorkflowError.PersistenceFailed }
     claim(request, record.metadata)?
-    try { drive_owned(request, state, move prepared, record.state)? } catch {
+    try { drive_owned(request, recorded, move prepared, record.state)? } catch {
         WorkflowError.UnresolvedAttempt => {
             release_failed_drive(request, true)?
             fail WorkflowError.UnresolvedAttempt
@@ -488,7 +493,7 @@ priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> s
         owner: request.owner.clone(), to_status: result.status.clone(),
         state_json: .Some(std.json.encode(RunState { flow_name: state.flow_name.clone(),
             workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), payload: state.payload.clone(),
-            result: .Some(result.clone()) })),
+            result: .Some(result.clone()), fork_key_run_ids: state.fork_key_run_ids.clone() })),
         guard: .Some(move guard),
         acknowledge_cancellation: result.status == "cancelled",
         clear_waiting: .Some(true),
@@ -625,16 +630,33 @@ priv struct AttemptBinding {
     admission: smithers.run_store.AttemptStart,
 }
 
-priv fn bind_attempt(run_id: str, owner: smithers.run_store.Owner, step: Step, declaration: ActionDeclaration)
-    -> AttemptBinding needs { smithers.keys.Digest } fails { WorkflowError } {
-    let tier = if declaration.replayable { "compensable" } else { "irreversible" }
-    let key = try {
+priv fn attempt_key(origin: str, step: Step, tier: str) -> str needs { smithers.keys.Digest } fails { WorkflowError } {
+    try {
         let scope = smithers.keys.allocation_scope(smithers.keys.AllocationIdentity { kind: "action", name: step.action.clone(),
             site: std.json.encode(step.node.id) })?
-        let invocation = smithers.keys.invocation_key(smithers.keys.Invocation { run_id: run_id.clone(),
+        let invocation = smithers.keys.invocation_key(smithers.keys.Invocation { run_id: origin.clone(),
             parent_scope: std.json.encode(scope), ordinal: "1", tier: tier.clone() })?
         smithers.keys.sha256_hex(invocation)?
     } catch { _ => fail WorkflowError.InvalidDefinition }
+}
+
+priv fn bind_attempt(run_id: str, owner: smithers.run_store.Owner, step: Step, declaration: ActionDeclaration,
+    origins: Vec<str>) -> AttemptBinding
+    needs { smithers.keys.Digest, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    let tier = if declaration.replayable { "compensable" } else { "irreversible" }
+    let key = attempt_key(run_id, step, tier)?
+    // Provenance tells us what to probe. Only attempts this run actually
+    // holds can select an inherited key. Parent tables are never consulted.
+    if !origins.is_empty() && smithers.run_store.AttemptStore.survivors(run_id, key)?.is_none() {
+        for origin in origins {
+            let inherited = attempt_key(origin, step, tier)?
+            if smithers.run_store.AttemptStore.survivors(run_id, inherited)?.is_some() {
+                key = move inherited
+                break
+            }
+        }
+    }
     let id = smithers.run_store.AttemptId { run_id: run_id.clone(), step_key_digest: move key, attempt: 1 }
     let admission = smithers.run_store.AttemptStart { owner: owner.clone(), source_id: "blood-workflow",
         lineage_id: run_id.clone(), cache_key: .None, tier: move tier, effect_kind: declaration.effect_kind.clone() }
@@ -642,11 +664,11 @@ priv fn bind_attempt(run_id: str, owner: smithers.run_store.Owner, step: Step, d
 }
 
 priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration, input: str,
-    dependencies: Vec<StepValue>, remaining: u64) -> DispatchResult
+    dependencies: Vec<StepValue>, remaining: u64, origins: Vec<str>) -> DispatchResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore,
         smithers.run_store.RunStore, ActionLease, std.tasks.Tasks, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
-    let binding = bind_attempt(request.run_id, request.owner, step, declaration)?
+    let binding = bind_attempt(request.run_id, request.owner, step, declaration, origins)?
     let id = binding.id
     let admission = binding.admission
     let origin: Option<u64> = .None
