@@ -45,7 +45,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
 | `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |
 | `@smthrs/harness` | Authored Blood cell extraction, compiler-only validation and execution in gVisor, replayable read-only calls, completion or parking proposals, and a native session driver | Durable steering and semantic prompt compaction, configurable model routing, and full flow/tool catalog in the sandbox broker |
-| `@smthrs/harness-detect` | | Installed harness detection, account probes, and model constraints |
+| `@smthrs/harness-detect` | Installed harness discovery, parallel version probes, sanitized account signals, and model launch flags against the pinned RPC schema | Model-list execution and native Windows host verification |
 | `@smthrs/integrations` | | GitHub and Telegram adapters, including authenticated integration contract tests |
 | `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |
 | `@smthrs/model` | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding, finite JSON tool arguments, and a direct Anthropic Messages route with credential injection and streaming HTTP | Other provider protocols and credential stores, route selection, bounded retries, and quota scheduling |

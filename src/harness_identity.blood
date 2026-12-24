@@ -1,0 +1,206 @@
+namespace smithers.harness;
+
+priv struct HarnessSignal { status: HarnessStatus = .BinaryOnly, account: Option<HarnessAccount> = .None }
+
+priv const opencode_keys: [str; 8] = ["OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+    "GOOGLE_API_KEY", "KIMI_API_KEY", "CEREBRAS_API_KEY", "OPENROUTER_API_KEY"];
+
+priv fn has_value(text: str) -> bool { !text.trim().is_empty() }
+
+priv fn account_text(text: str) -> Option<str> {
+    let label = clip_display(sanitize_display_text(text), 256).trim_end()
+    if label.is_empty() { .None } else { .Some(move label) }
+}
+
+priv fn account(email: str, label: str) -> HarnessAccount {
+    HarnessAccount { email: account_text(email), label: account_text(label) }
+}
+
+priv fn signed_in(identity: Option<HarnessAccount>) -> HarnessSignal { HarnessSignal { status: .SignedIn, account: identity.clone() } }
+
+priv fn key_signal(keys: [str]) -> HarnessSignal needs { HarnessHost } {
+    for name in keys {
+        if HarnessHost.variable(name) is .Some(key) && has_value(key) {
+            return HarnessSignal { status: .ApiKey, account: .Some(account("", name)) }
+        }
+    }
+    HarnessSignal {}
+}
+
+priv fn credential_file(config: HostConfig, path: str) -> bool needs { HarnessHost } {
+    absolute_host_path(config, config.home) && absolute_host_path(config, path) && HarnessHost.regular(path)
+}
+
+priv fn credential_value(config: HostConfig, path: str) -> std.json.Value needs { HarnessHost } {
+    if !absolute_host_path(config, config.home) || !absolute_host_path(config, path) { return .Null }
+    let .Some(text) = HarnessHost.read(path) else { return .Null }
+    if text.len() > max_config_bytes { return .Null }
+    try { std.json.decode_value_bytes(std.bytes.of_str(text), 128)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn json_property(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(item) { item.to_owned() } else { .Null }
+}
+
+priv fn json_text(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(.Str { value: text }) { text.clone() } else { "" }
+}
+
+priv fn credentials_present(value: std.json.Value, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match value {
+        .Str { value: text } => return has_value(text),
+        .List { items } => {
+            for item in std.buf.view_of(items) { if credentials_present(item, depth + 1) { return true } }
+        },
+        .Object { values, .. } => {
+            for item in std.buf.view_of(values) { if credentials_present(item, depth + 1) { return true } }
+        },
+        _ => (),
+    }
+    false
+}
+
+priv fn env_directory(config: HostConfig, key: str, fallback: str) -> str needs { HarnessHost } {
+    if HarnessHost.variable(key) is .Some(value) && absolute_host_path(config, value) {
+        return std.path.normalize_in(host_flavor(config), value)
+    }
+    fallback.clone()
+}
+
+priv fn config_directory(config: HostConfig) -> str needs { HarnessHost } {
+    env_directory(config, "XDG_CONFIG_HOME", host_join(config, config.home, ".config"))
+}
+
+priv fn data_directory(config: HostConfig) -> str needs { HarnessHost } {
+    env_directory(config, "XDG_DATA_HOME", host_join(config, host_join(config, config.home, ".local"), "share"))
+}
+
+priv fn display_path(config: HostConfig, path: str) -> str {
+    let home = config.home
+    let separator = if host_flavor(config) is .Windows { "\\" } else { "/" }
+    if !path.starts_with("${home}${separator}") { return path.clone() }
+    let tail = path[home.len()..]
+    "~$tail"
+}
+
+priv fn configured_file(config: HostConfig, path: str) -> HarnessSignal needs { HarnessHost } {
+    if credentials_present(credential_value(config, path), 0) {
+        return signed_in(.Some(account("", display_path(config, path))))
+    }
+    HarnessSignal {}
+}
+
+/// A local identity hint only. The payload is never used to authorize a call.
+priv fn codex_email(token: str) -> str {
+    let segments = token.split(".")
+    if segments.len() < 2 || segments[1].is_empty() { return "" }
+    let raw = segments[1].replace("-", "+").replace("_", "/")
+    let decoded = try { std.enc.base64_decode_vec_with(std.bytes.of_str(raw), .Standard, .Lenient)? }
+        catch { std.Malformed { .. } => return "" }
+    let claims = try { std.json.decode_value_bytes(decoded.items.slice(0, decoded.len()), 128)? }
+        catch { std.json.Bad { .. } => return "" }
+    json_text(claims, "email")
+}
+
+priv fn claude_signal(config: HostConfig) -> HarnessSignal needs { HarnessHost } {
+    let root = env_directory(config, "CLAUDE_CONFIG_DIR", config.home)
+    let state = credential_value(config, host_join(config, root, ".claude.json"))
+    let identity = json_property(state, "oauthAccount")
+    if identity is .Object { .. } || identity is .List { .. } {
+        return signed_in(.Some(account(json_text(identity, "emailAddress"), json_text(identity, "organizationName"))))
+    }
+    let dir = env_directory(config, "CLAUDE_CONFIG_DIR", host_join(config, config.home, ".claude"))
+    if credential_file(config, host_join(config, dir, ".credentials.json")) { return signed_in(.None) }
+    key_signal(["ANTHROPIC_API_KEY"])
+}
+
+priv fn codex_signal(config: HostConfig) -> HarnessSignal needs { HarnessHost } {
+    let dir = env_directory(config, "CODEX_HOME", host_join(config, config.home, ".codex"))
+    let state = credential_value(config, host_join(config, dir, "auth.json"))
+    let tokens = json_property(state, "tokens")
+    let id = json_text(tokens, "id_token")
+    let email = codex_email(id)
+    if has_value(email) { return signed_in(.Some(account(email, ""))) }
+    if has_value(id) || has_value(json_text(tokens, "access_token")) { return signed_in(.None) }
+    if has_value(json_text(state, "OPENAI_API_KEY")) {
+        return HarnessSignal { status: .ApiKey, account: .Some(account("", "auth.json OPENAI_API_KEY")) }
+    }
+    key_signal(["OPENAI_API_KEY"])
+}
+
+priv fn gemini_signal(config: HostConfig) -> HarnessSignal needs { HarnessHost } {
+    let dir = env_directory(config, "GEMINI_DIR", host_join(config, config.home, ".gemini"))
+    if credential_file(config, host_join(config, dir, "oauth_creds.json")) {
+        let email = json_text(credential_value(config, host_join(config, dir, "google_accounts.json")), "active")
+        return signed_in(if has_value(email) { .Some(account(email, "")) } else { .None })
+    }
+    key_signal(["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+}
+
+priv fn kimi_signal(config: HostConfig) -> HarnessSignal needs { HarnessHost } {
+    let root = env_directory(config, "KIMI_SHARE_DIR", host_join(config, config.home, ".kimi"))
+    let credential = host_join(config, host_join(config, root, "credentials"), "kimi-code.json")
+    if credential_file(config, credential) { signed_in(.Some(account("", "kimi-code"))) } else { HarnessSignal {} }
+}
+
+priv fn opencode_signal(config: HostConfig, provider: Option<str>, keys: [str]) -> HarnessSignal needs { HarnessHost } {
+    let credential = host_join(config, host_join(config, data_directory(config), "opencode"), "auth.json")
+    let auth = credential_value(config, credential)
+    if provider is .Some(name) {
+        if credentials_present(json_property(auth, name), 0) { return signed_in(.Some(account("", name))) }
+    } else if auth is .Object { keys: names, values } {
+        let labels: Vec<str> = []
+        let found = false
+        for at in 0..names.len() {
+            if credentials_present(values[at], 0) {
+                found = true
+                let label = sanitize_display_text(names[at])
+                if !label.is_empty() { labels.push(move label) }
+            }
+        }
+        if found { return signed_in(.Some(account("", std.text.join(labels, ", ")))) }
+    }
+    key_signal(keys)
+}
+
+priv fn crush_signal(config: HostConfig) -> HarnessSignal needs { HarnessHost } {
+    let signal = key_signal(["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"])
+    if signal.status == .ApiKey { return signal }
+    let providers = host_join(config, host_join(config, data_directory(config), "crush"), "providers.json")
+    let signed = configured_file(config, providers)
+    if signed.status == .SignedIn { return signed }
+    configured_file(config, host_join(config, host_join(config, config_directory(config), "crush"), "crush.json"))
+}
+
+priv fn hermes_signal(config: HostConfig) -> HarnessSignal needs { HarnessHost } {
+    let root = host_join(config, config.home, ".hermes")
+    let signal = configured_file(config, host_join(config, root, "auth.json"))
+    if signal.status == .SignedIn { return signal }
+    let yaml = host_join(config, root, "config.yaml")
+    if credential_file(config, yaml) { signed_in(.Some(account("", display_path(config, yaml)))) } else { HarnessSignal {} }
+}
+
+priv fn detect_identity(config: HostConfig, id: str) -> HarnessSignal needs { HarnessHost } {
+    match id {
+        "claude" => claude_signal(config), "codex" => codex_signal(config), "gemini" => gemini_signal(config),
+        "kimi" => kimi_signal(config), "opencode" => opencode_signal(config, .None, opencode_keys),
+        "opencode-kimi" => opencode_signal(config, .Some("kimi-for-coding"), ["KIMI_API_KEY"]),
+        "opencode-cerebras" => opencode_signal(config, .Some("cerebras"), ["CEREBRAS_API_KEY"]),
+        "crush" => crush_signal(config), "hermes" => hermes_signal(config),
+        "amp" => {
+            let env = key_signal(["AMP_API_KEY"])
+            if env.status == .ApiKey { return env }
+            configured_file(config, host_join(config, host_join(config, config_directory(config), "amp"), "secrets.json"))
+        },
+        "cursor-agent" => {
+            let env = key_signal(["CURSOR_API_KEY"])
+            if env.status == .ApiKey { return env }
+            let dir = if config.platform == "darwin" { host_join(config, config.home, ".cursor") }
+                else { host_join(config, config_directory(config), "cursor") }
+            configured_file(config, host_join(config, dir, "auth.json"))
+        },
+        "pi" => configured_file(config, host_join(config, host_join(config, host_join(config, config.home, ".pi"), "agent"), "auth.json")),
+        _ => HarnessSignal {},
+    }
+}

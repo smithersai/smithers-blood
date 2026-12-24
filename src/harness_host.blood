@@ -1,0 +1,186 @@
+namespace smithers.harness;
+
+priv const max_config_bytes: u64 = 1024 * 1024;
+priv const max_version_bytes: u64 = 8192;
+priv const max_version_ns: u64 = 3000000000;
+
+pub service HarnessHost {
+    fn variable(key: str) -> Option<str>;
+    fn entries(path: str) -> Vec<str>;
+    fn regular(path: str) -> bool;
+    fn read(path: str) -> Option<str>;
+    fn versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>>;
+}
+
+pub fn system_config() -> HostConfig needs { std.sys.Env } {
+    let platform = match std.os.target() { .MacOs => "darwin", .Windows => "win32", .Linux => "linux", .Wasm => "wasm" }
+    let home = if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE").unwrap_or("") }
+        else { std.sys.Env.var_non_empty("HOME").unwrap_or("") }
+    HostConfig { home: move home, platform }
+}
+
+pub layer HarnessHost.Native: HarnessHost needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    fn variable(key: str) -> Option<str> {
+        try { std.sys.Env.var_strict(key)? } catch { std.Malformed { .. } => .None }
+    }
+
+    fn entries(path: str) -> Vec<str> {
+        try { native_version_entries(path)? } catch { std.os.Errno { .. } => [] }
+    }
+
+    fn regular(path: str) -> bool {
+        try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+    }
+
+    fn read(path: str) -> Option<str> {
+        try { .Some(std.sys.Fs.read_regular_bounded(path, max_config_bytes)?.into_str()?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+    }
+
+    fn versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>> {
+        probe_versions(paths, environment)
+    }
+}
+
+priv fn native_version_entries(path: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir(path)?
+    defer dir.close()?
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    for _ in 0..4096 {
+        let .Some(entry) = cursor.next(dir, mut buffer, 16384)? else { return move names }
+        let leaf = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let name = try { std.text.from_utf8_slice(leaf)? } catch { std.Malformed { .. } => continue }
+        if name != "." && name != ".." { names.push(move name) }
+    }
+    []
+}
+
+priv struct VersionProbe {
+    child: std.sys.IoChild,
+    slot: u64,
+    began: u64,
+    bytes: std.bytes.Bytes,
+    eof: bool = false,
+}
+
+priv fn start_version_probe(path: str, environment: Vec<str>, slot: u64) -> Option<VersionProbe>
+    needs { std.sys.Process, std.sys.Clock } {
+    let command = std.sys.command(path)
+    std.sys.arg(mut command, "--version")
+    command.env = .Some(environment.clone())
+    command.timeout_ns = max_version_ns
+    let began = std.sys.Clock.now()
+    try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+        })?
+        .Some(VersionProbe { child: move child, slot, began, bytes: std.bytes.Bytes.new() })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn abort_probe(move probe: VersionProbe) needs { std.sys.Process } {
+    let VersionProbe { child, .. } = move probe
+    child.abort()
+}
+
+priv fn step_version_probe(move probe: VersionProbe, mut chunk: std.bytes.Bytes, mut results: Vec<Option<str>>) -> Option<VersionProbe>
+    needs { std.sys.Process, std.sys.Clock } {
+    let VersionProbe { child, slot, began, bytes, eof } = move probe
+    let now = std.sys.Clock.now()
+    let elapsed = now - std.num.min(now, began)
+    if elapsed >= max_version_ns { child.abort(); return .None }
+    if !eof {
+        chunk.clear()
+        let read = try { child.read_stdout_within(mut chunk, std.num.min(1000000u64, max_version_ns - elapsed))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                return .Some(VersionProbe { child: move child, slot, began, bytes: move bytes, eof })
+            },
+            std.sys.IoError { .. } => { child.abort(); return .None },
+        }
+        if chunk.len() > max_version_bytes - bytes.len() { child.abort(); return .None }
+        bytes.push_bytes(chunk.view_of())
+        eof = read == 0
+    }
+    if eof {
+        let status = try { child.try_wait()? } catch { std.sys.IoError { .. } => { child.abort(); return .None } }
+        if status.is_some() {
+            let exit = try { child.wait()? } catch { std.sys.IoError { .. } => return .None }
+            if exit is .Code { code: 0 } { results[slot] = .Some(std.text.from_utf8_lossy(bytes.view_of())) }
+            return .None
+        }
+    }
+    .Some(VersionProbe { child: move child, slot, began, bytes: move bytes, eof })
+}
+
+priv fn probe_versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>> needs { std.sys.Process, std.sys.Clock } {
+    let pending = std.Vec.new_linear<VersionProbe>()
+    let next = std.Vec.new_linear<VersionProbe>()
+    let results = std.Vec.filled<Option<str>>(paths.len(), .None)
+    for slot in 0..paths.len() {
+        let .Some(probe) = start_version_probe(paths[slot], environment, slot) else { continue }
+        pending.push_linear(move probe)
+    }
+    let chunk = std.bytes.Bytes.new()
+    while !pending.is_empty_linear() {
+        for _ in 0..pending.len_linear() {
+            let probe = try { pending.pop_linear()? } catch { std.NotFound {} => break }
+            let .Some(probe) = step_version_probe(move probe, mut chunk, mut results) else { continue }
+            next.push_linear(move probe)
+        }
+        std.mem.swap(mut pending, mut next)
+        if !pending.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    pending.drain_with(|move probe| abort_probe(move probe))
+    next.drain_with(|move probe| abort_probe(move probe))
+    move results
+}
+
+@derive(std.Json)
+pub struct NameValue { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct FixtureDirectory { pub path: str, pub entries: Vec<str> }
+
+@derive(std.Json)
+pub struct HarnessFixture {
+    pub home: str = "",
+    pub platform: str = "linux",
+    pub env: Vec<NameValue> = [],
+    pub directories: Vec<FixtureDirectory> = [],
+    pub files: Vec<str> = [],
+    pub contents: Vec<NameValue> = [],
+    pub versions: Vec<NameValue> = [],
+}
+
+priv fn fixture_value(values: Vec<NameValue>, key: str) -> Option<str> {
+    for item in values { if item.name == key { return .Some(item.value.clone()) } }
+    .None
+}
+
+pub layer HarnessHost.Fixture(move fixture: HarnessFixture): HarnessHost {
+    fn variable(key: str) -> Option<str> {
+        let exact = fixture_value(fixture.env, key)
+        if exact.is_some() || fixture.platform != "win32" || (key != "PATH" && key != "PATHEXT") { return move exact }
+        let name = std.text.ascii_lower_str(key)
+        for pair in fixture.env { if std.text.ascii_lower_str(pair.name) == name { return .Some(pair.value.clone()) } }
+        .None
+    }
+
+    fn entries(path: str) -> Vec<str> {
+        for dir in fixture.directories { if dir.path == path { return dir.entries.clone() } }
+        []
+    }
+
+    fn regular(path: str) -> bool { fixture.files.contains(path) || fixture_value(fixture.contents, path).is_some() }
+
+    fn read(path: str) -> Option<str> { fixture_value(fixture.contents, path) }
+
+    fn versions(paths: Vec<str>, _environment: Vec<str>) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        for path in paths { values.push(fixture_value(fixture.versions, path)) }
+        move values
+    }
+}

@@ -126,6 +126,10 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `agent-session drive JOURNAL SESSION MAX_FRAMES REASKS DOCKER UNIX_SOCKET IMAGE_ID [CURL]` reads the initial model request and drives multiple frames. `REASKS` sets the per-frame limit for correcting an incomplete or rejected cell. When a compile fails, the correction prompt includes the retained diagnostics. The driver appends the observed cell output to a bounded conversation and runs until it completes, parks, reaches its budget, or receives a failure. Repeat the same drive command with the same input to reuse retained model and sandbox receipts. After a park is woken, the driver includes that event ID in the next frame's prompt.
 
+## Detect installed harnesses
+
+`harness detect` reports the twelve harness rows in Smithers RPC order, including the executable, version, local account signal, launch arguments, and model suggestions. Binary search uses configured absolute directories. Version probes run concurrently with a three-second timeout and an allowlisted environment per executable. `harness model-spec ID` returns the executable name and model flag used by that harness. `harness detect --fixture` reads synthetic host facts from stdin for interoperability testing.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -697,6 +701,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `CodeModeValidation.lean` models compiler-only exit and handshake evidence. Seed 81341 checks the pairing of exit, protocol line, and tool activity. The native fixture refuses an unexpected program handshake or output. The gVisor fixture compiles the same cell through validation and ordinary execution to check that validation never launches it.
 
 `AgentModelCompilation.lean` models retention of the first compiler receipt, matching source digests, and in-frame correction after a confirmed compiler rejection. Seed 81397 exercises the correction gate. The native fixture aborts the receipt write and verifies that execution stays behind the gate. The gVisor fixture re-asks after a real compiler error and replays the repaired cell from the journal.
+
+`HarnessDetection.lean` models absolute binary precedence, credential read admission, the version-probe environment allowlist, UTF-16 display bounds, and bounded capture through successful exit. Seed 81431 exercises version ordering and sanitization and generates 144 comparisons with the pinned Smithers detector and RPC schema. The native fixture verifies parallel execution, probe timeout and reaping, oversized output, account metadata, and provider key isolation using local test executables.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
