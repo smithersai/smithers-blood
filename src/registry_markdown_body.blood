@@ -1,0 +1,88 @@
+namespace smithers.registry;
+
+priv const maximum_body_bytes: u64 = 4 * 1024 * 1024;
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RegistryBodyError { Unmeasured, BodyUnavailable, ExecutionChanged, InvalidInput, ResourceLimit }
+
+@derive(Copy, std.Json)
+pub enum MarkdownBodyTag { Markdown }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct BodyRefMarkdown {
+    @std.Json(rename: "_tag") pub tag: MarkdownBodyTag = .Markdown,
+    pub path: str,
+    pub base_directory: str,
+    @std.Json(omit_empty) pub content_digest: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FlowBodyPrompt {
+    @std.Json(rename: "_tag") pub tag: str = "Prompt",
+    pub text: str,
+    pub base_directory: str,
+}
+
+pub service MarkdownBodies {
+    fn measure(path: str) -> BodyRefMarkdown fails { RegistryBodyError };
+    fn load(reference: BodyRefMarkdown) -> FlowBodyPrompt fails { RegistryBodyError };
+}
+
+priv fn local_source_path(path: str) -> str fails { RegistryBodyError } {
+    if !path.starts_with("/") || path.contains("\0") || path.contains("\n") || path.contains("\r") || path.len() > 8192 {
+        fail RegistryBodyError.InvalidInput
+    }
+    let normalized = std.path.normalize(path)
+    if normalized == "/" { fail RegistryBodyError.InvalidInput }
+    move normalized
+}
+
+priv fn body_parent(path: str) -> str fails { RegistryBodyError } {
+    try { std.path.parent(path)? } catch { std.NotFound {} => fail RegistryBodyError.InvalidInput }
+}
+
+priv fn read_markdown(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { RegistryBodyError } {
+    let info = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => fail RegistryBodyError.BodyUnavailable }
+    if !(info.kind is .File) { fail RegistryBodyError.BodyUnavailable }
+    if info.len > maximum_body_bytes { fail RegistryBodyError.ResourceLimit }
+    try { std.sys.Fs.read_regular_bounded_nofollow(path, maximum_body_bytes)? } catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail RegistryBodyError.ResourceLimit,
+        std.sys.IoError { .. } => fail RegistryBodyError.BodyUnavailable,
+    }
+}
+
+priv fn body_digest(bytes: [u8]) -> str needs { smithers.keys.Digest } fails { RegistryBodyError } {
+    try { smithers.keys.sha256_bytes_hex(bytes)? } catch { _ => fail RegistryBodyError.BodyUnavailable }
+}
+
+pub layer MarkdownBodies.Filesystem: MarkdownBodies needs { std.sys.Fs, smithers.keys.Digest } {
+    fn measure(path: str) -> BodyRefMarkdown fails { RegistryBodyError } {
+        let normalized = local_source_path(path)?
+        let parent = body_parent(normalized)?
+        let bytes = read_markdown(normalized)?
+        let digest = body_digest(bytes.view_of())?
+        BodyRefMarkdown { path: move normalized, base_directory: move parent, content_digest: .Some(move digest) }
+    }
+
+    fn load(reference: BodyRefMarkdown) -> FlowBodyPrompt fails { RegistryBodyError } {
+        let .Some(expected) = reference.content_digest else { fail RegistryBodyError.Unmeasured }
+        if !smithers.keys.is_sha256_hex(expected) { fail RegistryBodyError.InvalidInput }
+        let path = local_source_path(reference.path)?
+        let base = body_parent(path)?
+        if base != reference.base_directory { fail RegistryBodyError.InvalidInput }
+        let bytes = read_markdown(path)?
+        if body_digest(bytes.view_of())? != expected { fail RegistryBodyError.ExecutionChanged }
+        let source = bytes.into_str_lossy()
+        let at = if source.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+        let text = smithers.frontmatter.markdown_body(source[at..])
+        FlowBodyPrompt { text: text.to_owned(), base_directory: move base }
+    }
+}
+
+pub fn render_prompt(body: FlowBodyPrompt, args: str) -> str {
+    let prefix = "${body.text}\n\nSupporting skill resources are available relative to this skill directory but are not loaded into context unless needed:\n<skill_resources>\n- Base directory: ${body.base_directory}\n- Resolve relative resource paths from this directory and read only the files you need.\n</skill_resources>"
+    if args.is_empty() { move prefix } else { "$prefix\n\n$args" }
+}

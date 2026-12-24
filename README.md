@@ -138,6 +138,8 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `attempts capture-pre-image RUN --step KEY --attempt N --state PATH --json --repo PATH --jj PATH` captures the workspace for a running compensable attempt. Call it before dispatching the action body. The request reads the admission record from stdin. It publishes the immutable commit and operation in the attempt row and journal together. Repeating the same call returns the stored pointer after checking the workspace, owner, and journal receipt.
 
+`registry measure-markdown PATH` returns a source reference for a local Markdown file. Pass that reference to `registry load-markdown` to read its body, or pass it as `body` alongside string `args` to `registry run-prompt`. Loading verifies the exact source bytes before interpreting frontmatter or rendering the prompt.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -719,6 +721,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `SnapshotProjection.lean` models lineage isolation, carried and replaced pointers, inclusive frame cutoffs, atomic publication, and fork evidence fencing. Seed 81689 checks the lineage fold against a separate state model. Seed 81709 varies every field of the prepared fork evidence. The differential fixture compares 432 journal rows with pinned Smithers. The end-to-end fixtures cover capture and restore, projection resumption, concurrent refresh, rollback, and a frame anchor change while a provisional fork workspace opens.
 
 `AttemptPreImage.lean` models owner and cancellation checks, atomic publishing, first-writer replay, and workspace binding. Seed 81761 covers pointer shape and binding. The native fixture exercises two competing captures, publication rollback, an owner change during the host snapshot, journal projection, and restoration of the original workspace bytes.
+
+`MarkdownBody.lean` models body admission, resource directory binding, frontmatter line endings, and argument rendering. Seed 81803 checks the frontmatter boundary and drives 96 comparisons with the pinned registry. The native fixture checks stale source references, nonregular files, bounded reads, and exact prompt text.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
