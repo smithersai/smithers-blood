@@ -1,0 +1,381 @@
+namespace smithers.run_store;
+
+pub const race_maximum_members: u64 = 16;
+priv const race_wait_reason: str = "blood-race";
+
+pub struct RaceMember {
+    pub name: str,
+    pub launch: ChildLaunch,
+}
+
+pub struct RaceLaunch {
+    pub id: str,
+    pub key: str,
+    pub mode: str,
+    pub count: u64,
+    pub members: Vec<RaceMember>,
+}
+
+pub struct RaceObservation {
+    pub member: str,
+    pub settlement: ChildSettlement,
+}
+
+@derive(std.Json)
+pub struct RaceResult {
+    pub outcome: str,
+    @std.Json(raw: true)
+    pub value: str,
+    pub decided: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub fault: Option<str> = .None,
+    @std.Json(rename: "faultMember", omit_empty: true)
+    pub fault_member: Option<str> = .None,
+}
+
+pub enum RaceChoice { Open, Closed { result: RaceResult } }
+
+/// Folds decisive observations in their SQLite commit order.
+pub service RaceDecision {
+    fn choose(launch: RaceLaunch, observations: Vec<RaceObservation>) -> RaceChoice;
+}
+
+pub enum RaceOutcome {
+    Parked { token: str },
+    Resolved { result: RaceResult },
+    CancelRequested,
+    FenceLost,
+    PlanChanged,
+}
+
+pub service RaceWait {
+    fn await_or_start(parent: str, owner: Owner, launch: RaceLaunch) -> RaceOutcome fails { RunStoreError };
+}
+
+pub layer RaceWait.Sqlite(move path: str): RaceWait needs {
+    RaceDecision, Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe,
+    std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn await_or_start(parent: str, owner: Owner, launch: RaceLaunch) -> RaceOutcome fails { RunStoreError } {
+        validate_owner(owner)?
+        if !durable_identifier(parent) || !smithers.keys.is_sha256_hex(launch.id) ||
+            !smithers.keys.is_sha256_hex(launch.key) || !valid_race(launch.mode, launch.count, launch.members.len()) {
+            fail RunStoreError.InvalidRun
+        }
+        for member in launch.members {
+            if !durable_identifier(member.name) || parent == member.launch.child_id ||
+                !smithers.keys.is_sha256_hex(member.launch.child_id) { fail RunStoreError.InvalidRun }
+        }
+        let now = timestamp()?
+        try { await_race(path, parent, owner, launch, now)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+}
+
+pub fn valid_race(mode: str, count: u64, width: u64) -> bool {
+    if width == 0 || width > race_maximum_members { return false }
+    if mode == "quorum" { return count > 0 && count <= width }
+    (mode == "race" || mode == "any") && count == 1
+}
+
+priv fn ensure_races(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    ensure_child_receipts(db)?
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.flows_blood_races (
+          parent_id TEXT NOT NULL,
+          race_id TEXT NOT NULL,
+          plan_key TEXT NOT NULL,
+          member_count INTEGER NOT NULL CHECK (member_count BETWEEN 1 AND 16),
+          result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+          PRIMARY KEY (parent_id, race_id),
+          FOREIGN KEY (parent_id) REFERENCES flows_runs (run_id) ON DELETE CASCADE
+        ) STRICT, WITHOUT ROWID
+        """)?
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.flows_blood_race_members (
+          parent_id TEXT NOT NULL,
+          race_id TEXT NOT NULL,
+          member_name TEXT NOT NULL,
+          child_id TEXT NOT NULL UNIQUE,
+          terminal_revision INTEGER UNIQUE CHECK (terminal_revision IS NULL OR terminal_revision > 0),
+          PRIMARY KEY (parent_id, race_id, member_name),
+          FOREIGN KEY (parent_id, race_id) REFERENCES flows_blood_races (parent_id, race_id) ON DELETE CASCADE,
+          FOREIGN KEY (parent_id, child_id) REFERENCES flows_blood_child_receipts (parent_id, child_id) ON DELETE CASCADE
+        ) STRICT, WITHOUT ROWID
+        """)?
+}
+
+priv fn has_races(db: smithers.sqlite.Connection) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.sqlite_schema
+        WHERE type = 'table' AND name = 'flows_blood_races'")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.next(stmt)?
+}
+
+priv struct RaceRecord { key: str, result: Option<str> }
+
+priv fn race_record(db: smithers.sqlite.Connection, parent: str, id: str) -> Option<RaceRecord>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT plan_key, result_json FROM main.flows_blood_races WHERE parent_id = ? AND race_id = ?
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(key) = smithers.sqlite.text(stmt, 0, 64)? else { fail RunStoreError.DecodeFailed }
+    let result = smithers.sqlite.text(stmt, 1, smithers.canonical.max_input_bytes + 65536)?
+    .Some(RaceRecord { key: move key, result: move result })
+}
+
+priv fn create_race(db: smithers.sqlite.Connection, parent: str, launch: RaceLaunch, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_blood_races (parent_id, race_id, plan_key, member_count) VALUES (?, ?, ?, ?) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(launch.id.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(launch.key.clone()))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(launch.members.len()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+    for member in launch.members {
+        let child = member.launch
+        let input = Create { run_id: child.child_id.clone(), state: child.state.clone(),
+            parent: .Some(parent.clone()), lineage: .None, round: .None }
+        validate_create(input)?
+        let _ = create_row_in(db, input, now)?
+        insert_child_receipt(db, parent, child)?
+        insert_race_member(db, parent, launch.id, member)?
+    }
+}
+
+priv fn insert_race_member(db: smithers.sqlite.Connection, parent: str, id: str, member: RaceMember)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_blood_race_members (parent_id, race_id, member_name, child_id)
+          VALUES (?, ?, ?, ?) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(id.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(member.name.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(member.launch.child_id.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn mark_race_terminal(db: smithers.sqlite.Connection, parent: str, child: str, rev: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    if !has_races(db)? { return }
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_blood_race_members SET terminal_revision = ?3
+        WHERE parent_id = ?1 AND child_id = ?2 AND terminal_revision IS NULL
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(child.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(rev))?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv struct RaceSnapshot {
+    member: str,
+    id: str,
+    terminal_rev: Option<u64>,
+    status: Option<str>,
+    parked: Option<str>,
+}
+
+priv fn race_snapshots(db: smithers.sqlite.Connection, parent: str, group: str) -> Vec<RaceSnapshot>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT m.member_name, m.child_id, m.terminal_revision, c.status, c.waiting_reason
+        FROM main.flows_blood_race_members AS m
+        LEFT JOIN main.flows_runs AS c ON c.run_id=m.child_id AND c.parent_run_id=m.parent_id
+        WHERE m.parent_id=? AND m.race_id=?
+        ORDER BY m.terminal_revision IS NULL, m.terminal_revision, m.member_name COLLATE BINARY
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(group.clone()))?
+    let snapshots: Vec<RaceSnapshot> = []
+    while smithers.sqlite.next(stmt)? {
+        if snapshots.len() >= race_maximum_members { fail RunStoreError.DecodeFailed }
+        let .Some(member) = smithers.sqlite.text(stmt, 0, 3072)? else { fail RunStoreError.DecodeFailed }
+        let .Some(id) = smithers.sqlite.text(stmt, 1, 64)? else { fail RunStoreError.DecodeFailed }
+        snapshots.push(RaceSnapshot { member: move member, id: move id, terminal_rev: smithers.sqlite.natural(stmt, 2)?,
+            status: smithers.sqlite.text(stmt, 3, 16)?, parked: smithers.sqlite.text(stmt, 4, 128)? })
+    }
+    move snapshots
+}
+
+priv enum RaceEvidence { Open, Terminal { observation: RaceObservation }, Invalid { fault: str } }
+
+priv fn member_evidence(db: smithers.sqlite.Connection, parent: str, launch: RaceLaunch, snapshot: RaceSnapshot)
+    -> RaceEvidence needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    let matched: Option<ChildLaunch> = for member in launch.members {
+        if member.name == snapshot.member && member.launch.child_id == snapshot.id { break .Some(member.launch.clone()) }
+    } else { .None }
+    let .Some(child) = matched else { return .Invalid { fault: "changed_member_binding" } }
+    let .Some(receipt) = read_child_receipt(db, parent, snapshot.id)? else {
+        return .Invalid { fault: "missing_member_receipt" }
+    }
+    if receipt.flow != child.flow || receipt.workflow_key != child.workflow_key {
+        return .Invalid { fault: "changed_member_plan" }
+    }
+    if receipt.status is .Some(status) && receipt.result is .Some(result) {
+        if snapshot.terminal_rev.is_none() { return .Invalid { fault: "missing_terminal_revision" } }
+        return .Terminal { observation: RaceObservation { member: snapshot.member.clone(),
+            settlement: ChildSettlement { child_id: snapshot.id.clone(), status: status.clone(), result: result.clone() } } }
+    }
+    if snapshot.terminal_rev.is_none() {
+        let .Some(status) = snapshot.status else { return .Invalid { fault: "missing_open_run" } }
+        if terminal_status(status) { return .Invalid { fault: "missing_terminal_revision" } }
+        if snapshot.parked == .Some("quarantine") { return .Invalid { fault: "quarantined_member" } }
+        return .Open
+    }
+    let .Some(document) = read_document_in(db, snapshot.id)? else {
+        return .Invalid { fault: "missing_terminal_run" }
+    }
+    if document.metadata.parent_run_id != .Some(parent.clone()) || !terminal_status(document.metadata.status) {
+        return .Invalid { fault: "changed_terminal_run" }
+    }
+    let plan: ChildMetadata = try { std.json.decode<ChildMetadata>(document.state)? } catch {
+        std.json.Bad { .. } => return .Invalid { fault: "invalid_terminal_document" },
+    }
+    if plan.flow != child.flow || plan.workflow_key != child.workflow_key {
+        return .Invalid { fault: "changed_terminal_plan" }
+    }
+    let result = if plan.result.is_empty() && document.metadata.status == "cancelled" { "null" } else { plan.result.clone() }
+    if result.is_empty() { return .Invalid { fault: "missing_terminal_result" } }
+    let settlement = ChildSettlement { child_id: snapshot.id.clone(), status: document.metadata.status.clone(), result: move result }
+    resolve_child_receipt(db, parent, settlement)?
+    .Terminal { observation: RaceObservation { member: snapshot.member.clone(), settlement: move settlement } }
+}
+
+priv fn reconcile_race(db: smithers.sqlite.Connection, parent: str, launch: RaceLaunch) -> RaceChoice
+    needs { RaceDecision, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let snapshots = race_snapshots(db, parent, launch.id)?
+    if snapshots.len() != launch.members.len() {
+        return .Closed { result: RaceResult { outcome: "fatal", value: "null", decided: [], fault: .Some("missing_member_binding") } }
+    }
+    let observations: Vec<RaceObservation> = []
+    for snapshot in snapshots {
+        match member_evidence(db, parent, launch, snapshot)? {
+            .Open => (),
+            .Terminal { observation } => observations.push(observation.clone()),
+            .Invalid { fault } => {
+                // Any decision from the committed prefix took place before this observation.
+                let prefix = RaceDecision.choose(launch, observations)
+                if prefix is .Closed { return move prefix }
+                let names: Vec<str> = []
+                for observation in observations { names.push(observation.member.clone()) }
+                return .Closed { result: RaceResult {
+                    outcome: "fatal", value: "null", decided: move names, fault: .Some(fault.clone()),
+                    fault_member: .Some(snapshot.member.clone()),
+                } }
+            },
+        }
+    }
+    RaceDecision.choose(launch, observations)
+}
+
+priv fn persist_race(db: smithers.sqlite.Connection, parent: str, launch: RaceLaunch, result: RaceResult, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_blood_races SET result_json=?3 WHERE parent_id=?1 AND race_id=?2
+          AND result_json IS NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(launch.id.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(std.json.encode(result)))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+    for member in launch.members {
+        let _ = cancel_in(db, member.launch.child_id, now)?
+    }
+}
+
+priv fn await_race(path: str, parent: str, owner: Owner, launch: RaceLaunch, now: u64) -> RaceOutcome
+    needs { RaceDecision, Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe,
+        std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, parent)? else { return .FenceLost }
+    if row.status != "running" || row.owner != .Some(owner.clone()) || !Consensus.holds(db, parent, owner)? {
+        return .FenceLost
+    }
+    if row.cancel_requested_at_ms.is_some() { return .CancelRequested }
+    let marker = WaitMarker { reason: race_wait_reason, token: .Some(launch.id.clone()) }
+    ensure_races(db)?
+    if race_record(db, parent, launch.id)? is .Some(prior) {
+        if prior.key != launch.key { return .PlanChanged }
+        if prior.result is .Some(result) {
+            let decoded = try { std.json.decode<RaceResult>(result)? } catch {
+                std.json.Bad { .. } => fail RunStoreError.DecodeFailed,
+            }
+            finish_child_read(db, parent, owner, marker)?
+            return .Resolved { result: move decoded }
+        }
+        if reconcile_race(db, parent, launch)? is .Closed { result } {
+            persist_race(db, parent, launch, result, now)?
+            finish_child_read(db, parent, owner, marker)?
+            return .Resolved { result: result.clone() }
+        }
+    } else {
+        create_race(db, parent, launch, now)?
+    }
+    let previous = read_position(db)?
+    park_owned_wait(db, parent, owner, marker)?
+    release_transition(db, parent, row, owner, now)?
+    let _ = revision_published(db, parent, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Parked { token: launch.id.clone() }
+}
+
+priv const race_ready_query: str = """
+    NOT EXISTS (
+      SELECT 1 FROM main.flows_blood_races AS race
+      WHERE race.parent_id=r.run_id AND race.race_id=r.waiting_token
+    ) OR EXISTS (
+      SELECT 1 FROM main.flows_blood_races AS race
+      WHERE race.parent_id=r.run_id AND race.race_id=r.waiting_token AND race.result_json IS NOT NULL
+    ) OR EXISTS (
+      SELECT 1 FROM main.flows_blood_race_members AS m
+      LEFT JOIN main.flows_runs AS child ON child.run_id=m.child_id AND child.parent_run_id=m.parent_id
+      LEFT JOIN main.flows_blood_child_receipts AS receipt ON receipt.parent_id=m.parent_id AND receipt.child_id=m.child_id
+      WHERE m.parent_id=r.run_id AND m.race_id=r.waiting_token AND (
+        receipt.child_id IS NULL OR (receipt.status IS NULL AND (
+          m.terminal_revision IS NOT NULL OR child.run_id IS NULL OR child.waiting_reason='quarantine'
+          OR child.status IN ('completed', 'failed', 'cancelled')
+        ))
+      )
+    ) OR (
+      SELECT count(*) FROM main.flows_blood_race_members AS m
+      WHERE m.parent_id=r.run_id AND m.race_id=r.waiting_token
+    ) <> (
+      SELECT race.member_count FROM main.flows_blood_races AS race
+      WHERE race.parent_id=r.run_id AND race.race_id=r.waiting_token
+    )
+    """;
+
+priv fn race_ready(db: smithers.sqlite.Connection, parent: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    if !has_races(db)? { return true }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 FROM main.flows_runs AS r WHERE r.run_id=? AND (${race_ready_query})
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.next(stmt)?
+}

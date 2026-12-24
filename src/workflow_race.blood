@@ -1,0 +1,220 @@
+namespace smithers.workflow;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct NamedChild {
+    pub name: str,
+    pub child: ChildProgram,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RaceProgram {
+    pub mode: str = "race",
+    pub count: u64 = 1,
+    pub members: Vec<NamedChild>,
+}
+
+priv fn prepare_race(parent: str, step: str, program: RaceProgram, depth: u64) -> smithers.run_store.RaceLaunch
+    needs { Actions, smithers.keys.Digest, std.sys.Random } fails { WorkflowError, std.sys.IoError } {
+    if !smithers.run_store.valid_race(program.mode, program.count, program.members.len()) { fail WorkflowError.InvalidDefinition }
+    let group: Vec<str> = ["blood-race/v1", parent.clone(), step.clone()]
+    let id = try { smithers.keys.derive_digest(std.json.encode(group))? } catch { _ => fail WorkflowError.PersistenceFailed }
+    let members: Vec<smithers.run_store.RaceMember> = []
+    let identities: Vec<str> = [program.mode.clone(), std.json.encode(program.count)]
+    for member in program.members {
+        if !smithers.run_store.durable_identifier(member.name) { fail WorkflowError.InvalidDefinition }
+        for prior in members {
+            if prior.name == member.name { fail WorkflowError.InvalidDefinition }
+        }
+        let child = try {
+            let payload = smithers.keys.derive_key(member.child.payload)?
+            let fields: Vec<str> = ["blood-race-member/v1", parent.clone(), step.clone(),
+                member.name.clone(), member.child.definition.name.clone(), move payload]
+            smithers.keys.derive_digest(std.json.encode(fields))?
+        } catch {
+            smithers.keys.KeyDerivationError.CanonicalizationFailed => fail WorkflowError.InvalidDefinition,
+            smithers.keys.KeyDerivationError.DigestFailed => fail WorkflowError.PersistenceFailed,
+        }
+        let launch = child_launch(move child, member.child, depth)?
+        identities.push(launch.child_id.clone())
+        identities.push(launch.workflow_key.clone())
+        members.push(smithers.run_store.RaceMember { name: member.name.clone(), launch: move launch })
+    }
+    let key = try { smithers.keys.derive_digest(std.json.encode(identities))? } catch { _ => fail WorkflowError.PersistenceFailed }
+    smithers.run_store.RaceLaunch { id: move id, key: move key, mode: program.mode.clone(), count: program.count,
+        members: move members }
+}
+
+pub layer smithers.run_store.RaceDecision.Workflow: smithers.run_store.RaceDecision {
+    fn choose(launch: smithers.run_store.RaceLaunch, observations: Vec<smithers.run_store.RaceObservation>)
+        -> smithers.run_store.RaceChoice {
+        let decided: Vec<str> = []
+        let successes: Vec<StepValue> = []
+        let failures = 0u64
+        for item in observations {
+            let outcome = race_member(item)
+            if outcome is .Fatal { fault } {
+                return .Closed { result: smithers.run_store.RaceResult {
+                    outcome: "fatal", value: "null", decided: move decided, fault: .Some(fault.clone()),
+                    fault_member: .Some(item.member.clone()),
+                } }
+            }
+            decided.push(item.member.clone())
+            if outcome is .Succeeded { value } {
+                if launch.mode == "race" || launch.mode == "any" {
+                    return close_race("success", value, decided, .None)
+                }
+                successes.push(StepValue { id: item.member.clone(), value: value.clone() })
+                if successes.len() == launch.count {
+                    let result = quorum_object(successes)
+                    if result is .Some(output) { return close_race("success", output, decided, .None) }
+                    return close_race("fatal", "null", decided, .Some("output_limit"))
+                }
+            } else if outcome is .Failed { cause } {
+                failures += 1
+                if launch.mode == "race" || failures > launch.members.len() - launch.count {
+                    return close_race("failure", cause, decided, .None)
+                }
+            }
+        }
+        .Open
+    }
+}
+
+priv enum RaceMemberOutcome { Succeeded { value: str }, Failed { cause: str }, Fatal { fault: str } }
+
+priv fn race_member(observed: smithers.run_store.RaceObservation) -> RaceMemberOutcome {
+    if observed.settlement.status == "cancelled" { return .Fatal { fault: "cancelled_member" } }
+    let result = try { child_settlement(observed.settlement, observed.member, result_budget)? } catch {
+        WorkflowError.OutputLimit => return .Fatal { fault: "output_limit" },
+        error => return .Fatal { fault: WorkflowError.diagnostic(error) },
+    }
+    if result is .Succeeded { value } { return .Succeeded { value: value.clone() } }
+    if result is .Failed { error } && race_typed_failure(error) { return .Failed { cause: error.clone() } }
+    .Fatal { fault: "non_decisive_member_failure" }
+}
+
+priv fn race_typed_failure(raw: str) -> bool {
+    let cause: AttemptCause = try { std.json.decode<AttemptCause>(raw)? } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let decisive = false
+    for reason in cause.reasons {
+        match reason.tag {
+            "Fail" => {
+                if reason.error.is_empty() { return false }
+                let tag = workflow_failure_tag(reason.error)
+                if tag == .Some("@smthrs/flow/InterpreterError") || tag == .Some("ChildCancelled") { return false }
+                decisive = true
+            },
+            "Interrupt" => (),
+            _ => return false,
+        }
+    }
+    decisive
+}
+
+priv fn quorum_object(successes: Vec<StepValue>) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let remaining = result_budget - 2
+    out.push_byte('{')
+    for index in 0..successes.len() {
+        let entry = successes[index]
+        let name = std.json.encode(entry.id)
+        let width = name.len() + entry.value.len() + if index == 0 { 1 } else { 2 }
+        if width > remaining { return .None }
+        remaining -= width
+        if index != 0 { out.push_byte(',') }
+        out.push_str(name)
+        out.push_byte(':')
+        out.push_str(entry.value)
+    }
+    out.push_byte('}')
+    try { .Some(out.into_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn close_race(outcome: str, value: str, decided: Vec<str>, fault: Option<str>) -> smithers.run_store.RaceChoice {
+    .Closed { result: smithers.run_store.RaceResult { outcome: outcome.clone(), value: value.clone(),
+        decided: decided.clone(), fault: fault.clone() } }
+}
+
+priv fn await_workflow_race(request: RunRequest, step: str, launch: smithers.run_store.RaceLaunch, remaining: u64)
+    -> DispatchResult needs { smithers.run_store.RaceWait } fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let outcome = try { smithers.run_store.RaceWait.await_or_start(request.run_id, request.owner, launch)? } catch {
+        smithers.run_store.RunStoreError.DecodeFailed => fail WorkflowError.InvalidResult,
+        _ => ?,
+    }
+    match move outcome {
+        .Parked { token } => .Parked { token: move token },
+        .CancelRequested => .Cancelled,
+        .FenceLost => fail WorkflowError.FenceLost,
+        .PlanChanged => fail WorkflowError.PlanChanged,
+        .Resolved { result } => match result.outcome {
+            "success" => .Succeeded { value: bounded_result(step, result.value, remaining)? },
+            "failure" => .Failed { error: bounded_result(step, result.value, remaining)? },
+            "fatal" => {
+                if result.fault == .Some("output_limit") { fail WorkflowError.OutputLimit }
+                fail WorkflowError.InvalidResult
+            },
+            _ => fail WorkflowError.InvalidResult,
+        },
+    }
+}
+
+test "workflow race selects the first deciding prefix" (seed: u64, mut tape: std.Tape) {
+    let mode = tape.pick(3)
+    let modes = ["race", "any", "quorum"]
+    let width = tape.pick(7) + 1
+    let target = if mode == 2 { tape.pick(width) + 1 } else { 1 }
+    let observed = tape.pick(width + 1)
+    let mask = tape.pick(128)
+    let parts: Vec<smithers.run_store.RaceMember> = []
+    let snapshots: Vec<smithers.run_store.RaceObservation> = []
+    let successes: Vec<u64> = []
+    let failures: Vec<u64> = []
+    for n in 0..width {
+        let member = "member-$n"
+        parts.push(smithers.run_store.RaceMember { name: member.clone(), launch: smithers.run_store.ChildLaunch {
+            child_id: "id-$n", workflow_key: "workflow", flow: "child", state: "{}",
+        } })
+        if n >= observed { continue }
+        let success = (mask & (1u64 << n)) != 0
+        let result = if success {
+            successes.push(n)
+            "{\"status\":\"completed\",\"outputs\":[{\"id\":\"answer\",\"value\":$n}]}"
+        } else {
+            failures.push(n)
+            "{\"status\":\"failed\",\"outputs\":[],\"cause\":{\"reasons\":[{\"_tag\":\"Fail\",\"error\":$n}]}}"
+        }
+        snapshots.push(smithers.run_store.RaceObservation { member: move member, settlement: smithers.run_store.ChildSettlement {
+            child_id: "id-$n", status: if success { "completed" } else { "failed" }, result: move result,
+        } })
+    }
+    let success_at = successes.get_cloned(target - 1) ?? width
+    let failure_at = failures.get_cloned(width - target) ?? width
+    let expected = if mode == 0 && observed > 0 { 0 } else { std.num.min(success_at, failure_at) }
+    provide { smithers.run_store.RaceDecision.Workflow } {
+        let actual = smithers.run_store.RaceDecision.choose(smithers.run_store.RaceLaunch {
+            id: "race-id", key: "race-key", mode: modes[mode].clone(), count: target, members: move parts,
+        }, snapshots)
+        if expected == width {
+            assert actual is .Open
+        } else if actual is .Closed { result } {
+            assert result.decided.len() == expected + 1 && result.decided[expected] == "member-$expected"
+            let succeeded = (mask & (1u64 << expected)) != 0
+            if !succeeded {
+                assert result.outcome == "failure"
+                assert result.value == "{\"reasons\":[{\"_tag\":\"Fail\",\"error\":$expected}]}"
+            } else if mode == 2 {
+                assert result.outcome == "success"
+                let json = smithers.canonical.parse(result.value)?
+                let .Object { keys, values } = json else { assert false; return }
+                assert keys.len() == target && values.len() == target
+                for n in 0..target { assert std.buf.view_of(keys)[n] == "member-${successes[n]}" }
+            } else {
+                assert result.outcome == "success" && result.value == "[{\"id\":\"answer\",\"value\":$expected}]"
+            }
+        } else { assert false }
+    }
+}
