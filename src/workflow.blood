@@ -26,6 +26,7 @@ pub enum WorkflowError {
     InvalidResult, OutputLimit, PersistenceFailed, ClockUnavailable,
     WaitForRequestInvalid { code: WaitFailure },
     SleepRequestInvalid { code: SleepFailure },
+    HumanTaskRequestInvalid { code: smithers.human_task.TaskError },
     CleanupFailed { error: smithers.run_store.RunStoreError },
 }
 
@@ -44,6 +45,7 @@ pub fn WorkflowError.diagnostic(error: WorkflowError) -> str {
         .CleanupFailed { .. } => "cleanup_failed",
         .WaitForRequestInvalid { code } => "wait_for_request_invalid ${code.label()}",
         .SleepRequestInvalid { code } => "sleep_request_invalid ${code.label()}",
+        .HumanTaskRequestInvalid { code } => "human_task_request_invalid ${code.label()}",
     }
 }
 
@@ -163,6 +165,7 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
     let inputs: Vec<str> = []
     let waits: Vec<Option<Suspension>> = []
     let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let reviews: std.SecureMap<str, u64> = std.SecureMap.new()?
     for index in 0..definition.steps.len() {
         let step = definition.steps[index]
         if !smithers.run_store.durable_identifier(step.node.id) || !smithers.run_store.durable_identifier(step.action) {
@@ -189,6 +192,13 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
             "system/wait-for" => .Some(Suspension.Event { address: wait_target(input, definition.name, run_id)? }),
             "system/sleep" => .Some(Suspension.Timer { timer: timer_target(input, TimerSite { flow: definition.name.clone(),
                 run_id: run_id.clone(), step: step.node.id.clone() })? }),
+            "system/human-task" => {
+                let task = review_task(input, definition.name, run_id)?
+                if reviews.get_cloned_str(task.name) is .Some(prior) {
+                    if inputs[prior] != input { fail WorkflowError.HumanTaskRequestInvalid { code: .AddressConflict } }
+                } else { reviews.insert(task.name.clone(), index) }
+                .Some(Suspension.Review { task: move task })
+            },
             _ => .None,
         })
         positions.insert(step.node.id.clone(), index)
@@ -196,6 +206,7 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
         declarations.push(move declaration)
         inputs.push(move input)
     }
+    if review_event_conflict(waits.view_of(), reviews) { fail WorkflowError.HumanTaskRequestInvalid { code: .AddressConflict } }
     let key = try { smithers.keys.derive_key(std.json.encode(PlanMaterial {
         definition: definition.clone(), declarations: declarations.clone(),
     }))? } catch { _ => fail WorkflowError.InvalidDefinition }
@@ -242,7 +253,8 @@ priv fn claim(request: RunRequest, row: smithers.run_store.Metadata) needs { smi
 
 pub fn run(request: RunRequest) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let prepared = prepare(request.definition, request.run_id)?
     let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
@@ -287,7 +299,7 @@ pub fn run(request: RunRequest) -> RunResult
 
 priv fn drive_owned(request: RunRequest, state: RunState, move prepared: Prepared, original: str) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, smithers.run_store.ReviewWait,
         ActionLease, std.tasks.Tasks, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let .Some(owned) = smithers.run_store.RunStore.document(request.run_id)? else { fail WorkflowError.FenceLost }
@@ -361,7 +373,8 @@ priv struct StepFailure { step: str, cause: str, position: u64 = 0 }
 
 priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, ActionLease, std.tasks.Tasks, std.sys.Clock }
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, ActionLease, std.tasks.Tasks, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     if stream_eligible(request.definition, prepared.declarations, prepared.policy) {
         let result = drive_stream(request, move prepared)?
@@ -416,6 +429,9 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
                 .Sleeping { wake_at } => {
                     return RunResult { status: "suspended", outputs: move outputs, wake_at: .Some(wake_at) }
                 },
+                .ReviewParked { token, due } => {
+                    return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token), wake_at: due }
+                },
                 .Cancelled => {
                     if parallel.is_none() {
                         return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })?
@@ -438,7 +454,8 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
 }
 
 priv enum DispatchResult {
-    Succeeded { value: str }, Failed { error: str }, Parked { token: str }, Sleeping { wake_at: u64 }, Cancelled, Skipped,
+    Succeeded { value: str }, Failed { error: str }, Parked { token: str }, Sleeping { wake_at: u64 },
+    ReviewParked { token: str, due: Option<u64> }, Cancelled, Skipped,
 }
 
 priv struct AttemptBinding {

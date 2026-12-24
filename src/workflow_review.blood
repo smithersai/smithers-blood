@@ -1,0 +1,129 @@
+namespace smithers.workflow;
+
+const max_retained_rejections: u64 = 8192;
+
+priv struct ReviewRejections {
+    pub entries: Vec<str> = [],
+    pub units: u64 = 0,
+    pub omitted: u64 = 0,
+}
+
+priv fn retain_review_rejection(mut history: ReviewRejections, reason: str, attempt: u64) fails { WorkflowError } {
+    let entry = "attempt $attempt: $reason"
+    let size = std.utf16.utf8_to_utf16(entry).len()
+    if history.omitted == 0 && history.units + size <= max_retained_rejections {
+        history.entries.push(move entry)
+        history.units += size
+        return
+    }
+    if history.omitted > 0 {
+        let previous = try { history.entries.pop()? } catch { std.NotFound { .. } => fail WorkflowError.PersistenceFailed }
+        history.units -= previous.len()
+    }
+    history.omitted += 1
+    let summary = "${history.omitted} further rejections were omitted."
+    while history.units + summary.len() > max_retained_rejections {
+        let discarded = try { history.entries.pop()? } catch { std.NotFound { .. } => fail WorkflowError.PersistenceFailed }
+        history.units -= std.utf16.utf8_to_utf16(discarded).len()
+        history.omitted += 1
+        summary = "${history.omitted} further rejections were omitted."
+    }
+    history.units += summary.len()
+    history.entries.push(move summary)
+}
+
+priv fn review_failure(task: smithers.human_task.Task, step: str, code: str, attempts: u64,
+    history: ReviewRejections, message: str, remaining: u64) -> DispatchResult fails { WorkflowError } {
+    let failure = smithers.human_task.HumanTaskFailed { code: code.clone(), task: task.name.clone(), attempts,
+        rejections: history.entries.clone(), message: message.clone() }
+    .Failed { error: bounded_result(step, std.json.encode(failure), remaining)? }
+}
+
+priv fn await_workflow_review(owner: smithers.run_store.Owner, task: smithers.human_task.Task,
+    flow: str, run_id: str, step: str, remaining: u64) -> DispatchResult needs { smithers.run_store.ReviewWait }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let history = ReviewRejections {}
+    for attempt in 1..task.attempts + 1 {
+        let site = smithers.run_store.ReviewSite { flow: flow.clone(), run_id: run_id.clone(), attempt }
+        match smithers.run_store.ReviewWait.await_or_park(owner, task, site)? {
+            .Parked { token, due } => return .ReviewParked { token: move token, due },
+            .Answered { value } => return .Succeeded { value: bounded_result(step, value, remaining)? },
+            .Rejected { reason } => { retain_review_rejection(mut history, reason, attempt)? },
+            .TimedOut => return review_failure(task, step, "timeout", attempt, history, task.timeout_message(), remaining)?,
+            .InvalidDeadline => return review_failure(task, step, "request_invalid", 0, history,
+                "system/human-task requires a non-negative deadline within the safe epoch range.", remaining)?,
+            .CancelRequested => return .Cancelled,
+            .FenceLost => fail WorkflowError.FenceLost,
+        }
+    }
+    let message = "\"${task.name}\" was asked ${task.attempts} times without an answer it could accept."
+    review_failure(task, step, "rejected", task.attempts, history, message, remaining)?
+}
+
+priv fn review_task(input: str, flow: str, run_id: str) -> smithers.human_task.Task fails { WorkflowError } {
+    let task = try { smithers.human_task.Task.parse(input)? } catch {
+        code => fail WorkflowError.HumanTaskRequestInvalid { code },
+    }
+    let address = task.address(flow, run_id, task.attempts)
+    let _ = try { smithers.deferred.encode_token(address)? } catch {
+        _ => fail WorkflowError.HumanTaskRequestInvalid { code: .Payload },
+    }
+    if task.timeout.is_some() {
+        let .Some(timer) = smithers.human_task.timer_address(address) else { fail WorkflowError.InvalidDefinition }
+        let race = smithers.deferred.Address { flow: flow.clone(), run_id: run_id.clone(),
+            name: "raceAll/HumanTask/${task.name}#${task.attempts}" }
+        if !smithers.deferred.valid(timer) || !smithers.deferred.valid(race) {
+            fail WorkflowError.HumanTaskRequestInvalid { code: .Payload }
+        }
+    }
+    move task
+}
+
+priv fn review_event_conflict(waits: [Option<Suspension>], reviews: std.SecureMap<str, u64>) -> bool {
+    if reviews.is_empty() { return false }
+    for wait in waits {
+        if wait is .Some(.Event { address }) {
+            if address.name.starts_with("raceAll/HumanTask/") || address.name.starts_with("DurableClock/HumanTask/") {
+                return true
+            }
+            if smithers.human_task.addressed_task(address.name) is .Some(name) &&
+                reviews.get_cloned_str(name) is .Some(index) && waits[index] is .Some(.Review { task }) &&
+                task.conflicts_with_event(address.name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "workflow review retained rejection text matches a bounded prefix and omission count" (seed: u64, mut tape: std.Tape) {
+    let count = tape.pick(20)
+    let repeats = [1u64, 32u64, 255u64, 767u64][tape.pick(4)]
+    let symbol = if tape.pick(2) == 0 { "x" } else { "🚢" }
+    let reason = std.text.repeat(symbol, repeats)
+    let reason_units = repeats * (if symbol == "x" { 1 } else { 2 })
+    let history = ReviewRejections {}
+    let sizes: Vec<u64> = []
+    let used = 0u64
+    for index in 1..count + 1 {
+        retain_review_rejection(mut history, reason, index)?
+        let weight = "attempt $index: ".len() + reason_units
+        sizes.push(weight)
+        used += weight
+    }
+    let kept = count
+    if used > max_retained_rejections {
+        while kept > 0 && used + "${count - kept} further rejections were omitted.".len() > max_retained_rejections {
+            kept -= 1
+            used -= sizes[kept]
+        }
+    }
+    assert history.omitted == count - kept
+    assert history.entries.len() == kept + (if kept < count { 1 } else { 0 })
+    for index in 0..kept {
+        let attempt = index + 1
+        assert history.entries[index] == "attempt $attempt: $reason"
+    }
+    if kept < count { assert history.entries[kept] == "${count - kept} further rejections were omitted." }
+    assert history.units <= max_retained_rejections
+}

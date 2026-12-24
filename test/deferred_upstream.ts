@@ -149,6 +149,34 @@ try {
       WHERE execution_id = ?`).get(request.runId) as { consumed_at_ms: number | null }
     assert.equal(typeof consumed.consumed_at_ms, "number")
 
+    const reviewRun = "engine-migrated-native-review"
+    const reviewRequest = { runId: reviewRun, hostId: request.hostId, definition: {
+      name: address.flowName,
+      steps: [{ node: { id: "approval", kind: "step", priority: 0, dependsOn: [] },
+        action: "system/human-task", input: { name: "deploy", kind: "confirm", prompt: "Release?", timeoutMs: 15000 } }],
+    } }
+    const nativeReview = drive(reviewRequest)
+    const expectedApproval = { flowName: address.flowName, executionId: reviewRun,
+      deferredName: HumanTask.deferred("deploy", 1).name }
+    assert.equal(nativeReview.waitingToken, new DurableDeferred.TokenParsed(expectedApproval).asToken)
+    const nativeRequest = Option.getOrThrow(await engine((state) => state.waiting(reviewRun)))
+    assert.deepEqual(nativeRequest, { runId: reviewRun, reason: "approval", token: nativeReview.waitingToken,
+      wakeAt: nativeReview.wakeAt,
+      request: { task: "human", name: "deploy", kind: "confirm", prompt: "Release?", attempt: 1, maxAttempts: 10 } })
+    const replyByJavaScript = await engine((state) => state.completeDeferred({
+      ...expectedApproval, exit: Exit.succeed(true), completedAtMs: Date.now(),
+    }))
+    assert.equal(replyByJavaScript._tag, "Completed")
+    assert.deepEqual(drive({ runId: reviewRun, hostId: request.hostId }), {
+      status: "completed", outputs: [{ id: "approval", value: true }],
+    })
+    const raceAnswer = Option.getOrThrow(await engine((state) => state.deferred({
+      ...expectedApproval, deferredName: "raceAll/HumanTask/deploy#1",
+    })))
+    assert.deepEqual(encoded(raceAnswer.exit), encoded(Schema.encodeSync(exitSchema)(
+      Exit.succeed({ _tag: "answered", value: true }),
+    )))
+
     const timerRun = "engine-migrated-timer"
     const sleep = { runId: timerRun, hostId: request.hostId, definition: {
       name: address.flowName,

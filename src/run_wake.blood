@@ -10,10 +10,13 @@ pub struct WakeRequest {
 }
 
 @derive(Copy, Eq)
-pub enum WakeReason { Pending, Cancel, Event, Timer, Released }
+pub enum WakeReason { Pending, Cancel, Event, Timer, Approval, Released }
 
 pub fn WakeReason.label(reason: WakeReason) -> str {
-    match reason { .Pending => "pending", .Cancel => "cancel", .Event => "event", .Timer => "timer", .Released => "released" }
+    match reason {
+        .Pending => "pending", .Cancel => "cancel", .Event => "event", .Timer => "timer",
+        .Approval => "approval", .Released => "released",
+    }
 }
 
 @derive(std.Json)
@@ -57,7 +60,10 @@ priv fn wake_reason(status: str, cancelled: bool, reason: Option<str>, proved: b
     if status == "pending" { return .Some(.Pending) }
     if reason == .Some("released") { return .Some(.Released) }
     if !proved { return .None }
-    match reason { .Some("timer") => .Some(.Timer), .Some("event") => .Some(.Event), _ => .None }
+    match reason {
+        .Some("timer") => .Some(.Timer), .Some("event") => .Some(.Event), .Some("approval") => .Some(.Approval),
+        _ => .None,
+    }
 }
 
 priv fn ready_page(path: str, request: WakeRequest, now: u64) -> WakePage
@@ -81,8 +87,8 @@ priv fn ready_in(db: smithers.sqlite.Connection, request: WakeRequest, now: u64)
           AND json_type(r.state_json, '$.bloodWorkflow') = 'text'
           AND (r.status = 'pending' OR (r.status = 'suspended' AND (
             r.cancel_requested_at_ms IS NOT NULL OR r.waiting_reason = 'released'
-            OR (r.waiting_reason = 'timer' AND r.waiting_wake_at_ms <= ?2)
-            OR (r.waiting_reason = 'event' AND EXISTS (
+            OR (r.waiting_reason IN ('timer','approval') AND r.waiting_wake_at_ms <= ?2)
+            OR (r.waiting_reason IN ('event','approval') AND EXISTS (
                 SELECT 1 FROM main.flows_deferred_completions d
                 WHERE d.execution_id = r.run_id AND d.flow_name = json_extract(r.state_json, '$.flowName')
                   AND d.consumed_at_ms IS NULL
@@ -123,6 +129,7 @@ priv fn read_candidate(db: smithers.sqlite.Connection, stmt: smithers.sqlite.Sta
     let exact = match reason {
         .Some("event") => has_event_reply(db, address)?,
         .Some("timer") => has_timer_deadline(db, address, smithers.sqlite.natural(stmt, 4)?, now)?,
+        .Some("approval") => has_approval_reply(db, address, smithers.sqlite.natural(stmt, 4)?, now)?,
         _ => false,
     }
     if wake_reason(status, cancelled, reason, exact) is .Some(action) {
@@ -146,8 +153,21 @@ priv fn has_event_reply(db: smithers.sqlite.Connection, address: smithers.deferr
 
 priv fn has_timer_deadline(db: smithers.sqlite.Connection, address: smithers.deferred.Address, wake: Option<u64>, now: u64) -> bool
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    if !address.name.starts_with("DurableClock/Sleep/") { return false }
+    has_named_deadline(db, address, wake, now)?
+}
+
+priv fn has_approval_reply(db: smithers.sqlite.Connection, address: smithers.deferred.Address, wake: Option<u64>, now: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let .Some(timer) = smithers.human_task.timer_address(address) else { return false }
+    if has_event_reply(db, address)? { return true }
+    has_named_deadline(db, timer, wake, now)?
+}
+
+priv fn has_named_deadline(db: smithers.sqlite.Connection, address: smithers.deferred.Address, wake: Option<u64>, now: u64) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
     let .Some(due) = wake else { return false }
-    if due > now || !address.name.starts_with("DurableClock/Sleep/") { return false }
+    if due > now { return false }
     let clock = address.name[13..address.name.len()]
     let stmt = smithers.sqlite.prepare(db, """
         SELECT 1 FROM main.flows_clock_deadlines
@@ -166,10 +186,10 @@ test "workflow wake candidates require parked evidence with cancellation priorit
     let index = tape.pick(6)
     let flags = tape.pick(8)
     let state = ["pending", "suspended", "running", "completed", "failed", "cancelled"][index]
-    let kind = tape.pick(5)
+    let kind = tape.pick(6)
     let reason: Option<str> = match kind {
         0 => .Some("event"), 1 => .Some("timer"), 2 => .Some("released"),
-        3 => .Some("quarantine"), _ => .None,
+        3 => .Some("quarantine"), 4 => .Some("approval"), _ => .None,
     }
     let expect: Option<WakeReason> = match (index, flags, kind) {
         (0 | 1, 2 | 3 | 6 | 7, _) => .Some(.Cancel),
@@ -177,6 +197,7 @@ test "workflow wake candidates require parked evidence with cancellation priorit
         (1, _, 2) => .Some(.Released),
         (1, 4 | 5, 0) => .Some(.Event),
         (1, 4 | 5, 1) => .Some(.Timer),
+        (1, 4 | 5, 4) => .Some(.Approval),
         _ => .None,
     }
     assert wake_reason(state, flags & 2 != 0, reason, flags & 4 != 0) == expect

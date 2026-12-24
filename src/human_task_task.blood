@@ -1,0 +1,169 @@
+namespace smithers.human_task;
+
+pub const tag: str = "system/human-task";
+const max_task_name_bytes: u64 = 1024;
+const max_prompt_bytes: u64 = 64 * 1024;
+const default_attempts: u64 = 10;
+
+@derive(Copy)
+pub enum TaskError { Payload, Options, Schema, Principals, Attempts, Deadline, AddressConflict }
+
+pub fn TaskError.label(error: TaskError) -> str {
+    match error {
+        .Payload => "payload", .Options => "options", .Schema => "schema", .Principals => "principals",
+        .Attempts => "attempts", .Deadline => "deadline", .AddressConflict => "address_conflict",
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TaskInput {
+    pub name: str,
+    pub kind: str,
+    pub prompt: str,
+    @std.Json(raw: true)
+    pub options: str = "",
+    @std.Json(raw: true)
+    pub schema: str = "",
+    @std.Json(raw: true, rename: "allowedPrincipals")
+    pub principals: str = "",
+    @std.Json(raw: true, rename: "timeoutMs")
+    pub timeout: str = "",
+    @std.Json(raw: true, rename: "maxAttempts")
+    pub attempts: str = "",
+}
+
+@derive(std.Json)
+priv struct QuestionDocument {
+    pub task: str = "human",
+    pub name: str,
+    pub kind: str,
+    pub prompt: str,
+    pub attempt: u64,
+    @std.Json(rename: "maxAttempts")
+    pub max_attempts: u64,
+    @std.Json(raw: true, omit_empty: true)
+    pub options: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    pub schema: str = "",
+    @std.Json(raw: true, rename: "allowedPrincipals", omit_empty: true)
+    pub principals: str = "",
+}
+
+pub struct Task {
+    pub name: str,
+    pub attempts: u64,
+    pub timeout: Option<f64>,
+    pub request: Request,
+    priv payload: TaskInput,
+}
+
+@derive(std.Json)
+pub struct HumanTaskFailed {
+    @std.Json(rename: "_tag")
+    pub tag: str = "@smthrs/flow/HumanTaskFailed",
+    pub code: str,
+    pub task: str,
+    pub attempts: u64,
+    pub rejections: Vec<str>,
+    pub message: str,
+}
+
+priv fn parse_timeout(raw: str) -> Option<f64> fails { TaskError } {
+    if raw.is_empty() { return .None }
+    let millis = try { std.json.decode<f64>(raw)? } catch { std.json.Bad { .. } => fail TaskError.Deadline }
+    if !std.f64.is_finite(millis) || millis < 0.0 || millis > 9007199254740991.0 { fail TaskError.Deadline }
+    .Some(millis)
+}
+
+priv fn parse_attempts(raw: str) -> u64 fails { TaskError } {
+    if raw.is_empty() { return default_attempts }
+    let count = try { std.json.decode<f64>(raw)? } catch { std.json.Bad { .. } => fail TaskError.Attempts }
+    if !(count >= 1.0 && count <= max_attempt_budget.to_f64() && std.f64.ceil(count) == count) {
+        fail TaskError.Attempts
+    }
+    count.to_u64()
+}
+
+priv fn parse_options(raw: str, kind: Kind) -> Option<std.json.Value> fails { TaskError } {
+    if raw.is_empty() {
+        if kind is .Select || kind is .Rank { fail TaskError.Options }
+        return .None
+    }
+    let option = try { parse_value(raw)? } catch { _ => fail TaskError.Options }
+    let .List { items } = option else { fail TaskError.Options }
+    if items.len() > max_options { fail TaskError.Options }
+    let names: Vec<str> = []
+    for item in std.buf.view_of(items) {
+        let .Str { value: name } = item else { fail TaskError.Options }
+        if name.len() + 2 > max_option_bytes || smithers.canonical.encoded_text_bytes(name) > max_option_bytes {
+            fail TaskError.Options
+        }
+        names.push(name.clone())
+    }
+    if (kind is .Select || kind is .Rank) && names.is_empty() { fail TaskError.Options }
+    if kind is .Rank && duplicate(names.view_of()) { fail TaskError.Options }
+    .Some(move option)
+}
+
+priv fn parse_principals(raw: str) -> bool {
+    if raw.is_empty() { return true }
+    let allowed = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return false }
+    if allowed.is_empty() || allowed.len() > max_allowed_principals { return false }
+    for principal in allowed { if !valid_principal(principal) { return false } }
+    true
+}
+
+pub fn Task.parse(raw: str) -> Task fails { TaskError } {
+    let payload = try { std.json.decode<TaskInput>(raw)? } catch { std.json.Bad { .. } => fail TaskError.Payload }
+    if smithers.canonical.encoded_text_bytes(payload.name) > max_task_name_bytes ||
+        smithers.canonical.encoded_text_bytes(payload.prompt) > max_prompt_bytes { fail TaskError.Payload }
+    let kind = try { Kind.parse(payload.kind)? } catch { _ => fail TaskError.Payload }
+    let options = parse_options(payload.options, kind)?
+    let schema: Option<std.json.Value> = if payload.schema.is_empty() { .None } else {
+        if !(kind is .Json) { fail TaskError.Schema }
+        let value = try { parse_value(payload.schema)? } catch { _ => fail TaskError.Schema }
+        if validate_schema(value).is_some() { fail TaskError.Schema }
+        .Some(move value)
+    }
+    if !parse_principals(payload.principals) { fail TaskError.Principals }
+    let attempts = parse_attempts(payload.attempts)?
+    let timeout = parse_timeout(payload.timeout)?
+    Task { name: payload.name.clone(), attempts, timeout, request: Request { kind, options: move options, schema: move schema },
+        payload: move payload }
+}
+
+pub fn Task.question(task: Task, attempt: u64) -> str {
+    std.json.encode(QuestionDocument { name: task.name.clone(), kind: task.payload.kind.clone(), prompt: task.payload.prompt.clone(),
+        attempt, max_attempts: task.attempts, options: task.payload.options.clone(), schema: task.payload.schema.clone(),
+        principals: task.payload.principals.clone() })
+}
+
+pub fn Task.address(task: Task, flow: str, run_id: str, attempt: u64) -> smithers.deferred.Address {
+    smithers.deferred.Address { flow: flow.clone(), run_id: run_id.clone(), name: "WaitFor/${task.name}#$attempt" }
+}
+
+pub fn Task.conflicts_with_event(task: Task, name: str) -> bool {
+    if name == "DurableClock/HumanTask/${task.name}/timeout" { return true }
+    let race = "raceAll/HumanTask/${task.name}#"
+    if name.starts_with(race) { return true }
+    let .Some(point) = task_point(name) else { return false }
+    point.name == task.name && point.attempt <= task.attempts
+}
+
+pub fn timer_address(approval: smithers.deferred.Address) -> Option<smithers.deferred.Address> {
+    let .Some(point) = task_point(approval.name) else { return .None }
+    .Some(smithers.deferred.Address { flow: approval.flow.clone(), run_id: approval.run_id.clone(),
+        name: "DurableClock/HumanTask/${point.name}/timeout" })
+}
+
+pub fn addressed_task(name: str) -> Option<str> {
+    let .Some(point) = task_point(name) else { return .None }
+    .Some(move point.name)
+}
+
+pub fn Task.timeout_message(task: Task) -> str {
+    "Nobody answered \"${task.name}\" within ${task.payload.timeout} ms."
+}
+
+pub fn answer_budget_complaint(value: std.json.Value) -> Option<str> { admit_json(value) }
