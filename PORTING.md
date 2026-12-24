@@ -51,7 +51,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/model` | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding, finite JSON tool arguments, and a direct Anthropic Messages route with credential injection and streaming HTTP | Other provider protocols and credential stores, route selection, bounded retries, and quota scheduling |
 | `@smthrs/model-host` | | Provider-neutral execution, durable chat, streaming and cancellation |
 | `@smthrs/plugin` | | Native plugin resolution, injected hooks, and configuration execution |
-| `@smthrs/registry` | Local discovery preview, measured Markdown descriptors and prompts, delegation narrowing, and effect authority projection | Bulk discovery with composed descriptors, module descriptors, schema publishing, registry resolution, and authored workflow execution |
+| `@smthrs/registry` | Local discovery preview, measured Markdown descriptors and prompts, declaration and execution digests, approval-bound delegate invocation, and effect authority projection | Bulk discovery with composed descriptors, module descriptors, schema publishing, registry resolution, and delegate dispatch through the engine |
 | `@smthrs/eval-agent` | | Offline agent regression and character evaluation |
 | `@smthrs/eval-swebench` | | Native harness integration and the published benchmark scoring workflow |
 | `@smthrs/scorers` | | Durable observations and typed workflow scorers |
