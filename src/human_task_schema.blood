@@ -1,0 +1,218 @@
+namespace smithers.human_task;
+
+const max_schema_depth: u64 = 32;
+const max_schema_nodes: u64 = 512;
+
+priv fn at(path: [str]) -> str {
+    if path.is_empty() { return "the answer" }
+    "\"${truncated(join_path(path, 0))}\""
+}
+
+priv fn at_child(path: [str], segment: str) -> str {
+    let child = child_path(path, segment)
+    at(child.view_of())
+}
+
+priv fn duplicate(values: [str]) -> bool {
+    let ordered: Vec<str> = []
+    for value in values { ordered.push(value.clone()) }
+    ordered.sort_by { left, right => std.text.cmp(left, right) }
+    for index in 1..ordered.len() {
+        if ordered[index - 1] == ordered[index] { return true }
+    }
+    false
+}
+
+priv fn type_phrase(name: str) -> Option<str> {
+    match name {
+        "object" => .Some("an object"),
+        "array" => .Some("an array"),
+        "integer" => .Some("an integer"),
+        "number" => .Some("a number"),
+        "string" => .Some("a string"),
+        "boolean" => .Some("a boolean"),
+        "null" => .Some("null"),
+        _ => .None,
+    }
+}
+
+priv fn validate_required(required: std.json.Value, path: [str]) -> Option<str> {
+    let child = child_path(path, "required")
+    let .List { items } = required else { return .Some("${at(child.view_of())} is not an array.") }
+    let names: Vec<str> = []
+    for index in 0..items.len() {
+        let .Str { value: name } = items[index] else {
+            return .Some("${at_child(child.view_of(), "$index")} is not a string.")
+        }
+        names.push(name.clone())
+    }
+    if duplicate(names.view_of()) { return .Some("${at(child.view_of())} contains a duplicate property name.") }
+    .None
+}
+
+priv fn validate_schema_at(schema: std.json.Value, path: [str], depth: u64, mut visited: u64) -> Option<str> {
+    if depth > max_schema_depth { return .Some("${at(path)} exceeds the maximum JSON Schema depth of $max_schema_depth.") }
+    visited += 1
+    if visited > max_schema_nodes { return .Some("${at(path)} exceeds the maximum JSON Schema node count of $max_schema_nodes.") }
+    let .Object { keys, .. } = schema else {
+        return .Some("${at(path)} is described by something that is not a JSON Schema object.")
+    }
+    for member in members(std.buf.view_of(keys)) {
+        match member.key {
+            "type" | "enum" | "properties" | "required" | "items" | "nullable" | "description" | "title" => (),
+            _ => return .Some("${at(path)} uses the unsupported JSON Schema keyword \"${truncated(member.key)}\"."),
+        }
+    }
+    if field(schema, "enum") is .Some(enumeration) {
+        let .List { items } = enumeration else { return .Some("${at(path)} declares an \"enum\" that is not an array.") }
+        if items.len() == 0 { return .Some("${at(path)} declares an empty \"enum\".") }
+    }
+    if field(schema, "required") is .Some(required) {
+        if validate_required(required, path) is .Some(complaint) { return .Some(move complaint) }
+    }
+    if field(schema, "nullable") is .Some(nullable) && !(nullable is .Bool { .. }) {
+        return .Some("${at_child(path, "nullable")} is not a boolean.")
+    }
+    if field(schema, "type") is .Some(kind) {
+        if !(kind is .Str { value: name } && type_phrase(name).is_some()) {
+            return .Some("${at(path)} declares the unsupported JSON Schema type ${render(kind)}.")
+        }
+    }
+    for keyword in ["description", "title"] {
+        if field(schema, keyword) is .Some(annotation) && !(annotation is .Str { .. }) {
+            return .Some("${at_child(path, keyword)} is not a string.")
+        }
+    }
+    if field(schema, "properties") is .Some(properties) {
+        let .Object { keys, values } = properties else {
+            return .Some("${at(path)} declares \"properties\" that is not an object.")
+        }
+        for member in members(std.buf.view_of(keys)) {
+            let child = child_path(path, member.key)
+            if validate_schema_at(values[member.last], child.view_of(), depth + 1, mut visited) is .Some(problem) {
+                return .Some(move problem)
+            }
+        }
+    }
+    if field(schema, "items") is .Some(items) {
+        let child = child_path(path, "items")
+        return validate_schema_at(items, child.view_of(), depth + 1, mut visited)
+    }
+    .None
+}
+
+pub fn validate_schema(schema: std.json.Value) -> Option<str> {
+    if admit_json(schema) is .Some(problem) { return .Some(move problem) }
+    let visited = 0u64
+    validate_schema_at(schema, [], 0, mut visited)
+}
+
+priv fn matches_type(value: std.json.Value, name: str) -> bool {
+    match name {
+        "object" => value is .Object { .. },
+        "array" => value is .List { .. },
+        "integer" => {
+            let .Number { value: number } = value else { return false }
+            let text = try { smithers.json_decimal(number.text)? } catch { smithers.JsonNumberError {} => return false }
+            // Canonical positive exponents start at 10^21, where every finite
+            // binary64 value represents an integer.
+            text != "null" && (text.contains("e+") || (!text.contains(".") && !text.contains("e-")))
+        },
+        "number" => value is .Number { .. },
+        "string" => value is .Str { .. },
+        "boolean" => value is .Bool { .. },
+        "null" => value is .Null,
+        _ => false,
+    }
+}
+
+priv fn enum_key(value: std.json.Value) -> Option<str> {
+    try { .Some(smithers.canonical.encode(value)?) } catch {
+        smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+        smithers.canonical.CanonicalError.NonFinite | smithers.canonical.CanonicalError.ResourceLimit => .None,
+    }
+}
+
+priv fn enum_matches(value: std.json.Value, items: [std.json.Value]) -> bool {
+    let .Some(actual) = enum_key(value) else { return false }
+    for item in items {
+        if enum_key(item) is .Some(expected) && expected == actual { return true }
+    }
+    false
+}
+
+priv fn rendered_enum(items: [std.json.Value]) -> str {
+    let output = ""
+    let count = std.num.min(items.len(), max_diagnostic_units)
+    for index in 0..count {
+        if index > 0 { output.push(", ") }
+        output.push(render(items[index]))
+    }
+    truncated(output)
+}
+
+priv fn lookup_member(fields: [Member], name: str) -> Option<u64> {
+    let low = 0u64
+    let high = fields.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match std.text.cmp(fields[mid].key, name) {
+            .Less => { low = mid + 1 },
+            .Greater => { high = mid },
+            .Equal => return .Some(fields[mid].last),
+        }
+    }
+    .None
+}
+
+priv fn check_schema_at(value: std.json.Value, schema: std.json.Value, path: [str]) -> Option<str> {
+    if field(schema, "enum") is .Some(enumeration) && enumeration is .List { items } {
+        let allowed = std.buf.view_of(items)
+        if !enum_matches(value, allowed) { return .Some("${at(path)} must be one of ${rendered_enum(allowed)}.") }
+    }
+    let nullable = field(schema, "nullable")
+    if !(value is .Null && nullable is .Some(.Bool { value: true })) {
+        if field(schema, "type") is .Some(kind) && kind is .Str { value: name } && !matches_type(value, name) {
+            let phrase = type_phrase(name) ?? name
+            return .Some("${at(path)} must be $phrase.")
+        }
+    }
+    let required = field(schema, "required")
+    let properties = field(schema, "properties")
+    if value is .Object { keys, values } && (required.is_some() || properties.is_some()) {
+        let fields = members(std.buf.view_of(keys))
+        fields.sort_by { left, right => std.text.cmp(left.key, right.key) }
+        if required is .Some(.List { items }) {
+            for item in std.buf.view_of(items) {
+                if item is .Str { value: name } && lookup_member(fields.view_of(), name).is_none() {
+                    return .Some("${at(path)} is missing the required property \"${truncated(name)}\".")
+                }
+            }
+        }
+        if properties is .Some(.Object { keys: property_keys, values: property_schemas }) {
+            for member in members(std.buf.view_of(property_keys)) {
+                if lookup_member(fields.view_of(), member.key) is .Some(index) {
+                    let child = child_path(path, member.key)
+                    if check_schema_at(values[index], property_schemas[member.last], child.view_of()) is .Some(problem) {
+                        return .Some(move problem)
+                    }
+                }
+            }
+        }
+    }
+    if value is .List { items } && field(schema, "items") is .Some(element_schema) {
+        for index in 0..items.len() {
+            let child = child_path(path, "$index")
+            if check_schema_at(items[index], element_schema, child.view_of()) is .Some(problem) {
+                return .Some(move problem)
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_schema(value: std.json.Value, schema: std.json.Value) -> Option<str> {
+    if validate_schema(schema) is .Some(problem) { return .Some(move problem) }
+    if admit_json(value) is .Some(problem) { return .Some(move problem) }
+    check_schema_at(value, schema, [])
+}

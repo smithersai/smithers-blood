@@ -1,0 +1,149 @@
+namespace smithers.human_task;
+
+const max_options: u64 = 256;
+const max_option_bytes: u64 = 4096;
+pub const max_transport_bytes: u64 = 4 * 1024 * 1024;
+const max_transport_values: u64 = 100000;
+
+@derive(Copy)
+pub enum Kind { Ask, Confirm, Select, Rank, Json }
+
+pub struct Request {
+    pub kind: Kind,
+    pub options: Option<std.json.Value> = .None,
+    pub schema: Option<std.json.Value> = .None,
+}
+
+@derive(Copy)
+pub enum HumanAnswerInvalid { InvalidRequest, InvalidJson, InputLimit }
+
+pub fn HumanAnswerInvalid.label(error: HumanAnswerInvalid) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .InvalidJson => "invalid_json",
+        .InputLimit => "input_limit",
+    }
+}
+
+pub fn Kind.parse(name: str) -> Kind fails { HumanAnswerInvalid } {
+    match name {
+        "ask" => .Ask,
+        "confirm" => .Confirm,
+        "select" => .Select,
+        "rank" => .Rank,
+        "json" => .Json,
+        _ => fail HumanAnswerInvalid.InvalidRequest,
+    }
+}
+
+priv fn options_problem() -> str {
+    "The question's options exceed the $max_options-member or $max_option_bytes-byte limits."
+}
+
+priv fn offered(options: Option<std.json.Value>, mut names: Vec<str>) -> Option<str> {
+    let empty = "The question declares no options to choose from."
+    let .Some(value) = options else { return .Some(empty) }
+    if value is .Null { return .Some(empty) }
+    let .List { items } = value else { return .Some(options_problem()) }
+    if items.len() == 0 { return .Some(empty) }
+    if items.len() > max_options { return .Some(options_problem()) }
+    for member in std.buf.view_of(items) {
+        let .Str { value: option } = member else { return .Some(options_problem()) }
+        if option.len() + 2 > max_option_bytes ||
+            smithers.canonical.encoded_text_bytes(option) > max_option_bytes { return .Some(options_problem()) }
+        names.push(option.clone())
+    }
+    .None
+}
+
+priv fn render_options(names: [str]) -> str {
+    let joined = ""
+    for index in 0..names.len() {
+        if index > 0 { joined.push(", ") }
+        joined.push(names[index])
+    }
+    truncated(joined)
+}
+
+priv fn option_index(names: [str], name: str) -> Option<u64> {
+    for index in 0..names.len() { if names[index] == name { return .Some(index) } }
+    .None
+}
+
+priv fn ranking(value: std.json.Value, options: [str]) -> Option<str> {
+    for index in 0..options.len() {
+        if option_index(options[..index], options[index]).is_some() {
+            let option = render(.Str { value: options[index].clone() })
+            return .Some("The question lists the option $option more than once, so no ranking can place it.")
+        }
+    }
+    let .List { items } = value else { return .Some("The answer must be an array that ranks every option.") }
+    if items.len() != options.len() {
+        return .Some("The ranking must list each of the ${options.len()} options exactly once, and it lists ${items.len()}.")
+    }
+    let placed: [bool; 256] = [false; 256]
+    for item in std.buf.view_of(items) {
+        let index: Option<u64> = if item is .Str { value: option } { option_index(options, option) } else { .None }
+        let .Some(position) = index else {
+            return .Some("The ranking entry ${render(item)} is not one of ${render_options(options)}.")
+        }
+        if placed[position] { return .Some("The ranking lists ${render(item)} more than once.") }
+        placed[position] = true
+    }
+    .None
+}
+
+/// Refuses an answer against the same five question kinds as Smithers.
+pub fn validate(value: std.json.Value, request: Request) -> Option<str> {
+    match request.kind {
+        .Ask => {
+            let .Str { value: text } = value else { return .Some("The answer must be a string.") }
+            if text.len() + 2 > max_string_bytes || smithers.canonical.encoded_text_bytes(text) > max_string_bytes {
+                return .Some("The answer must fit within $max_string_bytes encoded bytes of well-formed text.")
+            }
+            .None
+        },
+        .Confirm => if value is .Bool { .. } { .None } else { .Some("The answer must be a boolean.") },
+        .Select | .Rank => {
+            let names: Vec<str> = []
+            if offered(request.options, mut names) is .Some(problem) { return .Some(move problem) }
+            if request.kind is .Rank { return ranking(value, names.view_of()) }
+            if value is .Str { value: name } && option_index(names.view_of(), name).is_some() { return .None }
+            .Some("The answer ${render(value)} is not one of ${render_options(names.view_of())}.")
+        },
+        .Json => {
+            if request.schema is .Some(schema) { return check_schema(value, schema) }
+            admit_json(value)
+        },
+    }
+}
+
+pub fn request_from_json(value: std.json.Value) -> Request fails { HumanAnswerInvalid } {
+    let .Some(kind) = field(value, "kind") else { fail HumanAnswerInvalid.InvalidRequest }
+    let .Str { value: name } = kind else { fail HumanAnswerInvalid.InvalidRequest }
+    Request { kind: Kind.parse(name)?, options: field(value, "options"), schema: field(value, "schema") }
+}
+
+pub fn parse_value(raw: str) -> std.json.Value fails { HumanAnswerInvalid } {
+    if raw.len() > smithers.canonical.max_input_bytes ||
+        !smithers.canonical.value_starts_at_most(raw, max_transport_values) { fail HumanAnswerInvalid.InputLimit }
+    try { smithers.canonical.parse(raw)? } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail HumanAnswerInvalid.InputLimit,
+        _ => fail HumanAnswerInvalid.InvalidJson,
+    }
+}
+
+pub fn validate_input(raw: str) -> Option<str> fails { HumanAnswerInvalid } {
+    // One envelope may contain both a schema and an answer. The transport
+    // limits raw bytes before decoding and applies semantic bounds separately.
+    if raw.len() > max_transport_bytes ||
+        !smithers.canonical.value_starts_at_most(raw, max_transport_values) { fail HumanAnswerInvalid.InputLimit }
+    if !smithers.run_store.paired_json_escapes(raw) { fail HumanAnswerInvalid.InvalidJson }
+    let input = try { std.json.decode_value_bytes(std.bytes.of_str(raw), max_json_depth + 16)? } catch {
+        std.json.Bad { .. } => fail HumanAnswerInvalid.InvalidJson,
+    }
+    let .Some(question) = field(input, "request") else { fail HumanAnswerInvalid.InvalidRequest }
+    let request = request_from_json(question)?
+    let .Some(value) = field(input, "value") else { fail HumanAnswerInvalid.InvalidRequest }
+    validate(value, request)
+}

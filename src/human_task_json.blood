@@ -1,0 +1,291 @@
+namespace smithers.human_task;
+
+const max_json_depth: u64 = 64;
+const max_json_nodes: u64 = 10000;
+const max_json_bytes: u64 = 256 * 1024;
+const max_string_bytes: u64 = 128 * 1024;
+const max_key_bytes: u64 = 4 * 1024;
+const max_json_members: u64 = 10000;
+const max_diagnostic_units: u64 = 512;
+
+@derive(Copy)
+priv struct Limits {
+    pub nodes: u64 = max_json_nodes,
+    pub depth: u64 = max_json_depth,
+    pub bytes: u64 = max_json_bytes,
+    pub text: u64 = max_string_bytes,
+    pub key: u64 = max_key_bytes,
+    pub members: u64 = max_json_members,
+}
+
+@derive(Copy, Eq)
+priv enum JsonIssue { Depth, Nodes, Bytes, Members, String, Key, Number }
+
+priv struct Refusal { pub issue: JsonIssue, pub path: Vec<str> }
+@derive(Copy)
+priv struct Budget { pub used_nodes: u64 = 0, pub used_bytes: u64 = 0 }
+
+priv fn copy_path(path: [str]) -> Vec<str> {
+    let copy: Vec<str> = []
+    for part in path { copy.push(part.clone()) }
+    move copy
+}
+
+priv fn child_path(path: [str], segment: str) -> Vec<str> {
+    let result = copy_path(path)
+    result.push(segment.clone())
+    move result
+}
+
+priv struct Member {
+    pub key: str,
+    pub first: u64,
+    pub last: u64,
+    pub array_index: u64,
+}
+
+// JSON.parse keeps the last value of a duplicate while preserving the key's
+// first position. ECMAScript enumerates array-index keys first.
+priv fn members(keys: [str]) -> Vec<Member> {
+    let entries: Vec<Member> = []
+    for index in 0..keys.len() {
+        let key = keys[index]
+        let bound = 4294967295u64
+        let number = try { std.num.parse_u64(key)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => bound,
+        }
+        entries.push(Member { key: key.clone(), first: index, last: index,
+            array_index: if number < bound && "$number" == key { number } else { bound } })
+    }
+    entries.sort_by { a, b =>
+        if a.key != b.key { std.text.cmp(a.key, b.key) }
+        else if a.first < b.first { .Less }
+        else if a.first > b.first { .Greater }
+        else { .Equal }
+    }
+    let ordered: Vec<Member> = []
+    let start = 0u64
+    while start < entries.len() {
+        let end = start + 1
+        while end < entries.len() && entries[end].key == entries[start].key { end += 1 }
+        let entry = entries[start].clone()
+        entry.last = entries[end - 1].last
+        ordered.push(move entry)
+        start = end
+    }
+    ordered.sort_by { a, b =>
+        if a.array_index < b.array_index { .Less }
+        else if a.array_index > b.array_index { .Greater }
+        else if a.first < b.first { .Less }
+        else if a.first > b.first { .Greater }
+        else { .Equal }
+    }
+    move ordered
+}
+
+priv fn field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    let index = keys.len()
+    while index > 0 {
+        index -= 1
+        if keys[index] == key { return .Some(values[index].clone()) }
+    }
+    .None
+}
+
+priv fn scalar_prefix(text: str, limit: u64) -> str {
+    let end = 0u64
+    let units = 0u64
+    while end < text.len() && units < limit {
+        let lead = text.byte(end)
+        let width = if lead < 128 { 1u64 } else if lead < 224 { 2u64 } else if lead < 240 { 3u64 } else { 4u64 }
+        let scalar_units = if width == 4 { 2u64 } else { 1u64 }
+        if units + scalar_units > limit { break }
+        end += width
+        units += scalar_units
+    }
+    text[..end].clone()
+}
+
+priv fn omitted_suffix(text: str, prefix: str, rendered: str) -> str {
+    if prefix.len() == text.len() { return rendered.clone() }
+    let omitted = 0u64
+    for index in prefix.len()..text.len() {
+        let byte = text.byte(index)
+        if byte < 128 || byte >= 192 { omitted += if byte >= 240 { 2 } else { 1 } }
+    }
+    "$rendered [$omitted characters dropped]"
+}
+
+priv fn truncated(text: str) -> str {
+    let prefix = scalar_prefix(text, max_diagnostic_units)
+    omitted_suffix(text, prefix, prefix)
+}
+
+priv fn charge(limits: Limits, mut budget: Budget, count: u64) -> bool {
+    budget.used_bytes += count
+    budget.used_bytes <= limits.bytes
+}
+
+priv fn punctuation(count: u64) -> u64 { if count == 0 { 2 } else { count + 1 } }
+
+priv fn object_issue(count: u64, limits: Limits, budget: Budget) -> Option<JsonIssue> {
+    let nodes = limits.nodes - budget.used_nodes
+    let remaining = limits.bytes - budget.used_bytes
+    let bytes = if remaining == 0 { 0u64 } else { (remaining - 1) / 5 }
+    // Each member initially costs a comma, an empty key, a colon and a
+    // one-byte value. Match the earliest failing member and checks in order.
+    let allowed = std.num.min(limits.members, std.num.min(nodes, bytes))
+    if count > allowed {
+        if allowed == limits.members { return .Some(.Members) }
+        if allowed == nodes { return .Some(.Nodes) }
+        return .Some(.Bytes)
+    }
+    if punctuation(count) > remaining { return .Some(.Bytes) }
+    .None
+}
+
+priv fn admit(value: std.json.Value, path: [str], depth: u64, limits: Limits, mut budget: Budget) -> Option<Refusal> {
+    if depth > limits.depth { return .Some(Refusal { issue: .Depth, path: copy_path(path) }) }
+    budget.used_nodes += 1
+    if budget.used_nodes > limits.nodes { return .Some(Refusal { issue: .Nodes, path: copy_path(path) }) }
+    let issue: JsonIssue = match value {
+        .Null => {
+            if charge(limits, mut budget, 4) { return .None }
+            .Bytes
+        },
+        .Bool { value: on } => {
+            if charge(limits, mut budget, if on { 4 } else { 5 }) { return .None }
+            .Bytes
+        },
+        .Number { value: number } => {
+            let text = try { smithers.json_decimal(number.text)? } catch { smithers.JsonNumberError {} => "null" }
+            if text == "null" { .Number }
+            else {
+                if charge(limits, mut budget, text.len()) { return .None }
+                .Bytes
+            }
+        },
+        .Str { value: text } => {
+            if text.len() + 2 > limits.text { .String }
+            else {
+                let size = smithers.canonical.encoded_text_bytes(text)
+                if size > limits.text { .String }
+                else {
+                    if charge(limits, mut budget, size) { return .None }
+                    .Bytes
+                }
+            }
+        },
+        .List { items } => {
+            if items.len() > limits.members { .Members }
+            else if !charge(limits, mut budget, punctuation(items.len())) { .Bytes }
+            else {
+                for index in 0..items.len() {
+                    let child = child_path(path, "$index")
+                    if admit(items[index], child.view_of(), depth + 1, limits, mut budget) is .Some(problem) {
+                        return .Some(move problem)
+                    }
+                }
+                return .None
+            }
+        },
+        .Object { keys, values } => {
+            let fields = members(std.buf.view_of(keys))
+            let count = fields.len()
+            if object_issue(count, limits, budget) is .Some(problem) { problem }
+            else {
+                let _ = charge(limits, mut budget, punctuation(count))
+                for member in fields {
+                    let child = child_path(path, member.key)
+                    if member.key.len() + 2 > limits.key { return .Some(Refusal { issue: .Key, path: move child }) }
+                    let size = smithers.canonical.encoded_text_bytes(member.key)
+                    if size > limits.key { return .Some(Refusal { issue: .Key, path: move child }) }
+                    if !charge(limits, mut budget, size + 1) {
+                        return .Some(Refusal { issue: .Bytes, path: move child })
+                    }
+                    if admit(values[member.last], child.view_of(), depth + 1, limits, mut budget) is .Some(problem) {
+                        return .Some(move problem)
+                    }
+                }
+                return .None
+            }
+        },
+    }
+    .Some(Refusal { issue, path: copy_path(path) })
+}
+
+priv fn join_path(path: [str], limit: u64) -> str {
+    let result = ""
+    for index in 0..path.len() {
+        if index > 0 { result.push(".") }
+        if limit > 0 { result.push(scalar_prefix(path[index], limit)) }
+        else { result.push(path[index]) }
+    }
+    move result
+}
+
+priv fn explain(refusal: Refusal, limits: Limits) -> str {
+    let location = if refusal.path.is_empty() { "the value" } else { "\"${join_path(refusal.path.view_of(), 64)}\"" }
+    let detail = match refusal.issue {
+        .Depth => "exceeds the maximum JSON depth of ${limits.depth}",
+        .Nodes => "makes the value too large to check: it contains more than ${limits.nodes} JSON values",
+        .Bytes => "exceeds the JSON byte limit",
+        .Members => "exceeds the JSON members limit",
+        .String => "is not well-formed text within ${limits.text} encoded bytes",
+        .Key => "contains an unbounded or ill-formed object key",
+        .Number => "contains a non-finite number",
+    }
+    "$location $detail."
+}
+
+priv fn admit_json(value: std.json.Value) -> Option<str> {
+    let limits = Limits {}
+    let budget = Budget {}
+    if admit(value, [], 0, limits, mut budget) is .Some(refusal) { return .Some(explain(refusal, limits)) }
+    .None
+}
+
+priv fn render_json(mut output: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Number { value: number } => {
+            output.push_str(try { smithers.json_decimal(number.text)? } catch { smithers.JsonNumberError {} => "null" })
+        },
+        .List { items } => {
+            output.push_byte('[')
+            for index in 0..items.len() {
+                if index > 0 { output.push_byte(',') }
+                render_json(mut output, items[index])
+            }
+            output.push_byte(']')
+        },
+        .Object { keys, values } => {
+            output.push_byte('{')
+            let fields = members(std.buf.view_of(keys))
+            for index in 0..fields.len() {
+                if index > 0 { output.push_byte(',') }
+                let member = fields[index]
+                output.push_str(std.json.encode(member.key))
+                output.push_byte(':')
+                render_json(mut output, values[member.last])
+            }
+            output.push_byte('}')
+        },
+        _ => output.push_str(std.json.encode(value)),
+    }
+}
+
+priv fn render(value: std.json.Value) -> str {
+    if value is .Str { value: text } {
+        let prefix = scalar_prefix(text, max_diagnostic_units - 2)
+        return omitted_suffix(text, prefix, std.json.encode(prefix))
+    }
+    let limits = Limits { nodes: 64, depth: 6, bytes: 2048, text: 2048, key: 1024, members: 32 }
+    let budget = Budget {}
+    if admit(value, [], 0, limits, mut budget) is .Some(problem) {
+        return scalar_prefix("[${explain(problem, limits)}]", max_diagnostic_units)
+    }
+    let output = std.bytes.Bytes.new()
+    render_json(mut output, value)
+    truncated(std.text.from_utf8_lossy(output.view_of()))
+}

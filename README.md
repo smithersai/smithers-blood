@@ -66,6 +66,17 @@ Both commands accept a page `limit` and an optional `after` cursor. Continue wit
 
 A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
 
+## Validate HumanTask answers
+
+```sh
+printf '%s\n' '{"request":{"kind":"select","options":["canary","stable"]},"value":"canary"}' \
+  | smithers-blood human-task validate --json
+printf '%s\n' '{"type":"object","required":["approved"],"properties":{"approved":{"type":"boolean"}}}' \
+  | smithers-blood human-task validate-schema --json
+```
+
+Validation returns JSON with `accepted` and a `complaint` when the input fails the question or schema. It supports `ask`, `confirm`, `select`, `rank`, and `json` with the same bounded schema subset as Smithers. Both commands are read-only.
+
 ## Run Blood Code Mode
 
 Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
