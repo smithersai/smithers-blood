@@ -69,27 +69,32 @@ try {
     const flow = "interop-plan/雪"
     const root = `root/${index}`
     const child = `child/${index}`
-    const plan = await Effect.runPromise(Effect.gen(function*() {
+    const source = { planId: `native-plan-${index}`, flow, nodes: [
+      draft(child, sample() % 19, [
+        { _tag: "Ref", from: root, path: ["value", "字"] },
+        { _tag: "Pending", from: root },
+        { _tag: "Ref", from: root, path: [] },
+      ], index % 2 ? "irreversible" : "compensable"),
+      draft(root, sample() % 19, [
+        { _tag: "Literal", value: null },
+        { _tag: "Literal", value: { 津: [1, false, "雪"] } },
+        { _tag: "Literal" },
+      ]),
+    ] }
+    const extension = [draft("late", sample() % 19, [{ _tag: "Pending", from: child }])]
+    const { base, plan } = await Effect.runPromise(Effect.gen(function*() {
       const store = yield* PlanStore.PlanStore
-      const base = yield* Plan.compile({ planId: `native-plan-${index}`, flow, nodes: [
-        draft(child, sample() % 19, [
-          { _tag: "Ref", from: root, path: ["value", "字"] },
-          { _tag: "Pending", from: root },
-          { _tag: "Ref", from: root, path: [] },
-        ], index % 2 ? "irreversible" : "compensable"),
-        draft(root, sample() % 19, [
-          { _tag: "Literal", value: null },
-          { _tag: "Literal", value: { 津: [1, false, "雪"] } },
-          { _tag: "Literal" },
-        ]),
-      ] })
+      const base = yield* Plan.compile(source)
       assert.deepEqual(yield* store.record(base, 1), { _tag: "Recorded" })
-      const advanced = yield* Plan.append(base, [draft("late", sample() % 19, [{ _tag: "Pending", from: child }])])
+      const advanced = yield* Plan.append(base, extension)
       yield* store.append(advanced)
-      return Option.getOrThrow(yield* store.get(base.planId))
+      return { base, plan: Option.getOrThrow(yield* store.get(base.planId)) }
     }).pipe(Effect.provide(storeLayer), Effect.provide(NodeCrypto.layer)))
 
     const expected = wire(plan)
+    const compiled = invoke(["plan", "compile"], wire(source))
+    assert.deepEqual(compiled, wire(base))
+    assert.deepEqual(invoke(["plan", "elaborate"], { plan: compiled, nodes: wire(extension) }), expected)
     assert.deepEqual(invoke(["plan", "verify"], expected), expected)
     assert.deepEqual(get(plan.planId), expected)
     const corrupt = wire(plan)
@@ -145,7 +150,7 @@ try {
     Effect.provide(NodeCrypto.layer),
   ))
   invoke(["plan", "verify"], scoped, "unsupported_plan")
-  console.log(`Verified 32 pinned JS plans and bidirectional plan writes with seed ${seed}.`)
+  console.log(`Matched 32 pinned compile and elaboration results and verified bidirectional plan writes with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

@@ -1,0 +1,190 @@
+namespace smithers.persisted_plan;
+
+@derive(Copy)
+pub struct PlanError { pub code: smithers.scheduling.PlanCode }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Draft {
+    pub id: str,
+    pub material: Material,
+    @std.Json(raw: true)
+    pub effects: str,
+    pub kind: str = "step",
+    pub priority: i64 = 0,
+    @std.Json(rename: "conflictStrategy")
+    pub strategy: str = "serialize",
+    @std.Json(rename: "runtimeStrategy")
+    pub runtime: str = "delay-rebase",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CompileRequest {
+    @std.Json(rename: "planId")
+    pub id: str,
+    pub flow: str,
+    pub nodes: Vec<Draft>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Elaboration { pub plan: Plan, pub nodes: Vec<Draft> }
+
+pub fn decode_drafts(raw: str) -> CompileRequest fails { PlanStoreError } {
+    try { std.json.decode<CompileRequest>(canonical_json(raw)?)? } catch {
+        std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Json },
+        _ => ?,
+    }
+}
+
+pub fn decode_elaboration(raw: str) -> Elaboration fails { PlanStoreError } {
+    try { std.json.decode<Elaboration>(canonical_json(raw)?)? } catch {
+        std.json.Bad { .. } => fail PlanStoreError.InvalidPlan { check: .Json },
+        _ => ?,
+    }
+}
+
+@derive(Copy)
+priv enum Visit { Unseen, Entered, Ordered }
+@derive(Copy)
+priv struct Frame { index: u64, next: u64 }
+
+priv fn draft_node(draft: Draft, generation: u64) -> Node needs { std.sys.Random }
+    fails { PlanStoreError, std.sys.IoError } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let edges: Vec<str> = []
+    let material = draft.material.clone()
+    material.effects = draft.effects.clone()
+    for input in material.inputs {
+        if reference(input)? is .Some(ref) && !seen.contains_str(ref.from) {
+            seen.insert(ref.from.clone(), true)
+            edges.push(ref.from.clone())
+        }
+    }
+    let node = Node { id: draft.id.clone(), kind: draft.kind.clone(), key: "", material: move material,
+        effects: draft.effects.clone(), depends_on: move edges, conflicts: [], strategy: draft.strategy.clone(),
+        runtime: draft.runtime.clone(), priority: draft.priority, generation }
+    verify_node_declaration(node)?
+    move node
+}
+
+priv fn draft_order(graph: Vec<Vec<u64>>) -> Vec<u64> fails { PlanError } {
+    let marks: Vec<Visit> = []
+    let order: Vec<u64> = []
+    let frames: Vec<Frame> = []
+    for _ in graph { marks.push(.Unseen) }
+    for root in 0..graph.len() {
+        if marks[root] is .Ordered { continue }
+        marks[root] = .Entered
+        let first = Frame { index: root, next: 0 }
+        if frames.is_empty() { frames.push(move first) } else { frames[0] = move first }
+        let depth = 1u64
+        while depth > 0 {
+            let frame = frames[depth - 1]
+            let edges = graph[frame.index]
+            if frame.next == edges.len() {
+                marks[frame.index] = .Ordered
+                order.push(frame.index)
+                depth -= 1
+                continue
+            }
+            frames[depth - 1].next += 1
+            let index = edges[frame.next]
+            if index >= graph.len() { fail PlanError { code: .UnknownDependency } }
+            if marks[index] is .Ordered { continue }
+            if marks[index] is .Entered { fail PlanError { code: .Cycle } }
+            marks[index] = .Entered
+            let next = Frame { index, next: 0 }
+            if depth == frames.len() { frames.push(move next) } else { frames[depth] = move next }
+            depth += 1
+        }
+    }
+    move order
+}
+
+priv fn compile_nodes(existing: Vec<Node>, drafts: Vec<Draft>, generation: u64) -> Vec<Node>
+    needs { smithers.keys.Digest, std.sys.Random } fails { PlanError, PlanStoreError, std.sys.IoError } {
+    if existing.len() > max_nodes || drafts.len() > max_nodes - existing.len() { fail PlanError { code: .GraphTooLarge } }
+    let known: std.SecureMap<str, str> = std.SecureMap.new()?
+    let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for node in existing { known.insert(node.id.clone(), node.key.clone()) }
+    let nodes: Vec<Node> = []
+    for index in 0..drafts.len() {
+        let item = drafts[index]
+        if known.contains_str(item.id) || positions.contains_str(item.id) {
+            fail PlanError { code: .DuplicateNode }
+        }
+        positions.insert(item.id.clone(), index)
+        nodes.push(draft_node(item, generation)?)
+    }
+    let graph: Vec<Vec<u64>> = []
+    for node in nodes {
+        let edges: Vec<u64> = []
+        for dependency in node.depends_on {
+            if known.contains_str(dependency) { continue }
+            let .Some(index) = positions.get_cloned_str(dependency) else { fail PlanError { code: .UnknownDependency } }
+            edges.push(index)
+        }
+        graph.push(move edges)
+    }
+    let combined = existing.clone()
+    for index in draft_order(graph)? {
+        let node = nodes[index].clone()
+        node.key = compiled_key(node, known)?
+        known.insert(node.id.clone(), node.key.clone())
+        combined.push(move node)
+    }
+    move combined
+}
+
+pub fn compile(input: CompileRequest) -> Plan
+    needs { smithers.keys.Digest, std.sys.Random } fails { PlanError, PlanStoreError, std.sys.IoError } {
+    if !id_valid(input.id) || !id_valid(input.flow) { fail PlanError { code: .InvalidNode } }
+    let nodes = compile_nodes([], input.nodes, 0)?
+    let plan = Plan { id: input.id.clone(), flow: input.flow.clone(), generation: 0, base_digest: "", digest: "", nodes: move nodes }
+    plan.base_digest = approval_digest(plan, 0)?
+    plan.digest = plan.base_digest.clone()
+    move plan
+}
+
+pub fn elaborate(input: Elaboration) -> Plan
+    needs { smithers.keys.Digest, std.sys.Random } fails { PlanError, PlanStoreError, std.sys.IoError } {
+    verify(input.plan)?
+    if input.nodes.is_empty() { return input.plan.clone() }
+    let plan = input.plan.clone()
+    plan.generation += 1
+    plan.nodes = compile_nodes(input.plan.nodes, input.nodes, plan.generation)?
+    plan.digest = approval_digest(plan, plan.generation)?
+    move plan
+}
+
+test "stored plan draft ordering visits every dependency before its consumer" (seed: u64, mut tape: std.Tape) {
+    let width = tape.pick(12) + 1
+    let mode = tape.pick(5)
+    let graph: Vec<Vec<u64>> = []
+    for index in 0..width {
+        let edges: Vec<u64> = []
+        if index + 1 < width {
+            if mode != 0 || tape.pick(2) == 0 { edges.push(index + 1) }
+            if mode == 0 && index + 2 < width && tape.pick(2) == 0 { edges.push(index + 2) }
+        } else if mode == 2 { edges.push(0) }
+        else if mode == 3 { edges.push(width) }
+        graph.push(move edges)
+    }
+    let observed: Result<Vec<u64>, PlanError> = try { .Ok(draft_order(graph)?) } catch { error => .Err(error) }
+    if mode == 2 { assert observed is .Err(PlanError { code: .Cycle }) }
+    else if mode == 3 { assert observed is .Err(PlanError { code: .UnknownDependency }) }
+    else if observed is .Ok(order) {
+        assert order.len() == width
+        let marked = 0u64
+        for n in 0..order.len() {
+            let item = order[n]
+            if mode == 1 || mode == 4 { assert item == width - n - 1 }
+            assert item < width && (marked & (1u64 << item)) == 0
+            for parent in graph[item] { assert (marked & (1u64 << parent)) != 0 }
+            marked |= 1u64 << item
+        }
+        assert marked == (1u64 << width) - 1
+    } else { assert false }
+}

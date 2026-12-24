@@ -77,6 +77,35 @@ advanced["digest"] = approval(advanced, advanced["nodes"])
 assert call(["plan", "verify"], base) == base
 assert call(["plan", "verify"], advanced) == advanced
 
+def draft(node_):
+    return {key_: copy.deepcopy(node_[key_]) for key_ in ("id", "kind", "priority", "material", "effects")}
+
+
+assert call(["plan", "compile"], {"planId": base["planId"], "flow": base["flow"], "nodes": [draft(root)]}) == base
+assert call(["plan", "elaborate"], {"plan": base, "nodes": [draft(child)]}) == advanced
+assert call(["plan", "elaborate"], {"plan": advanced, "nodes": []}) == advanced
+
+left = draft(root)
+left["id"] = "left"
+right = draft(root)
+right["id"] = "right"
+joined = draft(child)
+joined["material"]["inputs"] = [{"_tag": "Pending", "from": "right"}, {"_tag": "Ref", "from": "left", "path": []}]
+separate = draft(root)
+separate["id"] = "unrelated"
+source = {"planId": "draft-order", "flow": "DraftOrder", "nodes": [joined, separate, left, right]}
+compiled = call(["plan", "compile"], source)
+assert [item["id"] for item in compiled["nodes"]] == ["right", "left", "child", "unrelated"]
+assert call(["plan", "verify"], compiled) == compiled
+cycle = copy.deepcopy(source)
+cycle["nodes"][-1]["material"]["inputs"] = [{"_tag": "Pending", "from": "child"}]
+call(["plan", "compile"], cycle, error="cycle")
+unknown = {**source, "nodes": [joined]}
+call(["plan", "compile"], unknown, error="unknown_dependency")
+duplicate = {**source, "nodes": [left, left]}
+call(["plan", "compile"], duplicate, error="duplicate_node")
+call(["plan", "elaborate"], {"plan": base, "nodes": [draft(root)]}, error="duplicate_node")
+
 for value, issue in (
     ({**advanced, "baseDigest": advanced["digest"]}, "approval"),
     ({**advanced, "nodes": [child, root]}, "reference"),
