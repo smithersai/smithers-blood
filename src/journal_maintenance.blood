@@ -1,0 +1,166 @@
+namespace smithers.journal;
+
+@derive(std.Json)
+pub struct MaintenanceResult {
+    pub status: str,
+    @std.Json(omit_empty: true)
+    pub compacted: Option<Compacted> = .None,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(rename: "checkpointSeq", omit_empty: true)
+    pub checkpoint_seq: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub stage: Option<str> = .None,
+    @std.Json(rename: "sqliteCode", omit_empty: true)
+    pub sqlite_code: Option<i32> = .None,
+}
+
+@derive(std.Json)
+pub struct MaintainedAppend {
+    pub receipt: DurableReceipt,
+    pub maintenance: MaintenanceResult,
+}
+
+/// The caller supplies replay data tied to the observed event sequence. A
+/// capture runs outside any SQLite write transaction and may read the journal.
+pub service CompactionCapture {
+    fn capture(run_id: str, seq: u64) -> Option<str>;
+}
+
+pub service AutomaticCompactor {
+    fn consider(run_id: str, owner: smithers.run_store.Owner, threshold: u64,
+        committed: DurableReceipt) -> MaintenanceResult;
+}
+
+pub layer CompactionCapture.Exact(seq: u64, move state: str): CompactionCapture {
+    fn capture(_run_id: str, requested: u64) -> Option<str> {
+        if requested == seq { .Some(state.clone()) } else { .None }
+    }
+}
+
+pub layer AutomaticCompactor.Sqlite(move path: str): AutomaticCompactor needs {
+    CompactionCapture, CompactionReaders, smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe,
+    std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn consider(run_id: str, owner: smithers.run_store.Owner, threshold: u64, committed: DurableReceipt) -> MaintenanceResult {
+        if committed.tag != "Accepted" { return MaintenanceResult { status: "skipped", reason: .Some("duplicate") } }
+        try { consider_compaction(path, run_id, owner, threshold, committed.seq)? } catch {
+            smithers.sqlite.Error { stage, code } => maintenance_sink(stage, .Some(code)),
+            std.sys.IoError { .. } => maintenance_sink(.Filesystem, .None),
+            JournalError.FenceLost => maintenance_refused("fence_lost", .None),
+            JournalError.ReaderBehind { checkpoint_seq } => maintenance_refused("reader_behind", .Some(checkpoint_seq)),
+            JournalError.CheckpointInvalid { checkpoint_seq } => maintenance_refused("checkpoint_invalid", checkpoint_seq),
+            JournalError.CheckpointLimit => maintenance_refused("checkpoint_byte_limit", .None),
+            JournalError.InvalidEvent => maintenance_refused("invalid_event", .None),
+            JournalError.DecodeFailed => maintenance_refused("decode_failed", .None),
+            JournalError.SequenceConflict => maintenance_refused("sequence_conflict", .None),
+            JournalError.SinkFailed { stage, code } => maintenance_sink(stage, code),
+            JournalError.ReadFailed { stage, code } => maintenance_sink(stage, code),
+            JournalError.Compacted { checkpoint_seq } => maintenance_refused("compacted", .Some(checkpoint_seq)),
+            JournalError.EntryLimit => maintenance_refused("entry_byte_limit", .None),
+            JournalError.PageLimit => maintenance_refused("page_byte_limit", .None),
+            JournalError.IdempotencyConflict => maintenance_refused("idempotency_conflict", .None),
+        }
+    }
+}
+
+pub fn emit_and_maintain(run_id: str, owner: smithers.run_store.Owner, event: EventInput, threshold: u64)
+    -> MaintainedAppend needs { Appender, AutomaticCompactor } fails { JournalError } {
+    if threshold == 0 || threshold > max_seq { fail JournalError.InvalidEvent }
+    let receipt = Appender.emit_durable(run_id, owner, event)?
+    let maintenance = AutomaticCompactor.consider(run_id, owner, threshold, receipt)
+    MaintainedAppend { receipt: move receipt, maintenance: move maintenance }
+}
+
+priv fn maintenance_refused(reason: str, checkpoint_seq: Option<u64>) -> MaintenanceResult {
+    MaintenanceResult { status: "refused", reason: .Some(reason.clone()), checkpoint_seq }
+}
+
+priv fn maintenance_sink(stage: smithers.sqlite.Stage, code: Option<i32>) -> MaintenanceResult {
+    MaintenanceResult { status: "refused", reason: .Some("sink_failed"), stage: .Some(stage.label()), sqlite_code: code }
+}
+
+@derive(Copy)
+priv struct TailEvidence { count: u64, last: Option<u64>, floor: Option<u64> }
+
+priv fn read_maintenance_tail(path: str, run_id: str) -> TailEvidence
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    require_append_schema(db)?
+    let floor = compaction_floor(db, run_id)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT count(*), max(seq) FROM main.flows_journal_events WHERE run_id = ?1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail JournalError.DecodeFailed }
+    let .Some(count) = smithers.sqlite.natural(stmt, 0)? else { fail JournalError.DecodeFailed }
+    let last = sequence(stmt, 1)?
+    if (count == 0) != last.is_none() || (floor.is_some() && last.is_none()) { fail JournalError.DecodeFailed }
+    TailEvidence { count, last, floor }
+}
+
+priv fn maintenance_target(tail: TailEvidence, accepted: u64, threshold: u64) -> Option<u64> {
+    if threshold == 0 || tail.count < threshold { return .None }
+    if tail.last is .Some(last) && last >= accepted && (tail.floor.is_none() || last > (tail.floor ?? 0)) { return .Some(last) }
+    .None
+}
+
+priv fn consider_compaction(path: str, run_id: str, owner: smithers.run_store.Owner, threshold: u64, accepted: u64)
+    -> MaintenanceResult needs {
+        CompactionCapture, CompactionReaders, smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe,
+        std.mem.Arena, std.sys.Fs, std.sys.Clock
+    } fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let tail = read_maintenance_tail(path, run_id)?
+    let .Some(seq) = maintenance_target(tail, accepted, threshold) else {
+        return MaintenanceResult { status: "skipped", reason: .Some("threshold_or_floor") }
+    }
+    let .Some(state) = CompactionCapture.capture(run_id, seq) else {
+        return MaintenanceResult { status: "deferred", reason: .Some("capture_not_available"), checkpoint_seq: .Some(seq) }
+    }
+    if state.len() > checkpoint_byte_limit { fail JournalError.CheckpointLimit }
+    try { smithers.run_store.validate_state(state)? } catch { _ => fail JournalError.InvalidEvent }
+    let wall = std.sys.Clock.wall().ns
+    if wall < 0 { fail JournalError.InvalidEvent }
+    let result = checkpoint_and_compact(path, run_id, owner, seq, state, wall.to_u64() / 1000000)?
+    MaintenanceResult { status: "compacted", compacted: .Some(move result) }
+}
+
+priv fn checkpoint_and_compact(path: str, run_id: str, owner: smithers.run_store.Owner, seq: u64, state: str, now: u64)
+    -> Compacted needs { CompactionReaders, smithers.run_store.Consensus, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let held = false
+    defer { if held { CompactionReaders.release(run_id) } }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 33 * 1024 * 1024)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    require_append_schema(db)?
+    if !smithers.run_store.Consensus.holds(db, run_id, owner)? { fail JournalError.FenceLost }
+    let cursor = CompactionReaders.acquire(run_id)?
+    held = true
+    check_reader_floor(cursor, seq)?
+    write_checkpoint_in(db, run_id, seq, state, now)?
+    let deleted = compact_in(db, run_id, seq, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    Compacted { run_id: run_id.clone(), checkpoint_seq: seq, deleted }
+}
+
+
+test "automatic journal maintenance requires the committed threshold and an advancing durable tail" (seed: u64, mut tape: std.Tape) {
+    let count = tape.pick(8)
+    let threshold = tape.pick(8)
+    let last = tape.pick(8)
+    let floor = tape.pick(8)
+    let accepted = tape.pick(8)
+    let has_last = tape.pick(2) != 0
+    let has_floor = tape.pick(2) != 0
+    let evidence = TailEvidence { count, last: if has_last { .Some(last) } else { .None },
+        floor: if has_floor { .Some(floor) } else { .None } }
+    let allowed = has_last && threshold != 0 && count >= threshold && accepted <= last &&
+        (if has_floor { floor < last } else { true })
+    assert maintenance_target(evidence, accepted, threshold) == (if allowed { .Some(last) } else { .None })
+}
