@@ -92,6 +92,8 @@ After an interrupted attempt, pass `{"staleBeforeMs":1000}` to `reap-fork-lanes`
 
 Use `write-audit`, `update-audit`, `pending-audits`, and `record-receipt` with `time-travel` and the same state flags to manage rewind evidence. An in-progress audit on an existing quiescent run fences new work. A failed audit restores its saved wait, and a completed audit clears that wait. Updates and compensation receipts retain the original audit ID. These commands persist recovery evidence for a rewind.
 
+Use `archive-and-truncate` for the database portion of a rewind on a Smithers JS run. It takes a frame query and the current `owner` tuple. Provide `childOwners` for affected nonterminal attached runs and `receipts` for already completed compensations. The transaction archives each suffix under its old generation, advances the generation, restores the retained state and wait projections, and carries out the attempt repair. It returns the archived row count and the detached edges. The caller supplies the rewind ownership and any completed external work.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
@@ -625,6 +627,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`TimeTravelArchive.lean` models the root and child owner checks, the strict suffix cutoff, archive generation identity, and the attempt and transaction guards. SQLite supplies serialized writes and exact statement row counts. Seed 80161 exercises archive count bounds and 20 independent suffix folds. Native tests cover incorrect owners, ignored inserts and deletes, a late receipt failure, causal wait projections, attached child history, and two generations. The pinned SQL store fixture compares two rewind commits and the resulting archives and projections.
 
 `TimeTravelRewindAudit.lean` models the single active quarantine in `claim_audit_wait`, the token-scoped restoration in `end_audit_wait`, and joint publication of the audit and the run. Native claim and takeover paths check the quarantine while holding SQLite's writer lock. Seed 80111 checks the audit patch and 24 saved wait combinations. The native fixture races audit openers, exercises activation after a JS quarantine, and injects failures in both wait capture and restoration. The pinned JS store opens and settles audit and receipt rows across both runtimes.
 

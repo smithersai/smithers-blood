@@ -400,7 +400,65 @@ try {
     const values = sql.query("SELECT receipt_json FROM flows_time_travel_receipts WHERE id IN ('receipt-js','receipt-blood') ORDER BY id").all()
     assert.deepEqual(values.map(value => JSON.parse(value.receipt_json)), [receipt.receipt, receipt.receipt])
   }
-  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations and rewind audits with seed ${seed}.`)
+  const truncationRun = "rewind-differential"
+  const archivedChild = "rewind-differential-child"
+  const truncationOwner = {hostId: "rewind-owner", pid: 91, nonce: "root-fence"}
+  for (const path of [js, blood]) {
+    using sql = new Database(path)
+    sql.query(`INSERT INTO flows_runs
+      (run_id,status,created_at_ms,state_json,owner_host_id,owner_pid,owner_nonce,heartbeat_at_ms)
+      VALUES (?,'running',0,?,?,?,?,2)`).run(truncationRun, JSON.stringify({...runState(20), payload: "later"}),
+        truncationOwner.hostId, truncationOwner.pid, truncationOwner.nonce)
+    sql.query("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES (?,'completed',0,?)")
+      .run(archivedChild, JSON.stringify(runState(20)))
+    sql.query(`INSERT INTO flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached)
+      VALUES (?,6,?,'child',1)`).run(truncationRun, archivedChild)
+    const event = sql.query(`INSERT INTO flows_journal_events
+      (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+      VALUES (?,?,?,'rewind-test',?,0,?,?,?)`)
+    const own = JSON.stringify({lineageId: "rewind-lineage"})
+    const fact = (run: string, seq: number, kind: string, body: unknown) =>
+      event.run(run, seq, `${run}:${seq}`, seq, kind, JSON.stringify(body), own)
+    fact(truncationRun, 1, "flows.engine.run-decision", {state: runState(1)})
+    fact(truncationRun, 2, "flows.engine.attempt-started", {stepKeyDigest: "attempt", attempt: 0})
+    fact(truncationRun, 3, "flows.time-travel.effect-boundary",
+      {effect: {id: `${truncationRun}:attempt:0`, status: "succeeded", runId: truncationRun}})
+    fact(truncationRun, 4, "snapshot-event", {})
+    fact(truncationRun, 5, "flows.engine.attempt-finished", {stepKeyDigest: "attempt", attempt: 0})
+    fact(truncationRun, 6, "child-started", {})
+    fact(archivedChild, 1, "flows.engine.run-decision", {state: runState(2)})
+    sql.query(`INSERT INTO flows_attempts
+      (run_id,step_key_digest,attempt,state,started_at_ms,finished_at_ms,outcome_json,meta_json)
+      VALUES (?,'attempt',0,'succeeded',0,9,'{"kept":true}','{}')`).run(truncationRun)
+    sql.query("INSERT INTO flows_time_travel_snapshots (run_id,lineage_id,seq,change_id) VALUES (?,'rewind-lineage',6,'future')")
+      .run(truncationRun)
+  }
+  const expectedTruncation = (frame, receipts) => Effect.runPromise(Effect.flatMap(SqlStore.make,
+    store => store.archiveAndTruncate(truncationRun, frame, receipts, truncationOwner)).pipe(
+    Effect.provide(DurableWriter.layer()), Effect.provide(database(js)),
+  ))
+  const currentRewind = (path: string) => {
+    using sql = new Database(path)
+    const rows = (table: string, columns: string, order: string) =>
+      sql.query(`SELECT ${columns} FROM ${table} WHERE run_id IN (?,?) ORDER BY ${order}`).all(truncationRun, archivedChild)
+    return {
+      journal: rows("flows_journal_events", "*", "run_id,seq"),
+      archive: rows("flows_time_travel_archive", "run_id,generation,seq,event_id,payload_json,meta_json", "run_id,generation,seq"),
+      generation: rows("flows_journal_generations", "*", "run_id"),
+      attempts: rows("flows_attempts", "*", "run_id,step_key_digest,attempt"),
+      runs: rows("flows_runs", "run_id,state_json", "run_id").map(row => ({...row, state_json: JSON.parse(row.state_json)})),
+      anchors: rows("flows_time_travel_snapshots", "*", "run_id,seq"),
+    }
+  }
+  for (const seq of [4, 2]) {
+    const frame = {lineageId: "rewind-lineage", seq}
+    const receipts = [{id: `rewind:${seq}`, auditId: "rewind-diff", effectId: `attempt:${seq}`, receipt: {fixture: seq}}]
+    const answer = native(blood, ["time-travel", "archive-and-truncate"],
+      {runId: truncationRun, frame, owner: truncationOwner, receipts})
+    assert.deepEqual(answer, await expectedTruncation(frame, receipts))
+    assert.deepEqual(currentRewind(blood), currentRewind(js))
+  }
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations, rewind audits and two archive generations with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
