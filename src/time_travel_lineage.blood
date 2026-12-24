@@ -1,0 +1,158 @@
+namespace smithers.time_travel;
+
+const max_edges: u64 = 100000;
+
+@derive(std.Json)
+pub struct Edge {
+    @std.Json(rename: "parentRunId")
+    pub parent: str,
+    @std.Json(rename: "parentSeq")
+    pub seq: u64,
+    @std.Json(rename: "childRunId")
+    pub child: str,
+    pub kind: str,
+    pub attached: bool,
+}
+
+@derive(std.Json)
+pub struct Descendants {
+    pub attached: Vec<Edge>,
+    pub detached: Vec<Edge>,
+}
+
+pub service Lineage {
+    fn descendants(run_id: str, frame: Frame) -> Descendants fails { SnapshotStoreError };
+}
+
+priv struct Walk {
+    root: str,
+    attached: Vec<Edge>,
+    detached: Vec<Edge>,
+    seen_attached: std.SecureMap<str, bool>,
+    seen_detached: std.SecureMap<str, bool>,
+    inspected: u64,
+    remaining: u64,
+}
+
+priv fn edge_crosses(root: str, parent: str, child: str, seq: u64, cutoff: u64) -> bool {
+    child != root && (parent != root || seq > cutoff)
+}
+
+priv fn include_edge(mut walk: Walk, edge: Edge, cutoff: u64) fails { SnapshotStoreError } {
+    if walk.inspected == max_edges { fail SnapshotStoreError.ResourceLimit }
+    walk.inspected += 1
+    if !edge_crosses(walk.root, edge.parent, edge.child, edge.seq, cutoff) { return }
+    if edge.attached {
+        if walk.seen_attached.contains_str(edge.child) { return }
+    } else if walk.seen_detached.contains_str(edge.child) { return }
+    let bytes = std.json.encode(edge).len() + 1
+    if bytes > walk.remaining { fail SnapshotStoreError.ResourceLimit }
+    walk.remaining -= bytes
+    if edge.attached {
+        walk.seen_attached.insert(edge.child.clone(), true)
+        walk.attached.push(edge.clone())
+    } else {
+        walk.seen_detached.insert(edge.child.clone(), true)
+        walk.detached.push(edge.clone())
+    }
+}
+
+// The source-order ranks match SqlTimeTravelStore: stored links, successful
+// child events, then original handoffs. Each parent uses the lineage indexes
+// instead of walking unrelated engine journal records.
+const edge_query: str = """
+    SELECT child_run_id, parent_seq, kind, attached
+    FROM (
+        SELECT child_run_id, parent_seq, kind, attached, 0 AS source, rowid AS arrival
+          FROM main.flows_time_travel_edges
+          WHERE parent_run_id = ?1
+        UNION ALL
+        SELECT json_extract(payload_json, '$.effect.output.childRunId'), seq, 'child',
+               CASE WHEN json_extract(payload_json, '$.effect.output.attached') = 1 THEN 1 ELSE 0 END,
+               1, seq
+          FROM main.flows_journal_events INDEXED BY flows_journal_events_child_spawn_idx
+          WHERE run_id = ?1 AND event_type = 'flows.time-travel.effect-boundary'
+            AND json_extract(payload_json, '$.effect.kind') = 'flows/engine-store/child-spawn'
+            AND run_id = json_extract(payload_json, '$.effect.runId')
+            AND json_extract(payload_json, '$.effect.status') = 'succeeded'
+            AND json_extract(payload_json, '$.effect.output.childRunId') IS NOT NULL
+        UNION ALL
+        SELECT json_extract(payload_json, '$.nextExecutionId'), seq, 'continuation', 0, 2, seq
+          FROM main.flows_journal_events INDEXED BY flows_journal_events_handoff_idx
+          WHERE run_id = ?1 AND event_type = 'flows.engine.run-decision'
+            AND json_extract(payload_json, '$.decision') = 'handed-off'
+            AND substr(event_id, 1, 5) <> 'fork:'
+            AND json_extract(payload_json, '$.nextExecutionId') IS NOT NULL
+    )
+    ORDER BY source ASC, parent_seq ASC, arrival ASC LIMIT 100001
+    """;
+
+priv fn decode_edge(stmt: smithers.sqlite.Statement, parent: str) -> Edge
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let .Some(child) = smithers.sqlite.text(stmt, 0, max_field)? else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(seq) = smithers.sqlite.natural(stmt, 1)? else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(kind) = smithers.sqlite.text(stmt, 2, 16)? else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(attached) = smithers.sqlite.natural(stmt, 3)? else { fail SnapshotStoreError.DecodeFailed }
+    if !text_valid(child) || attached > 1 || (kind != "child" && kind != "fork" && kind != "continuation") {
+        fail SnapshotStoreError.DecodeFailed
+    }
+    Edge { parent: parent.clone(), child: move child, seq, kind: move kind, attached: attached == 1 }
+}
+
+priv fn scan_edges(stmt: smithers.sqlite.Statement, parent: str, cutoff: u64, mut walk: Walk)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, SnapshotStoreError } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    while smithers.sqlite.next(stmt)? {
+        let edge = decode_edge(stmt, parent)?
+        include_edge(mut walk, edge, cutoff)?
+    }
+    smithers.sqlite.reset(stmt)?
+}
+
+priv fn descendants_in(path: str, run_id: str, frame: Frame) -> Descendants
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !frame_valid(run_id, frame) { fail SnapshotStoreError.InvalidFrame }
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let walk = Walk { root: run_id.clone(), attached: [], detached: [],
+        seen_attached: std.SecureMap.new()?, seen_detached: std.SecureMap.new()?,
+        inspected: 0, remaining: smithers.canonical.max_input_bytes - 32 }
+    {
+        let stmt = smithers.sqlite.prepare(db, edge_query)?
+        defer smithers.sqlite.finalize(move stmt)?
+        scan_edges(stmt, run_id, frame.seq, mut walk)?
+        let cursor = 0u64
+        while cursor < walk.attached.len() {
+            let parent = walk.attached[cursor].child.clone()
+            scan_edges(stmt, parent, frame.seq, mut walk)?
+            cursor += 1
+        }
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    let Walk { attached, detached, .. } = move walk
+    Descendants { attached: move attached, detached: move detached }
+}
+
+pub layer Lineage.Sqlite(move path: str): Lineage
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Random } {
+    fn descendants(run_id: str, frame: Frame) -> Descendants fails { SnapshotStoreError } {
+        try { descendants_in(path, run_id, frame)? } catch {
+            smithers.sqlite.Error { stage, .. } => fail store_error(stage),
+            std.sys.IoError { .. } => fail SnapshotStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+}
+
+test "lineage crossing applies the frame only at the origin and never includes the origin" (seed: u64, mut tape: std.Tape) {
+    let parent = tape.pick(2)
+    let child = tape.pick(2)
+    let edge = tape.pick(3)
+    let cutoff = tape.draw<u64>() & max_seq
+    let seq = match edge { 0 => if cutoff == 0 { 0 } else { cutoff - 1 }, 1 => cutoff, _ => cutoff + 1 }
+    let names = ["root", "child"]
+    let expected = child == 1 && (parent == 1 || (edge == 2))
+    assert edge_crosses("root", names[parent], names[child], seq, cutoff) == expected
+}

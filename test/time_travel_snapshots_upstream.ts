@@ -107,7 +107,38 @@ try {
     assert.deepEqual(native(blood, ["time-travel", "snapshots"], {runId}),
       await store(store => store.latestSnapshots(runId)))
   }
-  console.log(`Matched the pinned time-travel schema and archive upgrade, and 51 snapshot queries over JS and Blood writes with seed ${seed}.`)
+  {
+    using sql = new Database(blood)
+    const edge = sql.query("INSERT INTO flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached) VALUES (?,?,?,?,?)")
+    edge.run("root", 4, "before", "fork", 1)
+    edge.run("root", 6, "fork-detached", "fork", 0)
+    edge.run("root", 5, "fork-child", "fork", 1)
+    edge.run("root", 5, "fork-child-second", "fork", 1)
+    edge.run("fork-detached", 0, "hidden", "child", 1)
+    const event = sql.query(`INSERT INTO flows_journal_events
+      (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+      VALUES (?,?,?,'source',?,0,?,?,'{}')`)
+    const spawn = (parent: string, seq: number, child: string, claimed = parent, attached = true) =>
+      event.run(parent, seq, `${parent}:${seq}`, seq, "flows.time-travel.effect-boundary",
+        JSON.stringify({effect: {kind: "flows/engine-store/child-spawn", runId: claimed, status: "succeeded", output: {childRunId: child, attached}}}))
+    spawn("root", 7, "fork-child")
+    spawn("root", 8, "live")
+    spawn("root", 9, "spoof", "other")
+    event.run("root", 10, "continued", 10, "flows.engine.run-decision", JSON.stringify({decision: "handed-off", nextExecutionId: "handoff"}))
+    event.run("root", 11, "fork:copied", 11, "flows.engine.run-decision", JSON.stringify({decision: "handed-off", nextExecutionId: "copied-handoff"}))
+    spawn("live", 0, "grandchild")
+    spawn("live", 1, "root")
+    spawn("grandchild", 0, "live")
+    spawn("grandchild", 1, "detached-grandchild", "grandchild", false)
+  }
+  for (const runId of ["root", "live", "fork-detached", "missing"]) {
+    for (const seq of [0, 4, 5, 7, 9, 12]) {
+      const frame = {lineageId: "source", seq}
+      assert.deepEqual(native(blood, ["time-travel", "descendants"], {runId, frame}),
+        await store(store => store.descendants(runId, frame)))
+    }
+  }
+  console.log(`Matched the pinned time-travel schema and archive upgrade, 51 snapshot queries over JS and Blood writes, and 24 lineage queries with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

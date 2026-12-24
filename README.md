@@ -76,6 +76,8 @@ Pass `{"runId":"RUN","frame":{"lineageId":"LINEAGE","seq":20}}` to `smithers-blo
 
 Pass an array of snapshots to `record-snapshots` using the same state flags. Each snapshot adds a `changeId` and may include `operationId` and `planDigest`. A repeated coordinate replaces its anchor metadata. The batch commits together and returns the number of submitted snapshots.
 
+The `descendants` command accepts the same frame query as `snapshot-at`. It returns the attached and detached descendants crossed by that frame. It reads stored fork links, successful child-spawn records, and original handoffs in one SQLite snapshot. The walk follows attached descendants transitively and reports detached edges at the boundary.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
@@ -609,6 +611,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`TimeTravelLineage.lean` models the root-only cutoff in `edge_crosses`, the attached frontier in `include_edge`, and the provenance filters in `edge_query`. It assumes the lineage indexes installed by migration 5007 and a stable SQLite read snapshot. Seed 79841 exercises the cutoff and origin exclusion. The native fixture covers duplicates, cycles, copied handoffs, and forged parent claims, then compares 48 generated queries with a separate walk. The pinned SQL store fixture compares 24 lineage queries.
 
 `TimeTravelSnapshots.lean` models the inclusive frame filter and per-lineage maximum in `at_frame` and `latest_per_lineage`, tuple replacement in `record_in`, and the legacy archive generation in migration 5002. It assumes SQLite orders the selected coordinates and publishes transactions atomically. Seed 79801 exercises frame validation. Native tests cover concurrent snapshots, uncommitted writes, batch rollback, and an archive upgrade. The pinned JS fixture compares the full upgraded schema and 51 queries through the Blood and Effect stores.
 
