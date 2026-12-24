@@ -1,0 +1,113 @@
+namespace smithers.code_mode;
+
+priv struct RetainedPark { waiting: SessionWaiting, script: str, catalog: str }
+
+priv fn read_retained_park(db: smithers.sqlite.Connection, view: SessionView, frame: u64) -> RetainedPark
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let request = SessionRequest { session: view.session.clone(), frame, max_frames: view.max_frames }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT script_digest, catalog_digest, receipt FROM main.code_agent_frames WHERE session = ?1 AND frame = ?2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_session_frame(stmt, request)?
+    if !smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+    let .Some(script) = smithers.sqlite.text(stmt, 0, 64)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(catalog) = smithers.sqlite.text(stmt, 1, 64)? else { fail AgentSessionError.InvalidJournal }
+    let .Some(wire) = smithers.sqlite.text(stmt, 2, frame_receipt_limit)? else { fail AgentSessionError.InvalidJournal }
+    if !smithers.keys.is_sha256_hex(script) || !smithers.keys.is_sha256_hex(catalog) { fail AgentSessionError.InvalidJournal }
+    let receipt = session_frame_receipt(request, view, wire)?
+    let .Some(CellTransition.Park { reason, message }) = receipt.execution.transition else { fail AgentSessionError.InvalidJournal }
+    RetainedPark { waiting: SessionWaiting { frame, reason, message: message.clone() }, script: move script, catalog: move catalog }
+}
+
+priv fn init_wake_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.code_agent_wakes (
+          session TEXT NOT NULL,
+          frame INTEGER NOT NULL,
+          event TEXT NOT NULL,
+          reason TEXT NOT NULL CHECK (reason IN ('waiting-input','waiting-event','waiting-quota')),
+          PRIMARY KEY (session, frame),
+          UNIQUE (session, event),
+          FOREIGN KEY (session, frame) REFERENCES code_agent_frames(session, frame)
+        ) STRICT, WITHOUT ROWID
+        """)?
+}
+
+priv fn bind_wake(stmt: smithers.sqlite.Statement, request: SessionWake)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(request.session.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(request.frame))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(request.event.clone()))?
+}
+
+priv fn recorded_wake(db: smithers.sqlite.Connection, request: SessionWake) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT frame = ?2, event = ?3, reason FROM main.code_agent_wakes WHERE session = ?1 AND (frame = ?2 OR event = ?3)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_wake(stmt, request)?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.natural(stmt, 0)? != .Some(1) || smithers.sqlite.natural(stmt, 1)? != .Some(1) ||
+        smithers.sqlite.text(stmt, 2, 13)? != .Some(request.reason.label()) { fail AgentSessionError.WakeConflict }
+    if smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+    true
+}
+
+priv fn insert_wake(db: smithers.sqlite.Connection, request: SessionWake)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_agent_wakes VALUES (?1, ?2, ?3, ?4) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_wake(stmt, request)?
+    smithers.sqlite.bind_text(stmt, 4, .Some(request.reason.label()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.InvalidJournal }
+}
+
+priv fn reopen_session(db: smithers.sqlite.Connection, view: SessionView)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, AgentSessionError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.code_agent_sessions SET phase = 'ready' WHERE session = ?1 AND next_frame = ?2
+        AND phase = 'parked' AND next_frame < max_frames RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(view.session.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(view.next_frame))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail AgentSessionError.NoMatchingPark }
+}
+
+priv fn wake_session_in(path: str, request: SessionWake, address: LinkAddress) -> SessionWakeReceipt
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError, AgentSessionError } {
+    try { ensure_journal_file(path, false)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail AgentSessionError.SessionMissing,
+        _ => ?,
+    }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    prepare_session_write(db)?
+    init_session_schema(db)?
+    let .Some(view) = read_session(db, request.session)? else { fail AgentSessionError.SessionMissing }
+    init_wake_schema(db)?
+    let replay = recorded_wake(db, request)?
+    if !replay && (view.phase != .Parked || view.next_frame != request.frame + 1) { fail AgentSessionError.NoMatchingPark }
+    let parked = read_retained_park(db, view, request.frame)?
+    let link = LinkIdentity { address: address.clone(), script_digest: parked.script.clone(), catalog_digest: parked.catalog.clone() }
+    require_finished_frame(db, link)?
+    let receipt = SessionWakeReceipt { session: request.session.clone(), frame: request.frame, reason: request.reason,
+        event: request.event.clone(), next_frame: request.frame + 1 }
+    if replay {
+        if parked.waiting.reason != request.reason || (view.phase == .Parked && view.next_frame == receipt.next_frame) {
+            fail AgentSessionError.InvalidJournal
+        }
+        return move receipt
+    }
+    require_session_park(view, parked.waiting, request)?
+    insert_wake(db, request)?
+    reopen_session(db, view)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    move receipt
+}

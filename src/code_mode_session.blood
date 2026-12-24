@@ -17,6 +17,8 @@ pub struct SessionView {
     @std.Json(rename: "maxFrames")
     pub max_frames: u64,
     pub pending: bool,
+    @std.Json(omit_empty)
+    pub waiting: Option<SessionWaiting> = .None,
 }
 
 @derive(std.Json)
@@ -29,24 +31,49 @@ pub struct SessionFrame {
 
 pub struct SessionRequest { pub session: str, pub frame: u64, pub max_frames: u64 }
 
+@derive(std.Json)
+pub struct SessionWaiting {
+    pub frame: u64,
+    pub reason: ParkReason,
+    pub message: str,
+}
+
+pub struct SessionWake {
+    pub session: str,
+    pub frame: u64,
+    pub reason: ParkReason,
+    pub event: str,
+}
+
+@derive(std.Json)
+pub struct SessionWakeReceipt {
+    pub session: str,
+    pub frame: u64,
+    pub reason: ParkReason,
+    pub event: str,
+    @std.Json(rename: "nextFrame")
+    pub next_frame: u64,
+}
+
 @derive(Copy)
 pub enum AgentSessionError {
     InvalidRequest, SessionMissing, FrameOutOfOrder, BudgetChanged, SessionClosed, ReplayDivergence,
-    InvalidJournal, JournalUnavailable { stage: smithers.sqlite.Stage, code: Option<i32> },
+    NoMatchingPark, WakeConflict, FrameBudgetExhausted, InvalidJournal,
+    JournalUnavailable { stage: smithers.sqlite.Stage, code: Option<i32> },
 }
 
 pub service SessionLedger {
     fn reserve(request: SessionRequest, link: LinkIdentity) -> Option<SessionFrame> fails { AgentSessionError };
     fn publish(request: SessionRequest, link: LinkIdentity, execution: Execution) -> SessionFrame fails { AgentSessionError };
     fn status(session: str) -> SessionView fails { AgentSessionError };
+    fn wake(request: SessionWake, address: LinkAddress) -> SessionWakeReceipt fails { AgentSessionError };
 }
 
 pub fn step_session(request: SessionRequest, source: str) -> SessionFrame
     needs { SessionLedger, Sandbox, smithers.keys.Digest } fails { AgentSessionError, SandboxError } {
     if !smithers.run_store.durable_identifier(request.session) || request.max_frames == 0 ||
         request.max_frames > session_frame_limit || request.frame >= request.max_frames { fail AgentSessionError.InvalidRequest }
-    let digest = digest_tool_fact(request.session)?
-    let program = agent_frame_program(source, LinkAddress { chain: "agent-session/v1:$digest", index: request.frame })?
+    let program = agent_frame_program(source, session_link_address(request.session, request.frame)?)?
     let .Some(link) = program.journal else { fail AgentSessionError.InvalidJournal }
     let prior = SessionLedger.reserve(request, link)?
     if move prior is .Some(receipt) { return move receipt }
@@ -61,6 +88,42 @@ pub fn step_session(request: SessionRequest, source: str) -> SessionFrame
 pub fn session_status(session: str) -> SessionView needs { SessionLedger } fails { AgentSessionError } {
     if !smithers.run_store.durable_identifier(session) { fail AgentSessionError.InvalidRequest }
     SessionLedger.status(session)?
+}
+
+pub fn wake_session(request: SessionWake) -> SessionWakeReceipt
+    needs { SessionLedger, smithers.keys.Digest } fails { AgentSessionError, SandboxError } {
+    if !smithers.run_store.durable_identifier(request.session) || !smithers.run_store.durable_identifier(request.event) ||
+        request.frame >= session_frame_limit { fail AgentSessionError.InvalidRequest }
+    SessionLedger.wake(request, session_link_address(request.session, request.frame)?)?
+}
+
+priv fn session_link_address(session: str, frame: u64) -> LinkAddress
+    needs { smithers.keys.Digest } fails { SandboxError } {
+    let digest = digest_tool_fact(session)?
+    LinkAddress { chain: "agent-session/v1:$digest", index: frame }
+}
+
+priv fn require_session_park(view: SessionView, paused: SessionWaiting, request: SessionWake) fails { AgentSessionError } {
+    if view.phase != .Parked || view.next_frame != request.frame + 1 || paused.frame != request.frame ||
+        paused.reason != request.reason { fail AgentSessionError.NoMatchingPark }
+    if view.next_frame >= view.max_frames { fail AgentSessionError.FrameBudgetExhausted }
+}
+
+test "agent session wake matches the retained park and remaining budget" (seed: u64, mut tape: std.Tape) {
+    let parked = tape.pick(session_frame_limit)
+    let cursor = if tape.pick(2) == 0 { parked + 1 } else { parked }
+    let room = tape.pick(2) == 0
+    let phase = if tape.pick(2) == 0 { SessionPhase.Parked } else { SessionPhase.Ready }
+    let reasons: Vec<ParkReason> = [.WaitingInput, .WaitingEvent, .WaitingQuota]
+    let reason = reasons[tape.pick(3)]
+    let declared = reasons[tape.pick(3)]
+    let limit = if room { cursor + 1 } else { cursor }
+    let view = SessionView { session: "s", phase, next_frame: cursor, max_frames: limit, pending: false }
+    let paused = SessionWaiting { frame: parked, reason: declared, message: "event" }
+    let result = try require_session_park(view, paused, SessionWake { session: "s", frame: parked, reason, event: "e" })
+    let matches = phase == .Parked && cursor == parked + 1 && declared == reason
+    assert result.is_ok() == (matches && room)
+    assert (result is .Err(AgentSessionError.FrameBudgetExhausted)) == (matches && !room)
 }
 
 priv fn session_successor(decision: CellTransition, frame: u64, limit: u64) -> SessionPhase {

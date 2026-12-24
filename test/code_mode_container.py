@@ -104,6 +104,35 @@ with tempfile.TemporaryDirectory(prefix="real-code-replay-") as scratch:
     with sqlite3.connect(ledger) as db:
         assert db.execute("SELECT link, completed FROM code_links WHERE chain=? ORDER BY link", (chain,)).fetchall() == [(0, 0), (1, 3)]
 
+    wait_source = '''namespace cell;
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let client = cell.ctx.Client.new()
+    try {
+        let result = client.park(.WaitingEvent, "native input event")?
+        if !result.ok { return 3 }
+    } catch { _ => return 4 }
+    0
+}
+'''
+    wait_payload = b"\n".join(json.dumps(event).encode() for event in [
+        {"type": "text-delta", "id": "wait", "text": "```blood\n" + wait_source + "```"},
+        {"type": "settle", "stopReason": "stop"},
+    ])
+    parked_args = [prefix[0], "agent-session", "step", ledger, "wait-gvisor"]
+    paused = subprocess.run(parked_args + ["0", "2", docker, socket, image], input=wait_payload,
+                            capture_output=True, timeout=50)
+    assert paused.returncode == 0 and not paused.stderr, paused
+    assert json.loads(paused.stdout)["phase"] == "parked"
+    wake_args = [prefix[0], "agent-session", "wake", ledger, "wait-gvisor", "0", "waiting-event", "event-1"]
+    wake = subprocess.run(wake_args, capture_output=True, timeout=20)
+    assert wake.returncode == 0 and not wake.stderr, wake
+    resumed = subprocess.run(parked_args + ["1", "2", docker, socket, image], input=frame_payload,
+                             capture_output=True, timeout=50)
+    assert resumed.returncode == 0 and not resumed.stderr, resumed
+    assert json.loads(resumed.stdout)["execution"] == json.loads(frame.stdout)
+    retry = subprocess.run(wake_args, capture_output=True, timeout=20)
+    assert retry.returncode == 0 and retry.stdout == wake.stdout and not retry.stderr, retry
+
 with tempfile.TemporaryDirectory(prefix="real-code-system-") as scratch:
     ledger = Path(scratch).resolve() / "calls.sqlite"
     opts = ["--system-tools", "--journal", ledger, "--chain", "real-system-tools", "--link", "0"]

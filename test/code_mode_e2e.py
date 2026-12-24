@@ -615,6 +615,15 @@ else:
         assert response.returncode == 0 and not response.stderr, response
         return json.loads(response.stdout)
 
+    def session_wake(session, index, event, *, reason="waiting-event", error=None):
+        response = subprocess.run([binary, "agent-session", "wake", ledger, session, str(index), reason, event],
+                                  capture_output=True, timeout=14)
+        if error:
+            assert response.returncode == 1 and not response.stdout and json.loads(response.stderr)["error"] == error, response
+            return json.loads(response.stderr)
+        assert response.returncode == 0 and not response.stderr, response
+        return json.loads(response.stdout)
+
     def frame_for(session, index, phase, execution):
         return {"session": session, "frame": index, "phase": phase, "execution": execution}
 
@@ -674,8 +683,46 @@ else:
 
     parked = session_step("waiting", 0, "agent-park")
     assert parked["phase"] == "parked" and parked["execution"]["transition"]["reason"] == "waiting-event"
-    assert session_status("waiting") == session_view("waiting", 1, "parked")
+    waiting = {"frame": 0, "reason": "waiting-event", "message": "waiting for fixture"}
+    assert session_status("waiting") == {**session_view("waiting", 1, "parked"), "waiting": waiting}
     session_step("waiting", 1, "agent-frame", error="agent_session_closed")
+    before_wake = (root / "calls").read_bytes()
+    session_wake("waiting", 0, "notification", reason="waiting-input", error="agent_park_mismatch")
+    session_wake("waiting", 1, "notification", error="agent_park_mismatch")
+    session_wake("unknown", 0, "notification", error="agent_session_missing")
+    first_wake = {"session": "waiting", "frame": 0, "reason": "waiting-event", "event": "notification", "nextFrame": 1}
+    assert session_wake("waiting", 0, "notification") == first_wake
+    assert session_status("waiting") == session_view("waiting", 1, "ready")
+    assert (root / "calls").read_bytes() == before_wake
+    assert session_step("waiting", 0, "agent-park") == parked
+    assert session_step("waiting", 1, "agent-park")["phase"] == "parked"
+    assert session_wake("waiting", 0, "notification") == first_wake
+    session_wake("waiting", 1, "notification", error="agent_wake_conflict")
+    assert session_status("waiting") == {**session_view("waiting", 2, "parked"), "waiting": {**waiting, "frame": 1}}
+    with sqlite3.connect(ledger) as writer:
+        writer.execute("""CREATE TRIGGER fail_agent_wake BEFORE UPDATE ON code_agent_sessions
+            WHEN OLD.session = 'waiting' BEGIN SELECT RAISE(ABORT, 'wake rollback fixture'); END""")
+    session_wake("waiting", 1, "second", error="agent_session_journal_unavailable")
+    assert session_status("waiting")["phase"] == "parked"
+    with sqlite3.connect(ledger) as writer:
+        assert writer.execute("SELECT event FROM code_agent_wakes WHERE session='waiting'").fetchall() == [("notification",)]
+        writer.execute("DROP TRIGGER fail_agent_wake")
+    contenders = ["second", "different"]
+    def contend(event):
+        response = subprocess.run([binary, "agent-session", "wake", ledger, "waiting", "1", "waiting-event", event],
+                                  capture_output=True, timeout=14)
+        return response.returncode, json.loads(response.stderr or response.stdout)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner, loser = sorted(pool.map(contend, contenders), key=lambda outcome: outcome[0])
+    assert winner[0] == 0 and winner[1]["event"] in contenders
+    assert loser == (1, {"error": "agent_wake_conflict"})
+    assert session_step("waiting", 2, "agent-frame")["phase"] == "completed"
+    assert session_wake("waiting", 1, winner[1]["event"]) == winner[1]
+    assert session_status("waiting") == session_view("waiting", 3, "completed")
+
+    session_step("budget-park", 0, "agent-park", limit=1)
+    session_wake("budget-park", 0, "notification", error="agent_frame_budget_exhausted")
+    assert session_status("budget-park")["phase"] == "parked"
     assert session_step("last", 0, "agent-continue", limit=1) == frame_for("last", 0, "exhausted", continued)
     assert session_status("last") == session_view("last", 1, "exhausted", limit=1)
 
