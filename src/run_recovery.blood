@@ -1,0 +1,150 @@
+namespace smithers.run_store;
+
+priv fn validate_takeover(input: Takeover, wall: u64) fails { RunStoreError } {
+    validate_fence(input.run_id, input.claimant)?
+    validate_snapshot(input.expected)?
+    if !lease_time_valid(input.now_ms, wall) { fail RunStoreError.InvalidRun }
+    if input.evidence is .Some(evidence) { validate_evidence(evidence)? }
+}
+
+priv fn classify_takeover_loss(row: Metadata, now: u64) -> ClaimLoss {
+    if row.claim.is_some() { return .AlreadyClaimed }
+    if row.status == "running" && row.heartbeat_at_ms is .Some(heartbeat) && heartbeat_fresh(heartbeat, now) {
+        return .HeartbeatFresh
+    }
+    .SnapshotChanged
+}
+
+priv fn stale_owner_admitted(row: Metadata, input: Takeover) -> bool {
+    if row.claim.is_some() || !snapshot_matches(row, input.expected) { return false }
+    if row.status == "pending" || row.status == "suspended" { return true }
+    if row.status != "running" { return false }
+    let .Some(heartbeat) = row.heartbeat_at_ms else { return false }
+    if !heartbeat_fresh(heartbeat, input.now_ms) { return true }
+    if row.owner is .Some(owner) && input.evidence is .Some(evidence) {
+        return proves_death(owner, input.claimant, input.now_ms, evidence)
+    }
+    false
+}
+
+priv fn steal_run(path: str, input: Takeover, wall: u64) -> TakeoverOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let .Some(evidence) = input.evidence else { fail RunStoreError.InvalidRun }
+    let .Some(expected) = input.expected.owner else { return .LivenessUnconfirmed }
+    if !evidence_matches(expected, input.claimant, input.now_ms, evidence) { return .LivenessUnconfirmed }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, input.run_id)? else { return .Refused { reason: .NotFound } }
+    if !stale_owner_admitted(row, input) { return .Refused { reason: classify_takeover_loss(row, input.now_ms) } }
+    let previous = read_position(db)?
+    let grant = match Consensus.steal(db, input.run_id, input.claimant, input.now_ms, evidence)? {
+        .AlreadyClaimed => return .Refused { reason: .AlreadyClaimed },
+        .OwnerHeld => return .Refused { reason: .HeartbeatFresh },
+        .EvidenceInvalid => return .Refused { reason: classify_takeover_loss(row, input.now_ms) },
+        .Claimed { granted_at_ms } => granted_at_ms,
+    }
+    if grant > max_safe { fail location_failure() }
+    mirror_claim(db, input.run_id, input.claimant, grant)?
+    record_ownership(db, input.run_id, .Stolen, input.claimant, .Some(grant), wall)?
+    let _ = revision_published(db, input.run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Claimed { claimed_at_ms: grant }
+}
+
+priv fn recover_run_claim(path: str, input: ClaimRecovery, wall: u64) -> RecoverClaimOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    if !evidence_matches(input.stale_claimant, input.observer, input.now_ms, input.evidence) { return .LivenessUnconfirmed }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, input.run_id)? else { return .NotFound }
+    if row.claim != .Some(input.stale_claimant.clone()) || row.claimed_at_ms != .Some(input.claimed_at_ms) { return .ClaimChanged }
+    if heartbeat_fresh(input.claimed_at_ms, input.now_ms) { return .ClaimFresh }
+    let previous = read_position(db)?
+    if !(Consensus.recover(db, input)? is .Recovered) { return .ClaimChanged }
+    if !clear_mirrored_claim(db, input.run_id, input.stale_claimant, input.claimed_at_ms)? { fail location_failure() }
+    record_ownership(db, input.run_id, .Expired, input.stale_claimant, .Some(input.claimed_at_ms), wall)?
+    let _ = revision_published(db, input.run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Recovered
+}
+
+priv fn missing_takeover_evidence(path: str, input: Takeover) -> TakeoverOutcome
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    let .Some(row) = ownership_row(db, input.run_id)? else { return .Refused { reason: .NotFound } }
+    let reason = classify_takeover_loss(row, input.now_ms)
+    if reason is .SnapshotChanged && snapshot_matches(row, input.expected) { return .EvidenceRequired }
+    .Refused { reason }
+}
+
+priv fn mirror_direct_activation(db: smithers.sqlite.Connection, input: Takeover)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_runs SET status = 'running', started_at_ms = coalesce(started_at_ms, ?5),
+          finished_at_ms = NULL, owner_host_id = ?2, owner_pid = ?3, owner_nonce = ?4, heartbeat_at_ms = ?5
+        WHERE run_id = ?1 AND claim_host_id IS NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, input.run_id, input.claimant)?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(input.now_ms))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn claim_and_own_run(path: str, input: Takeover, wall: u64) -> TakeoverOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let foreign_owner = input.expected.owner.is_some() && input.expected.owner != .Some(input.claimant.clone())
+    if foreign_owner {
+        let .Some(expected) = input.expected.owner else { fail RunStoreError.InvalidRun }
+        if !(input.evidence is .Some(evidence) && evidence_matches(expected, input.claimant, input.now_ms, evidence)) {
+            return missing_takeover_evidence(path, input)?
+        }
+    }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, input.run_id)? else { return .Refused { reason: .NotFound } }
+    if !stale_owner_admitted(row, input) { return .Refused { reason: classify_takeover_loss(row, input.now_ms) } }
+    let previous = read_position(db)?
+    if input.expected.owner == .Some(input.claimant.clone()) {
+        Consensus.release(db, input.run_id, input.claimant, .None)?
+        record_ownership(db, input.run_id, .Released, input.claimant, .None, wall)?
+    }
+    let lease = if foreign_owner {
+        let .Some(evidence) = input.evidence else { fail RunStoreError.InvalidRun }
+        Consensus.steal(db, input.run_id, input.claimant, input.now_ms, evidence)?
+    } else {
+        Consensus.claim(db, input.run_id, input.claimant, input.now_ms)?
+    }
+    let grant = match lease {
+        .AlreadyClaimed => return .Refused { reason: .AlreadyClaimed },
+        .OwnerHeld => return .Refused { reason: .HeartbeatFresh },
+        .EvidenceInvalid => return .Refused { reason: classify_takeover_loss(row, input.now_ms) },
+        .Claimed { granted_at_ms } => granted_at_ms,
+    }
+    if grant > max_safe { fail location_failure() }
+    // An uncommitted release and replacement claim roll back together if
+    // the strategy refuses to activate the grant.
+    if !Consensus.activate(db, input.run_id, input.claimant, grant, input.now_ms)? {
+        return .Refused { reason: classify_takeover_loss(row, input.now_ms) }
+    }
+    let transition: smithers.journal.OwnershipTransition = if foreign_owner { .Stolen } else { .Claimed }
+    record_ownership(db, input.run_id, transition, input.claimant, .Some(grant), wall)?
+    record_ownership(db, input.run_id, .Activated, input.claimant, .Some(grant), wall)?
+    mirror_direct_activation(db, input)?
+    let _ = revision_published(db, input.run_id, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Activated
+}

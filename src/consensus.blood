@@ -1,7 +1,10 @@
 namespace smithers.run_store;
 
 @derive(Copy)
-pub enum Grant { Claimed { granted_at_ms: u64 }, AlreadyClaimed, OwnerHeld }
+pub enum Grant { Claimed { granted_at_ms: u64 }, AlreadyClaimed, OwnerHeld, EvidenceInvalid }
+
+@derive(Copy)
+pub enum LeaseRecovery { Recovered, ClaimChanged, ClaimFresh, EvidenceInvalid }
 
 // The run store supplies its open transaction to the strategy. A renewal
 // cannot be committed independently of the run row that mirrors it.
@@ -15,9 +18,39 @@ pub service Consensus {
         -> bool fails { smithers.sqlite.Error, RunStoreError };
     fn release(db: smithers.sqlite.Connection, run_id: str, owner: Owner, grant: Option<u64>)
         fails { smithers.sqlite.Error };
+    fn steal(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, now: u64, evidence: LivenessEvidence)
+        -> Grant fails { smithers.sqlite.Error, RunStoreError };
+    fn recover(db: smithers.sqlite.Connection, input: ClaimRecovery)
+        -> LeaseRecovery fails { smithers.sqlite.Error, RunStoreError };
 }
 
 priv const claim_tuple: str = "run_id = ?1 AND claim_host_id = ?2 AND claim_pid = ?3 AND claim_nonce = ?4 AND claimed_at_ms = ?5";
+
+priv fn prune_consensus(db: smithers.sqlite.Connection, run_id: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let prune = smithers.sqlite.prepare(db, """
+        DELETE FROM main.flows_consensus_leases
+        WHERE run_id = ?1 AND owner_host_id IS NULL AND claim_host_id IS NULL
+        """)?
+    defer smithers.sqlite.finalize(move prune)?
+    smithers.sqlite.bind_text(prune, 1, .Some(run_id.clone()))?
+    let _ = smithers.sqlite.next(prune)?
+}
+
+priv fn takeover_refusal(db: smithers.sqlite.Connection, run_id: str, expected: Owner) -> Grant
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT CASE WHEN claim_host_id IS NOT NULL THEN 1
+            WHEN owner_host_id = ?2 AND owner_pid = ?3 AND owner_nonce = ?4 THEN 2 ELSE 0 END
+        FROM main.flows_consensus_leases WHERE run_id = ?1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_fence(stmt, run_id, expected)?
+    if !smithers.sqlite.next(stmt)? { return .EvidenceInvalid }
+    let reason = smithers.sqlite.natural(stmt, 0)?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+    match reason { .Some(1) => .AlreadyClaimed, .Some(2) => .OwnerHeld, _ => .EvidenceInvalid }
+}
 
 pub layer Consensus.Sqlite: Consensus needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
     fn holds(db: smithers.sqlite.Connection, run_id: str, owner: Owner) -> bool fails { smithers.sqlite.Error } {
@@ -114,12 +147,54 @@ pub layer Consensus.Sqlite: Consensus needs { smithers.sqlite.Native, std.Unsafe
             bind_fence(drop_owner, run_id, owner)?
             let _ = smithers.sqlite.next(drop_owner)?
         }
-        let prune = smithers.sqlite.prepare(db, """
-            DELETE FROM main.flows_consensus_leases
-            WHERE run_id = ?1 AND owner_host_id IS NULL AND claim_host_id IS NULL
+        prune_consensus(db, run_id)?
+    }
+
+    fn steal(db: smithers.sqlite.Connection, run_id: str, claimant: Owner, now: u64, evidence: LivenessEvidence)
+        -> Grant fails { smithers.sqlite.Error, RunStoreError } {
+        let expected = evidence.expected_owner.clone()
+        if !evidence_matches(expected, claimant, now, evidence) { return .EvidenceInvalid }
+        let dead = proves_death(expected, claimant, now, evidence)
+        let stmt = smithers.sqlite.prepare(db, """
+            UPDATE main.flows_consensus_leases
+            SET claim_host_id = ?7, claim_pid = ?8, claim_nonce = ?9, claimed_at_ms = ?10
+            WHERE run_id = ?1 AND owner_host_id = ?2 AND owner_pid = ?3 AND owner_nonce = ?4
+              AND claim_host_id IS NULL AND (?5 = 1 OR heartbeat_at_ms < ?6)
+            RETURNING 1
             """)?
-        defer smithers.sqlite.finalize(move prune)?
-        smithers.sqlite.bind_text(prune, 1, .Some(run_id.clone()))?
-        let _ = smithers.sqlite.next(prune)?
+        defer smithers.sqlite.finalize(move stmt)?
+        bind_fence(stmt, run_id, expected)?
+        smithers.sqlite.bind_integer(stmt, 5, if dead { 1 } else { 0 })?
+        smithers.sqlite.bind_integer(stmt, 6, now.to_i64() - heartbeat_stale_ms.to_i64())?
+        smithers.sqlite.bind_text(stmt, 7, .Some(claimant.host_id.clone()))?
+        smithers.sqlite.bind_natural(stmt, 8, .Some(claimant.pid))?
+        smithers.sqlite.bind_text(stmt, 9, .Some(claimant.nonce.clone()))?
+        smithers.sqlite.bind_natural(stmt, 10, .Some(now))?
+        if !smithers.sqlite.next(stmt)? { return takeover_refusal(db, run_id, expected)? }
+        if smithers.sqlite.next(stmt)? { fail location_failure() }
+        .Claimed { granted_at_ms: now }
+    }
+
+    fn recover(db: smithers.sqlite.Connection, input: ClaimRecovery)
+        -> LeaseRecovery fails { smithers.sqlite.Error, RunStoreError } {
+        if !evidence_matches(input.stale_claimant, input.observer, input.now_ms, input.evidence) {
+            return .EvidenceInvalid
+        }
+        let stmt = smithers.sqlite.prepare(db, "UPDATE main.flows_consensus_leases SET $clear_claim_columns
+            WHERE $claim_tuple AND claimed_at_ms < ?6 RETURNING 1")?
+        defer smithers.sqlite.finalize(move stmt)?
+        bind_claim(stmt, input.run_id, input.stale_claimant, input.claimed_at_ms)?
+        smithers.sqlite.bind_integer(stmt, 6, input.now_ms.to_i64() - heartbeat_stale_ms.to_i64())?
+        if smithers.sqlite.next(stmt)? {
+            if smithers.sqlite.next(stmt)? { fail location_failure() }
+            prune_consensus(db, input.run_id)?
+            return .Recovered
+        }
+        let existing = smithers.sqlite.prepare(db, "SELECT 1 FROM main.flows_consensus_leases WHERE $claim_tuple")?
+        defer smithers.sqlite.finalize(move existing)?
+        bind_claim(existing, input.run_id, input.stale_claimant, input.claimed_at_ms)?
+        if !smithers.sqlite.next(existing)? { return .ClaimChanged }
+        if smithers.sqlite.next(existing)? { fail location_failure() }
+        .ClaimFresh
     }
 }

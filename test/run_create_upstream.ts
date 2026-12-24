@@ -411,7 +411,59 @@ try {
       attempts: JSON.parse(JSON.stringify(jsPage)), hasMore: true,
     })
   }).pipe(Effect.provide(runStore)))
-  console.log("Pinned Smithers migrations, run ownership, journal and step attempts interoperated with the Blood CLI.")
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    const journal = yield* modules.journal.Journal
+    const oldOwner = { hostId: "worker-js-雪", pid: 46, nonce: "fixture-first" }
+    const nextOwner = { hostId: "worker-blood-雪", pid: 47, nonce: "fixture-second" }
+    const pending = { status: "pending", owner: null, heartbeatAtMs: null } as const
+    const evidence = (expectedOwner: typeof oldOwner, checkedAtMs: number) => ({
+      expectedOwner, checkedAtMs, kind: "lease-expired" as const,
+    })
+    const native = (command: string, runId: string, body: object) => {
+      const result = Bun.spawnSync([binary, "runs", command, runId, "--state", filename, "--json"],
+        { stdin: Buffer.from(JSON.stringify(body)) })
+      assert.equal(result.exitCode, 0, result.stderr.toString())
+      return JSON.parse(result.stdout.toString())
+    }
+    const runId = "recover-across-runtimes"
+    yield* store.create(runId, "{}")
+    assert.deepEqual(native("claim-and-own", runId, { expected: pending, owner: oldOwner, nowMs: 10 }), { _tag: "Activated" })
+    const expected = { status: "running", owner: oldOwner, heartbeatAtMs: 10 } as const
+    const stolen = yield* store.steal(runId, expected, nextOwner, 40000, evidence(oldOwner, 40000))
+    assert.deepEqual(stolen, { _tag: "Claimed", claimedAtMs: 40000 })
+    assert.deepEqual(native("recover-claim", runId, {
+      staleClaimant: nextOwner, claimedAtMs: 40000, observer: oldOwner, nowMs: 70001,
+      evidence: evidence(nextOwner, 70001),
+    }), { _tag: "Recovered" })
+    const recovered = yield* store.get(runId)
+    assert.deepEqual(recovered.owner, oldOwner)
+    const claimed = native("steal", runId, { claimant: nextOwner, expected, nowMs: 80000, evidence: evidence(oldOwner, 80000) })
+    assert.deepEqual(claimed, { _tag: "Claimed", claimedAtMs: 80000 })
+    assert.deepEqual(yield* store.activate(runId, nextOwner, claimed.claimedAtMs, expected), { _tag: "Activated" })
+    assert.deepEqual((yield* store.get(runId)).owner, nextOwner)
+    const stream = modules.journalEvent.companionRunId("run-store", runId)
+    const transfers = yield* journal.entries({ runId: stream, limit: 20 })
+    assert.deepEqual(transfers.entries.map((entry) => entry.eventType), [
+      "flows.consensus.claimed", "flows.consensus.activated", "flows.consensus.stolen",
+      "flows.consensus.expired", "flows.consensus.stolen", "flows.consensus.activated",
+    ])
+
+    const directRun = "claim-and-own-across-runtimes"
+    yield* store.create(directRun, "{}")
+    const parked = native("claim", directRun, { claimant: oldOwner, expected: pending, nowMs: 51 })
+    assert.deepEqual(parked, { _tag: "Claimed", claimedAtMs: 51 })
+    assert.deepEqual(yield* store.recoverClaim(
+      directRun, oldOwner, 51, nextOwner, 31000, evidence(oldOwner, 31000),
+    ), { _tag: "Recovered" })
+    assert.deepEqual(yield* store.claimAndOwn(directRun, pending, oldOwner, 32000), { _tag: "Activated" })
+    const directExpected = { status: "running", owner: oldOwner, heartbeatAtMs: 32000 }
+    assert.deepEqual(native("claim-and-own", directRun, {
+      expected: directExpected, owner: nextOwner, nowMs: 64000, evidence: evidence(oldOwner, 64000),
+    }), { _tag: "Activated" })
+    assert.deepEqual((yield* store.get(directRun)).owner, nextOwner)
+  }).pipe(Effect.provide(runStore)))
+  console.log("Pinned Smithers migrations, ownership recovery, journal and step attempts interoperated with the Blood CLI.")
 } finally {
   rmSync(scratch, { recursive: true })
 }

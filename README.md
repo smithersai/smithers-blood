@@ -75,6 +75,20 @@ dist/smithers-blood runs abandon-claim RUN_ID --state /absolute/path/to/engine.s
 
 `claim.json` contains `claimant` with `hostId`, `pid`, and `nonce`, and `expected` with the last observed `status`, `owner`, and `heartbeatAtMs`. For a pending or suspended run, the expected owner and heartbeat are both null. A successful claim returns `claimedAtMs`. Send that value with the same claimant and expected snapshot to `activate`. To give up a reservation, send the claimant and `claimedAtMs` to `abandon-claim`. Blood commits the lease, run row, revision, and companion journal fact together.
 
+## Recover an abandoned reservation or take over a run
+
+```sh
+dist/smithers-blood runs recover-claim RUN_ID --state engine.sqlite --json < recovery.json
+dist/smithers-blood runs steal RUN_ID --state engine.sqlite --json < takeover.json
+dist/smithers-blood runs claim-and-own RUN_ID --state engine.sqlite --json < takeover.json
+```
+
+The takeover input contains the `claimant`, the last observed `expected` run snapshot, and `nowMs`. For a takeover from another owner, supply `evidence` with `expectedOwner`, `checkedAtMs`, and `kind`. A recovery input instead names `staleClaimant`, `claimedAtMs`, and `observer`, with the same clock and evidence fields. The observer must use the same reading for `checkedAtMs` and `nowMs`. These commands validate caller-supplied evidence. Process and network observation belong to the caller.
+
+`lease-expired` is valid across hosts. `cross-host-unreachable-stale` requires another host. `same-host-pid-dead` can displace a fresh lease when a same-host probe found the recorded owner's different PID gone. The other kinds require a heartbeat strictly more than 30 seconds old. Recovering a reservation always requires an expired grant and preserves the incumbent owner.
+
+`steal` reserves the run for a later `activate`. `claim-and-own` commits the claim and activation together. A refused activation rolls back the reservation, any release of the prior lease, and the associated journal facts.
+
 ## Transition an owned run
 
 ```sh
@@ -182,6 +196,8 @@ blood test -k 'attempt JSON comparison preserves array order and optional null u
 blood test -k 'attempt JSON comparison preserves array order and optional null under reordering' --seeds 65927:1000
 blood test -k 'checkpoint publication excludes every sequence at or below the retained floor' --fuzz 10000
 blood test -k 'checkpoint publication excludes every sequence at or below the retained floor' --seeds 66371:1000
+blood test -k 'takeover evidence requires the exact owner time and host relationship' --fuzz 10000
+blood test -k 'takeover evidence requires the exact owner time and host relationship' --seeds 69379:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -191,6 +207,7 @@ python3 test/run_create_e2e.py dist/smithers-blood
 python3 test/run_cancel_e2e.py dist/smithers-blood
 python3 test/run_ownership_e2e.py dist/smithers-blood
 python3 test/run_claim_e2e.py dist/smithers-blood
+python3 test/run_recovery_e2e.py dist/smithers-blood
 python3 test/attempt_store_e2e.py dist/smithers-blood
 python3 test/journal_e2e.py dist/smithers-blood
 python3 test/journal_append_e2e.py dist/smithers-blood
@@ -215,6 +232,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunClaim.lean` models `heartbeat_fresh`, the claim admission guards in `claim_run` and the two comparisons in `activate_run`. It proves that two claimants cannot acquire the same reservation, the wrong grant cannot activate, a changed snapshot preserves the previous owner, and a failed commit leaves the original state and journal intact. The model assumes SQLite serializes writers, returns the stored tuples and rolls back uncommitted writes. Native fixtures use competing processes, generated snapshot and lease combinations, and a trigger that forces journal publication to fail.
 
+`RunRecovery.lean` models the evidence and clock checks, the two lease observations in a takeover, the exact-grant recovery guard, and publication of ownership facts. It assumes accurate caller-supplied liveness observations and SQLite transaction isolation and rollback. Native fixtures exercise concurrent claim recovery, a killed fixture process, journal failure after a lease change, and generated heartbeat and host combinations.
+
 `RunTransition.lean` models the outcome order in `transition_run`, cancellation presence, exact state comparison for pending restore, and atomic release. The model assumes the injected strategy supplies the lease result and SQLite provides bytewise comparison and transaction isolation. Native fixtures test a suspended claim, a terminal transition with two release facts, and rollback when SQLite rejects the second fact.
 
 `AttemptStore.lean` models the owner and state checks in `put_attempt_in` and `edit_attempt_in`, monotonic heartbeat and field preservation in `write_attempt_edit`, and the exclusive cursor and lookahead in `read_attempts`. The model assumes SQLite's write isolation, atomic commit, and the strict order of the composite attempt key. The native fixture exercises competing writers, rollback, stored JSON null, and generated pages checked against an independent sorted-key oracle.
@@ -225,7 +244,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `JournalCheckpoint.lean` models the ordered lease, committed-event and compaction checks in `save_checkpoint` and `write_checkpoint_in`. It proves that a fenced writer may save a checkpoint above the retained floor and that a failed write preserves the prior state. Native tests cover replacement, a rejected replacement, and refusal of a checkpoint on the compaction boundary.
 
-`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, step attempt persistence, checkpoint publication, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries in both directions, including retries across JavaScript compaction. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood
@@ -233,4 +252,4 @@ bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, plan rehearsal, run creation and owned transitions, cancellation, step attempt storage, lease renewal, journal and checkpoint reads, and fenced journal append. Remote Control, workflow execution, claim recovery, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. Code Mode needs an operating-system sandbox around compilation and execution. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The current port covers catalog replay, local Markdown listing, plan rehearsal, run creation and owned transitions, cancellation, step attempt storage, lease renewal, claim recovery and takeover, checkpoint publication, journal reads, and fenced journal append. Remote Control, workflow execution and resumption, native journal compaction, and sandboxed Blood Code Mode remain open. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)

@@ -3,6 +3,7 @@ namespace smithers;
 @derive(Copy)
 priv enum RunVerb {
     Get, List, Count, Create, Cancel, Claim, Activate, AbandonClaim, TransitionOwned, Heartbeat, Reconfirm, AcknowledgeCancel,
+    Steal, ClaimAndOwn, RecoverClaim,
 }
 
 priv struct RunCommand {
@@ -42,6 +43,9 @@ priv fn run_options(args: Vec<str>) -> RunCommand fails { RunUsageError } {
         "claim" => .Claim,
         "activate" => .Activate,
         "abandon-claim" => .AbandonClaim,
+        "steal" => .Steal,
+        "claim-and-own" => .ClaimAndOwn,
+        "recover-claim" => .RecoverClaim,
         "transition-owned" => .TransitionOwned,
         "heartbeat" => .Heartbeat,
         "reconfirm" => .Reconfirm,
@@ -188,6 +192,51 @@ priv struct ClaimReply {
     pub claimed_at_ms: Option<u64> = .None,
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TakeoverRequest {
+    pub expected: std.json.Value,
+    @std.Json(alias: "owner")
+    pub claimant: run_store.Owner,
+    @std.Json(rename: "nowMs")
+    pub now_ms: u64,
+    pub evidence: Option<run_store.LivenessEvidence> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RecoveryRequest {
+    @std.Json(rename: "staleClaimant")
+    pub stale_claimant: run_store.Owner,
+    @std.Json(rename: "claimedAtMs")
+    pub claimed_at_ms: u64,
+    pub observer: run_store.Owner,
+    @std.Json(rename: "nowMs")
+    pub now_ms: u64,
+    pub evidence: run_store.LivenessEvidence,
+}
+
+priv fn read_run_request<T: std.Json>() -> T needs { std.sys.Stdio }
+    fails { run_store.RunStoreError, std.sys.IoError, InputTooLarge } {
+    let bytes = read_input(32768)?
+    let text = try { bytes.into_str()? } catch { std.Malformed { .. } => fail run_store.RunStoreError.InvalidRun }
+    if !run_store.paired_json_escapes(text) { fail run_store.RunStoreError.InvalidRun }
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail run_store.RunStoreError.InvalidRun }
+}
+
+priv fn takeover_reply(result: run_store.TakeoverOutcome) -> ClaimReply {
+    match result {
+        .Claimed { claimed_at_ms } => ClaimReply { tag: "Claimed", claimed_at_ms: .Some(claimed_at_ms) },
+        .Activated => ClaimReply { tag: "Activated" },
+        .LivenessUnconfirmed => ClaimReply { tag: "LivenessUnconfirmed" },
+        .EvidenceRequired => ClaimReply { tag: "EvidenceRequired" },
+        .Refused { reason } => ClaimReply { tag: match reason {
+            .NotFound => "NotFound", .AlreadyClaimed => "AlreadyClaimed",
+            .HeartbeatFresh => "HeartbeatFresh", .SnapshotChanged => "SnapshotChanged",
+        } },
+    }
+}
+
 priv fn decode_snapshot(value: std.json.Value) -> run_store.Snapshot fails { run_store.RunStoreError } {
     let .Object { keys, .. } = value else { fail run_store.RunStoreError.InvalidRun }
     let owner = false
@@ -254,13 +303,37 @@ priv fn run_query(command: RunCommand) -> u8 needs { run_store.RunStore, std.sys
             },
             .Claim | .Activate | .AbandonClaim => {
                 let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
-                let bytes = read_input(32768)?
-                let text = try { bytes.into_str()? } catch { std.Malformed { .. } => fail run_store.RunStoreError.InvalidRun }
-                if !run_store.paired_json_escapes(text) { fail run_store.RunStoreError.InvalidRun }
-                let request = try { std.json.decode<ClaimRequest>(text)? } catch {
-                    std.json.Bad { .. } => fail run_store.RunStoreError.InvalidRun,
-                }
+                let request = read_run_request<ClaimRequest>()?
                 write_document(claim_reply(command.verb, id, request)?)?
+            },
+            .Steal | .ClaimAndOwn => {
+                let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
+                let request = read_run_request<TakeoverRequest>()?
+                let expected = decode_snapshot(request.expected)?
+                let input = run_store.Takeover {
+                    run_id: id.clone(), expected: move expected, claimant: request.claimant.clone(),
+                    now_ms: request.now_ms, evidence: request.evidence.clone(),
+                }
+                let result = if command.verb is .Steal {
+                    run_store.RunStore.steal(input)?
+                } else {
+                    run_store.RunStore.claim_and_own(input)?
+                }
+                write_document(takeover_reply(result))?
+            },
+            .RecoverClaim => {
+                let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
+                let request = read_run_request<RecoveryRequest>()?
+                let outcome = run_store.RunStore.recover_claim(run_store.ClaimRecovery {
+                    run_id: id.clone(), stale_claimant: request.stale_claimant.clone(),
+                    claimed_at_ms: request.claimed_at_ms, observer: request.observer.clone(),
+                    now_ms: request.now_ms, evidence: request.evidence.clone(),
+                })?
+                let tag = match outcome {
+                    .Recovered => "Recovered", .NotFound => "NotFound", .ClaimFresh => "ClaimFresh",
+                    .ClaimChanged => "ClaimChanged", .LivenessUnconfirmed => "LivenessUnconfirmed",
+                }
+                write_document(LeaseReply { tag })?
             },
             .TransitionOwned => {
                 let .Some(id) = command.filters.run_id else { fail run_store.RunStoreError.InvalidRun }
