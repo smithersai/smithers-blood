@@ -1,0 +1,243 @@
+namespace smithers.run_store;
+
+pub struct ChildLaunch {
+    pub child_id: str,
+    pub workflow_key: str,
+    pub flow: str,
+    pub state: str,
+}
+
+pub struct ChildSettlement {
+    pub child_id: str,
+    pub status: str,
+    pub result: str,
+}
+
+pub enum ChildOutcome {
+    Parked { child_id: str },
+    Resolved { settlement: ChildSettlement },
+    CancelRequested,
+    FenceLost,
+    PlanChanged,
+    ChildMissing,
+}
+
+pub service ChildWait {
+    fn await_or_start(parent: str, owner: Owner, child: ChildLaunch) -> ChildOutcome fails { RunStoreError };
+}
+
+pub layer ChildWait.Sqlite(move path: str): ChildWait needs {
+    Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe,
+    std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn await_or_start(parent: str, owner: Owner, child: ChildLaunch) -> ChildOutcome fails { RunStoreError } {
+        validate_owner(owner)?
+        if !durable_identifier(parent) || parent == child.child_id || !smithers.keys.is_sha256_hex(child.child_id) {
+            fail RunStoreError.InvalidRun
+        }
+        let now = timestamp()?
+        try { await_child(path, parent, owner, child, now)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            _ => ?,
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ChildMetadata {
+    @std.Json(rename: "flowName") pub flow: str,
+    @std.Json(rename: "bloodWorkflow") pub workflow_key: str,
+    @std.Json(raw: true) pub result: str = "",
+}
+
+priv const child_wait_reason: str = "blood-child";
+
+priv struct ChildReceipt {
+    flow: str,
+    workflow_key: str,
+    status: Option<str>,
+    result: Option<str>,
+}
+
+priv fn ensure_child_receipts(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.flows_blood_child_receipts (
+          parent_id TEXT NOT NULL,
+          child_id TEXT NOT NULL,
+          flow_name TEXT NOT NULL,
+          workflow_key TEXT NOT NULL,
+          status TEXT CHECK (status IS NULL OR status IN ('completed','failed','cancelled')),
+          result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+          PRIMARY KEY (parent_id, child_id),
+          CHECK ((status IS NULL) = (result_json IS NULL)),
+          FOREIGN KEY (parent_id) REFERENCES flows_runs (run_id) ON DELETE CASCADE
+        ) STRICT, WITHOUT ROWID
+        """)?
+}
+
+priv fn bind_child_ids(stmt: smithers.sqlite.Statement, parent: str, child: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(child.clone()))?
+}
+
+priv fn read_child_receipt(db: smithers.sqlite.Connection, parent: str, child: str) -> Option<ChildReceipt>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT flow_name, workflow_key, status, result_json FROM main.flows_blood_child_receipts
+        WHERE parent_id = ?1 AND child_id = ?2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_child_ids(stmt, parent, child)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(flow) = smithers.sqlite.text(stmt, 0, 3072)? else { fail RunStoreError.DecodeFailed }
+    let .Some(key) = smithers.sqlite.text(stmt, 1, 96)? else { fail RunStoreError.DecodeFailed }
+    let status = smithers.sqlite.text(stmt, 2, 16)?
+    let result = smithers.sqlite.text(stmt, 3, maximum_state_bytes)?
+    if status.is_some() != result.is_some() || smithers.sqlite.next(stmt)? { fail RunStoreError.DecodeFailed }
+    .Some(ChildReceipt { flow: move flow, workflow_key: move key, status, result })
+}
+
+priv fn insert_child_receipt(db: smithers.sqlite.Connection, parent: str, child: ChildLaunch)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_blood_child_receipts (parent_id,child_id,flow_name,workflow_key) VALUES (?1,?2,?3,?4)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_child_ids(stmt, parent, child.child_id)?
+    smithers.sqlite.bind_text(stmt, 3, .Some(child.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(child.workflow_key.clone()))?
+    if smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn resolve_child_receipt(db: smithers.sqlite.Connection, parent: str, settlement: ChildSettlement)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_blood_child_receipts SET status = ?3, result_json = ?4
+        WHERE parent_id = ?1 AND child_id = ?2 AND status IS NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_child_ids(stmt, parent, settlement.child_id)?
+    smithers.sqlite.bind_text(stmt, 3, .Some(settlement.status.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(settlement.result.clone()))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn finish_child_read(db: smithers.sqlite.Connection, parent: str, owner: Owner, marker: WaitMarker)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let previous = read_position(db)?
+    if clear_owned_wait(db, parent, owner, marker)? { let _ = revision_published(db, parent, previous)? }
+    smithers.sqlite.execute(db, "COMMIT")?
+}
+
+priv fn await_child(path: str, parent: str, owner: Owner, child: ChildLaunch, now: u64) -> ChildOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let .Some(row) = ownership_row(db, parent)? else { return .FenceLost }
+    if row.status != "running" || row.owner != .Some(owner.clone()) || !Consensus.holds(db, parent, owner)? {
+        return .FenceLost
+    }
+    if row.cancel_requested_at_ms.is_some() { return .CancelRequested }
+    let marker = WaitMarker { reason: child_wait_reason, token: .Some(child.child_id.clone()) }
+    ensure_child_receipts(db)?
+    let receipt = read_child_receipt(db, parent, child.child_id)?
+    if receipt is .Some(prior) {
+        if prior.flow != child.flow || prior.workflow_key != child.workflow_key { return .PlanChanged }
+        if prior.status is .Some(status) && prior.result is .Some(result) {
+            finish_child_read(db, parent, owner, marker)?
+            return .Resolved { settlement: ChildSettlement {
+                child_id: child.child_id.clone(), status: status.clone(), result: result.clone(),
+            } }
+        }
+    }
+    if read_document_in(db, child.child_id)? is .Some(existing) {
+        if existing.metadata.parent_run_id != .Some(parent.clone()) { return .PlanChanged }
+        let metadata: Option<ChildMetadata> = try { std.json.decode<ChildMetadata>(existing.state)? }
+        let .Some(plan) = metadata else { return .PlanChanged }
+        if plan.flow != child.flow || plan.workflow_key != child.workflow_key { return .PlanChanged }
+        if receipt.is_none() { insert_child_receipt(db, parent, child)? }
+        if terminal_status(existing.metadata.status) {
+            let result = if plan.result.is_empty() && existing.metadata.status == "cancelled" { "null" } else { plan.result.clone() }
+            if result.is_empty() { fail RunStoreError.DecodeFailed }
+            let settlement = ChildSettlement { child_id: child.child_id.clone(), status: existing.metadata.status.clone(),
+                result: move result }
+            resolve_child_receipt(db, parent, settlement)?
+            finish_child_read(db, parent, owner, marker)?
+            return .Resolved { settlement: move settlement }
+        }
+    } else {
+        if receipt.is_some() { return .ChildMissing }
+        let input = Create { run_id: child.child_id.clone(), state: child.state.clone(), parent: .Some(parent.clone()),
+            lineage: .None, round: .None }
+        validate_create(input)?
+        let _ = create_row_in(db, input, now)?
+        insert_child_receipt(db, parent, child)?
+    }
+    let previous = read_position(db)?
+    park_owned_wait(db, parent, owner, marker)?
+    release_transition(db, parent, row, owner, now)?
+    let _ = revision_published(db, parent, previous)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Parked { child_id: child.child_id.clone() }
+}
+
+priv fn child_ready(db: smithers.sqlite.Connection, parent: str, child: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    if !smithers.keys.is_sha256_hex(child) || parent == child { return false }
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT 1 WHERE NOT EXISTS (
+          SELECT 1 FROM main.flows_runs WHERE run_id = ?1 AND parent_run_id = ?2
+            AND status IN ('pending','running','suspended')
+        )
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(child.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(parent.clone()))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn cancel_open_children(db: smithers.sqlite.Connection, parent: str, now: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    if !has_child_receipts(db)? { return }
+    let ids = open_children(db, parent)?
+    for child in ids {
+        let _ = cancel_in(db, child, now)?
+    }
+}
+
+priv fn has_child_receipts(db: smithers.sqlite.Connection)
+    -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.sqlite_schema
+        WHERE type = 'table' AND name = 'flows_blood_child_receipts'")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn open_children(db: smithers.sqlite.Connection, parent: str)
+    -> Vec<str> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT child.run_id FROM main.flows_blood_child_receipts AS receipt
+        JOIN main.flows_runs AS child ON child.run_id = receipt.child_id AND child.parent_run_id = receipt.parent_id
+        WHERE receipt.parent_id = ?1 AND receipt.status IS NULL
+          AND child.status IN ('pending','running','suspended')
+        ORDER BY child.run_id
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(parent.clone()))?
+    let ids: Vec<str> = []
+    while smithers.sqlite.next(stmt)? {
+        let .Some(child) = smithers.sqlite.text(stmt, 0, 64)? else { fail RunStoreError.DecodeFailed }
+        if !smithers.keys.is_sha256_hex(child) || ids.len() >= smithers.scheduling.maximum_plan_nodes {
+            fail RunStoreError.DecodeFailed
+        }
+        ids.push(move child)
+    }
+    move ids
+}

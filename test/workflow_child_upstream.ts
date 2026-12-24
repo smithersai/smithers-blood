@@ -10,10 +10,12 @@ const flows = resolve("packages/smithers/flows")
 const require = createRequire(join(flows, "engine-store/package.json"))
 const url = (id: string) => pathToFileURL(require.resolve(id)).href
 const Effect: typeof import("effect/Effect") = await import(url("effect/Effect"))
+const Exit: typeof import("effect/Exit") = await import(url("effect/Exit"))
 const Layer: typeof import("effect/Layer") = await import(url("effect/Layer"))
 const NodeCrypto = await import(url("@effect/platform-node/NodeCrypto"))
 const Interpreter = await import(join(flows, "flow/src/Interpreter.ts"))
 const Migrations = await import(join(flows, "engine-store/src/Migrations.ts"))
+const DurableState = await import(join(flows, "engine-store/src/DurableEngineState.ts"))
 const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
 const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
 const RunStore = await import(join(flows, "run-store/src/RunStore.ts"))
@@ -62,7 +64,35 @@ try {
       assert.equal(row.owner, null)
     }
   }).pipe(Effect.provide(runs)))
-  console.log(`Matched ${ids.length} pinned child execution IDs and independently read their parent links with seed ${seed}.`)
+  const joinedParent = "joined-blood-parent"
+  const nested = { name: "ChildNative/Interop", steps: [
+    { node: { id: "gate", kind: "step", priority: 0, dependsOn: [] },
+      action: "system/wait-for", input: { name: "release" } },
+  ] }
+  const payload = { "snow": "🚀雪", count: 7 }
+  const joinedId = await Effect.runPromise(
+    Interpreter.childExecutionId(joinedParent, "root.flow", nested.name, payload).pipe(Effect.provide(NodeCrypto.layer)),
+  )
+  const joined = invoke("workflow-example", {
+    runId: joinedParent, hostId: "native-child-interop", definition: { name: "ChildNativeParent", steps: [
+      { node: { id: "root.flow", kind: "step", priority: 0, dependsOn: [] },
+        action: "system/child", input: { definition: nested, payload } },
+    ] },
+  })
+  assert.deepEqual(joined, { status: "suspended", outputs: [], waitingToken: joinedId })
+  const parked = invoke("workflow-example", { runId: joinedId, hostId: "native-child-interop" })
+  assert.equal(parked.status, "suspended")
+  const completed = await Effect.runPromise(Effect.flatMap(DurableState.make, (state) =>
+    state.completeDeferred({
+      flowName: nested.name, executionId: joinedId, deferredName: "WaitFor/release",
+      exit: Exit.succeed({ release: true }), completedAtMs: Date.now(),
+    })).pipe(Effect.provide(DurableWriter.layer()), Effect.provide(database)))
+  assert.equal(completed._tag, "Completed")
+  assert.equal(invoke("workflow-example", { runId: joinedId, hostId: "native-child-interop" }).status, "completed")
+  assert.deepEqual(invoke("workflow-example", { runId: joinedParent, hostId: "native-child-interop" }), {
+    status: "completed", outputs: [{ id: "root.flow", value: [{ id: "gate", value: { release: true } }] }],
+  })
+  console.log(`Matched ${ids.length} pinned child execution IDs and read their parent links with seed ${seed}. The pinned JavaScript store also resumed a native child and its parent.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

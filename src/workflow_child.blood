@@ -1,0 +1,78 @@
+namespace smithers.workflow;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ChildProgram {
+    @std.Json(raw: true)
+    pub payload: str,
+    pub definition: Definition,
+}
+
+@derive(std.Json)
+priv struct CancelledChild {
+    @std.Json(rename: "_tag")
+    pub tag: str = "ChildCancelled",
+    @std.Json(rename: "runId")
+    pub run_id: str,
+}
+
+priv fn prepare_child_launch(parent: str, step: str, program: ChildProgram, depth: u64)
+    -> smithers.run_store.ChildLaunch needs { Actions, smithers.keys.Digest, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError } {
+    let id = child_execution_id(ChildIdentity {
+        parent: parent.clone(), node_id: step.clone(), callee: program.definition.name.clone(),
+        payload: program.payload.clone(),
+    })?
+    let prepared = prepare_at_depth(program.definition, id, depth)?
+    let state = RunState { flow_name: program.definition.name.clone(), workflow_key: prepared.key.clone(),
+        definition: program.definition.clone() }
+    smithers.run_store.ChildLaunch { child_id: move id, workflow_key: prepared.key.clone(),
+        flow: program.definition.name.clone(), state: std.json.encode(state) }
+}
+
+priv fn await_workflow_child(request: RunRequest, step: str, launch: smithers.run_store.ChildLaunch, remaining: u64)
+    -> DispatchResult needs { smithers.run_store.ChildWait } fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let outcome = try { smithers.run_store.ChildWait.await_or_start(request.run_id, request.owner, launch)? } catch {
+        smithers.run_store.RunStoreError.DecodeFailed => fail WorkflowError.InvalidResult,
+        _ => ?,
+    }
+    match move outcome {
+        .Parked { child_id } => .Parked { token: move child_id },
+        .Resolved { settlement } => child_settlement(settlement, step, remaining)?,
+        .CancelRequested => .Cancelled,
+        .FenceLost => fail WorkflowError.FenceLost,
+        .PlanChanged => fail WorkflowError.PlanChanged,
+        .ChildMissing => fail WorkflowError.InvalidResult,
+    }
+}
+
+priv fn child_settlement(child: smithers.run_store.ChildSettlement, step: str, remaining: u64) -> DispatchResult
+    fails { WorkflowError } {
+    if child.status == "cancelled" {
+        return .Failed { error: bounded_result(step, std.json.encode(CancelledChild { run_id: child.child_id.clone() }), remaining)? }
+    }
+    let output = try { std.json.decode<RunResult>(child.result)? } catch { _ => fail WorkflowError.InvalidResult }
+    if output.status != child.status { fail WorkflowError.InvalidResult }
+    if child.status == "completed" {
+        return .Succeeded { value: bounded_result(step, std.json.encode(output.outputs), remaining)? }
+    }
+    if child.status == "failed" && !output.cause.is_empty() {
+        return .Failed { error: bounded_result(step, output.cause, remaining)? }
+    }
+    fail WorkflowError.InvalidResult
+}
+
+test "child settlement enforces the exact parent output boundary" (seed: u64, mut tape: std.Tape) {
+    let value = tape.pick(10)
+    let remaining = tape.pick(80)
+    let result = "{\"status\":\"completed\",\"outputs\":[{\"id\":\"inner\",\"value\":$value}]}"
+    let outcome: Result<DispatchResult, WorkflowError> = try {
+        .Ok(child_settlement(smithers.run_store.ChildSettlement { child_id: "fixture", status: "completed", result }, "step", remaining)?)
+    } catch { error => .Err(error) }
+    let framed = "{\"id\":\"step\",\"value\":[{\"id\":\"inner\",\"value\":0}]}"
+    if remaining >= framed.len() {
+        assert outcome is .Ok(.Succeeded { value: actual }) && actual == "[{\"id\":\"inner\",\"value\":$value}]"
+    } else {
+        assert outcome is .Err(.OutputLimit)
+    }
+}
