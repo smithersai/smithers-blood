@@ -75,6 +75,15 @@ dist/smithers-blood control summary RUN_ID --state /absolute/path/to/engine.sqli
 
 The read-only projection accepts both Control-owned run summaries and engine-owned flow state. The snapshot includes persisted launcher, lineage, fork, wait, and resume facts where available. Attached approval waits can mark a nonterminal ancestor as waiting for approval. Detached spawn edges do not propagate that wait to the spawning run.
 
+## Deliver a durable event
+
+```sh
+smithers-blood deferred signal --state state.sqlite --json < signal.json
+smithers-blood deferred get --state state.sqlite --json < token.json
+```
+
+A signal carries a durable deferred `token`, a JSON `value`, and optional JSON `metadata`. The local SQLite adapter accepts an exact registered event wait, with no pending cancellation. It commits the first value and its digest-only journal record together. A duplicate while the wait is active returns the recorded winner. A get request takes only the token and can read the winner after the wait changes. This command records delivery; resuming a parked workflow is a separate operation.
+
 ## Derive a Control health status
 
 ```sh
@@ -446,6 +455,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
 
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
+
+`DeferredDelivery.lean` models the exact event and token guard in `can_deliver` and the first-writer transaction in `deliver`. It assumes SQLite's serialized writers and atomic commit. The native fixture races separate signal processes, injects a failed journal insert, and checks that the journal has digests while the value remains in the completion row. `test/deferred_upstream.ts` verifies both directions using the pinned JavaScript store after its full engine migrations.
 
 `ControlWaits.lean` models lineage precedence in `origin_of`, attachment and depth bounds in the wait query, and approval precedence in `read_run_summary`. The SQLite fixture covers shared and cyclic ancestry, detached and continuation edges, exact wait tokens, and legacy rows.
 

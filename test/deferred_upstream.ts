@@ -1,0 +1,91 @@
+// Run from the pinned Smithers checkout after installing its dependencies.
+import assert from "node:assert/strict"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const flows = resolve(process.cwd(), "packages/smithers/flows")
+const require = createRequire(join(flows, "engine-store/package.json"))
+const effectModule = (specifier: string) => pathToFileURL(require.resolve(specifier)).href
+const Effect: typeof import("effect/Effect") = await import(effectModule("effect/Effect"))
+const Exit: typeof import("effect/Exit") = await import(effectModule("effect/Exit"))
+const Schema: typeof import("effect/Schema") = await import(effectModule("effect/Schema"))
+const Option: typeof import("effect/Option") = await import(effectModule("effect/Option"))
+const Migrations = await import(join(flows, "engine-store/src/Migrations.ts"))
+const EngineState = await import(join(flows, "engine-store/src/DurableEngineState.ts"))
+const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
+const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
+const JournalEvent = await import(join(flows, "journal/src/JournalEvent.ts"))
+const binary = resolve(process.argv[2])
+const scratch = mkdtempSync(join(realpathSync(tmpdir()), "smithers-deferred-upstream-"))
+
+try {
+  const filename = join(scratch, "migrated.sqlite")
+  const database = BunDatabase.layer({ filename, settings: {} })
+  await Effect.runPromise(Migrations.run.pipe(Effect.provide(database)))
+  const engine = <A, E>(f: (state: any) => Effect.Effect<A, E>) =>
+    Effect.runPromise(Effect.flatMap(EngineState.make, f).pipe(
+      Effect.provide(DurableWriter.layer()), Effect.provide(database),
+    ))
+  const encoded = (value: unknown) => JSON.parse(JSON.stringify(value))
+  const native = (operation: string, body: object) => {
+    const result = Bun.spawnSync([binary, "deferred", operation, "--state", filename, "--json"], {
+      stdin: Buffer.from(JSON.stringify(body)),
+    })
+    assert.equal(result.exitCode, 0, result.stderr.toString())
+    return JSON.parse(result.stdout.toString())
+  }
+  const address = { flowName: "Pinned/雪🚀", executionId: "deferred-native", deferredName: "WaitFor/review" }
+  const reverse = { ...address, executionId: "deferred-javascript" }
+  const token = (value: typeof address) => Buffer.from(
+    JSON.stringify([value.flowName, value.executionId, value.deferredName]),
+  ).toString("base64url")
+  const db = new Database(filename)
+  try {
+    for (const item of [address, reverse]) {
+      db.query(`INSERT INTO flows_runs (run_id, status, created_at_ms, state_json, waiting_reason, waiting_token)
+        VALUES (?, 'suspended', 1, ?, 'event', ?)`).run(
+        item.executionId, JSON.stringify({ flowName: item.flowName }), token(item),
+      )
+    }
+    const value = { reply: ["approved", null, { limit: 4 }] }
+    const delivered = native("signal", { token: token(address), value, metadata: null })
+    assert.equal(delivered._tag, "Completed")
+    const exitSchema = Schema.Exit(Schema.Json, Schema.Json, Schema.Defect())
+    assert.deepEqual(delivered.completion.exit, encoded(Schema.encodeSync(exitSchema)(Exit.succeed(value))))
+    const [javascriptCompletion, duplicate] = await engine((state) => Effect.gen(function*() {
+      const previous = Option.getOrThrow(yield* state.deferred(address))
+      const duplicate = yield* state.completeDeferred({ ...address, exit: Exit.succeed("other"), completedAtMs: 33 })
+      return [previous, duplicate] as const
+    }))
+    assert.deepEqual(encoded(javascriptCompletion), delivered.completion)
+    assert.equal(duplicate._tag, "Existing")
+    assert.deepEqual(encoded(duplicate.row), delivered.completion)
+    const persisted = db.query(`SELECT exit_json, metadata_json FROM flows_deferred_completions
+      WHERE execution_id = ?`).get(address.executionId) as { exit_json: string; metadata_json: string }
+    const event = db.query(`SELECT payload_json FROM flows_journal_events
+      WHERE run_id = ? AND event_type = 'flows.engine.deferred-completed'`).get(address.executionId) as { payload_json: string }
+    assert.deepEqual(duplicate.digest, {
+      exit: JournalEvent.contentDigest(persisted.exit_json), metadata: JournalEvent.contentDigest(persisted.metadata_json),
+    })
+    assert.equal(JSON.parse(event.payload_json).exitDigest, duplicate.digest.exit)
+    assert.equal(JSON.parse(event.payload_json).metadataDigest, duplicate.digest.metadata)
+
+    const original = await engine((state) => state.completeDeferred({
+      ...reverse, exit: Exit.fail({ issue: "rejected" }), completedAtMs: 33,
+    }))
+    assert.equal(original._tag, "Completed")
+    assert.deepEqual(native("get", { token: token(reverse) }), encoded(original.row))
+    assert.deepEqual(native("signal", { token: token(reverse), value: "cannot overwrite" }), {
+      _tag: "Existing", completion: encoded(original.row),
+    })
+  } finally {
+    db.close()
+  }
+  console.log("Pinned DurableEngineState read the native winner and the native CLI read the JavaScript completion.")
+} finally {
+  rmSync(scratch, { recursive: true, force: true })
+}

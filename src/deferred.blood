@@ -1,0 +1,233 @@
+namespace smithers.deferred;
+
+pub const token_limit: u64 = 24 * 1024;
+priv const value_limit: u64 = 256 * 1024;
+priv const time_limit: u64 = 9007199254740991;
+
+pub struct Address {
+    pub flow: str,
+    pub run_id: str,
+    pub name: str,
+}
+
+/// The pinned DurableDeferred.TokenParsed wire format is a base64url JSON tuple.
+pub fn decode_token(token: str) -> Option<Address> {
+    if token.len() > token_limit { return .None }
+    let decoded: Option<Vec<u8>> = try { std.enc.base64_decode_vec_with(std.bytes.of_str(token), .UrlNoPad, .Strict)? }
+    let .Some(bytes) = move decoded else { return .None }
+    let parsed: Option<Vec<str>> = try { std.json.decode_bytes<Vec<str>>(std.buf.view_of(bytes.items))? }
+    let .Some(parts) = move parsed else { return .None }
+    if parts.len() != 3 { return .None }
+    .Some(Address { flow: parts[0].clone(), run_id: parts[1].clone(), name: parts[2].clone() })
+}
+
+pub fn valid(address: Address) -> bool {
+    smithers.run_store.durable_identifier(address.flow) &&
+        smithers.run_store.durable_identifier(address.run_id) &&
+        smithers.run_store.durable_identifier(address.name)
+}
+
+@derive(Copy)
+pub enum DeferredError {
+    TokenInvalid, InvalidInput, DecodeFailed,
+    PersistenceError { stage: smithers.sqlite.Stage, code: Option<i32> },
+}
+
+@derive(std.Json)
+pub struct Completion {
+    @std.Json(rename: "flowName")
+    pub flow: str,
+    @std.Json(rename: "executionId")
+    pub run_id: str,
+    @std.Json(rename: "deferredName")
+    pub name: str,
+    @std.Json(raw: true)
+    pub exit: str,
+    @std.Json(raw: true, omit_empty: true)
+    pub metadata: str = "",
+    @std.Json(rename: "completedAtMs")
+    pub completed_at: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Signal {
+    pub token: str,
+    @std.Json(raw: true)
+    pub value: str,
+    @std.Json(raw: true, omit_empty: true)
+    pub metadata: str = "",
+}
+
+@derive(std.Json)
+pub struct Delivery {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    @std.Json(omit_empty: true)
+    pub completion: Option<Completion> = .None,
+}
+
+pub service DeferredStore {
+    fn get(token: str) -> Option<Completion> fails { DeferredError };
+    fn complete_if_waiting(signal: Signal) -> Delivery fails { DeferredError };
+}
+
+priv fn address_of(token: str) -> Address fails { DeferredError } {
+    let .Some(address) = decode_token(token) else { fail DeferredError.TokenInvalid }
+    if !valid(address) { fail DeferredError.TokenInvalid }
+    address
+}
+
+priv fn normalize(input: str) -> str fails { DeferredError } {
+    if input.is_empty() || input.len() > value_limit || !smithers.run_store.paired_json_escapes(input) {
+        fail DeferredError.InvalidInput
+    }
+    let cooked = try { smithers.canonical.encode(smithers.canonical.parse(input)?)? } catch {
+        _ => fail DeferredError.InvalidInput,
+    }
+    if cooked.len() > value_limit { fail DeferredError.InvalidInput }
+    cooked
+}
+
+priv fn succeeded(value: str) -> str {
+    "{\"_id\":\"Exit\",\"_tag\":\"Success\",\"value\":$value}"
+}
+
+priv fn can_deliver(status: str, reason: Option<str>, token: Option<str>, expected: str, cancelled: bool) -> bool {
+    (status == "pending" || status == "running" || status == "suspended") &&
+        reason == .Some("event") && token == .Some(expected.clone()) && !cancelled
+}
+
+pub layer DeferredStore.Sqlite(move path: str): DeferredStore needs {
+    smithers.sqlite.Native, smithers.journal.DeferredJournal, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn get(token: str) -> Option<Completion> fails { DeferredError } {
+        let address = address_of(token)?
+        try {
+            let db = smithers.sqlite.open(path, .Live)?
+            defer smithers.sqlite.close(move db)?
+            read_in(db, address)?
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_failure(stage, code),
+            std.sys.IoError { .. } => fail DeferredError.PersistenceError { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn complete_if_waiting(signal: Signal) -> Delivery fails { DeferredError } {
+        let address = address_of(signal.token)?
+        let exit = succeeded(normalize(signal.value)?)
+        let metadata = if signal.metadata.is_empty() { "" } else { normalize(signal.metadata)? }
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail DeferredError.PersistenceError { stage: .Execute, code: .None } }
+        let at = ns.to_u64() / 1000000
+        try { deliver(path, signal.token, Completion { flow: move address.flow, run_id: move address.run_id,
+            name: move address.name, exit: move exit, metadata: move metadata, completed_at: at })? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_failure(stage, code),
+            std.sys.IoError { .. } => fail DeferredError.PersistenceError { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
+
+priv fn sqlite_failure(stage: smithers.sqlite.Stage, code: i32) -> DeferredError {
+    if stage is .Decode { return .DecodeFailed }
+    .PersistenceError { stage, code: .Some(code) }
+}
+
+priv fn bind_address(stmt: smithers.sqlite.Statement, address: Address)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(address.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(address.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(address.name.clone()))?
+}
+
+pub fn read_in(db: smithers.sqlite.Connection, address: Address) -> Option<Completion>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, DeferredError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT exit_json, metadata_json, completed_at_ms
+        FROM main.flows_deferred_completions WHERE flow_name = ?1 AND execution_id = ?2 AND deferred_name = ?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_address(stmt, address)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(exit) = smithers.sqlite.text(stmt, 0, value_limit + 128)? else { fail DeferredError.DecodeFailed }
+    let metadata = smithers.sqlite.text(stmt, 1, value_limit)? ?? ""
+    let .Some(at) = smithers.sqlite.natural(stmt, 2)? else { fail DeferredError.DecodeFailed }
+    if at > time_limit { fail DeferredError.DecodeFailed }
+    validate_stored_json(exit)?
+    if !metadata.is_empty() { validate_stored_json(metadata)? }
+    if smithers.sqlite.next(stmt)? { fail DeferredError.DecodeFailed }
+    .Some(Completion { flow: address.flow.clone(), run_id: address.run_id.clone(), name: address.name.clone(),
+        exit: move exit, metadata: move metadata, completed_at: at })
+}
+
+priv fn validate_stored_json(raw: str) fails { DeferredError } {
+    if !smithers.run_store.paired_json_escapes(raw) { fail DeferredError.DecodeFailed }
+    let _ = try { std.json.Value.parse(raw)? } catch { _ => fail DeferredError.DecodeFailed }
+}
+
+priv fn is_waiting(db: smithers.sqlite.Connection, address: Address, token: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, DeferredError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT status, waiting_reason, waiting_token, cancel_requested_at_ms
+        FROM main.flows_runs
+        WHERE run_id = ?1 AND json_extract(state_json, '$.flowName') = ?2 COLLATE BINARY
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(address.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(address.flow.clone()))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    let .Some(status) = smithers.sqlite.text(stmt, 0, 16)? else { fail DeferredError.DecodeFailed }
+    let reason = smithers.sqlite.text(stmt, 1, 128)?
+    let expected = smithers.sqlite.text(stmt, 2, token_limit)?
+    let cancelled = smithers.sqlite.natural(stmt, 3)?.is_some()
+    if smithers.sqlite.next(stmt)? { fail DeferredError.DecodeFailed }
+    can_deliver(status, reason, expected, token, cancelled)
+}
+
+priv fn write_completion(db: smithers.sqlite.Connection, entry: Completion, address: Address)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, DeferredError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_deferred_completions(flow_name, execution_id, deferred_name, exit_json, metadata_json, completed_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_address(stmt, address)?
+    smithers.sqlite.bind_text(stmt, 4, .Some(entry.exit.clone()))?
+    smithers.sqlite.bind_text(stmt, 5, if entry.metadata.is_empty() { .None } else { .Some(entry.metadata.clone()) })?
+    smithers.sqlite.bind_natural(stmt, 6, .Some(entry.completed_at))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? {
+        fail DeferredError.PersistenceError { stage: .Step, code: .None }
+    }
+}
+
+priv fn deliver(path: str, token: str, move entry: Completion) -> Delivery
+    needs { smithers.sqlite.Native, smithers.journal.DeferredJournal, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, DeferredError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let address = Address { flow: entry.flow.clone(), run_id: entry.run_id.clone(), name: entry.name.clone() }
+    if !is_waiting(db, address, token)? { return Delivery { tag: "NotWaiting" } }
+    if read_in(db, address)? is .Some(known) {
+        return Delivery { tag: "Existing", completion: .Some(known.clone()) }
+    }
+    write_completion(db, entry, address)?
+    try { smithers.journal.DeferredJournal.record_completion(db, entry)? } catch {
+        smithers.sqlite.Error { stage, code } => fail smithers.sqlite.Error { stage, code },
+        smithers.journal.JournalError.SinkFailed { stage, code } => fail DeferredError.PersistenceError { stage, code },
+        _ => fail DeferredError.PersistenceError { stage: .Journal, code: .None },
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    Delivery { tag: "Completed", completion: .Some(move entry) }
+}
+
+test "deferred signal delivery requires the exact active event wait without cancellation" (seed: u64, mut tape: std.Tape) {
+    let index = tape.pick(7)
+    let mask = tape.pick(8)
+    let status = ["pending", "running", "suspended", "completed", "failed", "cancelled", "unknown"][index]
+    let reason: Option<str> = if mask & 1 == 1 { .Some("event") } else { .Some("approval") }
+    let token: Option<str> = if mask & 2 == 2 { .Some("exact") } else if mask & 4 == 4 { .None } else { .Some("Exact") }
+    assert can_deliver(status, reason, token, "exact", mask & 4 == 4) == (index < 3 && mask == 3)
+}
