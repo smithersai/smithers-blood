@@ -77,4 +77,24 @@ with tempfile.TemporaryDirectory(prefix="smithers-step-cache-write-") as scratch
         assert head == bids[outcomes.index("Inserted")]
         assert writer.execute("SELECT count(*) FROM flows_step_cache_recorded WHERE key_digest = 'concurrent'").fetchone() == (16,)
 
-print("Step cache writes passed canonical arbitration, head-only imports, fenced eviction, rollback, and 16 concurrent writers.")
+        candidate = {"keyDigest": "build", "recordedRunId": "parent", "recordedEventSeq": 0}
+        lost = {"keyDigest": "missing", "recordedRunId": "lost", "recordedEventSeq": 3}
+        all_heads = writer.execute("SELECT * FROM flows_step_cache ORDER BY key_digest").fetchall()
+        command(path, "rebuild-heads", [candidate, {**candidate, "recordedRunId": "child"}], error="invalid_cache")
+        assert writer.execute("SELECT * FROM flows_step_cache ORDER BY key_digest").fetchall() == all_heads
+        writer.executescript("""
+            CREATE TRIGGER reject_rebuild BEFORE INSERT ON flows_step_cache
+            WHEN NEW.key_digest = 'build'
+            BEGIN SELECT RAISE(ABORT, 'fixture refuses to rebuild the head'); END;
+        """)
+        command(path, "rebuild-heads", [candidate], error="constraint")
+        assert writer.execute("SELECT * FROM flows_step_cache ORDER BY key_digest").fetchall() == all_heads
+        writer.execute("DROP TRIGGER reject_rebuild")
+        writer.commit()
+        ledger_count, = writer.execute("SELECT count(*) FROM flows_step_cache_recorded").fetchone()
+        assert command(path, "rebuild-heads", [lost, candidate]) == {"written": 1}
+        assert command(path, "get", {"keyDigest": "build"})["entry"] == prior
+        assert command(path, "get", {"keyDigest": "shared"})["entry"] is None
+        assert writer.execute("SELECT count(*) FROM flows_step_cache_recorded").fetchone() == (ledger_count,)
+
+print("Step cache writes passed canonical arbitration, head-only imports, fenced eviction, rebuild rollback, and 16 concurrent writers.")

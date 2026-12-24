@@ -21,6 +21,16 @@ pub struct RecordedBy {
 }
 
 @derive(std.Json)
+pub struct RecordedRef {
+    @std.Json(rename: "keyDigest")
+    pub key_digest: str,
+    @std.Json(rename: "recordedRunId")
+    pub recorded_run_id: str,
+    @std.Json(rename: "recordedEventSeq")
+    pub recorded_event_seq: u64,
+}
+
+@derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 pub struct Lookup {
     @std.Json(rename: "keyDigest")
@@ -53,6 +63,7 @@ pub service CacheStore {
     fn import_head(entry: CacheEntry) -> PutOutcome fails { CacheStoreError };
     fn evict(key: str, fence: Option<RecordedBy>) -> bool fails { CacheStoreError };
     fn sweep_expired(older_than_ms: u64) -> u64 fails { CacheStoreError };
+    fn rebuild_heads(candidates: Vec<RecordedRef>) -> u64 fails { CacheStoreError };
 }
 
 priv fn valid_key(key: str) -> bool {
@@ -70,6 +81,11 @@ priv fn validated(lookup: Lookup) fails { CacheStoreError } {
     if lookup.recorded_by is .Some(fence) && (!smithers.run_store.durable_identifier(fence.run_id) || fence.event_seq > max_safe) {
         fail CacheStoreError.InvalidCache
     }
+}
+
+priv fn admits_reference(row: RecordedRef, duplicate: bool) -> bool {
+    !duplicate && valid_key(row.key_digest) && smithers.run_store.durable_identifier(row.recorded_run_id) &&
+        row.recorded_event_seq <= max_safe
 }
 
 priv fn store_failure(err: smithers.sqlite.Error) -> CacheStoreError {
@@ -178,7 +194,7 @@ priv fn read_cache(path: str, mode: smithers.sqlite.OpenMode, lookup: Lookup, no
 }
 
 pub layer CacheStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): CacheStore
-    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } {
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn get(lookup: Lookup) -> Option<CacheEntry> fails { CacheStoreError } {
         validated(lookup)?
         let now = if lookup.max_age_ms.is_some() { clock_ms() } else { 0 }
@@ -212,6 +228,22 @@ pub layer CacheStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): Cac
             _ => ?,
         }
     }
+
+    fn rebuild_heads(candidates: Vec<RecordedRef>) -> u64 fails { CacheStoreError } {
+        if !(mode is .Writer) { fail CacheStoreError.InvalidCache }
+        try {
+            let keys: std.SecureMap<str, bool> = std.SecureMap.new()?
+            for row in candidates {
+                if !admits_reference(row, keys.contains_str(row.key_digest)) { fail CacheStoreError.InvalidCache }
+                keys.insert(row.key_digest.clone(), true)
+            }
+            replace_heads(path, candidates)?
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail store_failure(smithers.sqlite.Error { stage, code }),
+            std.sys.IoError { .. } => fail CacheStoreError.PersistenceFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
 }
 
 test "cache freshness follows the signed cutoff even when the floor is negative" (seed: u64, mut tape: std.Tape) {
@@ -220,4 +252,14 @@ test "cache freshness follows the signed cutoff even when the floor is negative"
     let slack = tape.draw<u64>() & max_safe
     assert fresh(stored, now, .Some(slack)) == (stored.to_i64() >= now.to_i64() - slack.to_i64())
     assert fresh(stored, now, .None)
+}
+
+test "cache rebuild rejects invalid and duplicate provenance references" (seed: u64, mut tape: std.Tape) {
+    let flags = tape.pick(16)
+    let candidate = RecordedRef {
+        key_digest: if flags & 1 == 0 { "valid_Key1" } else { "../invalid" },
+        recorded_run_id: if flags & 2 == 0 { "original-雪" } else { "" },
+        recorded_event_seq: if flags & 4 == 0 { tape.draw<u64>() & max_safe } else { max_safe + 1 },
+    }
+    assert admits_reference(candidate, flags & 8 != 0) == (flags == 0)
 }

@@ -43,4 +43,15 @@ theorem head_only_import_never_writes_ledger (state : CacheState) (item : Entry)
   simp [write]
   split <;> rfl
 
+/-- Models the single-transaction replacement in `replace_heads`. The candidate lookup yields
+matching immutable rows or `none`, as the exact `INSERT ... SELECT` does. -/
+def rebuild (old : List Entry) (candidates : List (Option Entry)) (committed : Bool) : List Entry :=
+  if committed then candidates.filterMap id else old
+
+theorem failed_rebuild_preserves_heads (old : List Entry) (candidates : List (Option Entry)) :
+    rebuild old candidates false = old := rfl
+
+theorem missing_record_is_skipped (old : List Entry) (item : Entry) :
+    rebuild old [none, some item] true = [item] := rfl
+
 end Smithers.CacheWrite

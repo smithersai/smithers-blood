@@ -187,7 +187,9 @@ printf '%s\n' '{"keyDigest":"KEY","recordedBy":{"runId":"RUN","eventSeq":4},"max
 
 Omit `recordedBy` to read the mutable cache head. A lookup with a provenance reads the exact ledger row when present and consults the head only when that row is absent. An expired ledger row is a miss. The reader uses one SQLite snapshot and preserves the bounded, inert result and metadata JSON.
 
-`step-cache put STATE --json < entry.json` records immutable provenance and arbitrates the mutable head in one transaction. The input is a cache entry with `keyDigest`, `result`, `meta`, `createdAtMs`, `recordedRunId`, and `recordedEventSeq`. `import-head` takes the same input and changes only the mutable head. `evict` reads a `keyDigest` and optional `ifRecordedBy` with `runId` and `eventSeq`. `sweep-expired` reads `olderThanMs` and removes expired heads while preserving recorded history. Shared caches and reference-aware ledger reclamation remain open.
+`step-cache put STATE --json < entry.json` records immutable provenance and arbitrates the mutable head in one transaction. The input is a cache entry with `keyDigest`, `result`, `meta`, `createdAtMs`, `recordedRunId`, and `recordedEventSeq`. `import-head` takes the same input and changes only the mutable head. `evict` reads a `keyDigest` and optional `ifRecordedBy` with `runId` and `eventSeq`. `sweep-expired` reads `olderThanMs` and removes expired heads while preserving recorded history.
+
+`step-cache rebuild-heads STATE --json < candidates.json` replaces all heads with the selected immutable ledger rows in one transaction. Each candidate supplies `keyDigest`, `recordedRunId`, and `recordedEventSeq`. Missing ledger rows are skipped, and duplicate keys are refused before the transaction starts. Shared caches and reference-aware ledger reclamation remain open.
 
 ## Replay committed journal entries
 
