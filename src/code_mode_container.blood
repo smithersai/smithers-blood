@@ -8,28 +8,35 @@ pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.s
             let nonce = std.json.encode(std.sys.Random.bytes(24)?)
             let digest = smithers.keys.sha256_hex(nonce)?
             "smithers-code-$digest"
-        } catch { _ => fail SandboxError.Unavailable }
+        } catch { _ => fail SandboxError.Unavailable { stage: .Prepare } }
         launch_guest(config, name, program.source)?
     }
 }
 
-priv fn verify_engine(config: ContainerConfig, args: Vec<str>) needs { std.sys.Process } fails { SandboxError } {
-    let command = engine_command(config, 3000000000)
-    for arg in args { std.sys.arg(mut command, arg) }
-    let check = try { std.sys.run_bytes(command, 4096)? } catch { _ => fail SandboxError.Unavailable }
-    if check.timed_out || !(check.status is .Code { code: 0 }) { fail SandboxError.Unavailable }
-    if check.truncated || std.text.from_utf8_lossy(check.stdout.view_of()) != "ready\n" { fail SandboxError.Unsupported }
+priv fn verify_engine(config: ContainerConfig, args: Vec<str>, stage: SandboxStage)
+    needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
+    for pass in 0..2u64 {
+        if pass != 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+        let command = engine_command(config, 5000000000)
+        for arg in args { std.sys.arg(mut command, arg) }
+        let check = try { std.sys.run_bytes(command, 4096)? } catch { _ => fail SandboxError.Unavailable { stage } }
+        if check.timed_out { continue }
+        if !(check.status is .Code { code: 0 }) { fail SandboxError.Unavailable { stage } }
+        if check.truncated || std.text.from_utf8_lossy(check.stdout.view_of()) != "ready\n" { fail SandboxError.Unsupported }
+        return
+    }
+    fail SandboxError.Unavailable { stage }
 }
 
-priv fn check_engine(config: ContainerConfig) needs { std.sys.Process } fails { SandboxError } {
+priv fn check_engine(config: ContainerConfig) needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
     let runtime = """
         {{if and (eq .OSType "linux") (eq .CgroupVersion "2") .MemoryLimit .SwapLimit .CPUCfsQuota .PidsLimit (index .Runtimes "runsc").Path}}ready{{else}}unsupported{{end}}
         """;
-    verify_engine(config, ["info", "--format", runtime])?
+    verify_engine(config, ["info", "--format", runtime], .Engine)?
     let image = """
         {{if and (eq .Os "linux") (eq .Architecture "amd64") (eq (len .Config.Volumes) 0)}}ready{{else}}unsupported{{end}}
         """;
-    verify_engine(config, ["image", "inspect", "--format", image, config.image.clone()])?
+    verify_engine(config, ["image", "inspect", "--format", image, config.image.clone()], .Image)?
 }
 
 priv fn engine_command(config: ContainerConfig, timeout_ns: u64) -> std.sys.Command {
@@ -78,7 +85,7 @@ priv fn cleanup(config: ContainerConfig, name: str) needs { std.sys.Process, std
         let removed = try { cleanup_once(config, name)? } catch { std.sys.IoError { .. } => false }
         if removed { return }
     }
-    fail SandboxError.RuntimeFailed
+    fail SandboxError.RuntimeFailed { stage: .Cleanup }
 }
 
 @derive(Copy)
@@ -139,14 +146,14 @@ priv fn execute_guest(config: ContainerConfig, name: str, source: str) -> Execut
         std.sys.spawn_io(guest_command(config, name), std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
         })?
-    } catch { _ => fail SandboxError.Unavailable }
+    } catch { _ => fail SandboxError.Unavailable { stage: .Launch } }
     let output = try { stream_guest(mut child, source, started)? } catch {
         error => {
             child.abort()
             return match error {
                 .OutputLimit => Execution { status: "output_limit" },
                 .TimedOut => Execution { status: "timed_out" },
-                .Transport => fail SandboxError.RuntimeFailed,
+                .Transport => fail SandboxError.RuntimeFailed { stage: .Transport },
             }
         },
     }
@@ -154,7 +161,7 @@ priv fn execute_guest(config: ContainerConfig, name: str, source: str) -> Execut
         std.sys.IoError { kind, .. } => {
             // `wait` consumes the handle and reaps on timeouts and cancellation.
             if kind is .TimedOut { return Execution { status: "timed_out" } }
-            fail SandboxError.RuntimeFailed
+            fail SandboxError.RuntimeFailed { stage: .Transport }
         },
     }
     let status = match exit {
@@ -162,7 +169,7 @@ priv fn execute_guest(config: ContainerConfig, name: str, source: str) -> Execut
         .Code { code: 40 } => "compile_failed",
         .Code { code: 41 } => "program_failed",
         .Code { code: 124 } | .Code { code: 137 } | .Signal { number: 9 } => "terminated",
-        .Code { code: 125 } | .Code { code: 126 } | .Code { code: 127 } | .Unknown => fail SandboxError.Unavailable,
+        .Code { code: 125 } | .Code { code: 126 } | .Code { code: 127 } | .Unknown => fail SandboxError.Unavailable { stage: .Launch },
         _ => "program_failed",
     }
     Execution { status, output: move output }

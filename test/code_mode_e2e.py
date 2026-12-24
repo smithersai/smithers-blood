@@ -30,8 +30,12 @@ with (root / "calls").open("a") as calls:
     calls.write(json.dumps(sys.argv[1:]) + "\\n")
 args = sys.argv[2:]
 if args[0] == "info":
+    if (root / "engine-error").exists():
+        sys.exit(125)
     print("ready" if not (root / "unsupported").exists() else "unsupported")
 elif args[:2] == ["image", "inspect"]:
+    if (root / "image-error").exists():
+        sys.exit(125)
     print("ready")
 elif args[:2] == ["container", "rm"]:
     live = root / args[-1]
@@ -50,6 +54,10 @@ elif args[0] == "run":
         sys.exit(40)
     elif source == b"fail":
         sys.exit(41)
+    elif source == b"unavailable":
+        sys.exit(125)
+    elif source == b"signal":
+        os.kill(os.getpid(), signal.SIGKILL)
     elif source == b"hold":
         name = next(arg[7:] for arg in args if arg.startswith("--name="))
         (root / name).write_text(str(os.getpid()))
@@ -81,21 +89,32 @@ else:
     stopped = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
     assert len(stopped) == 1 and stopped[0][1] == "info", stopped
 
+    for stage in ("engine", "image"):
+        marker = root / f"{stage}-error"
+        marker.touch()
+        result = call(b"valid")
+        assert result.returncode == 1 and json.loads(result.stderr) == {"error": "unavailable", "stage": stage}, result
+        marker.unlink()
+
     for source, status, output in (
         (b"hello", "completed", "hello"),
         (b"exact", "completed", "X" * 65536),
         (b"overflow", "output_limit", ""),
         (b"bad", "compile_failed", "fixture diagnostic\n"),
         (b"fail", "program_failed", ""),
+        (b"signal", "terminated", ""),
     ):
         result = call(source)
         assert result.returncode == 0 and result.stderr == b"", result
         assert json.loads(result.stdout) == {"status": status, "output": output}
 
+    result = call(b"unavailable")
+    assert result.returncode == 1 and json.loads(result.stderr) == {"error": "unavailable", "stage": "launch"}, result
+
     calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
     assert all(args[0] == "--host=unix://" + socket for args in calls)
     launches = [args for args in calls if args[1] == "run"]
-    assert len(launches) == 5
+    assert len(launches) == 7
     names = []
     for args in launches:
         name = next(arg.removeprefix("--name=") for arg in args if arg.startswith("--name="))
