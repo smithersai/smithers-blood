@@ -138,7 +138,25 @@ try {
         await store(store => store.descendants(runId, frame)))
     }
   }
-  console.log(`Matched the pinned time-travel schema and archive upgrade, 51 snapshot queries over JS and Blood writes, and 24 lineage queries with seed ${seed}.`)
+  const root = "blood-child-parent"
+  const result = Bun.spawnSync([binary, "workflow-example", blood, scratch], {
+    stdin: Buffer.from(JSON.stringify({runId: root, hostId: "travel-interop", definition: {
+      name: "TravelParent", steps: [
+        {node: {id: "begin", kind: "step", dependsOn: [], priority: 0}, action: "echo-input", input: true},
+        {node: {id: "child", kind: "step", dependsOn: ["begin"], priority: 0}, action: "system/child",
+          input: {payload: null, definition: {name: "TravelChild", steps: []}}},
+      ],
+    }})),
+  })
+  assert.equal(result.exitCode, 0, result.stderr.toString())
+  const parked = JSON.parse(result.stdout.toString())
+  assert.equal(parked.status, "suspended")
+  const frame = {lineageId: "blood-lineage", seq: 0}
+  const actual = await store(store => store.descendants(root, frame))
+  assert.deepEqual(actual, native(blood, ["time-travel", "descendants"], {runId: root, frame}))
+  assert.deepEqual(actual.detached.map(edge => edge.childRunId), [parked.waitingToken])
+  assert.deepEqual(actual.attached, [])
+  console.log(`Matched the pinned time-travel schema and archive upgrade, 51 snapshot queries over JS and Blood writes, and 25 lineage queries including native child evidence with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

@@ -76,7 +76,7 @@ Pass `{"runId":"RUN","frame":{"lineageId":"LINEAGE","seq":20}}` to `smithers-blo
 
 Pass an array of snapshots to `record-snapshots` using the same state flags. Each snapshot adds a `changeId` and may include `operationId` and `planDigest`. A repeated coordinate replaces its anchor metadata. The batch commits together and returns the number of submitted snapshots.
 
-The `descendants` command accepts the same frame query as `snapshot-at`. It returns the attached and detached descendants crossed by that frame. It reads stored fork links, successful child-spawn records, and original handoffs in one SQLite snapshot. The walk follows attached descendants transitively and reports detached edges at the boundary.
+The `descendants` command accepts the same frame query as `snapshot-at`. It returns the attached and detached descendants crossed by that frame. It reads stored fork links, successful child-spawn records, and original handoffs in one SQLite snapshot. The walk follows attached descendants transitively and reports detached edges at the boundary. Native child and race admission record each new child in the parent's journal before committing. These child runs have independent journals and appear as detached for time travel.
 
 ## Run a compiled Blood workflow
 
@@ -611,6 +611,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`WorkflowSpawnLineage.lean` models the identity written by `spawn_body` and the atomic admission in `await_child` and `create_race`. Seed 79873 checks that the payload keeps the original parent and child IDs and reports an independent child. The native fixture forces a journal failure after staging the child and its receipt, then verifies retry and exactly one event per child. The pinned time-travel store reads a lineage event published by a native child admission.
 
 `TimeTravelLineage.lean` models the root-only cutoff in `edge_crosses`, the attached frontier in `include_edge`, and the provenance filters in `edge_query`. It assumes the lineage indexes installed by migration 5007 and a stable SQLite read snapshot. Seed 79841 exercises the cutoff and origin exclusion. The native fixture covers duplicates, cycles, copied handoffs, and forged parent claims, then compares 48 generated queries with a separate walk. The pinned SQL store fixture compares 24 lineage queries.
 

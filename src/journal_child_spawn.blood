@@ -1,0 +1,64 @@
+namespace smithers.journal;
+
+const child_spawn_kind: str = "flows/engine-store/child-spawn";
+
+pub service ChildSpawnJournal {
+    fn record(db: smithers.sqlite.Connection, parent: smithers.run_store.Metadata,
+        child: smithers.run_store.ChildLaunch, now: u64) fails { smithers.sqlite.Error, JournalError };
+}
+
+@derive(std.Json)
+priv struct ChildSpawnOutput {
+    @std.Json(rename: "childRunId")
+    pub child_id: str,
+    @std.Json(rename: "flowName")
+    pub flow: str,
+    pub attached: bool = false,
+}
+
+priv fn spawn_body(parent: str, lineage: str, child: ChildSpawnOutput) -> EffectBoundaryBody {
+    EffectBoundaryBody {
+        id: "$parent:spawn:${child.child_id}", kind: child_spawn_kind, tier: "irreversible", status: "succeeded",
+        run_id: parent.clone(), lineage_id: lineage.clone(), attempt: 1,
+        output: std.json.encode(child),
+    }
+}
+
+pub layer ChildSpawnJournal.Sqlite: ChildSpawnJournal
+    needs { Redaction, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn record(db: smithers.sqlite.Connection, parent: smithers.run_store.Metadata,
+        child: smithers.run_store.ChildLaunch, now: u64) fails { smithers.sqlite.Error, JournalError } {
+        require_append_schema(db)?
+        let tuple: Vec<str> = [parent.run_id.clone()]
+        let lineage = parent.lineage_id.clone().unwrap_or("smithers-journal-lineage/v1:${std.json.encode(tuple)}")
+        let effect = spawn_body(parent.run_id, lineage,
+            ChildSpawnOutput { child_id: child.child_id.clone(), flow: child.flow.clone() })
+        // The provenance query joins these exact IDs to durable run rows.
+        for identity in [parent.run_id.clone(), lineage.clone(), effect.id.clone(), child.child_id.clone(), child.flow.clone()] {
+            if Redaction.text(identity) != identity { fail JournalError.InvalidEvent }
+        }
+        let meta = EffectBoundaryMeta { lineage_id: move lineage, time_travel: EffectBoundaryStatus {
+            effect_id: effect.id.clone(), kind: child_spawn_kind, tier: "irreversible", status: "succeeded",
+        } }
+        let wire = std.json.encode(EffectBoundaryPayload { effect: move effect })
+        let event = try {
+            prepare_event(parent.run_id, EventInput {
+                source_id: "blood.engine:child-spawn:${child.child_id}", source_seq: .Some(0), event_type: effect_type,
+                payload: std.json.Value.parse(wire)?, meta: std.json.Value.parse(std.json.encode(meta))?,
+            })?
+        } catch { std.json.Bad { .. } => fail JournalError.InvalidEvent, _ => ? }
+        let _ = publish_attempt_event(db, event, now)?
+    }
+}
+
+test "child spawn journal identity preserves the parent and independent child" (seed: u64, mut tape: std.Tape) {
+    let id = tape.pick(2000)
+    let flow = ["child", "雪/🚀", "BuildChild"][tape.pick(3)]
+    let parent = "parent/$id"
+    let child = "child/$id"
+    let effect = spawn_body(parent, "lineage", ChildSpawnOutput { child_id: child.clone(), flow: flow.clone() })
+    let output = std.json.decode<ChildSpawnOutput>(effect.output)?
+    assert effect.id == "$parent:spawn:$child" && effect.run_id == parent && effect.lineage_id == "lineage"
+    assert output.child_id == child && output.flow == flow && !output.attached
+    assert effect.kind == child_spawn_kind && effect.status == "succeeded"
+}
