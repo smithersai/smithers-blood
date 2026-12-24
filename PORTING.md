@@ -9,7 +9,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/artifacts` | Local binary content-addressed storage and verification, shared filesystem layout and publication fencing, and effect preflight | Remote tiers, transfer and retention, crash cleanup, and artifact-backed workflow outcomes |
 | `@smthrs/canonical` | Canonical JSON and persisted key vectors, including numeric, surrogate, and duplicate-key cases | Schema adapters and JavaScript-only payload codecs used by flow declarations |
 | `@smthrs/capability` | Claim parsing, normalization, bounded glob matching, permission and authorization previews | Apply grants and ceilings at every production dispatch boundary |
-| `@smthrs/core` | Bounded Markdown flow discovery | Metadata parity, Markdown lowering, placement, and callable declaration discovery |
+| `@smthrs/core` | Bounded Markdown discovery and typed Agent Skills parsing with failsafe YAML | Full Markdown flow metadata, lowering, placement, and callable declaration discovery |
 | `@smthrs/crypto` | Injected native digest and compatible key format | Full digest service contract and platform conformance |
 | `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |

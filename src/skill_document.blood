@@ -1,0 +1,186 @@
+namespace smithers.skill;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MarkdownErrorCode {
+    SkillMissingFrontmatter, SkillInvalidFrontmatter, SkillMissingName, SkillInvalidName,
+    SkillMissingDescription, SkillInvalidDescription, SkillInvalidAllowedTools,
+    SkillInvalidCompatibility, SkillInvalidMetadata, SkillInvalidLicense,
+}
+
+@derive(std.Json)
+pub struct MarkdownError {
+    @std.Json(rename: "_tag") pub tag: str = "flows/core/MarkdownError",
+    pub code: MarkdownErrorCode,
+    pub message: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SkillDocument {
+    pub name: str,
+    pub description: str,
+    pub allowed_tools: Vec<str>,
+    pub extra: std.json.Value,
+    pub body: str,
+}
+
+priv fn skill_error(code: MarkdownErrorCode, message: str) -> MarkdownError {
+    MarkdownError { code, message: message.clone() }
+}
+
+pub fn is_skill_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let hyphen = true
+    for at in 0..name.len() {
+        let ch = name.byte(at)
+        if ch == '-' {
+            if hyphen { return false }
+            hyphen = true
+        } else {
+            if !std.text.is_ascii_digit(ch) && (ch < 'a' || ch > 'z') { return false }
+            hyphen = false
+        }
+    }
+    !hyphen
+}
+
+priv fn split_tools(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: Option<u64> = .None
+    let at = 0u64
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        if smithers.errors.ecma_space(scalar.c) {
+            if start is .Some(from) {
+                words.push(text[from..at].clone())
+                start = .None
+            }
+        } else if start.is_none() { start = .Some(at) }
+        at += scalar.len
+    }
+    if start is .Some(from) { words.push(text[from..].clone()) }
+    move words
+}
+
+priv fn yaml_scalar(fields: std.json.Value, key: str, code: MarkdownErrorCode, message: str) -> Option<str> fails { MarkdownError } {
+    let .Some(value) = fields.get_view(key) else { return .None }
+    let .Str { value: scalar } = value else { fail skill_error(code, message) }
+    .Some(scalar.clone())
+}
+
+priv fn codepoints_within(text: str, limit: u64) -> bool {
+    let at = 0u64
+    for _ in 0..limit {
+        if at == text.len() { return true }
+        at += std.text.decode_char(text, at).len
+    }
+    at == text.len()
+}
+
+@derive(Copy)
+priv struct SkillYamlBudget { nodes: u64, bytes: u64 }
+
+priv fn yaml_text(doc: yaml.Doc, node: yaml.NodeId, mut budget: SkillYamlBudget) -> str fails { MarkdownError } {
+    let .Some(text) = doc.as_str(node) else { fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter mapping keys must be scalar strings") }
+    if text.len() > budget.bytes { fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter exceeds the decoded byte ceiling") }
+    budget.bytes -= text.len()
+    move text
+}
+
+priv fn yaml_value(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: SkillYamlBudget) -> std.json.Value fails { MarkdownError } {
+    if depth > 32 || budget.nodes == 0 {
+        fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter exceeds the expanded YAML ceiling")
+    }
+    budget.nodes -= 1
+    let .Some(node) = doc.resolve(id) else { fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter contains an unresolved alias") }
+    match doc.kind(node) {
+        .Scalar => .Str { value: yaml_text(doc, node, mut budget)? },
+        .Map => {
+            let result = std.json.object()
+            let child = doc.first_child(node)
+            while child is .Some(key) {
+                let name = yaml_text(doc, key, mut budget)?
+                if name == "__proto__" || name == "constructor" || name == "prototype" {
+                    fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter must not use the reserved key $name")
+                }
+                let .Some(value) = doc.next_child(node, key) else { fail skill_error(.SkillInvalidFrontmatter, "Incomplete YAML mapping") }
+                result.push(name, yaml_value(doc, value, depth + 1, mut budget)?)
+                child = doc.next_child(node, value)
+            }
+            result.finish()
+        },
+        .Seq => {
+            let values: Vec<std.json.Value> = []
+            let next = doc.first_child(node)
+            while next is .Some(child) {
+                values.push(yaml_value(doc, child, depth + 1, mut budget)?)
+                next = doc.next_child(node, child)
+            }
+            .List { items: move values.items }
+        },
+        _ => fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter contains an unsupported YAML node"),
+    }
+}
+
+priv fn skill_fields(source: str) -> std.json.Value fails { MarkdownError } {
+    let options = yaml.Options { max_depth: 32, max_nodes: 8192, max_alias_expansions: 64, max_input_bytes: 65536,
+        max_decoded_bytes: 65536, allow_duplicate_keys: false, validate_aliases: true }
+    let doc = try { yaml.parse_with(source, options)? } catch {
+        yaml.Error { line, col, .. } => fail skill_error(.SkillInvalidFrontmatter, "Could not parse skill frontmatter at line $line, column $col"),
+    }
+    let invalid = skill_error(.SkillInvalidFrontmatter, "Skill frontmatter must be a YAML mapping")
+    let .Some(root) = doc.root_id() else { fail move invalid }
+    if !(doc.kind(root) is .Map) { fail move invalid }
+    let budget = SkillYamlBudget { nodes: 8192, bytes: 256 * 1024 }
+    yaml_value(doc, root, 0, mut budget)?
+}
+
+pub fn parse_skill(source: str) -> SkillDocument fails { MarkdownError } {
+    let .Some(span) = smithers.frontmatter.span_prefix(source, true) else {
+        fail skill_error(.SkillMissingFrontmatter, "SKILL.md requires leading frontmatter")
+    }
+    let fields = skill_fields(source[span.start..span.end])?
+    let name_error = "SKILL.md name must be 1 to 64 lowercase ASCII letters, digits, or single hyphens, and cannot start or end with a hyphen"
+    let name = yaml_scalar(fields, "name", .SkillInvalidName, name_error)?.unwrap_or("")
+    if smithers.errors.ecma_trim_view(name, true).is_empty() {
+        fail skill_error(.SkillMissingName, "SKILL.md requires a non-empty frontmatter name")
+    }
+    if !is_skill_name(name) { fail skill_error(.SkillInvalidName, name_error) }
+    let description_error = "SKILL.md description must be a scalar of 1 to 1024 characters"
+    let description = yaml_scalar(fields, "description", .SkillInvalidDescription, description_error)?.unwrap_or("")
+    if smithers.errors.ecma_trim_view(description, true).is_empty() {
+        fail skill_error(.SkillMissingDescription, "SKILL.md requires a non-empty frontmatter description")
+    }
+    if !codepoints_within(description, 1024) { fail skill_error(.SkillInvalidDescription, description_error) }
+    let tools = yaml_scalar(fields, "allowed-tools", .SkillInvalidAllowedTools, "SKILL.md allowed-tools must be a space-separated scalar")?
+    let _ = yaml_scalar(fields, "license", .SkillInvalidLicense, "SKILL.md license must be a scalar")?
+    let compatibility_error = "SKILL.md compatibility must be a scalar of 1 to 500 characters"
+    if yaml_scalar(fields, "compatibility", .SkillInvalidCompatibility, compatibility_error)? is .Some(value) &&
+        (value.is_empty() || !codepoints_within(value, 500)) { fail skill_error(.SkillInvalidCompatibility, compatibility_error) }
+    if fields.get_view("metadata") is .Some(metadata) {
+        let error = skill_error(.SkillInvalidMetadata, "SKILL.md metadata must be a mapping from string keys to scalar values")
+        let .Object { values, .. } = metadata else { fail move error }
+        for index in 0..values.len() { if !(values[index] is .Str { .. }) { fail move error } }
+    }
+    let extra = std.json.object()
+    let .Object { keys, values } = fields else { fail skill_error(.SkillInvalidFrontmatter, "Skill frontmatter must be a YAML mapping") }
+    for at in 0..keys.len() {
+        let key = keys[at]
+        if key != "name" && key != "description" && key != "allowed-tools" { extra.push(key, values[at]) }
+    }
+    SkillDocument { name: move name, description: move description, allowed_tools: split_tools(tools.unwrap_or("")),
+        extra: extra.finish(), body: smithers.frontmatter.markdown_body(source).to_owned() }
+}
+
+test "skill document admits only the intrinsic Agent Skills name grammar and scalar tool lists" (seed: u64, mut tape: std.Tape) {
+    let count = tape.pick(65)
+    let head = std.text.repeat("a", count)
+    let safe = "$head-z"
+    assert is_skill_name(safe) == (count > 0 && count <= 62)
+    assert !is_skill_name("$head--z")
+    assert !is_skill_name("$head-Z")
+    assert !is_skill_name("$head-雪")
+    let split = split_tools(" tool.one\u{feff}tool.two\u{2028}tool.three\u{85}more ")
+    assert split == ["tool.one", "tool.two", "tool.three\u{85}more"]
+}
