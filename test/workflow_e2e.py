@@ -161,21 +161,33 @@ def interrupt_backoff(db, observations, run, initial, expiration=None):
     proc = subprocess.Popen(argv(db, observations), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     proc.stdin.write(json.dumps(request).encode())
     proc.stdin.close()
-    for _ in range(600):
-        history = attempts(db, run)
-        if len(history) == 1 and history[0][0] == "failed":
+    observed = []
+    deadline = time.monotonic() + 12
+    try:
+        while time.monotonic() < deadline:
             with sqlite3.connect(db) as reader:
-                pid, nonce = reader.execute(
-                    "SELECT owner_pid, owner_nonce FROM flows_runs WHERE run_id = ?", (run,)
-                ).fetchone()
-            assert pid == proc.pid
+                observed = reader.execute("""
+                    SELECT r.status, r.owner_pid, r.owner_nonce, a.state, a.started_at_ms, a.finished_at_ms
+                    FROM flows_runs AS r JOIN flows_attempts AS a USING (run_id)
+                    WHERE r.run_id = ? ORDER BY a.attempt
+                """, (run,)).fetchall()
+            if len(observed) == 1:
+                status, pid, nonce, state, started, finished = observed[0]
+                if status == "running" and pid == proc.pid and state == "failed":
+                    return {"hostId": host, "pid": pid, "nonce": nonce}, finished
+            if proc.poll() is not None:
+                raise AssertionError({"runId": run, "retryMs": initial, "expirationMs": expiration,
+                                      "attemptsAndLease": observed, "exitCode": proc.returncode,
+                                      "stderr": proc.stderr.read().decode()})
+            time.sleep(0.01)
+        raise AssertionError({"runId": run, "retryMs": initial, "expirationMs": expiration,
+                              "attemptsAndLease": observed, "worker": proc.pid})
+    finally:
+        if proc.poll() is None:
             kill(proc)
-            return {"hostId": host, "pid": pid, "nonce": nonce}, history[0][2]
-        if proc.poll() is not None:
-            raise AssertionError((proc.returncode, proc.stdout.read(), proc.stderr.read(), history))
-        time.sleep(0.01)
-    kill(proc)
-    raise AssertionError("worker did not enter retry backoff")
+        else:
+            proc.stdout.close()
+            proc.stderr.close()
 
 
 with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
@@ -378,8 +390,12 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-") as temp:
     assert len(list(observations.glob("*-1-flaky"))) == 1
     assert len(list(observations.glob("*-2-flaky"))) == 1
 
-    owner, _ = interrupt_backoff(db, observations, "expired-retry", 1200, expiration=1450)
-    time.sleep(1.55)
+    expiration_ms = 9000
+    owner, _ = interrupt_backoff(db, observations, "expired-retry", 3500, expiration=expiration_ms)
+    retry_origin = attempts(db, "expired-retry")[0][1]
+    expires_at = retry_origin + expiration_ms
+    while (now_ms := time.time_ns() // 1_000_000) <= expires_at:
+        time.sleep((expires_at - now_ms + 1) / 1000)
     result = call(db, observations, {"runId": "expired-retry", "hostId": host, "evidence": evidence(owner)})
     assert result["status"] == "failed" and result["failedStep"] == "download"
     assert len(attempts(db, "expired-retry")) == 1

@@ -95,6 +95,9 @@ with tempfile.TemporaryDirectory(prefix="real-code-run-status-") as scratch:
     report = json.loads(allowed.stdout)
     assert report["status"] == "completed", report
     assert json.loads(report["output"]) == {"runId": "fixture-run", "status": "pending"}
+    with sqlite3.connect(ledger) as db:
+        evidence = db.execute("SELECT ordinal, substr(policy_digest, 1, 64) FROM code_call_policies").fetchall()
+        assert len(evidence) == 1 and evidence[0][0] == 1 and len(evidence[0][1]) == 64
     with sqlite3.connect(state) as db:
         db.execute("UPDATE flows_runs SET status = 'completed' WHERE run_id = 'fixture-run'")
     again = subprocess.run(prefix + opts, input=source, capture_output=True, timeout=50)

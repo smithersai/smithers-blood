@@ -1,6 +1,7 @@
 """Drive the host CLI with a recorded container transport, without executing guest source."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import sqlite3
@@ -351,7 +352,7 @@ else:
     ], (2,))
 
     fixtures = Path(__file__).with_name("fixtures")
-    observer_state = root / "observer.sqlite"
+    observer_state = root / "observer state:fixture.sqlite"
     observer_policy = root / "policy.json"
     with sqlite3.connect(observer_state) as db:
         db.executescript((fixtures / "run_store_v1001.sql").read_text())
@@ -366,7 +367,7 @@ else:
         result = subprocess.run(options, input=source, capture_output=True, timeout=16)
         if error:
             assert result.returncode == 1 and not result.stdout, result
-            assert json.loads(result.stderr) == {"error": error}, result
+            assert json.loads(result.stderr)["error"] == error, result
             return None
         assert result.returncode == 0 and not result.stderr, result
         assert b"secretFixture" not in result.stdout, result
@@ -375,13 +376,19 @@ else:
     assert observe() == {"status": "approval_required", "output": ""}
     first_row = (0, {"ordinal": 0, "ok": True, "value": "before ledger status"})
     assert journal_rows("observer") == ([first_row], (None,))
-    observer_policy.write_text(json.dumps({
-        "rules": [{"effect": "allow", "pattern": {"action": "fs:read", "resource": str(observer_state)}}],
-    }))
+    with sqlite3.connect(ledger) as read:
+        assert read.execute("SELECT count(*) FROM sqlite_schema WHERE name = 'code_call_policies'").fetchone() == (0,)
+    allow_rules = [{"effect": "allow", "pattern": {"action": "fs:read", "resource": str(observer_state)}}]
+    observer_policy.write_text(json.dumps({"rules": allow_rules}))
+    allow_digest = hashlib.sha256(b"authorize-policy-v1:" + json.dumps(allow_rules, separators=(",", ":")).encode()).hexdigest()
     allowed = observe()
     pending = {"ordinal": 1, "ok": True, "value": {"runId": "fixture-run", "status": "pending"}}
     assert allowed["status"] == "completed" and json.loads(allowed["output"]) == pending
     assert journal_rows("observer") == ([first_row, (1, pending)], (2,))
+    with sqlite3.connect(ledger) as read:
+        assert read.execute("SELECT ordinal,policy_digest FROM code_call_policies WHERE chain='observer' AND link=0").fetchall() == [
+            (1, allow_digest),
+        ]
     with sqlite3.connect(observer_state) as db:
         db.execute("UPDATE flows_runs SET status = 'completed' WHERE run_id = 'fixture-run'")
     assert observe() == allowed
@@ -391,13 +398,17 @@ else:
     fresh[11] = "2"
     missing = json.loads(observe(fresh, b"run-status-missing")["output"])
     assert not missing["ok"] and missing["error"]["code"] == "run_not_found"
-    observer_policy.write_text(json.dumps({
-        "rules": [{"effect": "deny", "pattern": {"action": "fs:read", "resource": str(observer_state)}}],
-    }))
+    deny_rules = [{"effect": "deny", "pattern": {"action": "fs:read", "resource": str(observer_state)}}]
+    observer_policy.write_text(json.dumps({"rules": deny_rules}))
+    deny_digest = hashlib.sha256(b"authorize-policy-v1:" + json.dumps(deny_rules, separators=(",", ":")).encode()).hexdigest()
     fresh[11] = "3"
     denied = json.loads(observe(fresh)["output"])
     assert not denied["ok"] and denied["error"]["code"] == "permission_denied"
     assert observe() == allowed
+    with sqlite3.connect(ledger) as read:
+        assert read.execute("""SELECT link,policy_digest FROM code_call_policies
+            WHERE chain='observer' AND link IN (0,3) ORDER BY link""").fetchall() == [(0, allow_digest), (3, deny_digest)]
+
 
     fresh[11] = "4"
     with subprocess.Popen(fresh, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as swapping:
@@ -418,6 +429,19 @@ else:
     fresh[11] = "5"
     assert json.loads(observe(fresh)["output"])["value"]["status"] == "completed"
 
+    fresh[11] = "6"
+    with sqlite3.connect(ledger) as write:
+        write.executescript("""CREATE TRIGGER fail_policy_audit BEFORE INSERT ON code_call_policies
+            WHEN NEW.chain='observer' AND NEW.link=6 BEGIN SELECT RAISE(ABORT, 'refuse audit'); END;""")
+    observe(fresh, error="tool_journal_unavailable")
+    assert journal_rows("observer", 6) == ([first_row], (None,))
+    with sqlite3.connect(ledger) as write:
+        assert write.execute("SELECT count(*) FROM code_call_policies WHERE chain='observer' AND link=6").fetchone() == (0,)
+        write.execute("DROP TRIGGER fail_policy_audit")
+    assert json.loads(observe(fresh)["output"])["value"]["status"] == "completed"
+    with sqlite3.connect(ledger) as read:
+        assert read.execute("SELECT policy_digest FROM code_call_policies WHERE chain='observer' AND link=6").fetchone() == (allow_digest,)
+
     observer_policy.chmod(0o622)
     observe(error="invalid_tool_policy")
     observer_policy.chmod(0o600)
@@ -426,6 +450,26 @@ else:
     confused = observer.copy()
     confused[13] = ledger
     observe(confused, error="invalid_tool_state")
+
+    alias = root / "state-hard-link.sqlite"
+    os.link(observer_state, alias)
+    confused = observer.copy()
+    confused[7] = alias
+    observe(confused, error="invalid_tool_state")
+    alias.unlink()
+    observer_policy.write_text(json.dumps({"rules": allow_rules}))
+    alias_policy = root / "alias-policy.json"
+    alias_policy.symlink_to(observer_policy)
+    confused = observer.copy()
+    confused[15] = alias_policy
+    observe(confused, error="invalid_tool_policy")
+    fresh[11] = "8"
+    redirected = root / "replacement.sqlite"
+    with sqlite3.connect(observer_state) as old, sqlite3.connect(redirected) as copied:
+        old.backup(copied)
+    os.replace(redirected, observer_state)
+    observe(error="replay_divergence")
+    assert json.loads(observe(fresh)["output"])["value"]["status"] == "completed"
 
     (root / "tool-pause").touch()
     proc = subprocess.Popen(durable_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

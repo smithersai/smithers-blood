@@ -17,7 +17,7 @@ pub struct LinkIdentity {
 pub service ToolJournal {
     fn pin(link: LinkIdentity) fails { ToolJournalError };
     fn lookup(link: LinkIdentity, ordinal: u64, identity: str) -> Option<str> fails { ToolJournalError };
-    fn settle(link: LinkIdentity, ordinal: u64, identity: str, reply: str) -> str fails { ToolJournalError };
+    fn settle(link: LinkIdentity, ordinal: u64, identity: str, reply: str, policy_digest: Option<str>) -> str fails { ToolJournalError };
     fn finish(link: LinkIdentity, count: u64) fails { ToolJournalError };
 }
 
@@ -26,7 +26,7 @@ pub layer ToolJournal.Unavailable: ToolJournal {
     fn lookup(_link: LinkIdentity, _ordinal: u64, _identity: str) -> Option<str> fails { ToolJournalError } {
         fail ToolJournalError.InvalidJournal
     }
-    fn settle(_link: LinkIdentity, _ordinal: u64, _identity: str, _reply: str) -> str fails { ToolJournalError } {
+    fn settle(_link: LinkIdentity, _ordinal: u64, _identity: str, _reply: str, _policy_digest: Option<str>) -> str fails { ToolJournalError } {
         fail ToolJournalError.InvalidJournal
     }
     fn finish(_link: LinkIdentity, _count: u64) fails { ToolJournalError } { fail ToolJournalError.InvalidJournal }
@@ -50,8 +50,8 @@ pub layer ToolJournal.Sqlite(move path: str): ToolJournal
         }
     }
 
-    fn settle(link: LinkIdentity, ordinal: u64, identity: str, reply: str) -> str fails { ToolJournalError } {
-        try { settle_call(path, link, ordinal, identity, reply)? } catch {
+    fn settle(link: LinkIdentity, ordinal: u64, identity: str, reply: str, policy_digest: Option<str>) -> str fails { ToolJournalError } {
+        try { settle_call(path, link, ordinal, identity, reply, policy_digest)? } catch {
             smithers.sqlite.Error { stage, code } => fail unavailable(stage, code),
             std.sys.IoError { .. } => fail ToolJournalError.Unavailable { stage: .Filesystem, code: .None },
             _ => ?,
@@ -253,10 +253,11 @@ priv fn lookup_call(path: str, link: LinkIdentity, ordinal: u64, identity: str) 
     read_call(db, link, ordinal, identity)?
 }
 
-priv fn settle_call(path: str, link: LinkIdentity, ordinal: u64, identity: str, reply: str) -> str
+priv fn settle_call(path: str, link: LinkIdentity, ordinal: u64, identity: str, reply: str, policy_digest: Option<str>) -> str
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
     fails { smithers.sqlite.Error, std.sys.IoError, ToolJournalError } {
     validate_reply(ordinal, reply)?
+    if policy_digest is .Some(digest) && !smithers.keys.is_sha256_hex(digest) { fail ToolJournalError.InvalidJournal }
     ensure_journal_file(path, false)?
     let db = smithers.sqlite.open(path, .Writer)?
     defer smithers.sqlite.close(move db)?
@@ -265,8 +266,33 @@ priv fn settle_call(path: str, link: LinkIdentity, ordinal: u64, identity: str, 
     require_journal_schema(db, false)?
     if read_call(db, link, ordinal, identity)? is .Some(existing) { return existing.clone() }
     insert_call(db, link, ordinal, identity, reply)?
+    if policy_digest is .Some(digest) { insert_policy_observation(db, link, ordinal, digest)? }
     smithers.sqlite.execute(db, "COMMIT")?
     reply.clone()
+}
+
+/// Optional evidence for policy-bound tools. Older journals and readers
+/// keep the same reply schema. A new audit row commits with its winning reply.
+priv fn insert_policy_observation(db: smithers.sqlite.Connection, link: LinkIdentity, ordinal: u64, digest: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ToolJournalError } {
+    smithers.sqlite.execute(db, """
+        CREATE TABLE IF NOT EXISTS main.code_call_policies (
+          chain TEXT NOT NULL,
+          link INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL,
+          policy_digest TEXT NOT NULL CHECK (length(policy_digest) = 64),
+          PRIMARY KEY (chain, link, ordinal),
+          FOREIGN KEY (chain, link, ordinal) REFERENCES code_calls (chain, link, ordinal)
+        ) STRICT, WITHOUT ROWID
+        """)?
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.code_call_policies (chain, link, ordinal, policy_digest) VALUES (?1, ?2, ?3, ?4)
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_link(stmt, link.address)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(ordinal))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(digest.clone()))?
+    if smithers.sqlite.next(stmt)? { fail ToolJournalError.InvalidJournal }
 }
 
 priv fn finish_link(path: str, link: LinkIdentity, count: u64)

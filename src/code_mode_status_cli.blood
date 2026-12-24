@@ -1,11 +1,15 @@
 namespace smithers;
 
+priv extern service OperatorIdentity {
+    fn uid() -> u32 = "geteuid";
+}
+
 @derive(Copy)
 priv enum StatusToolConfigError { InvalidPolicy, InvalidState }
 
 priv fn read_tool_policy(path: str) -> authorize.Policy
-    needs { std.os.Libc, keys.Digest } fails { StatusToolConfigError } {
-    if path.is_empty() || path.contains("\0") { fail StatusToolConfigError.InvalidPolicy }
+    needs { std.os.Libc, keys.Digest, OperatorIdentity } fails { StatusToolConfigError } {
+    if !path.starts_with("/") || path.contains("\0") { fail StatusToolConfigError.InvalidPolicy }
     let parent = try { std.path.parent(path)? } catch { _ => fail StatusToolConfigError.InvalidPolicy }
     let name_at = 0u64
     for i in 0..path.len() { if path.byte(i) == '/' { name_at = i + 1 } }
@@ -15,13 +19,16 @@ priv fn read_tool_policy(path: str) -> authorize.Policy
         let dir = std.os.DirFd.open_dir_nofollow(if parent.is_empty() { "." } else { parent })?
         defer std.os.DirFd.close_quiet(move dir)
         let parent_info = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
-        if std.sys.stat_mode(parent_info) & 18u16 != 0 { fail StatusToolConfigError.InvalidPolicy }
+        let uid = OperatorIdentity.uid()
+        if !trusted_owner(uid, std.sys.stat_uid(parent_info)) || std.sys.stat_mode(parent_info) & 18u16 != 0 {
+            fail StatusToolConfigError.InvalidPolicy
+        }
         let flags = std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
         let file = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0)?
         defer std.os.close_quiet(move file)
         let info = file.fstat()?
         let size = std.sys.stat_size(info)
-        if std.sys.stat_mode(info) & 0xf012u16 != 0x8000u16 || size <= 0 ||
+        if !trusted_owner(uid, std.sys.stat_uid(info)) || std.sys.stat_mode(info) & 0xf012u16 != 0x8000u16 || size <= 0 ||
             size.to_u64() > canonical.max_input_bytes { fail StatusToolConfigError.InvalidPolicy }
         let bytes = std.bytes.Bytes.new()
         bytes.resize(size.to_u64() + 1, 0)
@@ -48,7 +55,9 @@ priv fn read_tool_policy(path: str) -> authorize.Policy
     }
 }
 
-priv fn tool_state_path(state: str, ledger: str) -> str needs { std.sys.Fs } fails { StatusToolConfigError } {
+priv fn trusted_owner(operator: u32, owner: u32) -> bool { owner == 0 || owner == operator }
+
+priv fn tool_state_path(state: str, ledger: str) -> code_mode.RunStatusTarget needs { std.sys.Fs } fails { StatusToolConfigError } {
     if !state.starts_with("/") || !ledger.starts_with("/") || state.contains("\0") || ledger.contains("\0") {
         fail StatusToolConfigError.InvalidState
     }
@@ -57,12 +66,15 @@ priv fn tool_state_path(state: str, ledger: str) -> str needs { std.sys.Fs } fai
         let info = std.sys.Fs.lstat(path)?
         if !(info.kind is .File) || !capability.literal_resource(path) || !capability.resource_within_limit(path) ||
             path == std.path.normalize(ledger) { fail StatusToolConfigError.InvalidState }
-        let resolved_ledger: Option<str> = try { .Some(std.sys.Fs.resolve(ledger)?) } catch {
+        let .Some(file) = info.file_id() else { fail StatusToolConfigError.InvalidState }
+        let ledger_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(ledger)?) } catch {
             std.sys.IoError { kind: .NotFound, .. } => .None,
             _ => ?,
         }
-        if resolved_ledger == .Some(path.clone()) { fail StatusToolConfigError.InvalidState }
-        move path
+        if ledger_stat is .Some(existing) && existing.file_id() == .Some(file) {
+            fail StatusToolConfigError.InvalidState
+        }
+        code_mode.RunStatusTarget { path: move path, file }
     } catch {
         std.sys.IoError { .. } => fail StatusToolConfigError.InvalidState,
         _ => ?,
@@ -74,15 +86,15 @@ priv fn run_status_code_mode(source: str, link: code_mode.LinkAddress, move cont
         code_mode.ToolJournal, std.sys.Process, std.sys.Clock, std.sys.Random, keys.Digest,
         sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.os.Libc,
     } fails { StatusToolConfigError, code_mode.SandboxError } {
-    let path = tool_state_path(state, ledger)?
-    let policy = read_tool_policy(policy_file)?
+    let target = tool_state_path(state, ledger)?
+    let policy = provide { OperatorIdentity } { read_tool_policy(policy_file)? }
     let policy_digest = authorize.Policy.digest(policy)
     provide { run_store.Consensus.Sqlite, journal.Redaction.Durable, authorize.Authorize.Rules(move policy) } {
         provide { journal.OwnershipJournal.Sqlite, journal.ClockJournal.Sqlite } {
-            provide { run_store.RunStore.Sqlite(path.clone(), .Live) } {
-                provide { code_mode.ReadOnlyTools.RunStatus(path.clone(), move policy_digest) } {
+            provide { run_store.RunStore.Sqlite(target.path.clone(), .Live) } {
+                provide { code_mode.ReadOnlyTools.RunStatus(target.clone(), move policy_digest) } {
                     provide { code_mode.Sandbox.Container(move container) } {
-                        code_mode.evaluate_run_status_tools(source, link, path)?
+                        code_mode.evaluate_run_status_tools(source, link, target)?
                     }
                 }
             }

@@ -22,17 +22,22 @@ priv struct RunStatusReply {
     pub status: str,
 }
 
-pub layer ReadOnlyTools.RunStatus(move state: str, move policy_digest: str): ReadOnlyTools needs {
-    smithers.authorize.Authorize, smithers.run_store.RunStore, std.sys.Clock, std.sys.Random
+pub struct RunStatusTarget {
+    pub path: str,
+    pub file: std.sys.FileId,
+}
+
+pub layer ReadOnlyTools.RunStatus(move target: RunStatusTarget, move policy_digest: str): ReadOnlyTools needs {
+    smithers.authorize.Authorize, smithers.run_store.RunStore, std.sys.Clock, std.sys.Random, std.sys.Fs
 } {
     fn invoke(call: Invocation) -> ToolResult {
         if call.flow != "runs/status" { return system_tool(call) }
-        read_run_status_tool(state, policy_digest, call)
+        read_run_status_tool(target, policy_digest, call)
     }
 }
 
-priv fn read_run_status_tool(state: str, policy_digest: str, call: Invocation) -> ToolResult
-    needs { smithers.authorize.Authorize, smithers.run_store.RunStore, std.sys.Clock } {
+priv fn read_run_status_tool(target: RunStatusTarget, policy_digest: str, call: Invocation) -> ToolResult
+    needs { smithers.authorize.Authorize, smithers.run_store.RunStore, std.sys.Clock, std.sys.Fs } {
     let .Some(link) = call.link else { return status_retry("tool_unavailable") }
     let started = std.sys.Clock.now()
     if call.remaining_ns < minimum_read_budget_ns { return status_retry("deadline_exceeded") }
@@ -40,29 +45,48 @@ priv fn read_run_status_tool(state: str, policy_digest: str, call: Invocation) -
         std.json.Bad { .. } => return invalid_status_request(),
     }
     if !smithers.run_store.durable_identifier(request.run_id) { return invalid_status_request() }
-    let check = smithers.authorize.Request {
-        name: call.flow.clone(), capabilities: ["fs:read:$state"],
+    let check = smithers.authorize.ExactRequest {
+        name: call.flow.clone(), capability: smithers.capability.Capability { action: "fs:read", resource: target.path.clone() },
         slot: smithers.authorize.CallSlot { chain: link.chain.clone(), link: link.index, ordinal: call.ordinal },
     }
-    let receipt = try { smithers.authorize.Authorize.authorize(check)? } catch {
+    let receipt = try { smithers.authorize.Authorize.authorize_exact(check)? } catch {
         smithers.authorize.AuthorizeError.Denied { .. } =>
-            return .Refused { code: "permission_denied", message: "The host policy denies run status reads." },
+            return .AuditedRefusal {
+                code: "permission_denied", message: "The host policy denies run status reads.", policy_digest: policy_digest.clone(),
+            },
         smithers.authorize.AuthorizeError.ApprovalRequired { .. } => return .ApprovalRequired,
         smithers.authorize.AuthorizeError.AuthorizeUnavailable => return status_retry("authorize_unavailable"),
     }
-    if !smithers.authorize.Receipt.matches(receipt, check, policy_digest) { return status_retry("authorize_unavailable") }
+    if !smithers.authorize.Receipt.matches_exact(receipt, check, policy_digest) { return status_retry("authorize_unavailable") }
     let now = std.sys.Clock.now()
     if !read_budget(started, now, call.remaining_ns) { return status_retry("deadline_exceeded") }
-    let metadata = try { smithers.run_store.RunStore.get(request.run_id)? } catch {
-        smithers.run_store.RunStoreError.NotFoundRow =>
-            return .Refused { code: "run_not_found", message: "The run does not exist." },
-        smithers.run_store.RunStoreError.InvalidRun => return invalid_status_request(),
-        smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.RunStoreError.Constraint { .. } |
-        smithers.run_store.RunStoreError.PersistenceFailed { .. } => return status_retry("run_store_unavailable"),
-    }
+    if !same_status_target(target) { return status_retry("run_store_unavailable") }
+    let observed: Result<smithers.run_store.Metadata, smithers.run_store.RunStoreError> =
+        try { .Ok(smithers.run_store.RunStore.get(request.run_id)?) } catch { error => .Err(error) }
+    if !same_status_target(target) { return status_retry("run_store_unavailable") }
     let finished = std.sys.Clock.now()
     if finished < started || finished - started >= call.remaining_ns { return status_retry("deadline_exceeded") }
-    .Succeeded { value: std.json.encode(RunStatusReply { run_id: request.run_id.clone(), status: metadata.status.clone() }) }
+    match move observed {
+        .Ok(metadata) => .AuditedSuccess {
+            value: std.json.encode(RunStatusReply { run_id: request.run_id.clone(), status: metadata.status.clone() }),
+            policy_digest: policy_digest.clone(),
+        },
+        .Err(.NotFoundRow) => .AuditedRefusal {
+            code: "run_not_found", message: "The run does not exist.", policy_digest: policy_digest.clone(),
+        },
+        .Err(.InvalidRun) => invalid_status_request(),
+        .Err(.DecodeFailed) | .Err(.Constraint { .. }) | .Err(.PersistenceFailed { .. }) =>
+            status_retry("run_store_unavailable"),
+    }
+}
+
+priv fn same_status_target(target: RunStatusTarget) -> bool needs { std.sys.Fs } {
+    try {
+        let state = std.sys.Fs.lstat(target.path)?
+        state.kind is .File && state.file_id() == .Some(target.file)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 priv fn read_budget(started: u64, now: u64, available: u64) -> bool {

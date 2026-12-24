@@ -69,4 +69,34 @@ theorem receipt_cannot_move_to_a_new_policy (expected actual : Request) (left ri
     (different : left ≠ right) : sameCall expected actual left right = false := by
   simp [sameCall, different]
 
+/-- The adapter checks the observed target identity and deadline around a read.
+    A changed target or elapsed deadline never becomes a settled observation. -/
+def publish (original observed : Nat) (insideDeadline : Bool) : Bool :=
+  decide (original = observed) && insideDeadline
+
+theorem a_changed_target_cannot_publish (original observed : Nat) (insideDeadline : Bool)
+    (changed : original ≠ observed) : publish original observed insideDeadline = false := by
+  simp [publish, changed]
+
+theorem an_expired_read_cannot_publish (original observed : Nat) :
+    publish original observed false = false := by
+  simp [publish]
+
+/-- The auxiliary policy record publishes with the first committed reply,
+    under the same SQLite write transaction. -/
+structure Observation where
+  reply : Nat
+  policy : Option String
+  deriving DecidableEq
+
+def settle (existing : Option Observation) (proposed : Observation) (committed : Bool) :
+    Option Observation :=
+  if existing.isSome then existing else if committed then some proposed else none
+
+theorem a_rejected_audit_write_also_rejects_the_reply (proposed : Observation) :
+    settle none proposed false = none := rfl
+
+theorem racing_policy_cannot_replace_winning_evidence (winner other : Observation) (committed : Bool) :
+    settle (some winner) other committed = some winner := rfl
+
 end Smithers.CodeModeAuthorization
