@@ -1,0 +1,205 @@
+namespace smithers.workflow;
+
+priv struct WorkTicket {
+    order: u64,
+    run_id: str,
+    step: str,
+    action: str,
+    attempt: u64,
+    input: str,
+    dependencies: Vec<StepValue>,
+    owner: smithers.run_store.Owner,
+}
+priv struct WorkMessage { order: u64, observation: Observation }
+
+priv struct StreamState {
+    slots: Vec<Option<StepValue>>,
+    totals: u64 = 0,
+    in_flight: u64 = 0,
+    jobs: Vec<Option<Job>>,
+    failure: Option<StepFailure> = .None,
+    cancelled: bool = false,
+}
+
+priv fn stream_eligible(definition: Definition, declarations: Vec<ActionDeclaration>, policy: smithers.scheduling.Policy) -> bool {
+    if policy.step_limit() <= 1 { return false }
+    for order in 0..definition.steps.len() {
+        let step = definition.steps[order]
+        if !parallel_step(declarations[order].replayable, step.retry.is_some(), system_wait(step.action)) { return false }
+    }
+    true
+}
+
+priv fn work_loop(input: std.sync.Channel<WorkTicket>, output: std.sync.Channel<WorkMessage>, abort: std.tasks.CancelToken)
+    needs { Actions, ActionLease, std.tasks.Tasks, std.sys.Clock } {
+    while !abort.is_cancelled() {
+        let job: Option<WorkTicket> = try { .Some(input.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(job) = move job else { return }
+        if abort.is_cancelled() { return }
+        let call = Call { run_id: move job.run_id, step: move job.step, action: move job.action,
+            attempt: job.attempt, input: move job.input, dependencies: move job.dependencies }
+        let observed = observe_worker(ParallelCall { call: move call, owner: move job.owner }, .Some(abort))
+        if output.send(WorkMessage { order: job.order, observation: move observed }) is .Err(_) { return }
+    }
+}
+
+priv fn work_group(input: std.sync.Channel<WorkTicket>, output: std.sync.Channel<WorkMessage>,
+    abort: std.tasks.CancelToken, width: u64) needs { Actions, ActionLease, std.tasks.Tasks, std.sys.Clock } {
+    let slots: Vec<u64> = []
+    for i in 0..width { slots.push(i) }
+    let _ = std.tasks.par_map(std.buf.view_of(slots.items), |_worker| { work_loop(input, output, abort) })
+}
+
+priv fn drive_stream(request: RunRequest, move prepared: Prepared) -> RunResult needs {
+    Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+    smithers.run_store.AttemptStore, ActionLease, std.tasks.Tasks, std.sys.Clock
+} fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let width = prepared.policy.step_limit()
+    let requests = std.sync.Channel.new<WorkTicket>(width)
+    defer std.sync.Channel.release(move requests)
+    let events = std.sync.Channel.new<WorkMessage>(width)
+    defer std.sync.Channel.release(move events)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    scope {
+        let abort = stop.token()
+        let group = fork { work_group(requests, events, abort, width) }
+        defer {
+            stop.cancel()
+            requests.close()
+            group.join_ok()
+        }
+        coordinate_stream(request, move prepared, requests, events)?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StreamGate { Finish, Drain, Admit }
+
+priv fn stream_gate(in_flight: u64, stopped: bool, complete: bool) -> StreamGate {
+    if stopped || complete {
+        return if in_flight == 0 { .Finish } else { .Drain }
+    }
+    .Admit
+}
+
+priv fn stream_phase(state: StreamState) -> str {
+    if state.cancelled { return "cancelled" }
+    if state.failure.is_some() { return "failed" }
+    "completed"
+}
+
+priv fn coordinate_stream(request: RunRequest, move prepared: Prepared, requests: std.sync.Channel<WorkTicket>,
+    events: std.sync.Channel<WorkMessage>) -> RunResult needs {
+        smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore,
+    } fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let stream = StreamState { slots: [], jobs: [] }
+    for _ in request.definition.steps { stream.slots.push(.None); stream.jobs.push(.None) }
+    while !prepared.graph.complete() {
+        if cancelled(request)? { stream.cancelled = true }
+        // Apply all outcomes already visible before opening another permit.
+        while events.try_recv() is .Ok(message) {
+            accept_message(request, mut prepared.graph, mut stream, message)?
+        }
+        match stream_gate(stream.in_flight, stream.cancelled || stream.failure.is_some(), prepared.graph.complete()) {
+            .Finish => break,
+            .Drain => (),
+            .Admit => if open_frontier(request, mut prepared, mut stream, requests)? { continue },
+        }
+        if stream.in_flight == 0 { fail WorkflowError.InvalidDefinition }
+        let event = try { events.recv()? } catch { _ => fail WorkflowError.PersistenceFailed }
+        accept_message(request, mut prepared.graph, mut stream, event)?
+    }
+    let outputs: Vec<StepValue> = []
+    for slot in stream.slots { if slot is .Some(value) { outputs.push(value.clone()) } }
+    let result = RunResult { status: stream_phase(stream), outputs: move outputs }
+    if stream.failure is .Some(failure) && !stream.cancelled {
+        if failure.cause.len() > result_budget - stream.totals { fail WorkflowError.OutputLimit }
+        result.failed_step = .Some(failure.step.clone())
+        result.cause = failure.cause.clone()
+    }
+    move result
+}
+
+priv fn accept_message(request: RunRequest, mut graph: smithers.scheduling.Graph, mut stream: StreamState,
+    event: WorkMessage) needs { smithers.run_store.AttemptAdmission, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    if event.order >= stream.jobs.len() || stream.in_flight == 0 { fail WorkflowError.PersistenceFailed }
+    let .Some(job) = stream.jobs[event.order] else { fail WorkflowError.PersistenceFailed }
+    let node = request.definition.steps[event.order]
+    let outcome = settle_parallel(job, node, event.observation, result_budget)?
+    stream.jobs[event.order] = .None
+    stream.in_flight -= 1
+    record_stream_result(mut graph, mut stream, node, event.order, move outcome)?
+}
+
+priv fn record_stream_result(mut graph: smithers.scheduling.Graph, mut stream: StreamState, step: Step,
+    position: u64, move outcome: DispatchResult) fails { WorkflowError } {
+    match move outcome {
+        .Succeeded { value } => {
+            let item = StepValue { id: step.node.id.clone(), value: move value }
+            let used = std.json.encode(item).len()
+            if used > result_budget - stream.totals { fail WorkflowError.OutputLimit }
+            stream.totals += used
+            stream.slots[position] = .Some(move item)
+            try { graph.settle(position)? } catch { _ => fail WorkflowError.PersistenceFailed }
+        },
+        .Failed { error } => {
+            if stream.failure.is_none() || (stream.failure is .Some(previous) && position < previous.position) {
+                stream.failure = .Some(StepFailure { step: step.node.id.clone(), cause: move error, position })
+            }
+        },
+        .Cancelled => { stream.cancelled = true },
+        _ => fail WorkflowError.PersistenceFailed,
+    }
+}
+
+priv fn open_frontier(request: RunRequest, mut prepared: Prepared, mut stream: StreamState,
+    requests: std.sync.Channel<WorkTicket>)
+    -> bool needs { smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let batch = prepared.graph.admit(prepared.policy)
+    if batch.is_empty() { return false }
+    let staged: Vec<Job> = []
+    let did_replay = false
+    for node in batch {
+        let step = request.definition.steps[node.order]
+        let binding = bind_attempt(request.run_id, request.owner, step, prepared.declarations[node.order])?
+        match inspect_parallel(binding, step, result_budget)? {
+            .Replayed { result } => {
+                record_stream_result(mut prepared.graph, mut stream, step, node.order, move result)?
+                did_replay = true
+            },
+            .Execute { adopt } => staged.push(Job { order: node.order, segment: node.order, binding: move binding, adopt }),
+        }
+    }
+    if stream.failure.is_some() || stream.cancelled { return true }
+    if staged.is_empty() { return did_replay }
+    if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
+        fail WorkflowError.FenceLost
+    }
+    for job in staged {
+        if cancelled(request)? { stream.cancelled = true; return true }
+        let step = request.definition.steps[job.order]
+        let deps = dependency_values(prepared, step, stream.slots)?
+        admit_parallel(job)?
+        let ticket = WorkTicket { order: job.order, run_id: request.run_id.clone(), step: step.node.id.clone(),
+            action: step.action.clone(), attempt: job.binding.id.attempt, input: prepared.inputs[job.order].clone(),
+            dependencies: move deps, owner: request.owner.clone() }
+        if requests.try_send(move ticket) is .Err(_) {
+            fail WorkflowError.PersistenceFailed
+        }
+        stream.jobs[job.order] = .Some(job.clone())
+        stream.in_flight += 1
+    }
+    did_replay
+}
+
+test "workflow stream never opens permits after stopping and joins every active handler" (seed: u64, mut tape: std.Tape) {
+    let state = tape.pick(8)
+    let active = if state & 1 == 0 { 0u64 } else { tape.pick(64) + 1 }
+    let oracle: Vec<StreamGate> = [.Admit, .Admit, .Finish, .Drain, .Finish, .Drain, .Finish, .Drain]
+    assert stream_gate(active, state & 2 != 0, state & 4 != 0) == oracle[state]
+}
