@@ -1,0 +1,171 @@
+namespace smithers;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct WatchRequest {
+    @std.Json(rename: "hostId")
+    pub host_id: str,
+    pub limit: u64 = 32,
+    @std.Json(rename: "pollMillis")
+    pub poll_ms: u64 = 250,
+}
+
+priv const watch_page_budget: u64 = 32;
+priv const watch_retry_limit: u64 = 512;
+priv const retry_cap_ms: u64 = 30000;
+
+priv struct WatchRetry {
+    run_id: str,
+    failures: u64,
+    eligible_ns: u64,
+}
+
+@derive(Copy)
+priv struct WatchTick { pause: bool, pages: u64 }
+
+priv fn watch_tick(pages: u64, more: bool) -> WatchTick {
+    let next = pages + 1
+    if !more || next >= watch_page_budget { return WatchTick { pause: true, pages: 0 } }
+    WatchTick { pause: false, pages: next }
+}
+
+priv fn watch_delay(poll: u64, failures: u64) -> u64 {
+    let exponent = std.num.min(failures, 10)
+    std.num.min(retry_cap_ms, poll << exponent.to_u8())
+}
+
+priv fn next_retry_ns(now: u64, poll: u64, failures: u64) -> u64 {
+    let delay = watch_delay(poll, failures) * 1000000
+    now + std.num.min(delay, 0xffffffffffffffffu64 - now)
+}
+
+priv fn retry_slot(retries: Vec<WatchRetry>, run: str) -> Option<u64> {
+    for position in 0..retries.len() {
+        if retries[position].run_id == run { return .Some(position) }
+    }
+    .None
+}
+
+priv fn record_watch_attempt(mut retries: Vec<WatchRetry>, run: str, failed: bool, now: u64, poll: u64)
+    fails { run_store.RunStoreError } {
+    if !failed {
+        if retry_slot(retries, run) is .Some(position) {
+            let _ = try { retries.swap_remove(position)? } catch { _ => fail run_store.RunStoreError.DecodeFailed }
+        }
+        return
+    }
+    let position = retry_slot(retries, run)
+    if position is .Some(index) {
+        let failures = std.num.min(retries[index].failures + 1, 10)
+        retries[index] = WatchRetry { run_id: run.clone(), failures, eligible_ns: next_retry_ns(now, poll, failures) }
+        return
+    }
+    let entry = WatchRetry { run_id: run.clone(), failures: 0, eligible_ns: next_retry_ns(now, poll, 0) }
+    if retries.len() < watch_retry_limit {
+        retries.push(move entry)
+        return
+    }
+    let earliest = 0u64
+    for index in 1..retries.len() {
+        if retries[index].eligible_ns < retries[earliest].eligible_ns { earliest = index }
+    }
+    retries[earliest] = move entry
+}
+
+priv fn retryable_inventory(error: run_store.RunStoreError) -> bool {
+    if error is .PersistenceFailed { sqlite_code: .Some(code), .. } {
+        let primary = code & 255
+        return primary == 5 || primary == 6
+    }
+    false
+}
+
+priv fn watch_page(path: str, executable: str, config: WatchRequest, page: run_store.WakePage,
+    mut retries: Vec<WatchRetry>) -> DrainPage needs {
+        workflow.Actions, std.sys.Random, std.sys.Process, sqlite.Native, std.Unsafe,
+        std.sys.Fs, std.sys.Clock, std.tasks.Tasks
+    } fails { run_store.RunStoreError } {
+    let outcomes: Vec<DrainOutcome> = []
+    for candidate in page.runs {
+        let now = std.sys.Clock.now()
+        if retry_slot(retries, candidate.run_id) is .Some(index) && retries[index].eligible_ns > now { continue }
+        let result = provide { std.mem.Arena } { drive_candidate(path, executable, config.host_id, candidate) }
+        record_watch_attempt(mut retries, candidate.run_id, result.error.is_some(), std.sys.Clock.now(), config.poll_ms)?
+        outcomes.push(move result)
+    }
+    DrainPage { runs: move outcomes, scanned: page.scanned, next: page.next.clone() }
+}
+
+priv fn read_watch_page(path: str, request: run_store.WakeRequest) -> run_store.WakePage
+    needs { sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { run_store.RunStoreError } {
+    provide { std.mem.Arena } {
+        provide { run_store.WakeInventory.Sqlite(path.clone()) } { run_store.WakeInventory.ready(request)? }
+    }
+}
+
+priv fn watch_workflows(path: str, executable: str, config: WatchRequest) needs {
+    workflow.Actions, std.sys.Stdio, std.sys.Random, std.sys.Process, sqlite.Native, std.Unsafe, std.sys.Fs,
+    std.sys.Clock, std.tasks.Tasks
+} fails { run_store.RunStoreError, std.sys.IoError } {
+    let retries: Vec<WatchRetry> = []
+    let after: Option<str> = .None
+    let pass = 0u64
+    let busy_reported = false
+    while true {
+        let request = run_store.WakeRequest { limit: config.limit, after: after.clone() }
+        let read: Result<run_store.WakePage, run_store.RunStoreError> =
+            try { .Ok(read_watch_page(path, request)?) } catch { error => .Err(error) }
+        match move read {
+            .Err(error) => {
+                if !retryable_inventory(error) { fail error }
+                if !busy_reported {
+                    let _ = workflow_inventory_failure(error)
+                    busy_reported = true
+                }
+                std.sys.Clock.sleep(std.time.millis(config.poll_ms.to_i64()))
+            },
+            .Ok(page) => {
+                busy_reported = false
+                let result = watch_page(path, executable, config, page, mut retries)?
+                after = result.next.clone()
+                if !result.runs.is_empty() { write_document(result)? }
+                let tick = watch_tick(pass, after.is_some())
+                pass = tick.pages
+                if tick.pause { std.sys.Clock.sleep(std.time.millis(config.poll_ms.to_i64())) }
+            },
+        }
+    }
+}
+
+pub fn workflow_watch_command(path: str) -> u8 needs {
+    workflow.Actions, std.sys.Stdio, std.sys.Random, std.sys.Process, sqlite.Native, std.Unsafe, std.sys.Fs,
+    std.sys.Clock, std.tasks.Tasks
+} {
+    try {
+        let config = read_run_request<WatchRequest>()?
+        if !run_store.durable_identifier(config.host_id) || config.limit == 0 || config.limit > run_store.max_page_size ||
+            config.poll_ms < 50 || config.poll_ms > 30000 { fail run_store.RunStoreError.InvalidRun }
+        let executable = std.sys.Process.self_path()?
+        watch_workflows(path, executable, config)?
+        0
+    } catch {
+        InputTooLarge {} => journal_failure(JournalFailure { error: "invalid_input" }),
+        std.sys.IoError { .. } => journal_failure(JournalFailure { error: "io_error" }),
+        error => workflow_inventory_failure(error),
+    }
+}
+
+test "workflow watch backoff doubles within its maximum and saturates timestamps" (seed: u64, mut tape: std.Tape) {
+    let poll = 50 + tape.pick(29951)
+    let count = tape.pick(25)
+    let expected = poll
+    for _ in 0..count { expected = std.num.min(30000, expected * 2) }
+    assert watch_delay(poll, count) == expected
+    let pages = tape.pick(watch_page_budget)
+    let more = tape.pick(2) == 1
+    let tick = watch_tick(pages, more)
+    assert tick.pause == (!more || pages == watch_page_budget - 1)
+    assert tick.pages == (if tick.pause { 0u64 } else { pages + 1 })
+    let now = 0xffffffffffffffffu64 - tape.pick(60000000000)
+    assert next_retry_ns(now, poll, count) - now == std.num.min(0xffffffffffffffffu64 - now, expected * 1000000)
+}
