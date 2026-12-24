@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 binary = Path(sys.argv[1]).resolve()
@@ -20,7 +21,9 @@ with tempfile.TemporaryDirectory(prefix="blood-code-mode-") as scratch:
 import json
 import os
 from pathlib import Path
+import signal
 import sys
+import time
 
 root = Path(__file__).parent
 with (root / "calls").open("a") as calls:
@@ -31,6 +34,10 @@ if args[0] == "info":
 elif args[:2] == ["image", "inspect"]:
     print("ready")
 elif args[:2] == ["container", "rm"]:
+    live = root / args[-1]
+    if live.exists():
+        os.kill(int(live.read_text()), signal.SIGTERM)
+        live.unlink()
     print(args[-1])
 elif args[0] == "run":
     assert "BLOOD_CODE_MODE_HOST_FIXTURE" not in os.environ
@@ -43,6 +50,10 @@ elif args[0] == "run":
         sys.exit(40)
     elif source == b"fail":
         sys.exit(41)
+    elif source == b"hold":
+        name = next(arg[7:] for arg in args if arg.startswith("--name="))
+        (root / name).write_text(str(os.getpid()))
+        time.sleep(60)
     else:
         sys.stdout.buffer.write(source)
 else:
@@ -87,16 +98,44 @@ else:
     assert len(launches) == 5
     names = []
     for args in launches:
-        required = {"--runtime=runsc", "--network=none", "--read-only", "--pull=never", "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges", "--user=65532:65532", "--log-driver=none",
-                    "--pids-limit=48", "--cgroupns=private", "--init"}
-        assert required.issubset(args), args
-        assert not any(arg.startswith(("--volume", "--mount", "--privileged")) for arg in args), args
-        assert args[-5:] == [image, "--signal=KILL", "20s", "/bin/sh", "/opt/smithers-code/run"], args
         name = next(arg.removeprefix("--name=") for arg in args if arg.startswith("--name="))
         assert re.fullmatch(r"smithers-code-[\da-f]{64}", name), name
+        assert args[1:] == [
+            "run", "--rm", "--init", "--interactive", "--pull=never", "--runtime=runsc", "--network=none",
+            "--ipc=none", "--cgroupns=private", "--read-only", "--no-healthcheck", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--user=65532:65532", "--cpus=1", "--memory=536870912",
+            "--memory-swap=536870912", "--pids-limit=48", "--log-driver=none", "--label=org.smithers.code-mode=true",
+            "--tmpfs=/work:rw,exec,nosuid,nodev,size=100663296,uid=65532,gid=65532,mode=0700",
+            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=33554432,uid=65532,gid=65532,mode=0700", "--workdir=/work",
+            "--env=HOME=/work", "--env=TMPDIR=/tmp", "--entrypoint=/usr/bin/timeout", f"--name={name}", image,
+            "--signal=KILL", "20s", "/bin/sh", "/opt/smithers-code/run",
+        ], args
         names.append(name)
     removals = [args for args in calls if args[1:3] == ["container", "rm"]]
-    assert len(set(names)) == len(names) and len(removals) == 1 and removals[0][-1] == names[2]
+    assert len(set(names)) == len(names) and [args[-1] for args in removals] == names
+
+    # When the client dies, the independent watchdog reads EOF and removes the guest.
+    host_process = subprocess.Popen([binary, "code-mode", driver, socket, image], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        host_process.stdin.write(b"hold")
+        host_process.stdin.close()
+        deadline = time.monotonic() + 5
+        while not (live := list(root.glob("smithers-code-*"))):
+            assert time.monotonic() < deadline and host_process.poll() is None
+            time.sleep(0.02)
+        assert len(live) == 1
+        host_process.kill()
+        host_process.wait(5)
+        deadline = time.monotonic() + 8
+        while live[0].exists():
+            assert time.monotonic() < deadline, "watchdog did not clean up after the client's death"
+            time.sleep(0.02)
+    finally:
+        if host_process.poll() is None:
+            host_process.kill()
+            host_process.wait(5)
+        host_process.stdout.close()
+        host_process.stderr.close()
 
 print("Code Mode passed host admission, engine arguments, output limits, and cleanup.")

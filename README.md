@@ -63,7 +63,7 @@ image_id=$(docker image inspect --format '{{.Id}}' smithers-code-mode)
 dist/smithers-blood code-mode /usr/bin/docker /var/run/docker.sock "$image_id" < program.blood
 ```
 
-The source defines `cell.main` in a package with standard I/O and clock capabilities. The host accepts up to 64 KiB of UTF-8 source and captures up to 64 KiB of raw output. The guest has a read-only image, bounded writable scratch, and no network or host directory mounts. Its 20-second budget covers compilation and execution. The command reports completion, compile or program failure, output overflow, or termination as JSON. The next integration step is the capability-brokered agent tool interface.
+The source defines `cell.main` in a package with standard I/O and clock capabilities. The host accepts up to 64 KiB of UTF-8 source and captures up to 64 KiB of raw combined output. The guest has a read-only image, bounded writable scratch, and no network or host directory mounts. The guest timer covers compilation and execution. A separate host watchdog also removes the container if the client exits or stops responding, while the Docker daemon remains reachable. The command reports completion, compile or program failure, output overflow, or termination as JSON. The next integration step is the capability-brokered agent tool interface.
 
 ## Inspect engine runs
 
@@ -387,7 +387,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
 
-`CodeModeBounds.lean` models `room_for` and `remaining` in the Code Mode transport. The host fixture checks argv construction, unavailable isolation, the output boundary, and cleanup. The Linux gVisor fixture compiles and runs real Blood programs and checks compilation failure, runtime failure, output overflow, and termination.
+`CodeModeBounds.lean` models `room_for` and `remaining` in the Code Mode transport. The host fixture checks the full container argv, unavailable isolation, the output boundary, and watchdog cleanup after a client dies. The Linux gVisor fixture compiles and runs real Blood programs and checks the applied container policy, compilation and runtime failures, output overflow, termination, and cleanup after client death.
 
 The Linux workflow sanitizer test suppresses three Blood 0.0.19 runtime allocation sites in the scheduler and telemetry. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
 

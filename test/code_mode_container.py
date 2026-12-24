@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 binary, docker, socket, image = sys.argv[1:]
@@ -18,7 +19,7 @@ def run(source):
 
 hello = run('''namespace cell;
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.println("from Blood Code Mode")
+    try { std.sys.Stdio.write_out(std.bytes.of_str("from Blood Code Mode\\n"))? } catch { _ => return 8 }
     0
 }
 ''')
@@ -32,23 +33,62 @@ assert failed["status"] == "program_failed", failed
 
 full = run('''namespace cell;
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    for _ in 0..5000u64 { std.sys.Stdio.println("a deliberately repeated line") }
+    for _ in 0..5000u64 {
+        try { std.sys.Stdio.write_out(std.bytes.of_str("a deliberately repeated line\\n"))? } catch { _ => return 8 }
+    }
     0
 }
 ''')
 assert full == {"status": "output_limit", "output": ""}, full
 
-timed = run('''namespace cell;
+pause_source = '''namespace cell;
 pub fn main() -> u8 needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.seconds(30))
     0
 }
-''')
+'''
+timed = run(pause_source)
 assert timed["status"] in {"terminated", "timed_out"}, timed
 
-remaining = subprocess.run([docker, f"--host=unix://{socket}", "container", "ls", "--all",
-                            "--filter=name=smithers-code-", "--format={{.Names}}"],
-                           capture_output=True, text=True, timeout=10, check=True)
-assert remaining.stdout == "", remaining.stdout
+def engine(*args):
+    return subprocess.run([docker, f"--host=unix://{socket}", *args], capture_output=True, text=True,
+                          timeout=6, check=True).stdout
 
-print("gVisor Code Mode passed native compilation, execution, output limits, timeout, and cleanup.")
+def containers():
+    return engine("container", "ls", "--all", "--filter=label=org.smithers.code-mode=true", "--format={{.Names}}").splitlines()
+
+assert containers() == []
+client = subprocess.Popen(prefix, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    client.stdin.write(pause_source.encode())
+    client.stdin.close()
+    deadline = time.monotonic() + 10
+    while True:
+        if names := containers():
+            assert len(names) == 1
+            config = json.loads(engine("container", "inspect", names[0]))[0]
+            if config["State"]["Running"]:
+                break
+        assert time.monotonic() < deadline and client.poll() is None
+        time.sleep(0.05)
+    host = config["HostConfig"]
+    assert host["Runtime"] == "runsc" and host["NetworkMode"] == "none" and host["ReadonlyRootfs"]
+    assert host["Memory"] == host["MemorySwap"] == 536870912
+    assert host["NanoCpus"] == 1000000000 and host["PidsLimit"] == 48
+    assert sorted(host["Tmpfs"]) == ["/tmp", "/work"]
+    assert not any(mount["Type"] == "bind" for mount in config["Mounts"])
+    assert config["Config"]["User"] == "65532:65532"
+    client.kill()
+    client.wait(6)
+    deadline = time.monotonic() + 10
+    while containers():
+        assert time.monotonic() < deadline, "watchdog did not remove the container after the client died"
+        time.sleep(0.05)
+finally:
+    if client.poll() is None:
+        client.kill()
+        client.wait(5)
+    client.stdout.close()
+    client.stderr.close()
+
+print("gVisor Code Mode passed compilation, execution, applied container policy, timeout, and cleanup after client death.")

@@ -23,7 +23,7 @@ priv fn verify_engine(config: ContainerConfig, args: Vec<str>) needs { std.sys.P
 
 priv fn check_engine(config: ContainerConfig) needs { std.sys.Process } fails { SandboxError } {
     let runtime = """
-        {{if and (eq .OSType "linux") (eq .CgroupVersion "2") .MemoryLimit .SwapLimit .CPUCfsQuota .PidsLimit (index .Runtimes "runsc")}}ready{{else}}unsupported{{end}}
+        {{if and (eq .OSType "linux") (eq .CgroupVersion "2") .MemoryLimit .SwapLimit .CPUCfsQuota .PidsLimit (index .Runtimes "runsc").Path}}ready{{else}}unsupported{{end}}
         """;
     verify_engine(config, ["info", "--format", runtime])?
     let image = """
@@ -47,6 +47,7 @@ priv fn guest_command(config: ContainerConfig, name: str) -> std.sys.Command {
         "--ipc=none", "--cgroupns=private", "--read-only", "--no-healthcheck", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--user=65532:65532",
         "--cpus=1", "--memory=536870912", "--memory-swap=536870912", "--pids-limit=48", "--log-driver=none",
+        "--label=org.smithers.code-mode=true",
         "--tmpfs=/work:rw,exec,nosuid,nodev,size=100663296,uid=65532,gid=65532,mode=0700",
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=33554432,uid=65532,gid=65532,mode=0700",
         "--workdir=/work", "--env=HOME=/work", "--env=TMPDIR=/tmp", "--entrypoint=/usr/bin/timeout"] {
@@ -58,19 +59,26 @@ priv fn guest_command(config: ContainerConfig, name: str) -> std.sys.Command {
     command
 }
 
-priv fn cleanup(config: ContainerConfig, name: str) needs { std.sys.Process } fails { SandboxError } {
-    let remove = engine_command(config, 3000000000)
+priv fn cleanup_once(config: ContainerConfig, name: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let remove = engine_command(config, 1500000000)
     for value in ["container", "rm", "-f", name.clone()] { std.sys.arg(mut remove, value) }
-    let removed = try { std.sys.run_bytes(remove, 4096)? } catch { _ => fail SandboxError.RuntimeFailed }
-    if !removed.timed_out && (removed.status is .Code { code: 0 }) { return }
-    let list = engine_command(config, 3000000000)
+    let removed = std.sys.run_bytes(remove, 4096)?
+    if !removed.timed_out && (removed.status is .Code { code: 0 }) { return true }
+    let list = engine_command(config, 1500000000)
     for value in ["container", "ls", "--all", "--filter=name=^/$name$", "--format={{.Names}}"] {
         std.sys.arg(mut list, value)
     }
-    let containers = try { std.sys.run_bytes(list, 4096)? } catch { _ => fail SandboxError.RuntimeFailed }
-    if containers.timed_out || containers.truncated || containers.stdout.len() != 0 || !(containers.status is .Code { code: 0 }) {
-        fail SandboxError.RuntimeFailed
+    let containers = std.sys.run_bytes(list, 4096)?
+    !containers.timed_out && !containers.truncated && containers.stdout.len() == 0 && (containers.status is .Code { code: 0 })
+}
+
+priv fn cleanup(config: ContainerConfig, name: str) needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
+    for pass in 0..3u64 {
+        if pass != 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+        let removed = try { cleanup_once(config, name)? } catch { std.sys.IoError { .. } => false }
+        if removed { return }
     }
+    fail SandboxError.RuntimeFailed
 }
 
 @derive(Copy)
@@ -115,6 +123,17 @@ priv fn stream_guest(mut child: std.sys.IoChild, source: str, started: u64) -> s
 
 priv fn launch_guest(config: ContainerConfig, name: str, source: str) -> Execution
     needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
+    let watch = start_watch(config, name)?
+    let answer: Result<Execution, SandboxError> = try { .Ok(execute_guest(config, name, source)?) } catch {
+        error => .Err(error),
+    }
+    let cleaned: Result<(), SandboxError> = try { cleanup(config, name)?; .Ok(()) } catch { error => .Err(error) }
+    finish_watch(move watch, cleaned.is_ok())?
+    answer?
+}
+
+priv fn execute_guest(config: ContainerConfig, name: str, source: str) -> Execution
+    needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
     let started = std.sys.Clock.now()
     let child = try {
         std.sys.spawn_io(guest_command(config, name), std.sys.SpawnOptions {
@@ -124,7 +143,6 @@ priv fn launch_guest(config: ContainerConfig, name: str, source: str) -> Executi
     let output = try { stream_guest(mut child, source, started)? } catch {
         error => {
             child.abort()
-            cleanup(config, name)?
             return match error {
                 .OutputLimit => Execution { status: "output_limit" },
                 .TimedOut => Execution { status: "timed_out" },
@@ -134,7 +152,7 @@ priv fn launch_guest(config: ContainerConfig, name: str, source: str) -> Executi
     }
     let exit = try { child.wait()? } catch {
         std.sys.IoError { kind, .. } => {
-            cleanup(config, name)?
+            // `wait` consumes the handle and reaps on timeouts and cancellation.
             if kind is .TimedOut { return Execution { status: "timed_out" } }
             fail SandboxError.RuntimeFailed
         },
@@ -144,7 +162,8 @@ priv fn launch_guest(config: ContainerConfig, name: str, source: str) -> Executi
         .Code { code: 40 } => "compile_failed",
         .Code { code: 41 } => "program_failed",
         .Code { code: 124 } | .Code { code: 137 } | .Signal { number: 9 } => "terminated",
-        _ => { cleanup(config, name)?; fail SandboxError.Unavailable },
+        .Code { code: 125 } | .Code { code: 126 } | .Code { code: 127 } | .Unknown => fail SandboxError.Unavailable,
+        _ => "program_failed",
     }
     Execution { status, output: move output }
 }
