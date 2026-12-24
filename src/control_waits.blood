@@ -1,0 +1,136 @@
+namespace smithers.control;
+
+const wait_limit: u64 = 512;
+const wait_depth: u64 = 64;
+
+@derive(std.Json)
+pub struct PendingWait {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "flowId", omit_empty: true)
+    pub flow_id: Option<str> = .None,
+    pub reason: str,
+    pub token: str,
+    @std.Json(rename: "tokenDigest")
+    pub token_digest: str,
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub attempt: Option<u64> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    pub request: str = "",
+    @std.Json(rename: "createdAt")
+    pub created_at: u64,
+}
+
+priv struct WaitPoint { name: str, attempt: Option<u64> = .None }
+
+/// DurableDeferred.TokenParsed encodes three UTF-8 strings as a base64url JSON tuple.
+priv fn wait_point(token: str) -> Option<WaitPoint> {
+    let decoded: Option<Vec<u8>> = try { std.enc.base64_decode_vec_with(std.bytes.of_str(token), .UrlNoPad, .Strict)? }
+    let .Some(bytes) = move decoded else { return .None }
+    let parsed: Option<Vec<str>> = try { std.json.decode_bytes<Vec<str>>(std.buf.view_of(bytes.items))? }
+    let .Some(parts) = move parsed else { return .None }
+    if parts.len() != 3 || !parts[2].starts_with("WaitFor/") { return .None }
+    let name = parts[2][8..parts[2].len()]
+    let cursor = name.len()
+    while cursor > 0 {
+        cursor -= 1
+        if name.byte(cursor) == '#' {
+            let suffix = name[cursor + 1..name.len()]
+            let parsed: Option<u64> = try { std.json.decode<u64>(suffix)? }
+            if parsed is .Some(attempt) && attempt > 0 && attempt <= counter_limit {
+                return .Some(WaitPoint { name: name[..cursor].clone(), attempt: .Some(attempt) })
+            }
+            break
+        }
+    }
+    .Some(WaitPoint { name: name.clone() })
+}
+
+priv fn wait_record(stmt: smithers.sqlite.Statement) -> Option<PendingWait>
+    needs { smithers.sqlite.Native, std.Unsafe, smithers.keys.Digest } fails { smithers.sqlite.Error, ControlError } {
+    let .Some(run) = smithers.sqlite.text(stmt, 0, 3072)? else { fail ControlError.DecodeFailed }
+    let flow = smithers.sqlite.text(stmt, 1, 3072)?
+    let .Some(reason) = smithers.sqlite.text(stmt, 2, 16)? else { fail ControlError.DecodeFailed }
+    let .Some(token) = smithers.sqlite.text(stmt, 3, 16384)? else { fail ControlError.DecodeFailed }
+    let point = wait_point(token)
+    if point.is_none() && reason != "approval" { return .None }
+    let .Some(created) = smithers.sqlite.natural(stmt, 5)? else { fail ControlError.DecodeFailed }
+    let digest = try { smithers.keys.sha256_hex(token)? } catch {
+        _ => fail ControlError.PersistenceError { stage: .Decode, code: .None },
+    }
+    let request = ""
+    if smithers.sqlite.text(stmt, 4, 1024 * 1024)? is .Some(raw) {
+        if smithers.run_store.paired_json_escapes(raw) && (try { std.json.Value.parse(raw)? }) is .Ok(_) {
+            request = raw.clone()
+        }
+    }
+    let (name, attempt): (Option<str>, Option<u64>) = match move point {
+        .Some(found) => (.Some(move found.name), found.attempt), .None => (.None, .None),
+    }
+    .Some(PendingWait { run_id: move run, flow_id: move flow, reason: move reason, token: move token, token_digest: move digest,
+        name, attempt, request: move request, created_at: created })
+}
+
+priv fn pending_waits(db: smithers.sqlite.Connection, run_id: str, has_spawn: bool) -> Vec<PendingWait>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, ControlError } {
+    if !control_column(db, "flows_runs", "execution_flow")? || !control_column(db, "flows_runs", "waiting_request")? { return [] }
+    let lineage = if control_column(db, "flows_runs", "parent_run_id")? { "step.parent_run_id = tree.run_id" } else { "0 = 1" }
+    let spawn = if has_spawn {
+        """
+        EXISTS (SELECT 1 FROM main.flows_run_parents edges WHERE edges.parent_id = tree.run_id AND edges.child_id = step.run_id)
+          AND COALESCE(json_extract(step.state_json, '$.onParentExit'), 'cancel') <> 'detach'
+        """
+    } else { "0 = 1" }
+    let stmt = smithers.sqlite.prepare(db, """
+        WITH RECURSIVE tree(run_id, depth) AS (
+          SELECT ?1, 0
+          UNION
+          SELECT step.run_id, tree.depth + 1
+          FROM tree JOIN main.flows_runs step ON ($lineage) OR ($spawn)
+          WHERE tree.depth < ?2
+        ), nearest(run_id, depth) AS (
+          SELECT run_id, min(depth) FROM tree GROUP BY run_id
+        )
+        SELECT step.run_id, step.execution_flow, step.waiting_reason, step.waiting_token, step.waiting_request, step.created_at_ms
+        FROM nearest JOIN main.flows_runs step ON step.run_id = nearest.run_id
+        WHERE step.waiting_reason IN ('approval', 'event') AND step.waiting_token IS NOT NULL
+          AND step.status NOT IN ('completed', 'failed', 'cancelled')
+        ORDER BY nearest.depth, step.created_at_ms, step.run_id LIMIT ?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(wait_depth))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(wait_limit + 1))?
+    let waits: Vec<PendingWait> = []
+    let scanned = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if scanned >= wait_limit { fail ControlError.EvidenceLimit }
+        scanned += 1
+        if wait_record(stmt)? is .Some(wait) { waits.push(wait.clone()) }
+    }
+    move waits
+}
+
+test "Control wait points decode UTF-8 tokens with exact named attempt suffixes" (seed: u64, mut tape: std.Tape) {
+    let names = ["approve", "Review-雪", "#bang", "🎛️", "reject\\quote\""]
+    let name = names[tape.pick(names.len())]
+    let number = tape.pick(999) + 1
+    let shape = tape.pick(4)
+    let deferred = match shape {
+        0 => "WaitFor/$name", 1 => "WaitFor/$name#$number", 2 => "WaitFor/$name#0", _ => "Other/$name",
+    }
+    let parts: Vec<str> = ["flow", "execution", move deferred]
+    let packed = std.json.encode(parts)
+    let buffer = [0u8; 192]
+    let length = std.enc.base64_encode_into(std.bytes.of_str(packed), .UrlNoPad, mut buffer)
+    let token = std.text.from_utf8_lossy(buffer[..length])
+    let point = wait_point(token)
+    if shape == 3 { assert point.is_none(); return }
+    let .Some(point) = move point else { assert false; return }
+    let expected = if shape == 2 { "$name#0" } else { name.clone() }
+    assert point.name == expected
+    assert point.attempt == (if shape == 1 { .Some(number) } else { .None })
+}

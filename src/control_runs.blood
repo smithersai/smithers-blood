@@ -1,0 +1,280 @@
+namespace smithers.control;
+
+pub enum ControlError {
+    RunNotFound { run_id: str },
+    InvalidInput,
+    PersistenceError { stage: smithers.sqlite.Stage, code: Option<i32> },
+    DecodeFailed,
+    EvidenceLimit,
+}
+
+@derive(std.Json)
+pub struct LaunchPrincipal { pub id: str, pub kind: str }
+
+@derive(std.Json)
+pub struct RunSummary {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    @std.Json(rename: "flowId")
+    pub flow_id: str,
+    pub status: str,
+    @std.Json(rename: "createdAt")
+    pub created_at: u64,
+    @std.Json(rename: "updatedAt")
+    pub updated_at: u64,
+    @std.Json(rename: "ownerId", omit_empty: true)
+    pub owner_id: Option<str> = .None,
+    @std.Json(rename: "parkedBy", omit_empty: true)
+    pub parked_by: Option<str> = .None,
+    @std.Json(rename: "waitingReason", omit_empty: true)
+    pub waiting_reason: Option<str> = .None,
+    @std.Json(rename: "planId", omit_empty: true)
+    pub plan_id: Option<str> = .None,
+    @std.Json(rename: "planDigest", omit_empty: true)
+    pub plan_digest: Option<str> = .None,
+    @std.Json(rename: "executionDigest", omit_empty: true)
+    pub execution_digest: Option<str> = .None,
+    @std.Json(rename: "engineVersion", omit_empty: true)
+    pub engine_version: Option<str> = .None,
+    @std.Json(rename: "parentRunId", omit_empty: true)
+    pub parent_run_id: Option<str> = .None,
+    @std.Json(rename: "lineageId", omit_empty: true)
+    pub lineage_id: Option<str> = .None,
+    @std.Json(rename: "roundOrdinal", omit_empty: true)
+    pub round_ordinal: Option<u64> = .None,
+    @std.Json(rename: "deadlineAt", omit_empty: true)
+    pub deadline_at: Option<u64> = .None,
+    @std.Json(rename: "launchedBy", omit_empty: true)
+    pub launched_by: Option<LaunchPrincipal> = .None,
+    @std.Json(rename: "pendingResume", omit_empty: true)
+    pub pending_resume: Option<u64> = .None,
+    @std.Json(rename: "pendingWaits", omit_empty: true)
+    pub pending_waits: Option<Vec<PendingWait>> = .None,
+    @std.Json(omit_empty: true)
+    pub origin: Option<str> = .None,
+}
+
+pub service ControlRuns {
+    fn get(run_id: str) -> RunSummary fails { ControlError };
+    fn status(run_id: str, after: Option<u64>, now: u64) -> StatusRollup
+        fails { ControlError, HealthError, smithers.journal.JournalError };
+}
+
+pub layer ControlRuns.Sqlite(move path: str): ControlRuns needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest
+} {
+    fn get(run_id: str) -> RunSummary fails { ControlError } {
+        if !smithers.run_store.durable_identifier(run_id) { fail ControlError.InvalidInput }
+        try { read_run_summary(path, run_id)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode { fail ControlError.DecodeFailed }
+                fail ControlError.PersistenceError { stage, code: .Some(code) }
+            },
+            std.sys.IoError { .. } => fail ControlError.PersistenceError { stage: .Filesystem, code: .None },
+            smithers.run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } =>
+                fail ControlError.PersistenceError { stage, code: sqlite_code },
+            smithers.run_store.RunStoreError.Constraint { sqlite_code } =>
+                fail ControlError.PersistenceError { stage: .Execute, code: .Some(sqlite_code) },
+            smithers.run_store.RunStoreError.InvalidRun | smithers.run_store.RunStoreError.NotFoundRow |
+            smithers.run_store.RunStoreError.DecodeFailed => fail ControlError.DecodeFailed,
+            _ => ?,
+        }
+    }
+
+    fn status(run_id: str, after: Option<u64>, now: u64) -> StatusRollup
+        fails { ControlError, HealthError, smithers.journal.JournalError } {
+        if !smithers.run_store.durable_identifier(run_id) { fail ControlError.InvalidInput }
+        try { read_run_status(path, run_id, after, now)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode { fail ControlError.DecodeFailed }
+                fail ControlError.PersistenceError { stage, code: .Some(code) }
+            },
+            std.sys.IoError { .. } => fail ControlError.PersistenceError { stage: .Filesystem, code: .None },
+            smithers.run_store.RunStoreError.PersistenceFailed { stage, sqlite_code } =>
+                fail ControlError.PersistenceError { stage, code: sqlite_code },
+            smithers.run_store.RunStoreError.Constraint { sqlite_code } =>
+                fail ControlError.PersistenceError { stage: .Execute, code: .Some(sqlite_code) },
+            smithers.run_store.RunStoreError.InvalidRun | smithers.run_store.RunStoreError.NotFoundRow |
+            smithers.run_store.RunStoreError.DecodeFailed => fail ControlError.DecodeFailed,
+            _ => ?,
+        }
+    }
+
+}
+
+@derive(std.Json)
+priv struct EngineRunState {
+    @std.Json(rename: "flowName")
+    pub flow_name: str,
+}
+
+priv fn is_control_status(status: str) -> bool {
+    valid_state(status) && status != "exited" && status != "spawning"
+}
+
+priv fn control_status(status: str) -> str {
+    match status {
+        "pending" => "accepted", "suspended" => "parked", _ => status.clone(),
+    }
+}
+
+priv fn control_summary(row: smithers.run_store.RunDocument) -> RunSummary fails { ControlError } {
+    if !smithers.run_store.paired_json_escapes(row.state) { fail ControlError.DecodeFailed }
+    let contents = try { std.json.Value.parse(row.state)? } catch { _ => fail ControlError.DecodeFailed }
+    let decoded_as_control = contents.get_view("runId").is_some() || contents.get_view("flowId").is_some() ||
+        contents.get_view("status").is_some()
+    if decoded_as_control {
+        let summary = try { std.json.decode<RunSummary>(row.state)? } catch { _ => fail ControlError.DecodeFailed }
+        if summary.run_id != row.metadata.run_id || !is_control_status(summary.status) ||
+            !smithers.run_store.durable_identifier(summary.flow_id) { fail ControlError.DecodeFailed }
+        return move summary
+    }
+    let engine = try { std.json.decode<EngineRunState>(row.state)? } catch { _ => fail ControlError.DecodeFailed }
+    if !smithers.run_store.durable_identifier(engine.flow_name) { fail ControlError.DecodeFailed }
+    let run = row.metadata
+    RunSummary { run_id: run.run_id.clone(), flow_id: move engine.flow_name,
+        status: control_status(run.status), created_at: run.created_at_ms,
+        updated_at: run.finished_at_ms ?? run.started_at_ms ?? run.created_at_ms }
+}
+
+priv fn control_table(db: smithers.sqlite.Connection, name: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(name.clone()))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn control_column(db: smithers.sqlite.Connection, table: str, column: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT 1 FROM pragma_table_info(?1, 'main') WHERE name = ?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(table.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(column.clone()))?
+    smithers.sqlite.next(stmt)?
+}
+
+priv fn control_text(db: smithers.sqlite.Connection, query: str, run_id: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, query)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    smithers.sqlite.text(stmt, 0, 3072)?
+}
+
+priv fn launched_by(db: smithers.sqlite.Connection, run_id: str) -> Option<LaunchPrincipal>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ControlError } {
+    if !control_table(db, "control_runs")? { return .None }
+    let id_exists = control_column(db, "control_runs", "principal_id")?
+    let kind_exists = control_column(db, "control_runs", "principal_kind")?
+    if id_exists != kind_exists { fail ControlError.DecodeFailed }
+    if !id_exists { return .None }
+    let stmt = smithers.sqlite.prepare(db, "SELECT principal_id, principal_kind FROM main.control_runs WHERE run_id = ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let id = smithers.sqlite.text(stmt, 0, 3072)?
+    let kind = smithers.sqlite.text(stmt, 1, 3072)?
+    if id is .Some(who) && kind is .Some(type_name) {
+        return .Some(LaunchPrincipal { id: who.clone(), kind: type_name.clone() })
+    }
+    .None
+}
+
+priv fn pending_resume(db: smithers.sqlite.Connection, run: str) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    if !control_table(db, "control_run_resumes")? { return .None }
+    let stmt = smithers.sqlite.prepare(db, "SELECT requested_seq FROM main.control_run_resumes WHERE run_id = ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    smithers.sqlite.natural(stmt, 0)?
+}
+
+priv fn origin_of(parent: Option<str>, round: Option<u64>, forked: bool) -> Option<str> {
+    if forked { return .Some("fork") }
+    if (round ?? 0) > 0 { return .Some("continuation") }
+    if parent.is_some() { return .Some("child") }
+    .None
+}
+
+priv fn is_terminal_run(status: str) -> bool { status == "completed" || status == "failed" || status == "cancelled" }
+
+priv fn read_run_summary(path: str, run_id: str) -> RunSummary
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.run_store.RunStoreError, ControlError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    run_summary_in(db, run_id)?
+}
+
+priv fn read_run_status(path: str, run_id: str, after: Option<u64>, now: u64) -> StatusRollup
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.run_store.RunStoreError, smithers.journal.JournalError,
+        ControlError, HealthError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let summary = run_summary_in(db, run_id)?
+    let options = smithers.journal.EntriesOptions { run_id: run_id.clone(), after, limit: smithers.journal.max_page }
+    let page = smithers.journal.read_entries_in(db, options)?
+    if page.has_more { fail HealthError.EvidenceLimit }
+    let run = RunIncarnationInput {
+        run_id: summary.run_id.clone(), status: summary.status.clone(), created_at: summary.created_at, updated_at: summary.updated_at,
+        owner_id: summary.owner_id.clone(), parked_by: summary.parked_by.clone(), waiting_reason: summary.waiting_reason.clone(),
+        round_ordinal: summary.round_ordinal,
+    }
+    status_from_entries(run, page.entries, now)?
+}
+
+priv fn run_summary_in(db: smithers.sqlite.Connection, run_id: str) -> RunSummary
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, smithers.keys.Digest }
+    fails { smithers.sqlite.Error, smithers.run_store.RunStoreError, ControlError } {
+    let .Some(row) = smithers.run_store.read_document_in(db, run_id)? else {
+        fail ControlError.RunNotFound { run_id: run_id.clone() }
+    }
+    let summary = control_summary(row)?
+    if launched_by(db, run_id)? is .Some(principal) { summary.launched_by = .Some(principal.clone()) }
+    let has_spawn = control_table(db, "flows_run_parents")?
+    let parent: Option<str> = if row.metadata.parent_run_id.is_some() { row.metadata.parent_run_id.clone() } else if has_spawn {
+        control_text(db, "SELECT parent_id FROM main.flows_run_parents WHERE child_id = ?1 ORDER BY seq LIMIT 1", run_id)?
+    } else { .None }
+    let forked = if control_table(db, "flows_journal_events")? {
+        control_text(db, """
+            SELECT run_id FROM main.flows_journal_events
+            WHERE run_id = ?1 AND event_type = 'flows.time-travel.fork-created' LIMIT 1
+            """, run_id)?.is_some()
+    } else { false }
+    if parent.is_some() { summary.parent_run_id = parent.clone() }
+    if row.metadata.round_ordinal.is_some() { summary.round_ordinal = row.metadata.round_ordinal }
+    if row.metadata.lineage_id.is_some() { summary.lineage_id = row.metadata.lineage_id.clone() }
+    if origin_of(parent, row.metadata.round_ordinal, forked) is .Some(origin) { summary.origin = .Some(origin.clone()) }
+    let wait = control_text(db, "SELECT waiting_reason FROM main.flows_runs WHERE run_id = ?1", run_id)?
+    if wait.is_some() { summary.waiting_reason = move wait }
+    if !is_terminal_run(row.metadata.status) {
+        let resume = pending_resume(db, run_id)?
+        if resume.is_some() { summary.pending_resume = resume }
+    }
+    let waits = pending_waits(db, run_id, has_spawn)?
+    if !waits.is_empty() {
+        if !is_terminal_run(summary.status) {
+            for wait in waits {
+                if wait.reason == "approval" { summary.status = "waiting-approval"; break }
+            }
+        }
+        summary.pending_waits = .Some(move waits)
+    }
+    move summary
+}
+
+test "Control run origins prefer fork evidence and then an inherited round" (seed: u64, mut tape: std.Tape) {
+    let mask = tape.pick(8)
+    let parent: Option<str> = if mask & 1 == 0 { .None } else { .Some("parent") }
+    let round: Option<u64> = if mask & 2 == 0 { .None } else { .Some(tape.pick(100) + 1) }
+    let expected: Option<str> = match mask {
+        0 => .None, 1 => .Some("child"), 2 | 3 => .Some("continuation"), _ => .Some("fork"),
+    }
+    assert origin_of(parent, round, mask & 4 != 0) == expected
+}
