@@ -1,0 +1,128 @@
+// Run from the pinned Smithers source with bun --preload vibelang/bun.
+import { Database } from "bun:sqlite"
+import assert from "node:assert/strict"
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const flows = resolve("packages/smithers/flows")
+const require = createRequire(join(flows, "plan-store/package.json"))
+const url = (id: string) => pathToFileURL(require.resolve(id)).href
+const Effect: typeof import("effect/Effect") = await import(url("effect/Effect"))
+const Option: typeof import("effect/Option") = await import(url("effect/Option"))
+const Layer: typeof import("effect/Layer") = await import(url("effect/Layer"))
+const NodeCrypto = await import(url("@effect/platform-node/NodeCrypto"))
+const Plan = await import(join(flows, "plan/src/Plan.ts"))
+const KeyMaterial = await import(join(flows, "plan/src/KeyMaterial.ts"))
+const PlanStore = await import(join(flows, "plan-store/src/PlanStore.ts"))
+const Migrations = await import(join(flows, "engine-store/src/Migrations.ts"))
+const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
+const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
+const binary = resolve(process.argv[2])
+const scratch = mkdtempSync(join(realpathSync(tmpdir()), "blood-persisted-plan-upstream-"))
+const wire = (value: unknown) => JSON.parse(JSON.stringify(value))
+const seed = 79229
+let state = seed
+const sample = () => {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+  return state >>> 12
+}
+const draft = (id: string, n: number, inputs: unknown[], kind = "sealed") => ({
+  id,
+  kind: n % 3 === 1 ? "agent" : n % 3 === 0 ? "merge" : "step",
+  priority: n - 8,
+  conflictStrategy: ["serialize", "lane", "fail"][n % 3],
+  runtimeStrategy: n % 2 ? "stop-merge" : "delay-rebase",
+  effects: { reads: [], writes: [], ...(n % 2 ? { removes: [] } : {}), boundaryMode: n % 2 ? "hard" : "expected" },
+  material: {
+    version: KeyMaterial.version, kind, body: { n, text: "時計🚀" }, inputs,
+    ...(n % 2 ? { nondeterministic: true } : {}),
+    layers: ["two", "one", "two"], capabilities: ["read", "read", "clock"], placement: { host: "test" },
+  },
+})
+
+try {
+  const filename = join(scratch, "state.sqlite")
+  const database = BunDatabase.layer({ filename, settings: {} })
+  const storeLayer = PlanStore.layer.pipe(Layer.provide(DurableWriter.layer()), Layer.provide(database))
+  await Effect.runPromise(Migrations.run.pipe(Effect.provide(database)))
+  const invoke = (args: Array<string>, input?: unknown, expected?: string) => {
+    const process = Bun.spawnSync([binary, ...args], {
+      stdin: input === undefined ? undefined : Buffer.from(JSON.stringify(input)),
+    })
+    if (expected !== undefined) {
+      assert.equal(process.exitCode, 1, process.stderr.toString())
+      assert.equal(process.stdout.toString(), "")
+      assert.equal(process.stderr.toString().trim().split(" ")[0], expected)
+      return
+    }
+    assert.equal(process.exitCode, 0, process.stderr.toString())
+    assert.equal(process.stderr.toString(), "")
+    return JSON.parse(process.stdout.toString())
+  }
+  const get = (id: string, error?: string) => invoke(["plan", "get", id, "--state", filename, "--json"], undefined, error)
+  assert.equal(get("absent"), null)
+
+  for (let index = 0; index < 32; index++) {
+    const flow = "interop-plan/雪"
+    const root = `root/${index}`
+    const child = `child/${index}`
+    const plan = await Effect.runPromise(Effect.gen(function*() {
+      const store = yield* PlanStore.PlanStore
+      const base = yield* Plan.compile({ planId: `native-plan-${index}`, flow, nodes: [
+        draft(child, sample() % 19, [
+          { _tag: "Ref", from: root, path: ["value", "字"] },
+          { _tag: "Pending", from: root },
+          { _tag: "Ref", from: root, path: [] },
+        ], index % 2 ? "irreversible" : "compensable"),
+        draft(root, sample() % 19, [
+          { _tag: "Literal", value: null },
+          { _tag: "Literal", value: { 津: [1, false, "雪"] } },
+          { _tag: "Literal" },
+        ]),
+      ] })
+      assert.deepEqual(yield* store.record(base, 1), { _tag: "Recorded" })
+      const advanced = yield* Plan.append(base, [draft("late", sample() % 19, [{ _tag: "Pending", from: child }])])
+      yield* store.append(advanced)
+      return Option.getOrThrow(yield* store.get(base.planId))
+    }).pipe(Effect.provide(storeLayer), Effect.provide(NodeCrypto.layer)))
+
+    const expected = wire(plan)
+    assert.deepEqual(invoke(["plan", "verify"], expected), expected)
+    assert.deepEqual(get(plan.planId), expected)
+    const corrupt = wire(plan)
+    corrupt.nodes[0].material.body.n += 1
+    invoke(["plan", "verify"], corrupt, "invalid_plan")
+    if (index === 0) {
+      const altered = wire(plan)
+      altered.nodes[1].dependsOn = []
+      invoke(["plan", "verify"], altered, "invalid_plan")
+      altered.nodes[1].dependsOn = [root]
+      altered.nodes[1].material.inputs[0].path = null
+      invoke(["plan", "verify"], altered, "invalid_plan")
+
+      const sql = new Database(filename)
+      try {
+        sql.query("INSERT INTO flows_plan_edges (plan_id, from_node, to_node) VALUES (?, ?, ?)").run(plan.planId, root, "late")
+        assert.deepEqual(get(plan.planId), expected)
+        sql.run("DROP TRIGGER flows_plan_nodes_append_only")
+        sql.query("UPDATE flows_plan_nodes SET key_digest=? WHERE plan_id=? AND ordinal=0").run(plan.digest, plan.planId)
+        get(plan.planId, "decode_failed")
+      } finally {
+        sql.close()
+      }
+    }
+  }
+
+  const external = draft("file", 0, [])
+  external.effects.writes.push("out")
+  const scoped = await Effect.runPromise(Plan.compile({ planId: "writes", flow: "writes", nodes: [external] }).pipe(
+    Effect.provide(NodeCrypto.layer),
+  ))
+  invoke(["plan", "verify"], scoped, "unsupported_plan")
+  console.log(`Verified 32 pinned JS plans and append generations in Blood with seed ${seed}.`)
+} finally {
+  rmSync(scratch, { recursive: true })
+}

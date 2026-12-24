@@ -1,0 +1,86 @@
+namespace smithers.persisted_plan;
+
+/// Reads the pinned SQL plan and verifies the envelope and ordered node records.
+pub service PlanStore {
+    fn get(id: str) -> Option<Plan> fails { PlanStoreError };
+}
+
+pub layer PlanStore.Sqlite(move path: str): PlanStore needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Random, smithers.keys.Digest
+} {
+    fn get(id: str) -> Option<Plan> fails { PlanStoreError } {
+        if !id_valid(id) { fail PlanStoreError.InvalidPlan { check: .Envelope } }
+        let plan = try { read_plan(path, id)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode { fail PlanStoreError.DecodeFailed }
+                if code & 255 == smithers.sqlite.row_too_big { fail PlanStoreError.ResourceLimit }
+                if code & 255 == 19 { fail PlanStoreError.Constraint }
+                fail PlanStoreError.PersistenceFailed
+            },
+            std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
+            _ => ?,
+        }
+        if plan is .Some(found) {
+            try { verify(found)? } catch {
+                PlanStoreError.InvalidPlan { .. } => fail PlanStoreError.DecodeFailed,
+                std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
+                _ => ?,
+            }
+        }
+        move plan
+    }
+}
+
+priv fn read_plan(path: str, id: str) -> Option<Plan>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, PlanStoreError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT p.flow, p.generation, p.base_digest, p.digest,
+          n.node_json, n.ordinal, n.node_id, n.generation, n.kind, n.key_digest
+        FROM main.flows_plans AS p LEFT JOIN main.flows_plan_nodes AS n ON n.plan_id=p.plan_id
+        WHERE p.plan_id=?1 ORDER BY n.ordinal LIMIT ?2
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(max_nodes + 1))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(flow) = smithers.sqlite.text(stmt, 0, 3072)? else { fail PlanStoreError.DecodeFailed }
+    let .Some(generation) = smithers.sqlite.natural(stmt, 1)? else { fail PlanStoreError.DecodeFailed }
+    let .Some(base_digest) = smithers.sqlite.text(stmt, 2, 69)? else { fail PlanStoreError.DecodeFailed }
+    let .Some(digest) = smithers.sqlite.text(stmt, 3, 69)? else { fail PlanStoreError.DecodeFailed }
+    let nodes: Vec<Node> = []
+    let remaining = smithers.canonical.max_input_bytes
+    loop {
+        if nodes.len() >= max_nodes { fail PlanStoreError.ResourceLimit }
+        let raw = smithers.sqlite.text(stmt, 4, remaining)?
+        if raw is .Some(json) {
+            remaining -= json.len()
+            nodes.push(read_plan_node(stmt, nodes.len(), json)?)
+        } else if !nodes.is_empty() || smithers.sqlite.natural(stmt, 5)?.is_some() {
+            fail PlanStoreError.DecodeFailed
+        }
+        if !smithers.sqlite.next(stmt)? { break }
+    }
+    .Some(Plan { id: id.clone(), flow: move flow, generation, base_digest: move base_digest, digest: move digest, nodes: move nodes })
+}
+
+priv fn read_plan_node(stmt: smithers.sqlite.Statement, ordinal: u64, raw: str) -> Node
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, PlanStoreError } {
+    let input = try { canonical_json(raw)? } catch {
+        PlanStoreError.InvalidPlan { .. } => fail PlanStoreError.DecodeFailed,
+        _ => ?,
+    }
+    let node = try { std.json.decode<Node>(input)? } catch {
+        std.json.Bad { .. } => fail PlanStoreError.DecodeFailed,
+    }
+    if smithers.sqlite.natural(stmt, 5)? != .Some(ordinal) ||
+        smithers.sqlite.text(stmt, 6, 3072)? != .Some(node.id.clone()) ||
+        smithers.sqlite.natural(stmt, 7)? != .Some(node.generation) ||
+        smithers.sqlite.text(stmt, 8, 8)? != .Some(node.kind.clone()) ||
+        smithers.sqlite.text(stmt, 9, 69)? != .Some(node.key.clone()) {
+        fail PlanStoreError.DecodeFailed
+    }
+    move node
+}

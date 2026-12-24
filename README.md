@@ -33,6 +33,15 @@ printf '%s\n' '{"plan":{"planId":"demo","flow":"demo","nodes":[{"id":"compile","
 
 `smithers-blood plan admit` accepts the ready candidates, active permit counts, and optional concurrency limits. It follows the pinned Smithers policy for exact priority plus age, plan-order ties, saturation, and the separate agent cap. The graph coordinator verifies dependencies and cycles before admitting any node. At the CLI boundary, malformed numeric fields fail JSON validation with `InvalidInput`.
 
+## Verify a persisted Smithers plan
+
+```sh
+smithers-blood plan verify < plan.json
+smithers-blood plan get ID --state state.sqlite --json
+```
+
+These commands verify compiled plans whose path effect declarations are empty and whose layer and capability names are ASCII. They derive each node key from its material and earlier dependencies and check the base and current approval digests. The SQLite reader checks the plan and ordered node records in one statement and returns JSON `null` for a missing plan. It uses the verified `dependsOn` records for dependencies. Plans with additional effect declarations or layer and capability names that need Unicode normalization return `unsupported_plan`. A failed verification reports a stage such as `node_key` or `approval` without including the plan contents.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
@@ -548,6 +557,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowChildWait.lean` models receipt priority in `await_child`, the atomic admission and lease release, and the first cancellation request preserved by `cancel_open_children`. It assumes SQLite serializes writers and rolls back changes across its tables. The native fixture injects write failures, kills the resumed parent, and checks independent workers, child failure and cancellation, and both missing and retained evidence. The settlement fuzzer independently checks the parent's result byte budget with seed 78947.
 
 `WorkflowCatch.lean` models the cause scan in `catch_input`, the tag filter, and passing the first typed failure to the recovery workflow. It assumes that a retained child result was committed under the matching plan and owner. The native fixture covers selection, recovery across a durable wait, and cancellation through the active arm. Seed 79063 checks which mixed causes admit recovery and which error becomes the payload. `test/workflow_catch_upstream.ts` compares 24 normal, recovered, and unhandled outcomes with the pinned interpreter.
+
+`PersistedPlan.lean` models the earlier-node constraint, the redundant row identity comparison in `read_plan_node`, and the two approval digest checks in `verify`. It assumes the injected digest returns the key for the canonical input and SQLite supplies the selected snapshot. Native tests hold an append uncommitted, forge a derived edge, and corrupt redundant SQL columns. Seed 79229 checks material preimages, and `test/persisted_plan_upstream.ts` reads 32 plans written and appended by the pinned Smithers JS compiler and store.
 
 `WorkflowRace.lean` models the first decisive prefix in the native race service, the quorum impossibility bound, and the atomic publication in `persist_race`. It assumes that each terminal child transition publishes its own revision under SQLite's writer lock. Seed 79141 checks varied settlement prefixes for all three modes. The native fixture verifies revision order, cancellation rollback, replay after deleting the winning child, and missing evidence. `test/workflow_race_upstream.ts` compares 21 verdicts across the three modes with the pinned interpreter.
 

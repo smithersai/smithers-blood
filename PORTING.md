@@ -23,8 +23,8 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/merge-queue` | | Approval-bound queue, required checks, bisection, fixes, and safety proof integration |
 | `@smthrs/observability` | Typed CLI errors and journal evidence | Service-level tracing, metrics, redaction, and OTLP export |
 | `@smthrs/patterns` | | Higher-order flow combinators and rollback orchestration over the native interpreter |
-| `@smthrs/plan` | Bounded dependency graph and deterministic scheduling and round projections | Full schema and verification, authored graph compiler, keyed plan diff, and reference resolution |
-| `@smthrs/plan-store` | | Read and verify recorded plans, admit generation zero, and append generations atomically |
+| `@smthrs/plan` | Bounded dependency graph, deterministic scheduling and round projections, and verified effect-free plans | Effect annotation and Unicode normalization parity, authored graph compiler, keyed plan diff, and reference resolution |
+| `@smthrs/plan-store` | Read and verify recorded effect-free plans from the pinned SQLite store | Admit generation zero and append generations atomically, plus verification of path effects |
 | `@smthrs/platform-browser` | | Browser-host compatibility for headless workflow operations and host conformance |
 | `@smthrs/platform-bun` | Pinned Bun engine interoperability fixtures | Native host replacement and all Bun-backed host behaviors exercised |
 | `@smthrs/platform-cloudflare` | | Worker host, Postgres, durable object alarms, and deployment tests |
