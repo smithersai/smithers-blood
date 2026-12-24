@@ -104,7 +104,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `RunCancel.lean` models the guarded update in `write_cancel`, the outcome fold in `merge_miss`, and the target count in `verify_lineage`. It proves that terminal runs and earlier requests are immutable under the guarded update, and that the most recent live request in round order wins the outcome fold. The count lemma assumes the SQL join supplies one correct publication verdict per distinct target. The native tests exercise that join, competing requests, a busy writer, preservation of owner and claim metadata, and rollback after missing or partial revision publication.
 
-`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. The JavaScript RunStore reads a record Blood creates, Blood reads the next round created by JavaScript, and both observe cancellation requests written by the other. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
+`test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. The JavaScript RunStore reads a record Blood creates, Blood reads the next round created by JavaScript, and both observe cancellation requests written by the other. The test also cancels a running record during JavaScript lease renewal and checks the JavaScript owner's guarded transition. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
 ```sh
 bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/dist/smithers-blood

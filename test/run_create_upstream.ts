@@ -109,6 +109,39 @@ try {
       assert.equal(row.cancelRequestedAtMs, batch.requestedAtMs)
     }
   }).pipe(Effect.provide(runStore)))
+
+  await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* modules.runs.RunStore
+    const run = "live-owner"
+    const expected = { status: "pending", owner: null, heartbeatAtMs: null } as const
+    const owner = { hostId: "fixture-host", pid: 23, nonce: "fixture-incarnation" }
+    yield* store.create(run, "{}")
+    const claim = yield* store.claim(run, expected, owner, Date.now())
+    assert.equal(claim._tag, "Claimed")
+    assert.deepEqual(yield* store.activate(run, owner, claim.claimedAtMs, expected), { _tag: "Activated" })
+
+    const external = Bun.spawn([binary, "runs", "cancel", run, "--state", filename, "--json"], { stdout: "pipe", stderr: "pipe" })
+    for (let pulse = 0; pulse < 32; pulse++) {
+      assert.deepEqual(yield* store.heartbeat(run, owner, Date.now()), { _tag: "Updated" })
+    }
+    const outcome = yield* Effect.promise(async () => {
+      const [code, output, error] = await Promise.all([
+        external.exited, new Response(external.stdout).text(), new Response(external.stderr).text(),
+      ])
+      assert.equal(code, 0, error)
+      return JSON.parse(output)
+    })
+    assert.equal(outcome._tag, "CancelRequested")
+    const active = yield* store.get(run)
+    assert.deepEqual(active.owner, owner)
+    assert.equal(active.cancelRequestedAtMs, outcome.requestedAtMs)
+    assert.deepEqual(yield* store.transitionOwned(run, owner, "completed", undefined, { cancelRequested: "absent" }), {
+      _tag: "GuardFailed",
+    })
+    assert.deepEqual(yield* store.transitionOwned(run, owner, "cancelled", undefined, { cancelRequested: "present" }), {
+      _tag: "Transitioned",
+    })
+  }).pipe(Effect.provide(runStore)))
   console.log("Pinned Smithers migrator and RunStore interoperated with the Blood CLI in both directions.")
 } finally {
   rmSync(scratch, { recursive: true })
