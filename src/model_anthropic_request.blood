@@ -1,0 +1,223 @@
+namespace smithers.model;
+
+@derive(Copy, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+pub enum AnthropicCacheControl { Ephemeral }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum AnthropicRequestBlock {
+    Text { text: str, @std.Json(omit_empty) cache_control: Option<AnthropicCacheControl> = .None },
+    Thinking { thinking: str, signature: str },
+    RedactedThinking { data: str },
+    ToolUse { id: str, name: str, input: std.json.Value,
+        @std.Json(omit_empty) cache_control: Option<AnthropicCacheControl> = .None },
+    ToolResult { tool_use_id: str, @std.Json(raw: true) content: str,
+        @std.Json(omit_empty) cache_control: Option<AnthropicCacheControl> = .None },
+    ToolReference { tool_name: str },
+}
+
+@derive(std.Json)
+@std.Json(tag: "role", rename_all: "lowercase")
+pub enum AnthropicRequestMessage {
+    User { content: Vec<AnthropicRequestBlock> },
+    Assistant { content: Vec<AnthropicRequestBlock> },
+}
+
+@derive(std.Json)
+pub struct AnthropicRequestTool {
+    pub name: str,
+    pub description: str,
+    pub input_schema: std.json.Value,
+    @std.Json(omit_empty) pub defer_loading: Option<bool> = .None,
+    @std.Json(omit_empty) pub cache_control: Option<AnthropicCacheControl> = .None,
+}
+
+@derive(Copy, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+pub enum AnthropicThinking { Enabled { budget_tokens: f64 }, Adaptive }
+
+@derive(Copy, std.Json)
+pub struct AnthropicOutputConfig { pub effort: ReasoningEffort }
+
+@derive(std.Json)
+pub struct AnthropicRequestBody {
+    pub model: str,
+    pub max_tokens: f64,
+    @std.Json(omit_empty) pub system: Option<Vec<AnthropicRequestBlock>> = .None,
+    pub messages: Vec<AnthropicRequestMessage>,
+    @std.Json(omit_empty) pub tools: Option<Vec<AnthropicRequestTool>> = .None,
+    pub stream: bool = true,
+    @std.Json(omit_empty) pub temperature: Option<f64> = .None,
+    @std.Json(omit_empty) pub top_p: Option<f64> = .None,
+    @std.Json(omit_empty) pub top_k: Option<f64> = .None,
+    @std.Json(omit_empty) pub stop_sequences: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub thinking: Option<AnthropicThinking> = .None,
+    @std.Json(omit_empty) pub output_config: Option<AnthropicOutputConfig> = .None,
+}
+
+priv struct AnthropicReplay {
+    dropped: std.SecureMap<str, bool>,
+    loaded: std.SecureMap<str, bool>,
+}
+
+priv fn lower_arguments(arguments: str) -> std.json.Value fails { ModelError } {
+    let input = try { std.json.decode_value_bytes(std.bytes.of_str(arguments), 128)? } catch {
+        std.json.Bad { .. } => fail ModelError.InvalidRequest,
+    }
+    if !(input is .Object { .. }) || !finite_arguments(input) { fail ModelError.InvalidRequest }
+    move input
+}
+
+priv fn lower_anthropic_assistant(mut replay: AnthropicReplay, parts: Vec<AssistantPart>, stop: StopReason)
+    -> Vec<AnthropicRequestBlock> fails { ModelError } {
+    let blocks: Vec<AnthropicRequestBlock> = []
+    let omit = stop is .Aborted || stop is .Error
+    let reject_calls = omit || stop is .Length || stop is .ContentFilter
+    for part in parts {
+        match part {
+            .Text { text } => {
+                if !omit && !text.is_empty() { blocks.push(.Text { text: text.clone() }) }
+            },
+            .Thinking { text, signature } => {
+                if omit { continue }
+                let .Some(key) = signature else { continue }
+                if key.is_empty() { continue }
+                if key.starts_with("redacted:") {
+                    blocks.push(.RedactedThinking { data: key[9..key.len()].clone() })
+                } else {
+                    blocks.push(.Thinking { thinking: text.clone(), signature: key.clone() })
+                }
+            },
+            .ToolCall { id, name, arguments } => {
+                replay.dropped.insert(id.clone(), omit)
+                if !reject_calls { blocks.push(.ToolUse { id: id.clone(), name: name.clone(), input: lower_arguments(arguments)? }) }
+            },
+        }
+    }
+    move blocks
+}
+
+priv fn lower_anthropic_results(mut replay: AnthropicReplay, parts: Vec<RequestToolResult>, deferred: std.SecureMap<str, str>)
+    -> Vec<AnthropicRequestBlock> {
+    let blocks: Vec<AnthropicRequestBlock> = []
+    for part in parts {
+        let RequestToolResult.ToolResult { tool_call_id, content, added_tool_names } = part
+        if replay.dropped.get_cloned_str(tool_call_id) == .Some(true) { continue }
+        let references: Vec<AnthropicRequestBlock> = []
+        for offered in added_tool_names {
+            let name = provider_tool_name(offered)
+            let .Some(declared) = deferred.get_cloned_str(name) else { continue }
+            if replay.loaded.contains_str(name) { continue }
+            replay.loaded.insert(move name, true)
+            references.push(.ToolReference { tool_name: declared.clone() })
+        }
+        let wire = if references.is_empty() { std.json.encode(content) } else {
+            references.push(.Text { text: content.clone() })
+            std.json.encode(references)
+        }
+        blocks.push(.ToolResult { tool_use_id: tool_call_id.clone(), content: move wire })
+    }
+    move blocks
+}
+
+priv fn lower_anthropic_text(parts: Vec<RequestText>, keep_empty: bool) -> Vec<AnthropicRequestBlock> {
+    let blocks: Vec<AnthropicRequestBlock> = []
+    for part in parts {
+        let RequestText.Text { text } = part
+        if keep_empty || !text.is_empty() { blocks.push(.Text { text: text.clone() }) }
+    }
+    move blocks
+}
+
+priv fn mark_breakpoint(mut blocks: Vec<AnthropicRequestBlock>) -> bool {
+    let at = blocks.len()
+    let tag: Option<AnthropicCacheControl> = .Some(.Ephemeral)
+    while at > 0 {
+        at -= 1
+        let marked: AnthropicRequestBlock = match blocks[at] {
+            .Text { text, .. } => AnthropicRequestBlock.Text { text: text.clone(), cache_control: tag },
+            .ToolUse { id, name, input, .. } => .ToolUse { id: id.clone(), name: name.clone(), input: input.clone(), cache_control: tag },
+            .ToolResult { tool_use_id, content, .. } => .ToolResult {
+                tool_use_id: tool_use_id.clone(), content: content.clone(), cache_control: tag,
+            },
+            _ => continue,
+        }
+        blocks[at] = move marked
+        return true
+    }
+    false
+}
+
+priv fn mark_message_breakpoint(mut messages: Vec<AnthropicRequestMessage>, stable: u64) {
+    let at = stable
+    while at > 0 {
+        at -= 1
+        let marked = match messages[at] {
+            .User { content } => {
+                let parts = content.clone()
+                if !mark_breakpoint(mut parts) { continue }
+                AnthropicRequestMessage.User { content: move parts }
+            },
+            .Assistant { content } => {
+                let parts = content.clone()
+                if !mark_breakpoint(mut parts) { continue }
+                AnthropicRequestMessage.Assistant { content: move parts }
+            },
+        }
+        messages[at] = move marked
+        return
+    }
+}
+
+priv fn lower_anthropic_messages(request: ModelRequest, deferred: std.SecureMap<str, str>) -> Vec<AnthropicRequestMessage>
+    needs { std.sys.Random } fails { ModelError } {
+    let replay = try { AnthropicReplay { dropped: std.SecureMap.new()?, loaded: std.SecureMap.new()? } } catch {
+        std.sys.IoError { .. } => fail ModelError.Transport,
+    }
+    let messages: Vec<AnthropicRequestMessage> = []
+    let boundary = request.cache_boundary.unwrap_or(request.messages.len())
+    let stable = 0u64
+    for at in 0..request.messages.len() {
+        if at == boundary { stable = messages.len() }
+        let lowered: AnthropicRequestMessage = match request.messages[at] {
+            .User { content } => {
+                let parts = lower_anthropic_text(content, false)
+                if parts.is_empty() { continue }
+                AnthropicRequestMessage.User { content: move parts }
+            },
+            .Assistant { content, stop_reason, .. } => {
+                let parts = lower_anthropic_assistant(mut replay, content, stop_reason)?
+                if parts.is_empty() { continue }
+                .Assistant { content: move parts }
+            },
+            .Tool { content } => {
+                let parts = lower_anthropic_results(mut replay, content, deferred)
+                if parts.is_empty() { continue }
+                .User { content: move parts }
+            },
+        }
+        messages.push(move lowered)
+    }
+    if boundary >= request.messages.len() { stable = messages.len() }
+    if !messages.is_empty() && messages[0] is .Assistant { .. } { fail ModelError.InvalidRequest }
+    mark_message_breakpoint(mut messages, stable)
+    move messages
+}
+
+pub fn anthropic_request(request: ModelRequest, native_deferred: bool) -> AnthropicRequestBody
+    needs { std.sys.Random } fails { ModelError } {
+    let params = anthropic_request_params(request.model_id, request.params)?
+    let catalog = anthropic_request_tools(request, native_deferred)?
+    let system = lower_anthropic_text(request.system, true)
+    let tools = catalog.tools.clone()
+    if !mark_breakpoint(mut system) && catalog.immediate > 0 {
+        tools[catalog.immediate - 1].cache_control = .Some(.Ephemeral)
+    }
+    let messages = lower_anthropic_messages(request, catalog.deferred)?
+    AnthropicRequestBody { model: request.model_id.clone(), max_tokens: params.max_tokens,
+        system: if system.is_empty() { .None } else { .Some(move system) }, messages: move messages,
+        tools: if tools.is_empty() { .None } else { .Some(move tools) }, temperature: request.params.temperature,
+        top_p: request.params.top_p, top_k: request.params.top_k, stop_sequences: params.stop_sequences.clone(),
+        thinking: params.thinking, output_config: params.output_config }
+}

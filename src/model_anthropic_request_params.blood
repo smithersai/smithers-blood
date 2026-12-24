@@ -1,0 +1,119 @@
+namespace smithers.model;
+
+priv const default_anthropic_tokens: f64 = 4096.0;
+
+priv struct AnthropicRequestParams {
+    max_tokens: f64,
+    stop_sequences: Option<Vec<str>>,
+    thinking: Option<AnthropicThinking>,
+    output_config: Option<AnthropicOutputConfig>,
+}
+
+@derive(Copy, Eq)
+priv enum AnthropicEffortSupport { Absent, Full, WithoutXhigh, Legacy }
+
+priv fn ascii_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for byte in std.bytes.of_str(text) { if !std.text.is_ascii_digit(byte) { return false } }
+    true
+}
+
+priv fn without_snapshot(model: str) -> str {
+    if model.len() > 9 && model.byte(model.len() - 9) == '-' && ascii_digits(model[model.len() - 8..model.len()]) {
+        return model[..model.len() - 9].clone()
+    }
+    model.clone()
+}
+
+priv fn is_generation_five(model: str, family: str, many_versions: bool) -> bool {
+    let base = "claude-$family-5"
+    if model == base { return true }
+    let prefix = "$base-"
+    if !model.starts_with(prefix) { return false }
+    let suffix = model[prefix.len()..model.len()].clone()
+    if !many_versions { return suffix.len() <= 2 && ascii_digits(suffix) }
+    for version in suffix.split("-") { if !ascii_digits(version) { return false } }
+    true
+}
+
+priv fn full_generation_five(model: str) -> bool {
+    is_generation_five(model, "opus", false) || is_generation_five(model, "sonnet", false) ||
+        is_generation_five(model, "fable", true) || is_generation_five(model, "mythos", true)
+}
+
+priv fn anthropic_adaptive_only(model: str) -> bool {
+    let family = without_snapshot(model)
+    if family == "claude-opus-4-7" || family == "claude-opus-4-8" || family == "claude-mythos-preview" { return true }
+    for name in ["opus", "sonnet", "haiku", "fable", "mythos"] {
+        if is_generation_five(family, name, false) { return true }
+    }
+    false
+}
+
+priv fn anthropic_output_ceiling(model: str) -> f64 {
+    let family = without_snapshot(model)
+    if full_generation_five(family) || family == "claude-opus-4-6" || family == "claude-opus-4-7" ||
+        family == "claude-opus-4-8" || family == "claude-sonnet-4-6" { return 128000.0 }
+    default_anthropic_tokens
+}
+
+priv fn anthropic_effort_support(model: str) -> AnthropicEffortSupport {
+    if full_generation_five(model) || model == "claude-opus-4-7" || model == "claude-opus-4-8" || model == "claude-haiku-5-5" {
+        return .Full
+    }
+    if model == "claude-opus-4-6" || model == "claude-sonnet-4-6" { return .WithoutXhigh }
+    if model == "claude-opus-4-5" || model == "claude-opus-4-5-20251101" { return .Legacy }
+    .Absent
+}
+
+priv fn effective_effort(requested: ReasoningEffort, support: AnthropicEffortSupport) -> ReasoningEffort {
+    if requested == .None || requested == .Minimal { return .Low }
+    if support == .Legacy && (requested == .Xhigh || requested == .Max) { return .High }
+    if support == .WithoutXhigh && requested == .Xhigh { return .High }
+    requested
+}
+
+priv fn anthropic_request_params(model: str, params: GenerationParams) -> AnthropicRequestParams fails { ModelError } {
+    for value in [params.max_tokens, params.thinking_budget, params.temperature, params.top_p, params.top_k] {
+        if value is .Some(n) && !std.f64.is_finite(n) { fail ModelError.InvalidRequest }
+    }
+    let name = std.text.ascii_lower_str(model)
+    if anthropic_adaptive_only(name) && (params.thinking_budget.is_some() || params.temperature.is_some() ||
+        params.top_p.is_some() || params.top_k.is_some()) { fail ModelError.InvalidRequest }
+    let ceiling = anthropic_output_ceiling(name)
+    let max_tokens = params.max_tokens.unwrap_or(ceiling)
+    let thinking: Option<AnthropicThinking> = .None
+    let output_config: Option<AnthropicOutputConfig> = .None
+    if params.reasoning_effort is .Some(effort) {
+        let support = anthropic_effort_support(name)
+        if support != .Absent {
+            output_config = .Some(AnthropicOutputConfig { effort: effective_effort(effort, support) })
+            if effort != .None && effort != .Minimal && support != .Legacy { thinking = .Some(.Adaptive) }
+        }
+    }
+    if params.thinking_budget is .Some(budget) {
+        if params.max_tokens.is_some() && budget >= max_tokens { fail ModelError.InvalidRequest }
+        if params.max_tokens.is_none() && budget >= ceiling {
+            max_tokens = budget + default_anthropic_tokens
+            if !std.f64.is_finite(max_tokens) || max_tokens <= budget { fail ModelError.InvalidRequest }
+        }
+        thinking = .Some(.Enabled { budget_tokens: budget })
+    }
+    let options: Option<Vec<str>> = if params.stop_sequences is .Some(stops) && !stops.is_empty() { .Some(stops.clone()) } else { .None }
+    AnthropicRequestParams { max_tokens, thinking, output_config, stop_sequences: options }
+}
+
+test "Anthropic request budgets respect explicit limits and adaptive model support" (seed: u64, mut tape: std.Tape) {
+    let budget = tape.pick(8192).to_f64()
+    let cap = tape.pick(8192).to_f64()
+    let manual = tape.pick(2) == 0
+    let is_adaptive = tape.pick(2) == 0
+    let model = if is_adaptive { "claude-opus-5-2-20261201" } else { "fixture-unknown" }
+    let requested = GenerationParams { thinking_budget: .Some(budget), max_tokens: if manual { .Some(cap) } else { .None } }
+    let result = try anthropic_request_params(model, requested)
+    assert result.is_ok() == (!is_adaptive && (!manual || cap > budget))
+    if move result is .Ok(params) {
+        assert params.max_tokens > budget
+        assert params.max_tokens == (if manual { cap } else if budget < 4096.0 { 4096.0 } else { budget + 4096.0 })
+    }
+}

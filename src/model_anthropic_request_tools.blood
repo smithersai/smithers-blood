@@ -1,0 +1,97 @@
+namespace smithers.model;
+
+@derive(Copy)
+priv struct ToolActivation { used: bool = false, activated: bool = false, used_before_activation: bool = false }
+
+priv struct AnthropicRequestCatalog {
+    tools: Vec<AnthropicRequestTool> = [],
+    immediate: u64 = 0,
+    deferred: std.SecureMap<str, str>,
+}
+
+priv fn provider_tool_name(name: str) -> str { std.text.ascii_lower_str(name.trim()) }
+
+priv fn anthropic_native_deferred(model: str) -> bool {
+    let name = std.text.ascii_lower_str(model)
+    for supported in ["claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5", "claude-mythos-5", "claude-opus-5",
+        "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5",
+        "claude-opus-4-5-20251101", "claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "claude-haiku-4-5", "claude-haiku-4-5-20251001"] {
+        if supported == name { return true }
+    }
+    false
+}
+
+priv fn observe_anthropic_tool_history(mut catalog: std.SecureMap<str, ToolActivation>, messages: Vec<RequestMessage>) {
+    for message in messages {
+        match message {
+            .Assistant { content, .. } => {
+                for part in content {
+                    if part is .ToolCall { name, .. } {
+                        let key = provider_tool_name(name)
+                        if catalog.get_cloned_str(key) is .Some(entry) {
+                            catalog.insert(move key, ToolActivation { used: true, activated: entry.activated,
+                                used_before_activation: entry.used_before_activation })
+                        }
+                    }
+                }
+            },
+            .Tool { content } => {
+                for part in content {
+                    let RequestToolResult.ToolResult { added_tool_names, .. } = part
+                    for name in added_tool_names {
+                        let key = provider_tool_name(name)
+                        if catalog.get_cloned_str(key) is .Some(entry) {
+                            catalog.insert(move key, ToolActivation { used: entry.used, activated: true,
+                                used_before_activation: entry.used_before_activation || (!entry.activated && entry.used) })
+                        }
+                    }
+                }
+            },
+            .User { .. } => (),
+        }
+    }
+}
+
+priv fn anthropic_request_tools(request: ModelRequest, native_requested: bool) -> AnthropicRequestCatalog
+    needs { std.sys.Random } fails { ModelError } {
+    let catalog: std.SecureMap<str, ToolActivation> = try { std.SecureMap.new()? } catch {
+        std.sys.IoError { .. } => fail ModelError.Transport,
+    }
+    let result = try { AnthropicRequestCatalog { deferred: std.SecureMap.new()? } } catch {
+        std.sys.IoError { .. } => fail ModelError.Transport,
+    }
+    if request.tool_choice.is_some() { return move result }
+    let unique: Vec<u64> = []
+    for at in 0..request.tools.len() {
+        let key = provider_tool_name(request.tools[at].name)
+        if key.is_empty() || catalog.contains_str(key) { continue }
+        catalog.insert(move key, ToolActivation {})
+        unique.push(at)
+    }
+    observe_anthropic_tool_history(mut catalog, request.messages)
+    let native = native_requested && anthropic_native_deferred(request.model_id)
+    let delayed: Vec<AnthropicRequestTool> = []
+    for at in unique {
+        let tool = request.tools[at]
+        let key = provider_tool_name(tool.name)
+        let .Some(entry) = catalog.get_cloned_str(key) else { fail ModelError.InvalidRequest }
+        let lazy = tool.deferred == .Some(true)
+        if !native && lazy && !entry.activated { continue }
+        let defer_loading = native && (lazy || entry.activated) && tool.loader != .Some(true) && !entry.used_before_activation
+        let wire = AnthropicRequestTool { name: tool.name.clone(), description: tool.description.clone(),
+            input_schema: tool.parameters.clone() }
+        if defer_loading { delayed.push(move wire) } else { result.tools.push(move wire) }
+    }
+    result.immediate = result.tools.len()
+    if result.immediate == 0 { result.immediate = delayed.len() }
+    let all_delayed = result.tools.is_empty()
+    for tool in delayed {
+        let wire = tool.clone()
+        if !all_delayed {
+            wire.defer_loading = .Some(true)
+            result.deferred.insert(provider_tool_name(wire.name), wire.name.clone())
+        }
+        result.tools.push(move wire)
+    }
+    move result
+}
