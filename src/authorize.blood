@@ -1,0 +1,105 @@
+namespace smithers.authorize;
+
+priv const max_claims: u64 = 128;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Request {
+    pub name: str,
+    pub capabilities: Vec<str>,
+}
+
+pub enum AuthorizeError {
+    Denied { claim: str },
+    ApprovalRequired { claim: str },
+    AuthorizeUnavailable,
+}
+
+pub service Authorize {
+    fn authorize(request: Request) fails { AuthorizeError };
+}
+
+pub layer Authorize.Rules(move rulesets: Vec<Vec<smithers.permission.Rule>>): Authorize {
+    fn authorize(request: Request) fails { AuthorizeError } {
+        if !smithers.run_store.durable_identifier(request.name) || request.capabilities.len() > max_claims ||
+            rulesets.len() != 1 { fail AuthorizeError.AuthorizeUnavailable }
+        try { smithers.permission.validate_rules(rulesets)? } catch { _ => fail AuthorizeError.AuthorizeUnavailable }
+        if request.capabilities.is_empty() { authorize_claims(rulesets, ["*"])? }
+        else { authorize_claims(rulesets, request.capabilities)? }
+    }
+}
+
+priv fn rank(effect: smithers.permission.RuleEffect) -> u8 {
+    match effect { .Allow => 0, .Ask => 1, .Deny => 2 }
+}
+
+priv fn claim_verdict(rulesets: Vec<Vec<smithers.permission.Rule>>, claim: smithers.capability.CapabilityPattern,
+    mut budget: smithers.permission.WorkBudget) -> smithers.permission.RuleEffect fails { AuthorizeError } {
+    if smithers.capability.is_action(claim.action) && smithers.capability.literal_resource(claim.resource) {
+        return smithers.permission.evaluate_validated(rulesets,
+            smithers.capability.Capability { action: claim.action.clone(), resource: claim.resource.clone() }, mut budget)
+    }
+    let forms = smithers.capability.resource_forms(claim.action, claim.resource)
+    let verdict = smithers.permission.RuleEffect.Ask
+    for rule in rulesets[0] {
+        let work = 1 + 4 * (rule.pattern.resource.len() + claim.resource.len())
+        if !smithers.permission.WorkBudget.charge(mut budget, work) { fail AuthorizeError.AuthorizeUnavailable }
+        if smithers.capability.covers(rule.pattern, claim, forms) {
+            verdict = rule.effect
+        } else if rank(rule.effect) > rank(verdict) && smithers.capability.may_overlap(rule.pattern, claim) {
+            verdict = rule.effect
+        }
+    }
+    verdict
+}
+
+priv fn authorize_claims(rulesets: Vec<Vec<smithers.permission.Rule>>, claims: Vec<str>) fails { AuthorizeError } {
+    let ask: Option<u64> = .None
+    let budget = smithers.permission.WorkBudget.init()
+    for index in 0..claims.len() {
+        let claim = claims[index]
+        let verdict: smithers.permission.RuleEffect = if smithers.capability.claim_pattern(claim) is .Some(pattern) {
+            claim_verdict(rulesets, pattern, mut budget)?
+        } else { .Ask }
+        if verdict is .Deny { fail AuthorizeError.Denied { claim: claim.clone() } }
+        if verdict is .Ask && ask.is_none() { ask = .Some(index) }
+    }
+    if ask is .Some(index) { fail AuthorizeError.ApprovalRequired { claim: claims[index].clone() } }
+}
+
+test "agent authorization folds cover and overlap across claims" (seed: u64, mut tape: std.Tape) {
+    let effects = [smithers.permission.RuleEffect.Allow, .Ask, .Deny]
+    let rules: Vec<smithers.permission.Rule> = []
+    let projected = 1u64
+    let exact = 1u64
+    for _ in 0..tape.pick(15) {
+        let choice = tape.pick(4)
+        let level = tape.pick(3)
+        let resource = match choice { 0 => "**", 1 => "test/a", 2 => "test/b", _ => "elsewhere" }
+        rules.push(smithers.permission.Rule { effect: effects[level], pattern: smithers.capability.CapabilityPattern {
+            action: "proc:spawn", resource,
+        } })
+        if choice == 0 || (choice != 3 && level > projected) { projected = level }
+        if choice == 0 || choice == 1 { exact = level }
+    }
+    let malformed = tape.pick(2) == 0
+    let claims: Vec<str> = if malformed { ["malformed", "proc:spawn:test/**", "proc:spawn:test/a"] }
+        else { ["proc:spawn:test/**", "proc:spawn:test/a"] }
+    let result: Result<(), AuthorizeError> = try {
+        authorize_claims([move rules], claims)?
+        .Ok(())
+    } catch { error => .Err(error) }
+    if projected == 2 {
+        assert result is .Err(.Denied { claim }) && claim == "proc:spawn:test/**"
+    } else if exact == 2 {
+        assert result is .Err(.Denied { claim }) && claim == "proc:spawn:test/a"
+    } else if malformed {
+        assert result is .Err(.ApprovalRequired { claim }) && claim == "malformed"
+    } else if projected == 1 {
+        assert result is .Err(.ApprovalRequired { claim }) && claim == "proc:spawn:test/**"
+    } else if exact == 1 {
+        assert result is .Err(.ApprovalRequired { claim }) && claim == "proc:spawn:test/a"
+    } else {
+        assert result is .Ok(())
+    }
+}

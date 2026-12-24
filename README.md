@@ -103,6 +103,8 @@ JSON
 
 The command returns an `allow`, `ask`, or `deny` decision for an exact capability. Matching rules are applied in order. The first ruleset is configured policy, and its effective denial vetoes later rulesets. Private network access requires an explicit `net:private` allow. Filesystem allows must match both the original path and its lexical form when those differ. A restriction can match either. The evaluator denies invalid paths and requests that exceed its cumulative matching budget. The CLI evaluates policy without invoking the capability.
 
+`permission authorize --json` accepts an agent catalog request and one ordered ruleset, for example `{"request":{"name":"read-source","capabilities":["fs:read:src/**"]},"rules":[{"effect":"allow","pattern":{"action":"fs:read","resource":"src/**"}}]}`. It authorizes exact and wildcard claims. A restrictive rule that might overlap a wildcard claim can raise the decision. A rule must cover the whole claim to relax it. Any denied claim takes precedence over approval required. An empty direct request claims whole authority. Agent call sites can skip authorization for catalog entries that declare no external capabilities.
+
 ## Run Blood Code Mode
 
 Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
@@ -482,6 +484,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `AttemptSettlement.lean` models the choice of a typed outcome in `settlement_fields` and the guards and atomic publication in `settle_attempt`. It assumes SQLite preserves the read snapshot through commit and the journal verifies the original start receipt. Native and upstream fixtures exercise terminal replays, aborted settlement, preservation of recorded crossing output, a superseded incarnation, and settlement with a compacted start receipt.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
+
+`AgentAuthorization.lean` checks that a partial match cannot relax a restriction, a whole match can replace an earlier rule, and denial wins over approval across claims. It assumes the capability predicates supply the coverage and overlap results. The native fixture covers exact and wildcard decisions, and `test/authorize_upstream.ts` compares 512 results with the pinned agent authorizer using seed 78617.
 
 `PermissionPolicy.lean` checks private-network opt-in, the two path forms, the configured denial veto, the glob progress rank, and the arithmetic used to charge the match budget. The glob language is checked by a separate dynamic-programming implementation, and `test/permission_upstream.ts` compares 512 verdicts with the pinned Smithers permission evaluator using seed 78539.
 
