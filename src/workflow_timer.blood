@@ -1,0 +1,75 @@
+namespace smithers.workflow;
+
+@derive(Copy)
+pub enum SleepFailure { MissingDeadline, AmbiguousDeadline, InvalidDeadline }
+
+pub fn SleepFailure.label(code: SleepFailure) -> str {
+    match code {
+        .MissingDeadline => "missing_deadline",
+        .AmbiguousDeadline => "ambiguous_deadline",
+        .InvalidDeadline => "invalid_deadline",
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SleepInput {
+    @std.Json(raw: true)
+    pub millis: str = "",
+    @std.Json(raw: true)
+    pub until: str = "",
+}
+
+priv fn sleep_number(text: str) -> f64 fails { WorkflowError } {
+    let value = try { std.json.decode<f64>(text)? } catch {
+        _ => fail WorkflowError.SleepRequestInvalid { code: .InvalidDeadline },
+    }
+    if !std.f64.is_finite(value) || std.f64.ceil(value) > 9007199254740991.0 {
+        fail WorkflowError.SleepRequestInvalid { code: .InvalidDeadline }
+    }
+    value
+}
+
+priv fn sleep_deadline(input: str) -> smithers.run_store.Deadline fails { WorkflowError } {
+    let request = try { std.json.decode<SleepInput>(input)? } catch {
+        _ => fail WorkflowError.SleepRequestInvalid { code: .InvalidDeadline },
+    }
+    if !request.millis.is_empty() && !request.until.is_empty() {
+        fail WorkflowError.SleepRequestInvalid { code: .AmbiguousDeadline }
+    }
+    if !request.until.is_empty() { return .Absolute { until: sleep_number(request.until)? } }
+    if request.millis.is_empty() { fail WorkflowError.SleepRequestInvalid { code: .MissingDeadline } }
+    let millis = sleep_number(request.millis)?
+    if millis < 0.0 { fail WorkflowError.SleepRequestInvalid { code: .InvalidDeadline } }
+    .Relative { millis }
+}
+
+priv struct TimerSite { flow: str, run_id: str, step: str }
+
+priv fn timer_target(input: str, site: TimerSite) -> smithers.run_store.Timer
+    needs { smithers.keys.Digest } fails { WorkflowError } {
+    let deadline = sleep_deadline(input)?
+    let tuple: Vec<str> = ["blood-workflow/v1/system/sleep", site.flow.clone(), site.run_id.clone(), site.step.clone()]
+    let invocation = try { smithers.keys.derive_key(std.json.encode(tuple))? } catch { _ => fail WorkflowError.InvalidDefinition }
+    let clock = "Sleep/$invocation"
+    let address = smithers.deferred.Address { flow: site.flow.clone(), run_id: site.run_id.clone(), name: "DurableClock/$clock" }
+    smithers.run_store.Timer { address: move address, clock: move clock, deadline }
+}
+
+priv fn await_workflow_timer(owner: smithers.run_store.Owner, timer: smithers.run_store.Timer, step: str,
+    remaining: u64) -> DispatchResult needs { smithers.run_store.TimerWait }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    match smithers.run_store.TimerWait.await_or_park(owner, timer)? {
+        .Parked { wake_at } => .Sleeping { wake_at },
+        .Ready => .Succeeded { value: bounded_result(step, "null", remaining)? },
+        .InvalidDeadline => .Failed { error: bounded_result(step,
+            "{\"_tag\":\"@smthrs/flow/SleepRequestInvalid\",\"code\":\"invalid_deadline\"}", remaining)? },
+        .CancelRequested => .Cancelled,
+        .FenceLost => fail WorkflowError.FenceLost,
+    }
+}
+
+priv fn has_timers(definition: Definition) -> bool {
+    for step in definition.steps { if step.action == "system/sleep" { return true } }
+    false
+}

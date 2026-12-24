@@ -55,6 +55,8 @@ Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to s
 
 A step with action `system/wait-for` accepts input `{"name":"review"}` or an absolute `{"token":"…"}` addressed to the same flow and execution. At an unresolved wait, the worker commits the waiting token and releases its lease in the same transaction. The workflow command returns `status: "suspended"` and `waitingToken`. Submit that token with `deferred signal`, then call the workflow command again with the same run ID and host ID to resume. The first recorded value feeds dependent steps, including after a restart. A stored failure ends the workflow with its cause. This path requires the pinned engine migrations that include deferred consumption.
 
+A `system/sleep` step accepts a relative `{"millis":1000}` or absolute `{"until":1798090366354}` deadline. A future deadline parks the run and returns `wakeAt` in epoch milliseconds. A later workflow invocation retains the first deadline and completes the timer once when it is due. Clock scheduling, firing, and cancellation record their state and journal facts together. The CLI re-drives timers on invocation. Automatic wake dispatch remains open.
+
 A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
 
 ## Run Blood Code Mode
@@ -455,6 +457,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowRetry.lean` checks the integer-millisecond schedule in `retry_window`, wake classification in `await_retry`, and expiration admission in `start_attempt`. The fixture kills a worker during backoff, then checks that the replacement keeps the original schedule and the retry expires if the replacement starts too late. A separate SQLite lock fixture checks that a blocked admission cannot use a timestamp sampled before acquiring its write lock.
 
 `WorkflowLease.lean` checks `pulse_budget` and the settlement gate in `invoke_with_lease`. The normal process timeout fits within the remaining tolerance, while expiry reserves one bounded reconfirmation. The model assumes a monotonic clock and a joined pulse task that reports its exit. The native process test checks mirrored renewal while a handler is blocked, recovery after a busy write, and refusal to settle after an owner change.
+
+`WorkflowTimer.lean` models the original-deadline rule in `await_timer`, the transactional clock completion and consumption in `fire_clock`, and closure without a wake in `close_run_timer`. It assumes a serialized and atomic SQLite writer. The native tests verify fractional deadlines, independent timers on identical payloads, and rollback on errors at both scheduling and firing. The pinned JavaScript clock fold reproduces the native deadline, completion, and consumption facts.
 
 `WorkflowWait.lean` models the fence and cancellation decisions in `wait_route` and the park, replay, and lease updates in `await_event`. It assumes serialized SQLite writers and atomic commit. The native tests restart an execution across two waits, race a signal with a fresh driver, replay a recorded interruption, and recover from an injected failure to journal consumption.
 

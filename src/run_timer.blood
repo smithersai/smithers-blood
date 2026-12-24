@@ -1,0 +1,230 @@
+namespace smithers.run_store;
+
+@derive(Copy)
+pub enum Deadline { Relative { millis: f64 }, Absolute { until: f64 } }
+
+pub struct Timer {
+    pub address: smithers.deferred.Address,
+    pub clock: str,
+    pub deadline: Deadline,
+}
+
+@derive(Copy, Eq)
+pub enum TimerOutcome { Ready, Parked { wake_at: u64 }, InvalidDeadline, CancelRequested, FenceLost }
+
+pub service TimerWait {
+    fn await_or_park(owner: Owner, timer: Timer) -> TimerOutcome fails { RunStoreError };
+}
+
+pub layer TimerWait.Sqlite(move path: str): TimerWait needs {
+    Consensus, smithers.journal.OwnershipJournal, smithers.journal.DeferredJournal, smithers.journal.ClockJournal,
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn await_or_park(owner: Owner, timer: Timer) -> TimerOutcome fails { RunStoreError } {
+        validate_owner(owner)?
+        if !smithers.deferred.valid(timer.address) || !durable_identifier(timer.clock) ||
+            timer.address.name != "DurableClock/${timer.clock}" { fail RunStoreError.InvalidRun }
+        try { await_timer(path, owner, timer)? } catch {
+            smithers.sqlite.Error { stage, code } => fail sqlite_error(stage, code),
+            std.sys.IoError { .. } => fail RunStoreError.PersistenceFailed { stage: .Filesystem, sqlite_code: .None },
+            smithers.deferred.DeferredError.DecodeFailed => fail RunStoreError.DecodeFailed,
+            smithers.deferred.DeferredError.PersistenceError { stage, code } =>
+                fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+            smithers.deferred.DeferredError.TokenInvalid | smithers.deferred.DeferredError.InvalidInput => fail RunStoreError.InvalidRun,
+            _ => ?,
+        }
+    }
+}
+
+priv fn deadline_at(deadline: Deadline, now: u64) -> TimerOutcome {
+    let proposed = match deadline {
+        .Relative { millis } => {
+            if !std.f64.is_finite(millis) || millis < 0.0 { return .InvalidDeadline }
+            now.to_f64() + millis
+        },
+        .Absolute { until } => until,
+    }
+    let rounded = std.f64.ceil(proposed)
+    if !std.f64.is_finite(proposed) || rounded > max_safe.to_f64() { return .InvalidDeadline }
+    if rounded <= now.to_f64() { return .Ready }
+    .Parked { wake_at: rounded.to_u64() }
+}
+
+@derive(Copy)
+priv struct ClockState { due: u64, completed: Option<u64> = .None }
+
+priv fn bind_timer(stmt: smithers.sqlite.Statement, timer: Timer)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(timer.address.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(timer.address.run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(timer.clock.clone()))?
+}
+
+priv fn read_clock(db: smithers.sqlite.Connection, timer: Timer) -> Option<ClockState>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT deferred_name, due_at_ms, completed_at_ms FROM main.flows_clock_deadlines
+        WHERE flow_name = ?1 AND execution_id = ?2 AND clock_name = ?3
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_timer(stmt, timer)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let name = smithers.sqlite.text(stmt, 0, 3072)?
+    let .Some(due) = smithers.sqlite.natural(stmt, 1)? else { fail RunStoreError.DecodeFailed }
+    let completed = smithers.sqlite.natural(stmt, 2)?
+    if name != .Some(timer.address.name.clone()) || due > max_safe || (completed ?? 0) > max_safe ||
+        smithers.sqlite.next(stmt)? { fail RunStoreError.DecodeFailed }
+    .Some(ClockState { due, completed })
+}
+
+priv fn insert_clock(db: smithers.sqlite.Connection, timer: Timer, deadline: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_clock_deadlines (flow_name, execution_id, clock_name, deferred_name, due_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_timer(stmt, timer)?
+    smithers.sqlite.bind_text(stmt, 4, .Some(timer.address.name.clone()))?
+    smithers.sqlite.bind_natural(stmt, 5, .Some(deadline))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+priv fn complete_clock(db: smithers.sqlite.Connection, timer: Timer, at: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_clock_deadlines SET completed_at_ms = ?4
+        WHERE flow_name = ?1 AND execution_id = ?2 AND clock_name = ?3 AND completed_at_ms IS NULL RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_timer(stmt, timer)?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(at))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail location_failure() }
+}
+
+@derive(std.Json)
+priv struct ClockMetadata {
+    @std.Json(rename: "clockName")
+    pub name: str,
+    @std.Json(rename: "dueAtMs")
+    pub due: u64,
+    @std.Json(rename: "completedAtMs")
+    pub at: u64,
+}
+
+priv fn fire_clock(db: smithers.sqlite.Connection, timer: Timer, clock: ClockState, now: u64)
+    needs { smithers.journal.DeferredJournal, smithers.journal.ClockJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, smithers.deferred.DeferredError, RunStoreError } {
+    if smithers.deferred.read_in(db, timer.address)? is .Some(prior) {
+        if !smithers.deferred.is_void_completion(prior) { fail RunStoreError.DecodeFailed }
+    } else {
+        let entry = smithers.deferred.Completion { flow: timer.address.flow.clone(), run_id: timer.address.run_id.clone(),
+            name: timer.address.name.clone(), exit: "{\"_id\":\"Exit\",\"_tag\":\"Success\"}",
+            metadata: std.json.encode(ClockMetadata { name: timer.clock.clone(), due: clock.due, at: now }), completed_at: now }
+        smithers.deferred.write_completion(db, entry, timer.address)?
+        try { smithers.journal.DeferredJournal.record_completion(db, entry)? } catch {
+            smithers.sqlite.Error { code, .. } => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+            smithers.journal.JournalError.SinkFailed { stage, code } => fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+            _ => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+        }
+    }
+    if clock.completed.is_none() {
+        complete_clock(db, timer, now)?
+        clock_fact(db, timer, .Completed { at: now }, now)?
+    }
+    record_consumption(db, timer.address, now)?
+}
+
+priv fn clock_fact(db: smithers.sqlite.Connection, timer: Timer, fact: smithers.journal.ClockFact, now: u64)
+    needs { smithers.journal.ClockJournal } fails { RunStoreError } {
+    try { smithers.journal.ClockJournal.record(db, timer, fact, now)? } catch {
+        smithers.sqlite.Error { code, .. } => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .Some(code) },
+        smithers.journal.JournalError.SinkFailed { stage, code } => fail RunStoreError.PersistenceFailed { stage, sqlite_code: code },
+        _ => fail RunStoreError.PersistenceFailed { stage: .Journal, sqlite_code: .None },
+    }
+}
+
+priv fn await_timer(path: str, owner: Owner, timer: Timer) -> TimerOutcome
+    needs { Consensus, smithers.journal.OwnershipJournal, smithers.journal.DeferredJournal, smithers.journal.ClockJournal,
+        smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock }
+    fails { smithers.sqlite.Error, std.sys.IoError, RunStoreError, smithers.deferred.DeferredError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    check_write_schema(db)?
+    check_consensus_schema(db)?
+    let run_id = timer.address.run_id
+    let .Some(row) = ownership_row(db, run_id)? else { return .FenceLost }
+    let held = row.status == "running" && row.owner == .Some(owner.clone()) && Consensus.holds(db, run_id, owner)?
+    match wait_route(held, row.cancel_requested_at_ms.is_some(), false) {
+        .FenceLost => return .FenceLost,
+        .CancelRequested => return .CancelRequested,
+        _ => (),
+    }
+    if !matches_flow(db, timer.address)? { fail RunStoreError.InvalidRun }
+    let now = timestamp()?
+    let clock = if read_clock(db, timer)? is .Some(recorded) { recorded } else {
+        let computed = deadline_at(timer.deadline, now)
+        let .Parked { wake_at } = computed else { return computed }
+        insert_clock(db, timer, wake_at)?
+        clock_fact(db, timer, .Scheduled { due: wake_at }, now)?
+        ClockState { due: wake_at }
+    }
+    let previous = read_position(db)?
+    let token = try { smithers.deferred.encode_token(timer.address)? } catch { _ => fail RunStoreError.InvalidRun }
+    let marker = WaitMarker { reason: "timer", token: .Some(move token), wake_at: .Some(clock.due) }
+    if now < clock.due {
+        park_owned_wait(db, run_id, owner, marker)?
+        release_transition(db, run_id, row, owner, now)?
+        let _ = revision_published(db, run_id, previous)?
+        smithers.sqlite.execute(db, "COMMIT")?
+        return .Parked { wake_at: clock.due }
+    }
+    fire_clock(db, timer, clock, now)?
+    if clear_owned_wait(db, run_id, owner, marker)? { let _ = revision_published(db, run_id, previous)? }
+    smithers.sqlite.execute(db, "COMMIT")?
+    .Ready
+}
+
+test "timer deadlines round upward and preserve the safe epoch boundary" (seed: u64, mut tape: std.Tape) {
+    let now = if tape.pick(2) == 1 { max_safe - tape.pick(128) } else { tape.pick(1000000) }
+    let whole = tape.pick(256)
+    let fraction = if now <= 1000000 && tape.pick(2) == 1 { 0.25 } else { 0.0 }
+    let extra = if fraction > 0.0 { 1u64 } else { 0u64 }
+    let expected = if whole + extra > max_safe - now { TimerOutcome.InvalidDeadline }
+        else if whole + extra == 0 { TimerOutcome.Ready }
+        else { TimerOutcome.Parked { wake_at: now + whole + extra } }
+    assert deadline_at(.Relative { millis: whole.to_f64() + fraction }, now) == expected
+    assert deadline_at(.Absolute { until: -1.25 }, now) == .Ready
+    assert deadline_at(.Relative { millis: -0.25 }, now) == .InvalidDeadline
+}
+
+/// A serial compiled run can have only one pending timer at a terminal transition.
+priv fn close_pending_timer(db: smithers.sqlite.Connection, run_id: str, now: u64) -> Option<Timer>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, RunStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_clock_deadlines SET completed_at_ms = ?2
+        WHERE execution_id = ?1 AND completed_at_ms IS NULL
+        RETURNING flow_name, clock_name, deferred_name, due_at_ms
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(now))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(flow) = smithers.sqlite.text(stmt, 0, 3072)? else { fail RunStoreError.DecodeFailed }
+    let .Some(clock) = smithers.sqlite.text(stmt, 1, 3072)? else { fail RunStoreError.DecodeFailed }
+    let .Some(name) = smithers.sqlite.text(stmt, 2, 3072)? else { fail RunStoreError.DecodeFailed }
+    let .Some(due) = smithers.sqlite.natural(stmt, 3)? else { fail RunStoreError.DecodeFailed }
+    if due > max_safe || smithers.sqlite.next(stmt)? { fail RunStoreError.DecodeFailed }
+    let address = smithers.deferred.Address { flow: move flow, run_id: run_id.clone(), name: move name }
+    if !smithers.deferred.valid(address) || !durable_identifier(clock) || address.name != "DurableClock/$clock" {
+        fail RunStoreError.DecodeFailed
+    }
+    .Some(Timer { address: move address, clock: move clock, deadline: .Absolute { until: due.to_f64() } })
+}
+
+priv fn close_run_timer(db: smithers.sqlite.Connection, run_id: str, now: u64)
+    needs { smithers.journal.ClockJournal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, RunStoreError } {
+    if close_pending_timer(db, run_id, now)? is .Some(timer) { clock_fact(db, timer, .Completed { at: now }, now)? }
+}

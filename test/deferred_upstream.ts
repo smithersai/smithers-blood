@@ -15,6 +15,7 @@ const Exit: typeof import("effect/Exit") = await import(effectModule("effect/Exi
 const Schema: typeof import("effect/Schema") = await import(effectModule("effect/Schema"))
 const Option: typeof import("effect/Option") = await import(effectModule("effect/Option"))
 const Migrations = await import(join(flows, "engine-store/src/Migrations.ts"))
+const ClockFold = await import(join(flows, "engine-store/src/DeferredClockFold.ts"))
 const EngineState = await import(join(flows, "engine-store/src/DurableEngineState.ts"))
 const BunDatabase = await import(join(flows, "database/src/bun/BunDatabase.ts"))
 const DurableWriter = await import(join(flows, "database/src/DurableWriter.ts"))
@@ -44,6 +45,11 @@ try {
     JSON.stringify([value.flowName, value.executionId, value.deferredName]),
   ).toString("base64url")
   const db = new Database(filename)
+  const nativeEntries = (run: string) => {
+    const result = Bun.spawnSync([binary, "journal", "entries", run, "--state", filename, "--json"])
+    assert.equal(result.exitCode, 0, result.stderr.toString())
+    return JSON.parse(result.stdout.toString()).entries
+  }
   try {
     for (const item of [address, reverse]) {
       db.query(`INSERT INTO flows_runs (run_id, status, created_at_ms, state_json, waiting_reason, waiting_token)
@@ -112,10 +118,47 @@ try {
       WHERE execution_id = ?`).get(request.runId) as { consumed_at_ms: number | null }
     assert.equal(typeof consumed.consumed_at_ms, "number")
 
+    const timerRun = "engine-migrated-timer"
+    const sleep = { runId: timerRun, hostId: request.hostId, definition: {
+      name: address.flowName,
+      steps: [{ node: { id: "timer", kind: "step", priority: 0, dependsOn: [] },
+        action: "system/sleep", input: { millis: 150.25 } }],
+    } }
+    const asleep = drive(sleep)
+    assert.equal(asleep.status, "suspended")
+    const scheduled = db.query("SELECT clock_name FROM flows_clock_deadlines WHERE execution_id = ?")
+      .get(timerRun) as { clock_name: string }
+    const clockAddress = { flowName: address.flowName, executionId: timerRun, clockName: scheduled.clock_name }
+    const firstClock = Option.getOrThrow(await engine((state) => state.clock(clockAddress)))
+    assert.equal(firstClock.dueAtMs, asleep.wakeAt)
+    assert.equal(firstClock.completedAtMs, null)
+    while (Date.now() < asleep.wakeAt) await Bun.sleep(15)
+    assert.deepEqual(drive({ runId: timerRun, hostId: request.hostId }), {
+      status: "completed", outputs: [{ id: "timer", value: null }],
+    })
+    const journal = nativeEntries(timerRun)
+    const fromJournal = ClockFold.encode(journal.reduce(ClockFold.reduce, ClockFold.initial))
+    const stored = Option.getOrThrow(await engine((state) => state.clock(clockAddress)))
+    assert.deepEqual(fromJournal.clocks, [stored])
+    assert.equal(fromJournal.deferreds.length, 1)
+    const timerCompletion = fromJournal.deferreds[0]
+    const timerRow = db.query(`SELECT exit_json, metadata_json, completed_at_ms, consumed_at_ms
+      FROM flows_deferred_completions WHERE execution_id = ?`).get(timerRun) as {
+        exit_json: string; metadata_json: string; completed_at_ms: number; consumed_at_ms: number
+      }
+    assert.deepEqual(timerCompletion, {
+      flowName: address.flowName, executionId: timerRun, deferredName: stored.deferredName,
+      exitDigest: JournalEvent.contentDigest(timerRow.exit_json),
+      metadataDigest: JournalEvent.contentDigest(timerRow.metadata_json),
+      completedAtMs: timerRow.completed_at_ms, consumedAtMs: timerRow.consumed_at_ms,
+    })
+    assert.deepEqual(JSON.parse(timerRow.exit_json), encoded(Exit.void))
+
+
   } finally {
     db.close()
   }
-  console.log("Pinned DurableEngineState read the native winner and the native runner resumed on a JavaScript completion after a process restart.")
+  console.log("Pinned DurableEngineState read the native winner and the native runner resumed on a JavaScript completion after a process restart. The pinned clock fold reproduced the native timer state.")
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

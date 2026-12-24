@@ -23,6 +23,7 @@ pub enum WorkflowError {
     InvalidDefinition, PlanChanged, UnknownAction, Busy, FenceLost, UnresolvedAttempt,
     InvalidResult, OutputLimit, PersistenceFailed, ClockUnavailable,
     WaitForRequestInvalid { code: WaitFailure },
+    SleepRequestInvalid { code: SleepFailure },
 }
 
 @derive(std.Json)
@@ -92,6 +93,8 @@ pub struct RunResult {
     pub cause: str = "",
     @std.Json(rename: "waitingToken", omit_empty: true)
     pub waiting_token: Option<str> = .None,
+    @std.Json(rename: "wakeAt", omit_empty: true)
+    pub wake_at: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -116,7 +119,7 @@ priv struct Prepared {
     graph: smithers.scheduling.Graph,
     declarations: Vec<ActionDeclaration>,
     inputs: Vec<str>,
-    waits: Vec<Option<smithers.deferred.Address>>,
+    waits: Vec<Option<Suspension>>,
     key: str,
     positions: std.SecureMap<str, u64>,
 }
@@ -131,14 +134,14 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
     let nodes: Vec<smithers.scheduling.PlanNode> = []
     let declarations: Vec<ActionDeclaration> = []
     let inputs: Vec<str> = []
-    let waits: Vec<Option<smithers.deferred.Address>> = []
+    let waits: Vec<Option<Suspension>> = []
     let positions: std.SecureMap<str, u64> = std.SecureMap.new()?
     for index in 0..definition.steps.len() {
         let step = definition.steps[index]
         if !smithers.run_store.durable_identifier(step.node.id) || !smithers.run_store.durable_identifier(step.action) {
             fail WorkflowError.InvalidDefinition
         }
-        let declaration = if step.action == wait_for_action {
+        let declaration = if system_wait(step.action) {
             ActionDeclaration { version: "1", replayable: true }
         } else {
             let .Some(found) = Actions.describe(step.action) else { fail WorkflowError.UnknownAction }
@@ -149,13 +152,18 @@ priv fn prepare(definition: Definition, run_id: str) -> Prepared needs { Actions
             (declaration.replayable || !smithers.run_store.effect_kind_allowed(kind, "irreversible", false)) {
             fail WorkflowError.InvalidDefinition
         }
-        if step.retry is .Some(policy) && (step.action == wait_for_action || !declaration.replayable || !smithers.retry.valid(policy)) {
+        if step.retry is .Some(policy) && (system_wait(step.action) || !declaration.replayable || !smithers.retry.valid(policy)) {
             fail WorkflowError.InvalidDefinition
         }
         let input = try { smithers.canonical.encode(smithers.canonical.parse(step.input)?)? } catch {
             _ => fail WorkflowError.InvalidDefinition,
         }
-        waits.push(if step.action == wait_for_action { .Some(wait_target(input, definition.name, run_id)?) } else { .None })
+        waits.push(match step.action {
+            "system/wait-for" => .Some(Suspension.Event { address: wait_target(input, definition.name, run_id)? }),
+            "system/sleep" => .Some(Suspension.Timer { timer: timer_target(input, TimerSite { flow: definition.name.clone(),
+                run_id: run_id.clone(), step: step.node.id.clone() })? }),
+            _ => .None,
+        })
         positions.insert(step.node.id.clone(), index)
         nodes.push(step.node.clone())
         declarations.push(move declaration)
@@ -207,7 +215,7 @@ priv fn claim(request: RunRequest, row: smithers.run_store.Metadata) needs { smi
 
 pub fn run(request: RunRequest) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, smithers.run_store.EventWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let prepared = prepare(request.definition, request.run_id)?
     let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
@@ -258,7 +266,8 @@ priv fn transition(request: RunRequest, state: RunState, result: RunResult) -> s
             workflow_key: state.workflow_key.clone(), definition: state.definition.clone(), result: .Some(result.clone()) })),
         guard: .Some(move guard),
         acknowledge_cancellation: result.status == "cancelled",
-        clear_waiting: if has_event_wait(state.definition) { .Some(true) } else { .None },
+        clear_waiting: if has_system_wait(state.definition) { .Some(true) } else { .None },
+        close_timer: if has_timers(state.definition) { .Some(true) } else { .None },
     })?
 }
 
@@ -275,7 +284,7 @@ priv fn finish(request: RunRequest, state: RunState, move result: RunResult) -> 
 
 priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
-        smithers.run_store.AttemptStore, smithers.run_store.EventWait, ActionLease, std.tasks.Tasks, std.sys.Clock }
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, ActionLease, std.tasks.Tasks, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let graph = prepared.graph
     let policy = try { smithers.scheduling.make(smithers.scheduling.Concurrency { steps: .Some(1), agents: .Some(1) })? }
@@ -300,10 +309,12 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
             dependencies.push(item.clone())
         }
         let remaining = result_budget - bytes
-        let dispatched = if prepared.waits[order] is .Some(address) {
-            await_workflow_event(request.owner, address, step.node.id, remaining)?
-        } else {
-            dispatch(request, step, prepared.declarations[order], prepared.inputs[order], dependencies, remaining)?
+        let dispatched = match prepared.waits[order] {
+            .Some(wait) => match wait {
+                .Event { address } => await_workflow_event(request.owner, address, step.node.id, remaining)?,
+                .Timer { timer } => await_workflow_timer(request.owner, timer, step.node.id, remaining)?,
+            },
+            .None => dispatch(request, step, prepared.declarations[order], prepared.inputs[order], dependencies, remaining)?,
         }
         match move dispatched {
             .Succeeded { value } => {
@@ -319,6 +330,9 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
             .Parked { token } => {
                 return RunResult { status: "suspended", outputs: move outputs, waiting_token: .Some(move token) }
             },
+            .Sleeping { wake_at } => {
+                return RunResult { status: "suspended", outputs: move outputs, wake_at: .Some(wake_at) }
+            },
             .Cancelled => {
                 return finish(request, state, RunResult { status: "cancelled", outputs: move outputs })?
             },
@@ -328,7 +342,9 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
     finish(request, state, RunResult { status: "completed", outputs: move outputs })?
 }
 
-priv enum DispatchResult { Succeeded { value: str }, Failed { error: str }, Parked { token: str }, Cancelled }
+priv enum DispatchResult {
+    Succeeded { value: str }, Failed { error: str }, Parked { token: str }, Sleeping { wake_at: u64 }, Cancelled,
+}
 
 priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration, input: str,
     dependencies: Vec<StepValue>, remaining: u64) -> DispatchResult
