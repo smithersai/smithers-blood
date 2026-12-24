@@ -107,6 +107,8 @@ A `system/child` step can use the same bindings under the `payload` field. For e
 
 A `system/input` step returns the canonical JSON payload recorded at admission. An explicit JSON `null` is valid and omitting the payload refuses a plan with a `system/input` step. Resuming by run ID uses the recorded payload.
 
+A `system/succeed` step returns its JSON input. A `system/fail` step returns its JSON input through the typed failure channel, where a surrounding `system/catch` can recover it. Both steps accept predecessor bindings and run without invoking an action handler or recording an attempt.
+
 A compiled step can use `system/child` with `input` containing the child's `definition` and JSON `payload`. Blood preflights nested definitions and binds their compiled action versions into the parent plan. It admits the child and releases the parent lease in one transaction. After a separate worker settles the child, the parent can resume with the child's ordered outputs or typed failure. Acknowledging parent cancellation requests cancellation for any unfinished attached children. Missing child state with an unsettled receipt quarantines the parent for inspection.
 
 A `system/catch` step takes a `protected` child definition and payload, a `recovery` definition, and an optional error `tag` to match. A matching typed failure starts the recovery definition with that error as its payload. Success returns the protected outputs. A tag mismatch propagates the recorded failure. When a cause also contains a defect, recovery stays closed. The recovery definition can itself wait across worker restarts.
@@ -594,6 +596,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`WorkflowValue.lean` models the output budget and channel selection in `dispatch_value` and the attempt boundary in `dispatch_one`. Seed 79711 checks the JSON frame against an independent byte count. Native tests cover replay and recovery of typed null. The pinned interpreter fixture compares 48 `Node.succeed` and `Node.fail` outcomes.
 
 `BoundChildPayload.lean` models payload-only destination checks in `binding_destination` and the resolved identity in `await_bound_child`. It assumes a deterministic digest service, a stable compiled action catalog, and the same committed predecessor outputs on replay. The native child fixture verifies restart, the one attached child row, and refusal before child admission when a destination or source is invalid. Seed 79667 covers destination paths. The pinned JS fixture checks 16 computed child IDs and their returned payloads.
 
