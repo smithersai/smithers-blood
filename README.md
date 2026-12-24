@@ -53,6 +53,18 @@ The SQLite worker renews the run's lease during a compiled action. A scoped task
 
 Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to stop at a safe boundary after cancellation or lost ownership. The worker records a cancellation acknowledgement and retains previously completed outputs. An interrupted attempt remains in its last recorded state. The settlement transaction checks cancellation and both owner fences before writing a new result or completion entry. Outside effects that require exclusive ownership need their own fence.
 
+## Run Blood Code Mode
+
+Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
+
+```sh
+docker build --platform linux/amd64 -f sandbox/Containerfile -t smithers-code-mode sandbox
+image_id=$(docker image inspect --format '{{.Id}}' smithers-code-mode)
+dist/smithers-blood code-mode /usr/bin/docker /var/run/docker.sock "$image_id" < program.blood
+```
+
+The source defines `cell.main` in a package with standard I/O and clock capabilities. The host accepts up to 64 KiB of UTF-8 source and captures up to 64 KiB of raw output. The guest has a read-only image, bounded writable scratch, and no network or host directory mounts. Its 20-second budget covers compilation and execution. The command reports completion, compile or program failure, output overflow, or termination as JSON. The next integration step is the capability-brokered agent tool interface.
+
 ## Inspect engine runs
 
 ```sh
@@ -375,6 +387,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `WorkflowCancellation.lean` models the cancellation guard in `settle_attempt`, the first receipt in `write_acknowledgement`, and publication in `transition_run`. It assumes SQLite serializes writers and rolls back the whole transaction. Native tests cancel an active compiled handler, read its acknowledgement, and race a committed request against a blocked settlement writer.
 
+`CodeModeBounds.lean` models `room_for` and `remaining` in the Code Mode transport. The host fixture checks argv construction, unavailable isolation, the output boundary, and cleanup. The Linux gVisor fixture compiles and runs real Blood programs and checks compilation failure, runtime failure, output overflow, and termination.
+
 The Linux workflow sanitizer test suppresses three Blood 0.0.19 runtime allocation sites in the scheduler and telemetry. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
 
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
@@ -387,4 +401,4 @@ bun /path/to/smithers-blood/test/retry_upstream.ts /path/to/smithers-blood/dist/
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, automatic journal compaction, and operating-system isolation for Blood Code Mode remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, automatic journal compaction, and the Code Mode agent tool interface remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
