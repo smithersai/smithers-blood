@@ -1,0 +1,119 @@
+namespace smithers.workflow;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CatchProgram {
+    pub protected: ChildProgram,
+    pub recovery: Definition,
+    pub tag: Option<str> = .None,
+}
+
+priv struct PreparedCatch {
+    protected: smithers.run_store.ChildLaunch,
+    recovery: Definition,
+    tag: Option<str>,
+    depth: u64,
+    version: str,
+}
+
+@derive(std.Json)
+priv struct FailureTag {
+    @std.Json(rename: "_tag")
+    pub tag: Option<str> = .None,
+}
+
+priv fn catch_launch(parent: str, step: str, arm: str, program: ChildProgram, depth: u64)
+    -> smithers.run_store.ChildLaunch needs { Actions, smithers.keys.Digest, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError } {
+    let id = try {
+        let payload = smithers.keys.derive_key(program.payload)?
+        let fields: Vec<str> = ["blood-catch/v1", parent.clone(), step.clone(), arm.clone(), program.definition.name.clone(), move payload]
+        smithers.keys.derive_digest(std.json.encode(fields))?
+    } catch {
+        smithers.keys.KeyDerivationError.CanonicalizationFailed => fail WorkflowError.InvalidDefinition,
+        smithers.keys.KeyDerivationError.DigestFailed => fail WorkflowError.PersistenceFailed,
+    }
+    child_launch(move id, program, depth)?
+}
+
+priv fn prepare_catch(parent: str, step: str, program: CatchProgram, depth: u64) -> PreparedCatch
+    needs { Actions, smithers.keys.Digest, std.sys.Random } fails { WorkflowError, std.sys.IoError } {
+    if program.tag is .Some(tag) && !smithers.run_store.durable_identifier(tag) { fail WorkflowError.InvalidDefinition }
+    let protected = catch_launch(parent, step, "protected", program.protected, depth)?
+    // Validate the entire recovery graph and resolve its compiled versions.
+    // Its actual input is bound to the settled typed failure when dispatch reaches it.
+    let recovery = catch_launch(parent, step, "recovery", ChildProgram {
+        definition: program.recovery.clone(), payload: "null",
+    }, depth)?
+    let keys: Vec<str> = [protected.workflow_key.clone(), recovery.workflow_key.clone()]
+    let version = try { smithers.keys.derive_digest(std.json.encode(keys))? } catch {
+        _ => fail WorkflowError.PersistenceFailed,
+    }
+    PreparedCatch { protected: move protected, recovery: program.recovery.clone(), tag: program.tag.clone(),
+        depth, version: move version }
+}
+
+priv fn catch_input(status: str, cause: str, filter: Option<str>) -> Option<str> {
+    if status != "failed" { return .None }
+    let decoded: AttemptCause = try {
+        std.json.decode<AttemptCause>(cause)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let first: Option<str> = .None
+    for reason in decoded.reasons {
+        match reason.tag {
+            "Fail" => {
+                if reason.error.is_empty() { return .None }
+                if first.is_none() { first = .Some(reason.error.clone()) }
+            },
+            "Interrupt" => (),
+            _ => return .None,
+        }
+    }
+    let .Some(error) = move first else { return .None }
+    let tag: Option<str> = try {
+        std.json.decode<FailureTag>(error)?.tag.clone()
+    } catch { std.json.Bad { .. } => .None }
+    if tag == .Some("ChildCancelled") || tag == .Some("@smthrs/flow/InterpreterError") { return .None }
+    if filter.is_some() && tag != filter { return .None }
+    .Some(move error)
+}
+
+priv fn await_workflow_catch(request: RunRequest, step: str, plan: PreparedCatch, remaining: u64)
+    -> DispatchResult needs { Actions, smithers.keys.Digest, smithers.run_store.ChildWait, std.sys.Random }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let outcome = read_child_outcome(request, plan.protected)?
+    let .Resolved { settlement } = outcome else { return child_dispatch(move outcome, step, remaining)? }
+    let result = child_settlement(settlement, step, remaining)?
+    let .Failed { error } = result else { return move result }
+    let .Some(payload) = catch_input(settlement.status, error, plan.tag) else { return move result }
+    let recovery = try {
+        catch_launch(request.run_id, step, "recovery", ChildProgram { definition: plan.recovery.clone(),
+            payload: move payload }, plan.depth)?
+    } catch {
+        std.sys.IoError { .. } => fail WorkflowError.PersistenceFailed,
+        _ => ?,
+    }
+    await_workflow_child(request, step, recovery, remaining)?
+}
+
+test "workflow catch routes only matching typed failures to recovery" (seed: u64, mut tape: std.Tape) {
+    let status = tape.pick(3)
+    let reason = tape.pick(5)
+    let filter = tape.pick(3)
+    let mixture = tape.pick(5)
+    let errors = ["{\"_tag\":\"Expected\"}", "{\"_tag\":\"Other\"}", "\"failure\"",
+        "{\"_tag\":\"ChildCancelled\"}", "{\"_tag\":\"@smthrs/flow/InterpreterError\"}"]
+    let filters: Vec<Option<str>> = [.None, .Some("Expected"), .Some("Other")]
+    let status_names = ["failed", "completed", "cancelled"]
+    let failure = "{\"_tag\":\"Fail\",\"error\":${errors[reason]}}"
+    let causes = [failure.clone(), "{\"_tag\":\"Interrupt\"},$failure",
+        "$failure,{\"_tag\":\"Fail\",\"error\":4}", "$failure,{\"_tag\":\"Die\",\"defect\":0}",
+        "{\"_tag\":\"Fail\"}"]
+    let admitted = [true, true, true, true, false, false, false, true, false]
+    let expected: Option<str> = if status == 0 && mixture < 3 && reason < 3 && admitted[filter * 3 + reason] {
+        .Some(errors[reason].clone())
+    } else { .None }
+    assert catch_input(status_names[status], "{\"reasons\":[${causes[mixture]}]}", filters[filter]) == expected
+}
