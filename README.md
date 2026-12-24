@@ -132,6 +132,8 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `integration error` renders a documented Smithers integration error from JSON. `integration signal` builds an event name and attribution, `integration parse-signal` checks the canonical form, and `integration event` validates an external event and projects its signal payload. `integration failure` converts provider-safe error data into the tagged failure consumed by `retry decide`. At the UTF-16 message length limit, the Blood projection preserves complete Unicode scalars.
 
+`jj root|status|snapshot|restore --repo PATH --jj PATH [REVISION]` uses an explicitly selected Jujutsu executable, version 0.39.0 or later. `snapshot` returns the commit, change, and operation IDs for the same working-copy capture. `restore` accepts a commit ID, change ID, or working-copy alias. Commands that can snapshot or modify the checkout acquire the Smithers workspace and shared repository locks. The CLI currently targets local macOS and Linux workspaces.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -707,6 +709,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `HarnessDetection.lean` models absolute binary precedence, credential read admission, probe environment allowlists, UTF-16 display bounds, bounded capture through successful exit, and model ID admission. Seed 81431 exercises version ordering and sanitization and generates 144 comparisons with the pinned Smithers detector and RPC schema. Seed 81503 exercises model order, provider filtering, deduplication, and credential containment. The native fixture checks parallel execution, timeout and reaping, oversized output, account metadata, and all three OpenCode listing modes using local test executables.
 
 `IntegrationContract.lean` models documentation rewrapping, signal segment admission, retry authorization, and safe provider message IDs. Seeds 81559, 81571, and 81589 cover Unicode whitespace, canonical signal round trips, and retry disposition. The integration fixture runs the projected failure through the retry CLI. The differential fixture compares 342 records with the pinned Smithers and Effect implementations.
+
+`JujutsuRepository.lean` models revision admission, operation-pinned snapshots, lock publication and release, and same-host process reclamation. Seed 81631 covers identifier syntax, version admission, and lock owner parsing. The native fixture uses actual Jujutsu workspaces to test capture, restore, shared lock contention, and recovery. The differential fixture compares 18 snapshots against the pinned Node adapter.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

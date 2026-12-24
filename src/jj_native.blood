@@ -1,0 +1,219 @@
+namespace smithers.jj;
+
+priv struct RepositoryLayout {
+    root: str,
+    dot_jj: str,
+    store: str,
+    binary: str,
+}
+
+priv linear struct RepositoryGuard { layout: RepositoryLayout, workspace: RepositoryLock, store: RepositoryLock }
+
+priv fn jj_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn path_input(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\0") && !path.contains("\n") && !path.contains("\r")
+}
+
+priv fn resolve_layout(config: JjConfig, method: str) -> RepositoryLayout
+    needs { std.sys.Fs } fails { JjError, std.sys.IoError, std.Malformed } {
+    if !path_input(config.executable) { fail jj_error(.NotInstalled, method, "absolute executable required") }
+    let binary = try {
+        let resolved = std.sys.Fs.resolve(config.executable)?
+        if !(std.sys.Fs.lstat(resolved)?.kind is .File) { fail jj_error(.NotInstalled, method, "configured executable is not a file") }
+        move resolved
+    } catch {
+        std.sys.IoError { .. } => fail jj_error(.NotInstalled, method, "unable to resolve the configured executable"),
+        _ => ?,
+    }
+    if !path_input(config.from) { fail jj_error(.Unknown, method, "absolute workspace path required") }
+    let current = std.sys.Fs.resolve(config.from)?
+    if !(std.sys.Fs.lstat(current)?.kind is .Dir) {
+        current = try { std.path.parent(current)? } catch { std.NotFound {} => fail jj_error(.Unknown, method, "cannot locate workspace") }
+    }
+    loop {
+        let dot_jj = "$current/.jj"
+        if jj_stat(dot_jj)? is .Some(info) {
+            if !(info.kind is .Dir) { fail jj_error(.Unknown, method, "workspace metadata must be a directory") }
+            let pointer = "$dot_jj/repo"
+            let store = match std.sys.Fs.lstat(pointer)?.kind {
+                .Dir => pointer.clone(),
+                .File => {
+                    let locator = std.text.trim(std.sys.Fs.read_regular_bounded_nofollow(pointer, 8192)?.into_str()?)
+                    if locator.is_empty() || locator.contains("\0") || locator.contains("\n") {
+                        fail jj_error(.Unknown, method, "invalid workspace repository pointer")
+                    }
+                    std.sys.Fs.resolve(std.path.join(dot_jj, locator))?
+                },
+                _ => fail jj_error(.Unknown, method, "invalid workspace repository pointer"),
+            }
+            if !path_input(current) || !path_input(store) || store == dot_jj || !(std.sys.Fs.lstat(store)?.kind is .Dir) {
+                fail jj_error(.Unknown, method, "invalid workspace repository directory")
+            }
+            return RepositoryLayout { root: current.clone(), dot_jj: dot_jj.clone(), store, binary: binary.clone() }
+        }
+        let parent = try { std.path.parent(current)? } catch { std.NotFound {} => fail jj_error(.Unknown, method, "no Jujutsu workspace") }
+        if parent == current { fail jj_error(.Unknown, method, "no Jujutsu workspace") }
+        current = move parent
+    }
+}
+
+priv fn legacy_config(layout: RepositoryLayout, method: str) needs { std.sys.Fs } fails { std.sys.IoError, JjError } {
+    for file in ["${layout.dot_jj}/workspace-config", "${layout.store}/config"] {
+        let migrated = if jj_stat("$file-id")? is .Some(info) { info.kind is .File } else { false }
+        if !migrated && jj_stat("$file.toml")?.is_some() {
+            fail jj_error(.Unknown, method, "refusing unmigrated repository configuration")
+        }
+    }
+}
+
+priv fn classify_jj_failure(stderr: str) -> Option<JjErrorCode> {
+    let text = std.text.ascii_lower_str(stderr)
+    for line in text.split("\n") {
+        if line.starts_with("warning: refused to snapshot some files:") { return .Some(.SnapshotRefused) }
+    }
+    if text.contains("working copy is stale") || text.contains("sibling of the working copy's operation") { return .Some(.StaleWorkspace) }
+    if text.contains("no such revision") || text.contains("revision not found") || text.contains("failed to parse revset") ||
+        text.contains("no operation id matching") || text.contains("the revset has fewer than the expected") ||
+        text.contains("the revset has more than the expected") || text.contains("ambiguous commit id prefix") ||
+        text.contains("ambiguous change id prefix") {
+        return .Some(.InvalidRef)
+    }
+    for line in text.split("\n") {
+        if (line.starts_with("error:") || line.starts_with("caused by:")) && line.contains("conflict") { return .Some(.Conflict) }
+    }
+    .None
+}
+
+priv fn execute_jj(layout: RepositoryLayout, method: str, args: Vec<str>, pinned: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Env } fails { JjError } {
+    try { legacy_config(layout, method)? } catch {
+        std.sys.IoError { .. } => fail jj_error(.Unknown, method, "could not inspect repository configuration"),
+        _ => ?,
+    }
+    let home = try { std.os.temp_dir(std.sys.temp_dir(), "smithers-jj-config")? } catch {
+        std.os.Errno { .. } => fail jj_error(.Unknown, method, "could not open isolated Jujutsu configuration"),
+    }
+    defer try { std.sys.Fs.remove_tree(home)? } catch {
+        std.sys.IoError { .. } => fail jj_error(.Unknown, method, "could not remove isolated Jujutsu configuration"),
+    }
+    let command = std.sys.command(layout.binary)
+    command.cwd = layout.root.clone()
+    command.env = .Some(["HOME=$home", "XDG_CONFIG_HOME=$home", "JJ_CONFIG=/dev/null", "LC_ALL=C"])
+    command.timeout_ns = 30000000000
+    for arg in ["--no-pager", "--color=never", "--config=signing.behavior=drop", "--config=signing.backends.gpg.program=/dev/null",
+        "--config=signing.backends.gpgsm.program=/dev/null", "--config=signing.backends.ssh.program=/dev/null",
+        "--config=fsmonitor.backend=none", "--config=snapshot.auto-update-stale=false", "--config=snapshot.max-new-file-size=0",
+        "--config=user.name=\"Smithers\"", "--config=user.email=\"smithers@localhost\""] {
+        std.sys.arg(mut command, arg)
+    }
+    if pinned { std.sys.arg(mut command, "--ignore-working-copy") }
+    for arg in args { std.sys.arg(mut command, arg) }
+    let result = try { std.sys.run_bytes(command, 8 * 1024 * 1024)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Denied, .. } =>
+            fail jj_error(.NotInstalled, method, "configured executable could not be started"),
+        std.sys.IoError { .. } => fail jj_error(.Unknown, method, "process execution failed"),
+    }
+    if result.spawn.is_some() { fail jj_error(.NotInstalled, method, "configured executable could not be started") }
+    if result.truncated { fail jj_error(.Unknown, method, "output exceeded the capture ceiling") }
+    if result.timed_out { fail jj_error(.Unknown, method, "process deadline elapsed") }
+    let stderr = std.text.from_utf8_lossy(result.stderr.view_of())
+    let diagnosis = classify_jj_failure(stderr)
+    if diagnosis == .Some(.SnapshotRefused) { fail jj_error(.SnapshotRefused, method, "Jujutsu refused files during snapshot") }
+    if !(result.status is .Code { code: 0 }) {
+        let detail = if stderr.is_empty() { std.text.from_utf8_lossy(result.stdout.view_of()) } else { stderr.clone() }
+        let bytes = std.bytes.of_str(detail)
+        let bounded = std.text.from_utf8_lossy(bytes.view_of()[..std.num.min(4096, bytes.len())])
+        let safe = smithers.harness.sanitize_display_text(bounded)
+        let message = if safe.is_empty() { "process exited unsuccessfully" } else { safe.clone() }
+        fail jj_error(diagnosis ?? classify_jj_failure(detail) ?? .Unknown, method, message)
+    }
+    try { result.stdout.into_str()? } catch { std.Malformed { .. } => fail jj_error(.Unknown, method, "command output was not UTF-8") }
+}
+
+priv fn ensure_supported(layout: RepositoryLayout) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Env } fails { JjError } {
+    let version = execute_jj(layout, "version", ["--version"], true)?
+    if !version_supported(version) { fail jj_error(.UnsupportedVersion, "version", "Jujutsu 0.39.0 or later required") }
+}
+
+priv fn inspect_layout(config: JjConfig, method: str) -> RepositoryLayout needs { std.sys.Fs } fails { JjError } {
+    try { resolve_layout(config, method)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail jj_error(.Unknown, method, "could not inspect the workspace"),
+        _ => ?,
+    }
+}
+
+priv fn guard_repository(config: JjConfig, method: str) -> RepositoryGuard
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Random, JjLocalHost } fails { JjError } {
+    try {
+        let layout = inspect_layout(config, method)?
+        legacy_config(layout, method)?
+        let host = local_host()?
+        let start = std.sys.Clock.now()
+        let workspace = acquire_repository_lock(layout.dot_jj, host, start)?
+        let store = try { acquire_repository_lock(layout.store, host, start)? } catch {
+            failure => { release_repository_lock(move workspace)?; fail failure },
+        }
+        RepositoryGuard { layout: move layout, workspace: move workspace, store: move store }
+    } catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } => fail jj_error(.Unknown, method, "could not acquire repository locks"),
+        _ => ?,
+    }
+}
+
+priv fn close_guard(move guard: RepositoryGuard, method: str)
+    needs { std.sys.Fs, std.os.Libc } fails { JjError } {
+    let RepositoryGuard { layout: _, workspace, store } = move guard
+    try {
+        defer release_repository_lock(move workspace)?
+        release_repository_lock(move store)?
+    } catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } => fail jj_error(.Unknown, method, "could not release repository locks"),
+    }
+}
+
+pub layer Jj.Native(move config: JjConfig): Jj
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Env, JjLocalHost } {
+    fn root() -> str fails { JjError } {
+        let layout = inspect_layout(config, "root")?
+        ensure_supported(layout)?
+        let output = execute_jj(layout, "root", ["root"], true)?
+        let root = if output.ends_with("\r\n") { output[..output.len() - 2].clone() }
+            else if output.ends_with("\n") { output[..output.len() - 1].clone() } else { output.clone() }
+        if root != layout.root { fail jj_error(.Unknown, "root", "reported root differs from the selected workspace") }
+        move root
+    }
+
+    fn status() -> str fails { JjError } {
+        let guard = guard_repository(config, "status")?
+        defer close_guard(move guard, "status")?
+        ensure_supported(guard.layout)?
+        execute_jj(guard.layout, "status", ["status"], false)?
+    }
+
+    fn snapshot() -> Snapshot fails { JjError } {
+        let guard = guard_repository(config, "snapshot")?
+        defer close_guard(move guard, "snapshot")?
+        ensure_supported(guard.layout)?
+        let op = std.text.trim(execute_jj(guard.layout, "snapshot", ["op", "log", "-n1", "--no-graph", "-T", "id"], false)?)
+        if id_kind(op) != .Some(true) { fail jj_error(.Unknown, "snapshot", "invalid captured operation identifier") }
+        let capture = execute_jj(guard.layout, "snapshot",
+            ["log", "--at-op=$op", "-r", "@", "--no-graph", "-T", "commit_id ++ \"\\n\" ++ change_id.short()"], true)?
+        snapshot_output(op, capture)?
+    }
+
+    fn restore(revision: str) fails { JjError } {
+        let .Some(selector) = revision_selector(revision) else {
+            fail jj_error(.InvalidRef, "restore", "expected a commit identifier or a working-copy alias")
+        }
+        let guard = guard_repository(config, "restore")?
+        defer close_guard(move guard, "restore")?
+        ensure_supported(guard.layout)?
+        let _ = execute_jj(guard.layout, "restore", ["restore", "--from=$selector"], false)?
+    }
+}

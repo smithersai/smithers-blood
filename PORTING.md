@@ -16,7 +16,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/engine-store` | Attempts, durable waits, timers, approvals, and crossing evidence | Full engine-store boundary validation and compatibility across versions and backends |
 | `@smthrs/flow` | Compiled actions, nested payload projections, branches, child workflows, filtered recovery, races, and versioned action import | General authored graph compilation, schema operations, and full flow result semantics |
 | `@smthrs/flows` | Native compiled host services | Stable host and authoring APIs, exported together with platform conformance |
-| `@smthrs/jj` | Existing workspace pointers are read for effect preflight | Injectable Jujutsu service, isolated workspaces, change and bookmark operations |
+| `@smthrs/jj` | Injected workspace root, status, operation-pinned snapshots, and restore under shared Smithers workspace and store locks | Wire the service into workflow checkpoints and capability dispatch, and complete diff, workspace mutation, revert, operation restore, and browser host parity |
 | `@smthrs/journal` | Fenced writes, retry receipts, compaction, and live NDJSON following | Complete event and redaction parity, in-process subscriptions, and all built-in projections |
 | `@smthrs/kernel` | Effect tiers at attempts and authorization previews | Monotone grants, durable grant store, and shared permission decorators for host operations |
 | `@smthrs/keys` | Canonical action and invocation keys and child identity | Remaining compiler and declaration key forms and version migration |

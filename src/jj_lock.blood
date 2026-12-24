@@ -1,0 +1,153 @@
+namespace smithers.jj;
+
+pub extern service JjLocalHost {
+    fn hostname(@ptr mut bytes: [u8], length: u64) -> i32 = "gethostname";
+}
+
+priv linear struct RepositoryLock { dir: str, owner: str }
+
+priv fn local_host() -> str needs { JjLocalHost } fails { JjError } {
+    let storage = std.buf.filled<u8>(256, 0)
+    let bytes = std.buf.view_of_mut(mut storage)
+    if JjLocalHost.hostname(mut bytes, bytes.len()) != 0 {
+        fail jj_error(.Unknown, "lock", "could not read the local hostname")
+    }
+    let end = 0u64
+    while end < bytes.len() && bytes[end] != 0 {
+        let byte = bytes[end]
+        if !std.text.is_ascii_alnum(byte) && byte != '.' && byte != '-' && byte != '_' {
+            fail jj_error(.Unknown, "lock", "invalid local hostname")
+        }
+        end += 1
+    }
+    if end == 0 || end == bytes.len() { fail jj_error(.Unknown, "lock", "invalid local hostname") }
+    std.text.from_utf8_lossy(bytes[..end])
+}
+
+priv fn local_process_start(pid: u64) -> Option<str> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    let line = try { std.sys.Fs.read_regular_bounded("/proc/$pid/stat", 8192)?.into_str()? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let from = line.len()
+    while from > 0 && line.byte(from - 1) != ')' { from -= 1 }
+    if from == 0 || from == line.len() || line.byte(from) != ' ' { return .None }
+    let fields = line[from + 1..line.len()].clone().split(" ")
+    if fields.len() <= 19 { return .None }
+    let started = fields[19]
+    let _ = try { std.num.parse_u64(started)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(started.clone())
+}
+
+priv struct LockOwner { host: str, pid: u64, start: Option<str> }
+
+priv fn read_lock_owner(name: str) -> Option<LockOwner> {
+    let pieces = name.split("-")
+    if pieces.len() < 3 || pieces[pieces.len() - 1].is_empty() { return .None }
+    let at = pieces.len() - 2
+    let start: Option<str> = .None
+    if pieces[at].starts_with("s") && at > 1 {
+        let value = pieces[at][1..pieces[at].len()]
+        let _ = try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        start = .Some(value.clone())
+        at -= 1
+    }
+    let pid = try { std.num.parse_u64(pieces[at])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if pid == 0 || pid > 2147483647 { return .None }
+    let names: Vec<str> = []
+    for index in 0..at { names.push(pieces[index].clone()) }
+    .Some(LockOwner { host: std.text.join(names, "-"), pid, start })
+}
+
+priv fn dead_lock_owner(host: str, name: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let .Some(owner) = read_lock_owner(name) else { return false }
+    if owner.host != host { return false }
+    try { std.sys.Process.kill(owner.pid, 0)? } catch {
+        std.os.Errno { code } if code == std.os.ESRCH => return true,
+        std.os.Errno { .. } => return false,
+    }
+    if owner.start is .Some(old) && local_process_start(owner.pid) is .Some(current) { return old != current }
+    false
+}
+
+priv fn release_owner(dir: str, owner: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    try { std.sys.Fs.remove("$dir/$owner")? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => (),
+        _ => ?,
+    }
+    try { std.os.rmdir(dir)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT || code == std.os.ENOTEMPTY || code == std.os.EEXIST => (),
+        _ => ?,
+    }
+}
+
+priv fn reap_lock(path: str, host: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let listing = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    for item in listing {
+        if item.kind is .File && dead_lock_owner(host, item.name) { release_owner(path, item.name)? }
+    }
+}
+
+priv fn lock_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    let token = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
+    for byte in raw { token.push_byte(hex.byte((byte >> 4).to_u64())); token.push_byte(hex.byte((byte & 15).to_u64())) }
+    std.text.from_utf8_lossy(token.view_of())
+}
+
+priv fn acquire_repository_lock(lock_parent: str, host: str, start: u64) -> RepositoryLock
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, JjError } {
+    let pid = std.sys.Process.pid()
+    let token = lock_token()?
+    let owner = if local_process_start(pid.to_u64()) is .Some(birth) { "$host-$pid-s$birth-$token" } else { "$host-$pid-$token" }
+    let candidate = "$lock_parent/.smithers-lock-$token"
+    let lock = "$lock_parent/smithers.lock"
+    std.sys.Fs.create_dir_mode(candidate, 448)?
+    try {
+        let empty = std.bytes.Bytes.new()
+        std.sys.Fs.write_durable("$candidate/$owner", empty.view_of(), .Stable)?
+        loop {
+            let now = std.sys.Clock.now()
+            if now - std.num.min(now, start) >= 120000000000 { fail jj_error(.Unknown, "lock", "repository lock deadline elapsed") }
+            let acquired = try {
+                std.sys.Fs.rename(candidate, lock)?
+                true
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } | std.sys.IoError { kind: .NotEmpty, .. } => false,
+                _ => ?,
+            }
+            if acquired { break RepositoryLock { dir: lock.clone(), owner: owner.clone() } }
+            let state = jj_stat(lock)?
+            if state is .Some(stat) {
+                if !(stat.kind is .Dir) { fail jj_error(.Unknown, "lock", "repository lock must be a directory") }
+                reap_lock(lock, host)?
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    } catch {
+        failure => { release_owner(candidate, owner)?; fail failure },
+    }
+}
+
+priv fn release_repository_lock(move lock: RepositoryLock) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let RepositoryLock { dir, owner } = move lock
+    release_owner(dir, owner)?
+}
+
+test "Jujutsu lock owner decoding keeps the host and process incarnation separate" (seed: u64, mut tape: std.Tape) {
+    let pid = 1 + tape.pick(2000000)
+    let born = tape.pick(1000000)
+    let host = "mac-lane-{tape.pick(12)}.test"
+    let .Some(owner) = read_lock_owner("$host-$pid-s$born-f1") else { assert false; return }
+    assert owner.host == host && owner.pid == pid && owner.start == .Some("$born")
+    let .Some(posix) = read_lock_owner("$host-$pid-f1") else { assert false; return }
+    assert posix.host == host && posix.pid == pid && posix.start.is_none()
+    assert read_lock_owner("$host-0-f1").is_none()
+}
