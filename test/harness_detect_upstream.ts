@@ -5,7 +5,7 @@ import { posix, resolve, win32 } from "node:path"
 const hostPackage = resolve("packages/smithers/agent/harness-detect/src")
 const { detectHarnessesWith } = await import(resolve(hostPackage, "Detect.ts"))
 const { parseVersionLine } = await import(resolve(hostPackage, "Probe.ts"))
-const { harnessModelSpec } = await import(resolve(hostPackage, "Detectors.ts"))
+const { harnessModels, harnessModelSpec } = await import(resolve(hostPackage, "Detectors.ts"))
 const { HarnessSchema } = await import(resolve("packages/rpc/src/LocalApp.ts"))
 const executable = resolve(process.argv[2])
 
@@ -84,6 +84,17 @@ for (const id of [...ids, "opencode-kimi", "opencode-cerebras", "unknown"]) {
   const response = Bun.spawnSync([executable, "harness", "model-spec", id])
   assert.equal(response.exitCode, 0, response.stderr.toString())
   assert.deepEqual(JSON.parse(response.stdout.toString()), harnessModelSpec(id) ?? null)
+  const listing = harnessModels(id)?.list
+  if (listing !== undefined) {
+    const [binary, ...args] = listing
+    const path = `/fixture/.local/bin/${binary}`
+    const provider = args[1] ?? "provider"
+    const model = `${provider}/allowed-model`
+    const fixture = {home: "/fixture", files: [path], model_lists: [{ name: [path, ...args].join(" "), value: model }]}
+    const models = Bun.spawnSync([executable, "harness", "models", id, "--fixture"], { stdin: Buffer.from(JSON.stringify(fixture)) })
+    assert.equal(models.exitCode, 0, models.stderr.toString())
+    assert.deepEqual(JSON.parse(models.stdout.toString()), [model])
+  }
 }
 
 console.log(`Compared ${cases} native harness tables with the pinned Smithers detector and RPC schema.`)

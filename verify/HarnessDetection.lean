@@ -75,7 +75,7 @@ theorem clipped_display_text_respects_the_width (widths : List Nat) (budget : Na
 theorem clipping_never_emits_half_of_a_scalar (units budget : Nat) (tail : List Nat) (h : budget < units) :
     clip budget (units :: tail) = [] := by simp [clip, Nat.not_le_of_gt h]
 
-/-- `step_version_probe` checks time and capacity before appending, with a
+/-- `step_probe` checks time and capacity before appending, with a
     monotone injected clock and a finite read from the native pipe. -/
 def capture (limit deadline used chunk elapsed : Nat) : Option Nat :=
   if elapsed < deadline && chunk ≤ limit - used then some (used + chunk) else none
@@ -103,5 +103,46 @@ theorem exit_failure_discards_capture (eof : Bool) (data : String) :
 
 theorem partial_capture_is_not_published (success : Bool) (data : String) :
     publish false success data = none := by simp [publish]
+
+inductive ProviderKey
+  | opencode | anthropic | openai | gemini | google | kimi | cerebras | openrouter | unrelated
+  deriving DecidableEq
+
+inductive ModelCatalog
+  | all | kimi | cerebras | unavailable
+  deriving DecidableEq
+
+/-- `model_list_spec` selects the only provider keys the host can append to
+    the base version environment before executing a model list probe. -/
+def credentials : ModelCatalog → List ProviderKey
+  | .all => [.opencode, .anthropic, .openai, .gemini, .google, .kimi, .cerebras, .openrouter]
+  | .kimi => [.kimi]
+  | .cerebras => [.cerebras]
+  | .unavailable => []
+
+theorem list_probe_never_adds_unrelated_credentials (catalog : ModelCatalog) :
+    .unrelated ∉ credentials catalog := by cases catalog <;> decide
+
+theorem scoped_kimi_only_adds_kimi_credentials (key : ProviderKey) (allowed : key ∈ credentials .kimi) :
+    key = .kimi := by simpa [credentials] using allowed
+
+theorem scoped_cerebras_only_adds_cerebras_credentials (key : ProviderKey) (allowed : key ∈ credentials .cerebras) :
+    key = .cerebras := by simpa [credentials] using allowed
+
+/-- `parse_model_listing` computes the syntax, provider, and secret-match
+    verdicts on each sanitized line. The result is capped after deduplication. -/
+def admit (valid correctProvider echoesSecret : Bool) : Bool := valid && correctProvider && !echoesSecret
+
+theorem published_model_is_valid_and_does_not_echo_an_injected_key (valid chosen echo : Bool)
+    (accepted : admit valid chosen echo = true) : valid = true ∧ chosen = true ∧ echo = false := by
+  simp [admit] at accepted
+  exact ⟨accepted.1.1, accepted.1.2, accepted.2⟩
+
+def catalog (uniqueModels : List String) : List String := uniqueModels.take 4096
+
+theorem model_listing_bounds_published_ids (uniqueModels : List String) :
+    (catalog uniqueModels).length ≤ 4096 := by
+  simp only [catalog, List.length_take]
+  exact Nat.min_le_left _ _
 
 end Smithers.HarnessDetection

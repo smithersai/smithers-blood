@@ -128,7 +128,7 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 ## Detect installed harnesses
 
-`harness detect` reports the twelve harness rows in Smithers RPC order, including the executable, version, local account signal, launch arguments, and model suggestions. Binary search uses configured absolute directories. Version probes run concurrently with a three-second timeout and an allowlisted environment per executable. `harness model-spec ID` returns the executable name and model flag used by that harness. `harness detect --fixture` reads synthetic host facts from stdin for interoperability testing.
+`harness detect` reports the twelve harness rows in Smithers RPC order, including the executable, version, local account signal, launch arguments, and model suggestions. Binary search uses configured absolute directories. Version probes run concurrently with a three-second timeout and an allowlisted environment per executable. `harness model-spec ID` returns the executable name and model flag used by that harness. `harness models ID` runs the locally installed OpenCode listing command for `opencode`, `opencode-kimi`, or `opencode-cerebras`. Model discovery adds the configured provider's allowlisted credentials, caps capture at 256 KiB and ten seconds, and returns up to 4,096 unique model IDs. `harness detect --fixture` and `harness models ID --fixture` read synthetic host facts from stdin for interoperability testing.
 
 ## Store workflow artifacts
 
@@ -702,7 +702,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `AgentModelCompilation.lean` models retention of the first compiler receipt, matching source digests, and in-frame correction after a confirmed compiler rejection. Seed 81397 exercises the correction gate. The native fixture aborts the receipt write and verifies that execution stays behind the gate. The gVisor fixture re-asks after a real compiler error and replays the repaired cell from the journal.
 
-`HarnessDetection.lean` models absolute binary precedence, credential read admission, the version-probe environment allowlist, UTF-16 display bounds, and bounded capture through successful exit. Seed 81431 exercises version ordering and sanitization and generates 144 comparisons with the pinned Smithers detector and RPC schema. The native fixture verifies parallel execution, probe timeout and reaping, oversized output, account metadata, and provider key isolation using local test executables.
+`HarnessDetection.lean` models absolute binary precedence, credential read admission, probe environment allowlists, UTF-16 display bounds, bounded capture through successful exit, and model ID admission. Seed 81431 exercises version ordering and sanitization and generates 144 comparisons with the pinned Smithers detector and RPC schema. Seed 81503 exercises model order, provider filtering, deduplication, and credential containment. The native fixture checks parallel execution, timeout and reaping, oversized output, account metadata, and all three OpenCode listing modes using local test executables.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

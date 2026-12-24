@@ -4,12 +4,20 @@ priv const max_config_bytes: u64 = 1024 * 1024;
 priv const max_version_bytes: u64 = 8192;
 priv const max_version_ns: u64 = 3000000000;
 
+priv struct HarnessProbe {
+    args: Vec<str>,
+    limit: u64,
+    timeout_ns: u64,
+    stderr: std.sys.Stream,
+}
+
 pub service HarnessHost {
     fn variable(key: str) -> Option<str>;
     fn entries(path: str) -> Vec<str>;
     fn regular(path: str) -> bool;
     fn read(path: str) -> Option<str>;
     fn versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>>;
+    fn model_list(path: str, args: Vec<str>, environment: Vec<str>) -> Option<str>;
 }
 
 pub fn system_config() -> HostConfig needs { std.sys.Env } {
@@ -39,7 +47,16 @@ pub layer HarnessHost.Native: HarnessHost needs { std.sys.Env, std.sys.Fs, std.s
     }
 
     fn versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>> {
-        probe_versions(paths, environment)
+        capture_probes(paths, environment, HarnessProbe {
+            args: ["--version"], limit: max_version_bytes, timeout_ns: max_version_ns, stderr: .MergeStdout,
+        })
+    }
+
+    fn model_list(path: str, args: Vec<str>, environment: Vec<str>) -> Option<str> {
+        let captured = capture_probes([path.clone()], environment, HarnessProbe {
+            args: args.clone(), limit: 256 * 1024, timeout_ns: 10000000000, stderr: .Null,
+        })
+        captured[0].clone()
     }
 }
 
@@ -58,7 +75,7 @@ priv fn native_version_entries(path: str) -> Vec<str> needs { std.os.Libc } fail
     []
 }
 
-priv struct VersionProbe {
+priv struct PendingProbe {
     child: std.sys.IoChild,
     slot: u64,
     began: u64,
@@ -66,41 +83,41 @@ priv struct VersionProbe {
     eof: bool = false,
 }
 
-priv fn start_version_probe(path: str, environment: Vec<str>, slot: u64) -> Option<VersionProbe>
+priv fn start_probe(path: str, environment: Vec<str>, spec: HarnessProbe, slot: u64) -> Option<PendingProbe>
     needs { std.sys.Process, std.sys.Clock } {
     let command = std.sys.command(path)
-    std.sys.arg(mut command, "--version")
+    for arg in spec.args { std.sys.arg(mut command, arg) }
     command.env = .Some(environment.clone())
-    command.timeout_ns = max_version_ns
+    command.timeout_ns = spec.timeout_ns
     let began = std.sys.Clock.now()
     try {
         let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+            stdin: .Null, stdout: .Capture, stderr: spec.stderr.clone(), own_group: true, reset_sigpipe: true,
         })?
-        .Some(VersionProbe { child: move child, slot, began, bytes: std.bytes.Bytes.new() })
+        .Some(PendingProbe { child: move child, slot, began, bytes: std.bytes.Bytes.new() })
     } catch { std.sys.IoError { .. } => .None }
 }
 
-priv fn abort_probe(move probe: VersionProbe) needs { std.sys.Process } {
-    let VersionProbe { child, .. } = move probe
+priv fn abort_probe(move probe: PendingProbe) needs { std.sys.Process } {
+    let PendingProbe { child, .. } = move probe
     child.abort()
 }
 
-priv fn step_version_probe(move probe: VersionProbe, mut chunk: std.bytes.Bytes, mut results: Vec<Option<str>>) -> Option<VersionProbe>
+priv fn step_probe(move probe: PendingProbe, spec: HarnessProbe, mut chunk: std.bytes.Bytes, mut results: Vec<Option<str>>) -> Option<PendingProbe>
     needs { std.sys.Process, std.sys.Clock } {
-    let VersionProbe { child, slot, began, bytes, eof } = move probe
+    let PendingProbe { child, slot, began, bytes, eof } = move probe
     let now = std.sys.Clock.now()
     let elapsed = now - std.num.min(now, began)
-    if elapsed >= max_version_ns { child.abort(); return .None }
+    if elapsed >= spec.timeout_ns { child.abort(); return .None }
     if !eof {
         chunk.clear()
-        let read = try { child.read_stdout_within(mut chunk, std.num.min(1000000u64, max_version_ns - elapsed))? } catch {
+        let read = try { child.read_stdout_within(mut chunk, std.num.min(1000000u64, spec.timeout_ns - elapsed))? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => {
-                return .Some(VersionProbe { child: move child, slot, began, bytes: move bytes, eof })
+                return .Some(PendingProbe { child: move child, slot, began, bytes: move bytes, eof })
             },
             std.sys.IoError { .. } => { child.abort(); return .None },
         }
-        if chunk.len() > max_version_bytes - bytes.len() { child.abort(); return .None }
+        if chunk.len() > spec.limit - bytes.len() { child.abort(); return .None }
         bytes.push_bytes(chunk.view_of())
         eof = read == 0
     }
@@ -112,22 +129,22 @@ priv fn step_version_probe(move probe: VersionProbe, mut chunk: std.bytes.Bytes,
             return .None
         }
     }
-    .Some(VersionProbe { child: move child, slot, began, bytes: move bytes, eof })
+    .Some(PendingProbe { child: move child, slot, began, bytes: move bytes, eof })
 }
 
-priv fn probe_versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>> needs { std.sys.Process, std.sys.Clock } {
-    let pending = std.Vec.new_linear<VersionProbe>()
-    let next = std.Vec.new_linear<VersionProbe>()
+priv fn capture_probes(paths: Vec<str>, environment: Vec<str>, spec: HarnessProbe) -> Vec<Option<str>> needs { std.sys.Process, std.sys.Clock } {
+    let pending = std.Vec.new_linear<PendingProbe>()
+    let next = std.Vec.new_linear<PendingProbe>()
     let results = std.Vec.filled<Option<str>>(paths.len(), .None)
     for slot in 0..paths.len() {
-        let .Some(probe) = start_version_probe(paths[slot], environment, slot) else { continue }
+        let .Some(probe) = start_probe(paths[slot], environment, spec, slot) else { continue }
         pending.push_linear(move probe)
     }
     let chunk = std.bytes.Bytes.new()
     while !pending.is_empty_linear() {
         for _ in 0..pending.len_linear() {
             let probe = try { pending.pop_linear()? } catch { std.NotFound {} => break }
-            let .Some(probe) = step_version_probe(move probe, mut chunk, mut results) else { continue }
+            let .Some(probe) = step_probe(move probe, spec, mut chunk, mut results) else { continue }
             next.push_linear(move probe)
         }
         std.mem.swap(mut pending, mut next)
@@ -153,6 +170,7 @@ pub struct HarnessFixture {
     pub files: Vec<str> = [],
     pub contents: Vec<NameValue> = [],
     pub versions: Vec<NameValue> = [],
+    pub model_lists: Vec<NameValue> = [],
 }
 
 priv fn fixture_value(values: Vec<NameValue>, key: str) -> Option<str> {
@@ -182,5 +200,10 @@ pub layer HarnessHost.Fixture(move fixture: HarnessFixture): HarnessHost {
         let values: Vec<Option<str>> = []
         for path in paths { values.push(fixture_value(fixture.versions, path)) }
         move values
+    }
+
+    fn model_list(path: str, args: Vec<str>, _environment: Vec<str>) -> Option<str> {
+        let suffix = std.text.join(args, " ")
+        fixture_value(fixture.model_lists, "$path $suffix")
     }
 }
