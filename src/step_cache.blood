@@ -1,13 +1,16 @@
 namespace smithers.step_cache;
 
 priv const max_safe: u64 = 9007199254740991;
-priv const max_json_bytes: u64 = 4 * 1024 * 1024;
+pub const max_json_bytes: u64 = 4 * 1024 * 1024;
 priv const max_json_nodes: u64 = 100000;
 priv const max_json_depth: u64 = 128;
 priv const max_key_bytes: u64 = 16 * 1024;
 
 @derive(Copy)
-pub enum CacheStoreError { InvalidCache, DecodeFailed, PersistenceFailed { stage: smithers.sqlite.Stage, code: Option<i32> } }
+pub enum CacheStoreError { InvalidCache, DecodeFailed, Constraint { code: i32 }, PersistenceFailed { stage: smithers.sqlite.Stage, code: Option<i32> } }
+
+@derive(Copy)
+pub enum PutOutcome { Inserted, ExistingSame, Conflict }
 
 @derive(std.Json)
 pub struct RecordedBy {
@@ -46,6 +49,10 @@ pub struct CacheEntry {
 
 pub service CacheStore {
     fn get(lookup: Lookup) -> Option<CacheEntry> fails { CacheStoreError };
+    fn put(entry: CacheEntry) -> PutOutcome fails { CacheStoreError };
+    fn import_head(entry: CacheEntry) -> PutOutcome fails { CacheStoreError };
+    fn evict(key: str, fence: Option<RecordedBy>) -> bool fails { CacheStoreError };
+    fn sweep_expired(older_than_ms: u64) -> u64 fails { CacheStoreError };
 }
 
 priv fn valid_key(key: str) -> bool {
@@ -63,6 +70,17 @@ priv fn validated(lookup: Lookup) fails { CacheStoreError } {
     if lookup.recorded_by is .Some(fence) && (!smithers.run_store.durable_identifier(fence.run_id) || fence.event_seq > max_safe) {
         fail CacheStoreError.InvalidCache
     }
+}
+
+priv fn store_failure(err: smithers.sqlite.Error) -> CacheStoreError {
+    if err.stage is .Decode || err.code & 255 == smithers.sqlite.row_too_big { return .DecodeFailed }
+    if err.code & 255 == 19 { return .Constraint { code: err.code } }
+    .PersistenceFailed { stage: err.stage, code: .Some(err.code) }
+}
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    if wall > 0 { wall.to_u64() / 1000000 } else { 0 }
 }
 
 priv fn fresh(recorded_at: u64, now: u64, age: Option<u64>) -> bool {
@@ -106,14 +124,15 @@ priv fn check_json_node(value: std.json.Value, depth: u64, mut left: u64, mut by
     }
 }
 
-priv fn validate_json(raw: str) fails { CacheStoreError } {
-    if !smithers.run_store.paired_json_escapes(raw) { fail CacheStoreError.DecodeFailed }
+priv fn admitted_json(raw: str) -> std.json.Value fails { CacheStoreError } {
+    if raw.len() > max_json_bytes || !smithers.run_store.paired_json_escapes(raw) { fail CacheStoreError.DecodeFailed }
     let value = try { std.json.decode_value_bytes(std.bytes.of_str(raw), max_json_depth + 1)? } catch {
         _ => fail CacheStoreError.DecodeFailed,
     }
     let left = max_json_nodes
     let bytes = max_json_bytes
     check_json_node(value, 0, mut left, mut bytes)?
+    move value
 }
 
 priv fn read_entry(db: smithers.sqlite.Connection, key: str, fence: Option<RecordedBy>) -> Option<CacheEntry>
@@ -138,8 +157,8 @@ priv fn read_entry(db: smithers.sqlite.Connection, key: str, fence: Option<Recor
     if key_digest != key || !smithers.run_store.durable_identifier(recorded_run_id) || smithers.sqlite.next(stmt)? {
         fail CacheStoreError.DecodeFailed
     }
-    validate_json(result)?
-    validate_json(meta)?
+    let _ = admitted_json(result)?
+    let _ = admitted_json(meta)?
     .Some(CacheEntry { key_digest: move key_digest, result: move result, meta: move meta, created_at_ms,
         recorded_run_id: move recorded_run_id, recorded_event_seq })
 }
@@ -161,15 +180,34 @@ priv fn read_cache(path: str, mode: smithers.sqlite.OpenMode, lookup: Lookup, no
 pub layer CacheStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): CacheStore
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } {
     fn get(lookup: Lookup) -> Option<CacheEntry> fails { CacheStoreError } {
-        if mode is .Writer { fail CacheStoreError.InvalidCache }
         validated(lookup)?
-        let wall = if lookup.max_age_ms.is_some() { std.sys.Clock.wall().ns } else { 0 }
-        let now = if wall > 0 { wall.to_u64() / 1000000 } else { 0 }
+        let now = if lookup.max_age_ms.is_some() { clock_ms() } else { 0 }
         try { read_cache(path, mode, lookup, now)? } catch {
-            smithers.sqlite.Error { stage, code } => {
-                if stage is .Decode || code & 255 == smithers.sqlite.row_too_big { fail CacheStoreError.DecodeFailed }
-                fail CacheStoreError.PersistenceFailed { stage, code: .Some(code) }
-            },
+            smithers.sqlite.Error { stage, code } => fail store_failure(smithers.sqlite.Error { stage, code }),
+            std.sys.IoError { .. } => fail CacheStoreError.PersistenceFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn put(entry: CacheEntry) -> PutOutcome fails { CacheStoreError } { put_sqlite(path, mode, entry, true)? }
+
+    fn import_head(entry: CacheEntry) -> PutOutcome fails { CacheStoreError } { put_sqlite(path, mode, entry, false)? }
+
+    fn evict(key: str, fence: Option<RecordedBy>) -> bool fails { CacheStoreError } {
+        if !(mode is .Writer) { fail CacheStoreError.InvalidCache }
+        validated(Lookup { key_digest: key.clone(), recorded_by: fence.clone() })?
+        try { evict_head(path, key, fence)? } catch {
+            smithers.sqlite.Error { stage, code } => fail store_failure(smithers.sqlite.Error { stage, code }),
+            std.sys.IoError { .. } => fail CacheStoreError.PersistenceFailed { stage: .Filesystem, code: .None },
+        }
+    }
+
+    fn sweep_expired(older_than_ms: u64) -> u64 fails { CacheStoreError } {
+        if !(mode is .Writer) || older_than_ms > max_safe { fail CacheStoreError.InvalidCache }
+        let now = clock_ms()
+        let floor = now - std.num.min(now, older_than_ms)
+        try { sweep_heads(path, floor)? } catch {
+            smithers.sqlite.Error { stage, code } => fail store_failure(smithers.sqlite.Error { stage, code }),
             std.sys.IoError { .. } => fail CacheStoreError.PersistenceFailed { stage: .Filesystem, code: .None },
             _ => ?,
         }

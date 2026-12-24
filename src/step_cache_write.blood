@@ -1,0 +1,104 @@
+namespace smithers.step_cache;
+
+priv fn put_sqlite(path: str, mode: smithers.sqlite.OpenMode, candidate: CacheEntry, record: bool) -> PutOutcome
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { CacheStoreError } {
+    if !(mode is .Writer) || !valid_key(candidate.key_digest) || !smithers.run_store.durable_identifier(candidate.recorded_run_id) ||
+        candidate.created_at_ms > max_safe || candidate.recorded_event_seq > max_safe { fail CacheStoreError.InvalidCache }
+    let entry = candidate.clone()
+    try {
+        entry.result = smithers.canonical.encode(admitted_json(candidate.result)?)?
+        entry.meta = smithers.canonical.encode(admitted_json(candidate.meta)?)?
+    } catch { _ => fail CacheStoreError.InvalidCache }
+    try { write_cache(path, entry, record)? } catch {
+        smithers.sqlite.Error { stage, code } => fail store_failure(smithers.sqlite.Error { stage, code }),
+        std.sys.IoError { .. } => fail CacheStoreError.PersistenceFailed { stage: .Filesystem, code: .None },
+        _ => ?,
+    }
+}
+
+priv fn insert_entry(db: smithers.sqlite.Connection, entry: CacheEntry, record: bool) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, CacheStoreError } {
+    let (table, conflict) = if record { ("flows_step_cache_recorded", "key_digest, recorded_run_id, recorded_event_seq") }
+        else { ("flows_step_cache", "key_digest") }
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.$table
+        (key_digest, result_json, meta_json, created_at_ms, recorded_run_id, recorded_event_seq)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT ($conflict) DO NOTHING RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(entry.key_digest.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(entry.result.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(entry.meta.clone()))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(entry.created_at_ms))?
+    smithers.sqlite.bind_text(stmt, 5, .Some(entry.recorded_run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 6, .Some(entry.recorded_event_seq))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail CacheStoreError.DecodeFailed }
+    true
+}
+
+priv fn same_record(left: CacheEntry, right: CacheEntry) -> bool {
+    left.result == right.result && left.meta == right.meta && left.created_at_ms == right.created_at_ms
+}
+
+test "an immutable cache provenance compares result metadata and timestamp" (seed: u64, mut tape: std.Tape) {
+    let bits = tape.pick(8)
+    let expected = CacheEntry { key_digest: "key", result: "null", meta: "{}", created_at_ms: 9,
+        recorded_run_id: "test", recorded_event_seq: 1 }
+    let changed = CacheEntry { key_digest: "key", result: if bits & 1 == 1 { "false" } else { "null" },
+        meta: if bits & 2 == 2 { "[]" } else { "{}" }, created_at_ms: if bits & 4 == 4 { 10 } else { 9 },
+        recorded_run_id: "test", recorded_event_seq: 1 }
+    assert same_record(expected, changed) == (bits == 0)
+}
+
+priv fn write_cache(path: str, entry: CacheEntry, record: bool) -> PutOutcome
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { CacheStoreError, smithers.sqlite.Error, std.sys.IoError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, 9 * 1024 * 1024)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    if record && !insert_entry(db, entry, true)? {
+        let fence = RecordedBy { run_id: entry.recorded_run_id.clone(), event_seq: entry.recorded_event_seq }
+        let .Some(old) = read_entry(db, entry.key_digest, .Some(move fence))? else { fail CacheStoreError.DecodeFailed }
+        if !same_record(old, entry) { return .Conflict }
+    }
+    let outcome: PutOutcome = if insert_entry(db, entry, false)? { .Inserted } else {
+        let .Some(head) = read_entry(db, entry.key_digest, .None)? else { fail CacheStoreError.DecodeFailed }
+        if head.result == entry.result { .ExistingSame } else { .Conflict }
+    }
+    // A fresh provenance records the event's own result even when it differs from the head.
+    smithers.sqlite.execute(db, "COMMIT")?
+    outcome
+}
+
+priv fn evict_head(path: str, key: str, fence: Option<RecordedBy>) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { smithers.sqlite.Error, std.sys.IoError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    let guard = if fence.is_some() { "AND recorded_run_id = ?2 AND recorded_event_seq = ?3" } else { "" }
+    let stmt = smithers.sqlite.prepare(db, "DELETE FROM main.flows_step_cache WHERE key_digest = ?1 $guard RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(key.clone()))?
+    if fence is .Some(provenance) {
+        smithers.sqlite.bind_text(stmt, 2, .Some(provenance.run_id.clone()))?
+        smithers.sqlite.bind_natural(stmt, 3, .Some(provenance.event_seq))?
+    }
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail smithers.sqlite.Error { stage: .Decode, code: 20 } }
+    true
+}
+
+priv fn sweep_heads(path: str, floor: u64) -> u64 needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, CacheStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    let stmt = smithers.sqlite.prepare(db, "DELETE FROM main.flows_step_cache WHERE created_at_ms < ?1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_natural(stmt, 1, .Some(floor))?
+    if smithers.sqlite.next(stmt)? { fail CacheStoreError.DecodeFailed }
+    let count = smithers.sqlite.prepare(db, "SELECT changes()")?
+    defer smithers.sqlite.finalize(move count)?
+    if !smithers.sqlite.next(count)? { fail CacheStoreError.DecodeFailed }
+    let .Some(deleted) = smithers.sqlite.natural(count, 0)? else { fail CacheStoreError.DecodeFailed }
+    if smithers.sqlite.next(count)? { fail CacheStoreError.DecodeFailed }
+    deleted
+}

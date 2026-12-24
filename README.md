@@ -185,7 +185,9 @@ printf '%s\n' '{"keyDigest":"KEY","recordedBy":{"runId":"RUN","eventSeq":4},"max
   | dist/smithers-blood step-cache get /absolute/path/to/engine.sqlite --json
 ```
 
-Omit `recordedBy` to read the mutable cache head. A lookup with a provenance reads the exact ledger row when present and consults the head only when that row is absent. An expired ledger row is a miss. The reader uses one SQLite snapshot and preserves the bounded, inert result and metadata JSON. Cache writes and shared caches remain open.
+Omit `recordedBy` to read the mutable cache head. A lookup with a provenance reads the exact ledger row when present and consults the head only when that row is absent. An expired ledger row is a miss. The reader uses one SQLite snapshot and preserves the bounded, inert result and metadata JSON.
+
+`step-cache put STATE --json < entry.json` records immutable provenance and arbitrates the mutable head in one transaction. The input is a cache entry with `keyDigest`, `result`, `meta`, `createdAtMs`, `recordedRunId`, and `recordedEventSeq`. `import-head` takes the same input and changes only the mutable head. `evict` reads a `keyDigest` and optional `ifRecordedBy` with `runId` and `eventSeq`. `sweep-expired` reads `olderThanMs` and removes expired heads while preserving recorded history. Shared caches and reference-aware ledger reclamation remain open.
 
 ## Replay committed journal entries
 
@@ -387,6 +389,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `EffectBoundary.lean` models `merge_route` after effect identity normalization and sequence sorting. The model admits exact duplicates and one forward terminal transition. The SQLite fixture covers generated histories, malformed evidence, conflicting results, and suffixes beyond the retained-history and page limits.
 
 `CacheRead.lean` models the provenance priority in `read_cache` and the inclusive age cutoff in `fresh`. The fixtures use the pinned head and ledger layout and exercise stale provenance, corrupt and oversized JSON, and concurrent WAL reads.
+
+`CacheWrite.lean` models immutable provenance arbitration in `write_cache`. It distinguishes a conflicting provenance from a conflicting head and preserves the ledger on a head-only import. Native tests exercise canonical entries, fenced eviction, preservation during a sweep, rollback after a rejected head insertion, and simultaneous writers.
 
 `JournalAppend.lean` models `next_sequence` and the decision order in `write_durable` and `append_in`. It proves monotonic allocation above active and retired floors, fence precedence, and preservation of stored content on retries, conflicts, and failed writes. The model assumes the SQL queries return the correct floors and identity match, the compacted fingerprint identifies the same canonical content, and SQLite provides atomic transactions. The native tests exercise competing writers, retention floors, and rollback after a trigger rejects publication.
 

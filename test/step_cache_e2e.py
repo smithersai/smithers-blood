@@ -32,16 +32,7 @@ def row(key, result, created, run, seq):
 with tempfile.TemporaryDirectory(prefix="smithers-step-cache-") as scratch:
     path = Path(scratch).resolve() / "cache.sqlite"
     with sqlite3.connect(path) as writer:
-        columns = """
-            key_digest TEXT NOT NULL CHECK (length(key_digest) > 0),
-            result_json TEXT NOT NULL CHECK (json_valid(result_json)),
-            meta_json TEXT NOT NULL CHECK (json_valid(meta_json)),
-            created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer' AND created_at_ms BETWEEN 0 AND 9007199254740991),
-            recorded_run_id TEXT NOT NULL CHECK (length(recorded_run_id) > 0),
-            recorded_event_seq INTEGER NOT NULL CHECK (typeof(recorded_event_seq) = 'integer' AND recorded_event_seq BETWEEN 0 AND 9007199254740991)
-        """
-        writer.execute(f"CREATE TABLE flows_step_cache ({columns}, PRIMARY KEY (key_digest))")
-        writer.execute(f"CREATE TABLE flows_step_cache_recorded ({columns}, PRIMARY KEY (key_digest, recorded_run_id, recorded_event_seq))")
+        writer.executescript((Path(__file__).with_name("fixtures") / "step_cache.sql").read_text())
         stamp = time.time_ns() // 1_000_000
         old = "archive-雪\n\u0001"
         writer.execute("INSERT INTO flows_step_cache VALUES (?, ?, ?, ?, ?, ?)", row("compile_1", {"new": True}, stamp + 10000, "new", 22))
