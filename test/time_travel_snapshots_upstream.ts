@@ -188,7 +188,29 @@ try {
         await store(store => store.archivedAt(runId, seq, generation)))
     }
   }
-  console.log(`Matched the pinned time-travel schema and archive upgrade, 51 snapshot queries over JS and Blood writes, and 25 lineage queries including native child evidence, and 48 frame-history and archive queries with seed ${seed}.`)
+  const forkFrame = {lineageId: "lineage", seq: 42}
+  const parentId = "reserved:雪"
+  const jsReservation = await store(store => store.nextForkId(parentId, forkFrame))
+  assert.equal(jsReservation, `${parentId}:fork:42:1`)
+  const nativeReservation = native(blood, ["time-travel", "reserve-fork"], {runId: parentId, frame: forkFrame})
+  assert.equal(nativeReservation, `${parentId}:fork:42:2`)
+  {
+    using sql = new Database(blood)
+    sql.query("UPDATE flows_time_travel_fork_intents SET reserved_at_ms=100,reclaimed_at_ms=9007199254740989 WHERE parent_run_id=?")
+      .run(parentId)
+  }
+  const early = native(blood, ["time-travel", "abandon-forks"], {staleBeforeMs: 0})
+  assert.deepEqual(early.map(intent => intent.childRunId), [jsReservation, nativeReservation])
+  assert.deepEqual(early.map(intent => intent.reclaimedAtMs), [9007199254740990, 9007199254740990])
+  const claimed = await store(store => store.abandonForkIntents(0))
+  assert.deepEqual(claimed.map(intent => intent.childRunId), [jsReservation, nativeReservation])
+  assert.deepEqual(claimed.map(intent => intent.reclaimedAtMs), [9007199254740991, 9007199254740991])
+  assert.equal(native(blood, ["time-travel", "forget-fork"], {childRunId: jsReservation, reclaimedAtMs: early[0].reclaimedAtMs}), false)
+  assert.equal(native(blood, ["time-travel", "forget-fork"], {childRunId: jsReservation, reclaimedAtMs: claimed[0].reclaimedAtMs}), true)
+  await store(store => store.forgetForkIntent(nativeReservation, claimed[1].reclaimedAtMs))
+  assert.deepEqual(native(blood, ["time-travel", "abandon-forks"], {staleBeforeMs: 0}), [])
+  assert.equal(await store(store => store.nextForkId(parentId, forkFrame)), `${parentId}:fork:42:3`)
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, and cross-runtime fork reservations with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
