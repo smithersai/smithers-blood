@@ -1,0 +1,62 @@
+namespace smithers.time_travel;
+
+priv fn fork_state_in(db: smithers.sqlite.Connection, run_id: str) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT run.state_json FROM main.flows_runs AS run
+        WHERE run.run_id=? AND EXISTS (
+          SELECT 1 FROM main.flows_time_travel_edges AS edge
+          WHERE edge.child_run_id=run.run_id AND edge.kind IN ('fork','child')
+        )
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    smithers.sqlite.text(stmt, 0, smithers.canonical.max_input_bytes)?
+}
+
+priv fn prefix_state(db: smithers.sqlite.Connection, run_id: str, frame: Frame, inherited: bool) -> Option<std.json.Value>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, SnapshotStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT payload_json FROM main.flows_journal_events
+        WHERE run_id=?1 AND seq<=?2 AND event_type='flows.engine.run-decision'
+          AND (?4=1 OR json_extract(meta_json,'$.lineageId') IS NULL OR json_extract(meta_json,'$.lineageId')=?3)
+        ORDER BY seq ASC LIMIT 100001
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(frame.seq))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(frame.lineage_id.clone()))?
+    smithers.sqlite.bind_integer(stmt, 4, if inherited { 1i64 } else { 0i64 })?
+    let state: Option<std.json.Value> = .None
+    let scanned = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if scanned == history_row_budget { fail SnapshotStoreError.ResourceLimit }
+        scanned += 1
+        let .Some(body) = smithers.sqlite.text(stmt, 0, smithers.canonical.max_input_bytes)? else {
+            fail SnapshotStoreError.DecodeFailed
+        }
+        let decision = try { smithers.canonical.parse(body)? } catch { _ => fail SnapshotStoreError.DecodeFailed }
+        if decision.get_view("state") is .Some(next) { state = .Some(next.to_owned()) }
+    }
+    move state
+}
+
+priv fn state_at_frame(path: str, run: str, frame: Frame) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { smithers.sqlite.Error, std.sys.IoError, SnapshotStoreError } {
+    if !frame_valid(run, frame) { fail SnapshotStoreError.InvalidFrame }
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let current = fork_state_in(db, run)?
+    let previous = prefix_state(db, run, frame, current.is_some())?
+    smithers.sqlite.execute(db, "COMMIT")?
+    let .Some(state) = previous else { return .None }
+    let value = if current is .Some(json) {
+        let fork = try { smithers.canonical.parse(json)? } catch { _ => fail SnapshotStoreError.DecodeFailed }
+        restore_fork_origins(state, fork)?
+    } else { state.clone() }
+    try { .Some(smithers.canonical.encode(value)?) } catch { _ => fail SnapshotStoreError.DecodeFailed }
+}

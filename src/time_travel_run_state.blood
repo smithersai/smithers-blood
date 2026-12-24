@@ -1,0 +1,126 @@
+namespace smithers.time_travel;
+
+priv fn matches_run_number(value: std.json.Value, schema: std.json.Value, integer: bool) -> bool {
+    let .Number { value: number } = value else { return false }
+    let decimal = try { smithers.json_decimal(number.text)? } catch { smithers.JsonNumberError {} => return false }
+    if decimal == "null" { return false }
+    if integer {
+        let num = try { std.json.decode<i64>(decimal)? } catch { std.json.Bad { .. } => return false }
+        if num < -9007199254740991 || num > 9007199254740991 { return false }
+    }
+    if schema.get_view("minimum") is .Some(minimum) && minimum is .Number { value: bound } {
+        let low = try { std.json.decode<f64>(bound.text)? } catch { std.json.Bad { .. } => return false }
+        let actual = try { std.json.decode<f64>(decimal)? } catch { std.json.Bad { .. } => return false }
+        if actual < low { return false }
+    }
+    true
+}
+
+priv fn matches_run_string(value: std.json.Value, schema: std.json.Value) -> bool {
+    let .Str { value: text } = value else { return false }
+    let length = std.utf16.utf8_to_utf16(text).len()
+    for key in ["minLength", "maxLength"] {
+        if schema.get_view(key) is .Some(bound) && bound is .Number { value: limit } {
+            let units = try { std.json.decode<u64>(limit.text)? } catch { std.json.Bad { .. } => return false }
+            if key == "minLength" && length < units { return false }
+            if key == "maxLength" && length > units { return false }
+        }
+    }
+    true
+}
+
+priv fn project_run_object(value: std.json.Value, schema: std.json.Value) -> Option<std.json.Value> {
+    if !(value is .Object { .. }) { return .None }
+    if schema.get_view("required") is .Some(.List { items }) {
+        for item in std.buf.view_of(items) {
+            let .Str { value: key } = item else { return .None }
+            if value.get_view(key).is_none() { return .None }
+        }
+    }
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return .Some(value.clone()) }
+    let names = std.buf.view_of(keys)
+    let shapes = std.buf.view_of(values)
+    let projected = std.json.object()
+    for index in 0..names.len() {
+        let key = names[index]
+        let .Some(member) = value.get_view(key) else { continue }
+        let .Some(field) = project_run_value(member, shapes[index]) else { return .None }
+        projected.push(key, field)
+    }
+    .Some(projected.finish())
+}
+
+// This evaluator reads only the generated, acyclic v1 schema. Unknown
+// fields on structs are projected away, as Effect's decoder projects them.
+priv fn project_run_value(value: std.json.Value, schema: std.json.Value) -> Option<std.json.Value> {
+    if schema.get_view("anyOf") is .Some(.List { items }) {
+        for variant in std.buf.view_of(items) {
+            if project_run_value(value, variant) is .Some(projected) { return .Some(move projected) }
+        }
+        return .None
+    }
+    if schema.get_view("enum") is .Some(.List { items }) {
+        let normalized = try { smithers.canonical.encode(value)? } catch {
+            smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+                smithers.canonical.CanonicalError.NonFinite | smithers.canonical.CanonicalError.ResourceLimit => return .None,
+        }
+        let equal = false
+        for allowed in std.buf.view_of(items) {
+            let expected = try { smithers.canonical.encode(allowed)? } catch {
+                smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+                    smithers.canonical.CanonicalError.NonFinite | smithers.canonical.CanonicalError.ResourceLimit => return .None,
+            }
+            if expected == normalized { equal = true }
+        }
+        if !equal { return .None }
+    }
+    let .Some(.Str { value: kind }) = schema.get_view("type") else { return .Some(value.clone()) }
+    match kind {
+        "object" => project_run_object(value, schema),
+        "array" => {
+            let .List { items } = value else { return .None }
+            let .Some(shape) = schema.get_view("items") else { return .None }
+            let projected = std.buf.new<std.json.Value>()
+            for item in std.buf.view_of(items) {
+                let .Some(element) = project_run_value(item, shape) else { return .None }
+                std.buf.push(mut projected, move element)
+            }
+            .Some(std.json.Value.List { items: move projected })
+        },
+        "integer" | "number" => if matches_run_number(value, schema, kind == "integer") { .Some(value.clone()) } else { .None },
+        "string" => if matches_run_string(value, schema) { .Some(value.clone()) } else { .None },
+        "boolean" => if value is .Bool { .. } { .Some(value.clone()) } else { .None },
+        "null" => if value is .Null { .Some(value.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn restore_fork_origins(historical: std.json.Value, current: std.json.Value) -> std.json.Value
+    fails { SnapshotStoreError } {
+    let schema = try { smithers.canonical.parse(run_state_schema)? } catch { _ => fail SnapshotStoreError.DecodeFailed }
+    let .Some(pinned) = project_run_value(current, schema) else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(origins) = pinned.get_view("forkKeyRunIds") else { return historical.clone() }
+    let .Some(payload) = pinned.get_view("payload") else { fail SnapshotStoreError.DecodeFailed }
+    let .Some(projected) = project_run_value(historical, schema) else { fail SnapshotStoreError.DecodeFailed }
+    let .Object { keys, values } = projected else { fail SnapshotStoreError.DecodeFailed }
+    let parent = pinned.get_view("parentExecutionId")
+    let merged = std.json.object()
+    for index in 0..keys.len() {
+        let key = keys[index]
+        if key == "forkKeyRunIds" || key == "payload" || (key == "parentExecutionId" && parent.is_some()) { continue }
+        merged.push(key, values[index])
+    }
+    merged.push("forkKeyRunIds", origins)
+    merged.push("payload", payload)
+    if parent is .Some(id) { merged.push("parentExecutionId", id) }
+    merged.finish()
+}
+
+test "fork state restores immutable origins while preserving the historical flow" (seed: u64, mut tape: std.Tape) {
+    let sample = tape.pick(1000)
+    let current = "{\"version\":1,\"flowName\":\"current\",\"payload\":{\"seed\":$sample},\"forkKeyRunIds\":[\"origin\"],\"parentExecutionId\":\"parent\"}"
+    let old = "{\"version\":1,\"flowName\":\"historical\",\"payload\":null,\"forkKeyRunIds\":[\"previous\"],\"parentExecutionId\":\"old-parent\",\"unknown\":1}"
+    let out = restore_fork_origins(smithers.canonical.parse(old)?, smithers.canonical.parse(current)?)?
+    let actual = smithers.canonical.encode(out)?
+    assert actual == "{\"flowName\":\"historical\",\"forkKeyRunIds\":[\"origin\"],\"parentExecutionId\":\"parent\",\"payload\":{\"seed\":$sample},\"version\":1}"
+}

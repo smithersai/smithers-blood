@@ -210,7 +210,52 @@ try {
   await store(store => store.forgetForkIntent(nativeReservation, claimed[1].reclaimedAtMs))
   assert.deepEqual(native(blood, ["time-travel", "abandon-forks"], {staleBeforeMs: 0}), [])
   assert.equal(await store(store => store.nextForkId(parentId, forkFrame)), `${parentId}:fork:42:3`)
-  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, and cross-runtime fork reservations with seed ${seed}.`)
+  const runState = (i: number) => ({
+    version: 1, flowName: "source-雪", payload: {input: i}, parentExecutionId: "old-parent",
+    result: [i, null], maxRounds: 1, onParentExit: "detach",
+    capabilityCeilings: [[{action: "fs:read", resource: "📂", private: true}]],
+    retryFrom: {source: "origin", boundaries: ["before"], private: true},
+    failure: {tag: "test", message: "detail", attempts: 1.25, retryable: false, private: true},
+    failureSites: [null, {executionId: "old-parent", attempts: 1, private: true}],
+    cancellation: {interruptedAtMs: 1.75, private: true}, private: true,
+  })
+  {
+    using sql = new Database(blood)
+    const edge = sql.query("INSERT INTO flows_time_travel_edges (parent_run_id,parent_seq,child_run_id,kind,attached) VALUES ('origin',5,?,?,1)")
+    const runRow = sql.query("INSERT INTO flows_runs (run_id,status,created_at_ms,state_json) VALUES (?,'pending',0,?)")
+    const event = sql.query(`INSERT INTO flows_journal_events
+      (run_id,seq,event_id,source_id,source_seq,emitted_at_ms,event_type,payload_json,meta_json)
+      VALUES (?,?,?,'state-seed',?,0,?,?,?)`)
+    for (const runId of ["original-state", "inherited-state", "legacy-state", "child-state"]) {
+      const current = {version: 1, flowName: "fork-current", payload: {fixed: true},
+        ...(runId !== "legacy-state" ? {forkKeyRunIds: ["main-origin", "ext"]} : {}),
+        ...(runId === "inherited-state" ? {parentExecutionId: "current-parent"} : {})}
+      if (runId !== "original-state") {
+        runRow.run(runId, JSON.stringify(current))
+        edge.run(runId, runId === "child-state" ? "child" : "fork")
+      }
+      for (let seq = 1; seq < 22; seq++) {
+        const lineageId = ["a", "b", null][sample() % 3]
+        const body = seq % 4 === 0 ? {} : {
+          state: runId === "original-state" && seq % 3 === 0 ? null : runState(seq),
+        }
+        const kind = seq % 5 === 0 ? "unrelated" : "flows.engine.run-decision"
+        event.run(runId, seq, `${runId}:${seq}`, seq, kind, JSON.stringify(body),
+          JSON.stringify(lineageId === null ? {} : {lineageId}))
+      }
+    }
+  }
+  for (const runId of ["original-state", "inherited-state", "legacy-state", "child-state", "missing"]) {
+    for (const seq of [0, 1, 6, 12, 20]) {
+      for (const lineageId of ["a", "b", "missing"]) {
+        const frame = {lineageId, seq}
+        const encoded = await store(store => store.stateAt(runId, frame))
+        assert.deepEqual(native(blood, ["time-travel", "state-at"], {runId, frame}),
+          encoded === undefined ? {} : {state: JSON.parse(encoded)})
+      }
+    }
+  }
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, and cross-runtime fork reservations with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

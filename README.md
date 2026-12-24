@@ -80,6 +80,8 @@ The `descendants` command accepts the same frame query as `snapshot-at`. It retu
 
 Use `attempts-at` with a frame query to list the attempts that had started by that point. It retains untagged legacy events and inherited history for a recorded fork. Use `archived-at` with `{"runId":"RUN","seq":20}` to check whether that offset was archived. Include `"generation":0` to check just the legacy generation.
 
+Use `state-at` with a frame query to reconstruct the latest recorded run state. The response is `{}` before the first state decision and `{"state":null}` when the decision explicitly recorded null. A retained modern fork keeps its own payload, key origins, and recorded parent when it reads inherited history. Its v1 state fields follow the generated schema from the pinned Smithers Effect codec. This command reads existing run-decision history.
+
 Use `reserve-fork` with a frame query to reserve a child ID. `renew-fork` accepts `{"childRunId":"ID"}` and refreshes an unreclaimed reservation. `abandon-forks` accepts `{"staleBeforeMs":1000}` and returns active cleanup claims, each with a new reclamation stamp. Once the caller has cleaned up a lane, `forget-fork` accepts `{"childRunId":"ID","reclaimedAtMs":1234}` and acknowledges only the current claim. Each command takes `--state state.sqlite --json`. Reservation records survive cleanup so fork IDs stay unique.
 
 ## Run a compiled Blood workflow
@@ -615,6 +617,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`TimeTravelStateHistory.lean` models the inclusive ordered fold in `prefix_state` and the immutable fields merged by `restore_fork_origins`. It assumes the SQLite source provides one ordered journal row per sequence and the generated codec projects the declared v1 fields. Seed 79973 checks immutable origins and 72 queries against a separate prefix fold. The pinned Effect fixture compares 75 queries, including nested state projection and legacy forks.
 
 `TimeTravelForkIntents.lean` models serialized ID reservations in `mint_in`, stamp advancement in `abandon_at`, and acknowledgment fencing in `forget_at`. Seed 79939 exercises ID boundaries. Native tests cover 16 concurrent reservations, equal-cutoff expiry, a clock behind a claim stamp, stale acknowledgments, and rollback at the maximum stamp. The pinned store fixture reserves and acknowledges intents across both runtimes.
 
