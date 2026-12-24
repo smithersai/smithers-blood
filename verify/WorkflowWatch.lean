@@ -49,4 +49,28 @@ theorem timestamps_already_at_ceiling_stay_there (ceiling nanos : Nat) :
     eligible ceiling ceiling nanos = ceiling := by
   simp [eligible]
 
+/-- Each result encodes a successful drive or a recoverable error as none.
+    Cleanup failure carries its optional provider code. This models the ordered
+    scan in ensure_released once the command has published its partial page. -/
+def releaseFault : List (Option (Option Nat)) → Option (Option Nat)
+  | [] => none
+  | some code :: _ => some code
+  | none :: rest => releaseFault rest
+
+theorem release_fault_preserves_first_code (code : Option Nat)
+    (rest : List (Option (Option Nat))) : releaseFault (some code :: rest) = some code := rfl
+
+theorem release_fault_detects_failure_without_provider_code (rest : List (Option (Option Nat))) :
+    releaseFault (some none :: rest) = some none := rfl
+
+theorem release_fault_iff_cleanup_failed (results : List (Option (Option Nat))) :
+    (releaseFault results).isSome = true ↔ ∃ code, some code ∈ results := by
+  induction results with
+  | nil => simp [releaseFault]
+  | cons first remaining hypothesis =>
+    cases first with
+    | none => simpa [releaseFault] using hypothesis
+    | some code =>
+      exact ⟨fun _ => ⟨code, List.mem_cons_self⟩, fun _ => rfl⟩
+
 end Smithers.WorkflowWatch

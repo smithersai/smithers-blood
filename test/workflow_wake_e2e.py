@@ -128,4 +128,34 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-wake-") as scratch:
             AND event_type = 'flows.engine.deferred-consumed'""").fetchone() == (1,)
     assert call(ready, {"after": "x-before-race"}) == {"runs": [], "scanned": 0}
 
-print("Workflow wake paging and drain passed cursor gaps, owner claims, durable timers and signals, cancellation, and per-run failures.")
+    fatal = call(workflow, run("zz-cleanup", "system/wait-for", {"name": "fatal"}))
+    later = call(workflow, run("zzz-next", "system/wait-for", {"name": "later"}))
+    for waiting in (fatal, later):
+        assert call(signal, {"token": waiting["waitingToken"], "value": True})["_tag"] == "Completed"
+    with sqlite3.connect(db) as sql:
+        sql.executescript("""
+            CREATE TRIGGER fail_drain_drive BEFORE INSERT ON flows_journal_events
+            WHEN NEW.run_id = 'zz-cleanup' AND NEW.event_type = 'flows.engine.deferred-consumed'
+            BEGIN SELECT RAISE(ABORT, 'drive failure'); END;
+            CREATE TRIGGER fail_drain_cleanup BEFORE UPDATE ON flows_runs
+            WHEN NEW.run_id = 'zz-cleanup' AND NEW.waiting_reason = 'released'
+            BEGIN SELECT RAISE(ABORT, 'lease release failure'); END;
+        """)
+    with subprocess.Popen(drain, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        stdout, stderr = proc.communicate(json.dumps({"hostId": host, "after": "z-pending"}).encode(), timeout=20)
+        assert proc.returncode == 1, (stdout, stderr)
+        report = json.loads(stdout)
+        assert report["scanned"] == 2 and report["next"] == "zz-cleanup"
+        assert len(report["runs"]) == 1 and report["runs"][0]["error"] == "cleanup_failed"
+        error = json.loads(stderr)
+        assert error["error"] == "persistence_failed" and error["stage"] == "execute"
+        with sqlite3.connect(db) as sql:
+            assert sql.execute("""SELECT status, owner_pid FROM flows_runs
+                WHERE run_id IN ('zz-cleanup', 'zzz-next') ORDER BY run_id""").fetchall() == [
+                ("running", proc.pid), ("suspended", None),
+            ]
+    assert call(drain, {"hostId": host, "after": report["next"]}) == {
+        "runs": [{"runId": "zzz-next", "reason": "event", "status": "completed"}], "scanned": 1,
+    }
+
+print("Workflow drain handled cursor gaps, concurrent claims, waits, cancellation, and fatal lease cleanup.")
