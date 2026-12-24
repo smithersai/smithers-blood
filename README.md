@@ -93,6 +93,16 @@ The store checks the parked question's allow-list and token under the writer loc
 
 A compiled workflow can ask a question with a `system/human-task` step. The step takes `name`, `kind`, and `prompt`, plus optional `options`, `schema`, `allowedPrincipals`, `maxAttempts`, and `timeoutMs`. The workflow returns the current approval token and its deadline when present. The watcher and drain resume the workflow when a timely answer is recorded or its durable clock is due. The answer must be recorded before the deadline. The runner persists each accept or reject decision with the consumed answer. On replay it restores that decision and any rejection message from the engine database. Refused answers open a new token under the original deadline. An accepted answer becomes the step's output. Workflows can reuse a task name with identical question inputs to replay the same answer.
 
+## Evaluate capability policy
+
+```sh
+dist/smithers-blood permission evaluate --json <<'JSON'
+{"capability":{"action":"fs:read","resource":"src/main.blood"},"rulesets":[[{"effect":"allow","pattern":{"action":"fs:read","resource":"src/**"}}]]}
+JSON
+```
+
+The command returns an `allow`, `ask`, or `deny` decision for an exact capability. Matching rules are applied in order. The first ruleset is configured policy, and its effective denial vetoes later rulesets. Private network access requires an explicit `net:private` allow. Filesystem allows must match both the original path and its lexical form when those differ. A restriction can match either. The evaluator denies invalid paths and requests that exceed its cumulative matching budget. The CLI evaluates policy without invoking the capability.
+
 ## Run Blood Code Mode
 
 Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
@@ -472,6 +482,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `AttemptSettlement.lean` models the choice of a typed outcome in `settlement_fields` and the guards and atomic publication in `settle_attempt`. It assumes SQLite preserves the read snapshot through commit and the journal verifies the original start receipt. Native and upstream fixtures exercise terminal replays, aborted settlement, preservation of recorded crossing output, a superseded incarnation, and settlement with a compacted start receipt.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
+
+`PermissionPolicy.lean` checks private-network opt-in, the two path forms, the configured denial veto, the glob progress rank, and the arithmetic used to charge the match budget. The glob language is checked by a separate dynamic-programming implementation, and `test/permission_upstream.ts` compares 512 verdicts with the pinned Smithers permission evaluator using seed 78539.
 
 `JournalFollow.lean` models the exclusive cursor in `follow_sequence`, publication order in `follow_page`, and page budget reduction after a read fails before publishing. It assumes the reader returns committed, ordered records and the output writer reports failure. Native processes test sparse history, exact reconnect, uncommitted writes, compaction, multi-line payloads, and large-page retry.
 

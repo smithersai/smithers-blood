@@ -1,0 +1,120 @@
+namespace smithers.permission;
+
+priv const max_rulesets: u64 = 64;
+priv const max_rules: u64 = 1024;
+priv const max_evaluation_work: u64 = 64 * 1024 * 1024;
+
+@derive(Copy, Eq, std.Json)
+pub enum RuleEffect {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "ask") Ask,
+    @std.Json(rename: "deny") Deny,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Rule {
+    pub effect: RuleEffect,
+    pub pattern: smithers.capability.CapabilityPattern,
+}
+
+@derive(Copy)
+pub enum PermissionError { InvalidCapabilityAction, InvalidResource, PolicyLimit }
+
+pub service Permission {
+    fn evaluate(request: smithers.capability.Capability) -> RuleEffect fails { PermissionError };
+}
+
+pub layer Permission.Rules(move rulesets: Vec<Vec<Rule>>): Permission {
+    fn evaluate(request: smithers.capability.Capability) -> RuleEffect fails { PermissionError } {
+        evaluate_rules(rulesets, request)?
+    }
+}
+
+priv fn validate_rules(rulesets: Vec<Vec<Rule>>) fails { PermissionError } {
+    if rulesets.len() > max_rulesets { fail PermissionError.PolicyLimit }
+    let remaining = max_rules
+    for rules in rulesets {
+        if rules.len() > remaining { fail PermissionError.PolicyLimit }
+        remaining -= rules.len()
+        for rule in rules {
+            if !smithers.capability.is_pattern_action(rule.pattern.action) { fail PermissionError.InvalidCapabilityAction }
+            if !smithers.capability.resource_within_limit(rule.pattern.resource) { fail PermissionError.InvalidResource }
+        }
+    }
+}
+
+priv fn applicable(effect: RuleEffect, pattern: str, action: str) -> bool {
+    smithers.capability.action_selects(pattern, action) &&
+        !(effect is .Allow && action == "net:private" && pattern != action)
+}
+
+priv fn matched(effect: RuleEffect, original: bool, alternate: Option<bool>) -> bool {
+    let .Some(second) = alternate else { return original }
+    if effect is .Allow { original && second } else { original || second }
+}
+
+priv fn final_effect(configured: RuleEffect, last: RuleEffect) -> RuleEffect {
+    if configured is .Deny { .Deny } else { last }
+}
+
+priv fn evaluate_rules(rulesets: Vec<Vec<Rule>>, request: smithers.capability.Capability) -> RuleEffect fails { PermissionError } {
+    if !smithers.capability.is_action(request.action) { fail PermissionError.InvalidCapabilityAction }
+    if !smithers.capability.resource_within_limit(request.resource) { fail PermissionError.InvalidResource }
+    validate_rules(rulesets)?
+    let .Some(forms) = smithers.capability.resource_forms(request.action, request.resource) else { return .Deny }
+    let primary = std.utf16.utf8_to_utf16(request.resource)
+    let alternate: Option<Vec<u16>> = if forms.alternate is .Some(text) { .Some(std.utf16.utf8_to_utf16(text)) } else { .None }
+    let alternate_length = if alternate is .Some(units) { units.len() } else { 0u64 }
+    let configured = RuleEffect.Ask
+    let result = RuleEffect.Ask
+    let budget = max_evaluation_work
+    for index in 0..rulesets.len() {
+        for rule in rulesets[index] {
+            if !applicable(rule.effect, rule.pattern.action, request.action) { continue }
+            let pattern = std.utf16.utf8_to_utf16(rule.pattern.resource)
+            let passes = if rule.pattern.resource.ends_with(" *") { 2u64 } else { 1u64 }
+            let base = 1 + pattern.len() + primary.len() + alternate_length
+            let work = base * passes + pattern.len() * (primary.len() + alternate_length) * passes
+            if work > budget { return .Deny }
+            budget -= work
+            let first = smithers.capability.match_units(pattern, primary)
+            let second: Option<bool> = if alternate is .Some(units) { .Some(smithers.capability.match_units(pattern, units)) } else { .None }
+            if matched(rule.effect, first, second) {
+                result = rule.effect
+                if index == 0 { configured = result }
+            }
+        }
+    }
+    final_effect(configured, result)
+}
+
+test "permission rules preserve configured denial and the last applicable rule" (seed: u64, mut tape: std.Tape) {
+    let effects = [RuleEffect.Allow, RuleEffect.Ask, RuleEffect.Deny]
+    let request = smithers.capability.Capability { action: "net:private", resource: "provider" }
+    let rulesets: Vec<Vec<Rule>> = []
+    let configured = RuleEffect.Ask
+    let expected = RuleEffect.Ask
+    for index in 0..tape.pick(5) {
+        let rules: Vec<Rule> = []
+        let applicable_effects: Vec<RuleEffect> = []
+        for _ in 0..tape.pick(8) {
+            let selector = tape.pick(4)
+            let effect = effects[tape.pick(effects.len())]
+            let action = match selector { 0 => "net:private", 1 => "net:*", 2 => "*", _ => "fs:*" }
+            let same_resource = tape.pick(2) == 0
+            let resource = if same_resource { "provider" } else { "other" }
+            rules.push(Rule { effect, pattern: smithers.capability.CapabilityPattern { action, resource } })
+            if same_resource && (selector == 0 || (selector <= 2 && effect != .Allow)) {
+                applicable_effects.push(effect)
+            }
+        }
+        if !applicable_effects.is_empty() {
+            expected = applicable_effects[applicable_effects.len() - 1]
+            if index == 0 { configured = expected }
+        }
+        rulesets.push(move rules)
+    }
+    let verdict: RuleEffect = if configured == .Deny { .Deny } else { expected }
+    assert evaluate_rules(rulesets, request)? == verdict
+}
