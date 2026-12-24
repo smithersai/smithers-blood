@@ -191,8 +191,25 @@ try {
     assert(before.seq > first.seq + 1)
     const saved = yield* journal.checkpoint({ runId: run, seq: before.seq, state: { pending: ["雪", 42] } }, owner)
     assert.equal(saved.seq, before.seq)
+    const beforeCompaction = yield* journal.entries({ runId: run, limit: 100 })
+    const racingReader = Bun.spawn([binary, "journal", "entries", run, "--state", filename, "--json"], {
+      stdout: "pipe", stderr: "pipe",
+    })
     const compacted = yield* journal.compact({ runId: run, upTo: saved.seq }, owner)
     assert.equal(compacted.deleted, 1)
+    const duringCompaction = yield* Effect.promise(async () => {
+      const [code, output, error] = await Promise.all([
+        racingReader.exited, new Response(racingReader.stdout).text(), new Response(racingReader.stderr).text(),
+      ])
+      return { code, output, error }
+    })
+    if (duringCompaction.code === 0) {
+      assert.deepEqual(JSON.parse(duringCompaction.output), JSON.parse(JSON.stringify(beforeCompaction)))
+    } else {
+      assert.equal(duringCompaction.code, 1)
+      assert.equal(duringCompaction.output, "")
+      assert.deepEqual(JSON.parse(duringCompaction.error), { error: "compacted", checkpointSeq: saved.seq })
+    }
     const retired = yield* journal.emitDurable(firstInput, owner)
     assert.equal(retired._tag, "Duplicate")
     const tail = yield* journal.emitDurable(new modules.journalEvent.Input({
