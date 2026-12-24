@@ -11,8 +11,9 @@ binary, docker, socket, image = sys.argv[1:]
 prefix = [Path(binary).resolve(), "code-mode", docker, socket, image]
 
 
-def run(source):
-    response = subprocess.run(prefix, input=source.encode(), capture_output=True, timeout=40)
+def run(source, tools=False):
+    command = prefix + (["--tools"] if tools else [])
+    response = subprocess.run(command, input=source.encode(), capture_output=True, timeout=50)
     assert response.returncode == 0 and response.stderr == b"", response
     return json.loads(response.stdout)
 
@@ -24,6 +25,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ''')
 assert hello == {"status": "completed", "output": "from Blood Code Mode\n"}, hello
+
+tool_fixture = Path(__file__).with_name("fixtures") / "code_mode_tools.blood.fixture"
+called = run(tool_fixture.read_text(), tools=True)
+assert called == {"status": "completed", "output": "three Blood tool replies verified\n"}, called
 
 malformed = run("namespace cell; pub fn main() -> u8 { this is not Blood }")
 assert malformed["status"] == "compile_failed" and malformed["output"], malformed

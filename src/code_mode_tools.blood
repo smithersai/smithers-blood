@@ -1,0 +1,153 @@
+namespace smithers.code_mode;
+
+pub const max_tool_calls: u64 = 16;
+pub const max_tool_frame: u64 = 8 * 1024;
+priv const frame_prefix: str = "@smithers.call ";
+priv const ready_header: str = "@smithers.code/1 ready";
+priv const failed_header: str = "@smithers.code/1 compile_failed";
+
+pub struct Invocation {
+    pub ordinal: u64,
+    pub flow: str,
+    pub input: str,
+    pub remaining_ns: u64,
+}
+
+pub enum ToolResult {
+    Succeeded { value: str },
+    Refused { code: str, message: str },
+}
+
+/// This scope is bound by the trusted host. Implementations accept read-only work
+/// and must respect the invocation deadline before returning data to the cell.
+pub service ReadOnlyTools {
+    fn invoke(call: Invocation) -> ToolResult;
+}
+
+pub layer ReadOnlyTools.None: ReadOnlyTools {
+    fn invoke(call: Invocation) -> ToolResult {
+        .Refused { code: "tool_unavailable", message: "The host bound no tools." }
+    }
+}
+
+pub layer ReadOnlyTools.Example: ReadOnlyTools {
+    fn invoke(call: Invocation) -> ToolResult {
+        if call.flow == "echo" { return .Succeeded { value: call.input.clone() } }
+        if call.flow == "count-lines" {
+            let decoded: Option<str> = try { std.json.decode<str>(call.input)? }
+            let .Some(text) = move decoded else {
+                return .Refused { code: "invalid_input", message: "count-lines expects a JSON string." }
+            }
+            let count = if text.is_empty() { 0u64 } else { 1u64 }
+            for index in 0..text.len() { if text.byte(index) == 10u8 { count += 1 } }
+            return .Succeeded { value: std.json.encode(count) }
+        }
+        .Refused { code: "tool_unavailable", message: "The example does not register that tool." }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ToolInput {
+    pub flow: str,
+    @std.Json(raw: true)
+    pub input: str,
+}
+
+@derive(std.Json)
+priv struct ToolFailure {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct ToolReply {
+    pub ordinal: u64,
+    pub ok: bool,
+    @std.Json(raw: true, omit_empty: true)
+    pub value: str = "",
+    @std.Json(omit_empty: true)
+    pub error: Option<ToolFailure> = .None,
+}
+
+priv fn valid_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for index in 0..name.len() {
+        let byte = name.byte(index)
+        if !(std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            byte == '-' || byte == '_' || byte == '.' || byte == '/') { return false }
+    }
+    true
+}
+
+priv fn is_allowed(catalog: Vec<str>, name: str) -> bool {
+    if !valid_tool_name(name) { return false }
+    for allowed in catalog { if allowed == name { return true } }
+    false
+}
+
+priv fn decode_tool_line(frame: str) -> ToolInput fails { GuestError } {
+    if frame.len() >= max_tool_frame || !frame.starts_with(frame_prefix) { fail GuestError.Protocol }
+    let payload = frame[frame_prefix.len()..frame.len()]
+    if !smithers.run_store.paired_json_escapes(payload) { fail GuestError.Protocol }
+    let request = try { std.json.decode<ToolInput>(payload)? } catch { _ => fail GuestError.Protocol }
+    if request.input.is_empty() { fail GuestError.Protocol }
+    let canonical = try { smithers.canonical.encode(smithers.canonical.parse(request.input)?)? }
+        catch { _ => fail GuestError.Protocol }
+    ToolInput { flow: move request.flow, input: move canonical }
+}
+
+priv fn refusal(ordinal: u64, code: str, message: str) -> str {
+    let encoded = std.json.encode(ToolReply { ordinal, ok: false, error: .Some(ToolFailure { code: code.clone(), message: message.clone() }) })
+    "$encoded\n"
+}
+
+priv fn invoke_tool(request: ToolInput, catalog: Vec<str>, ordinal: u64, limit: u64) -> str needs { ReadOnlyTools } {
+    if !is_allowed(catalog, request.flow) {
+        return refusal(ordinal, "tool_unavailable", "The cell has no grant for that tool.")
+    }
+    let response = match ReadOnlyTools.invoke(Invocation { ordinal, flow: request.flow.clone(),
+        input: request.input.clone(), remaining_ns: limit }) {
+        .Succeeded { value } => {
+            if value.len() > max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
+            let canonical = try { smithers.canonical.encode(smithers.canonical.parse(value)?)? } catch {
+                smithers.canonical.CanonicalError.Malformed | smithers.canonical.CanonicalError.LoneSurrogate |
+                smithers.canonical.CanonicalError.NonFinite | smithers.canonical.CanonicalError.ResourceLimit =>
+                    return refusal(ordinal, "invalid_result", "The tool returned invalid JSON."),
+            }
+            let encoded = std.json.encode(ToolReply { ordinal, ok: true, value: move canonical })
+            "$encoded\n"
+        },
+        .Refused { code, message } => {
+            if code.len() > max_tool_frame || message.len() > max_tool_frame - code.len() {
+                return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.")
+            }
+            refusal(ordinal, code, message)
+        },
+    }
+    if response.len() > max_tool_frame { return refusal(ordinal, "output_limit", "Tool output exceeded the frame budget.") }
+    move response
+}
+
+@derive(Copy, Eq)
+priv enum ToolStreamState { Header, Ready, CompileFailed, Unrecognized }
+
+priv fn startup_line(line: str) -> ToolStreamState {
+    if line == ready_header { return .Ready }
+    if line == failed_header { return .CompileFailed }
+    .Unrecognized
+}
+
+priv fn tool_slot(calls: u64, elapsed_budget: u64) -> bool {
+    calls < max_tool_calls && elapsed_budget > 0
+}
+
+test "Code Mode tool admission requires an exact grant and a bounded ordinal" (seed: u64, mut tape: std.Tape) {
+    let cases = ["read", "review", "read-file", "READ", "read-file/../", " ", "\0", ""]
+    let index = tape.pick(cases.len())
+    let calls = tape.pick(2 * max_tool_calls)
+    let remaining = tape.pick(3)
+    let names: Vec<str> = ["read", "read-file"]
+    let expected = (index == 0 || index == 2) && calls <= 15 && remaining != 0
+    assert (is_allowed(names, cases[index]) && tool_slot(calls, remaining)) == expected
+}

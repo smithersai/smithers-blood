@@ -1,6 +1,6 @@
 namespace smithers.code_mode;
 
-pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.sys.Process, std.sys.Clock, std.sys.Random, smithers.keys.Digest } {
+pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.sys.Process, std.sys.Clock, std.sys.Random, smithers.keys.Digest, ReadOnlyTools } {
     fn evaluate(program: Program) -> Execution fails { SandboxError } {
         if !valid_config(config) { fail SandboxError.Unsupported }
         check_engine(config)?
@@ -9,7 +9,7 @@ pub layer Sandbox.Container(move config: ContainerConfig): Sandbox needs { std.s
             let digest = smithers.keys.sha256_hex(nonce)?
             "smithers-code-$digest"
         } catch { _ => fail SandboxError.Unavailable { stage: .Prepare } }
-        launch_guest(config, name, program.source)?
+        launch_guest(config, name, program)?
     }
 }
 
@@ -48,7 +48,7 @@ priv fn engine_command(config: ContainerConfig, timeout_ns: u64) -> std.sys.Comm
     command
 }
 
-priv fn guest_command(config: ContainerConfig, name: str) -> std.sys.Command {
+priv fn guest_command(config: ContainerConfig, name: str, source_size: Option<u64>) -> std.sys.Command {
     let command = engine_command(config, wall_limit_ns)
     for value in ["run", "--rm", "--init", "--interactive", "--pull=never", "--runtime=runsc", "--network=none",
         "--ipc=none", "--cgroupns=private", "--read-only", "--no-healthcheck", "--cap-drop=ALL",
@@ -63,6 +63,10 @@ priv fn guest_command(config: ContainerConfig, name: str) -> std.sys.Command {
     std.sys.arg(mut command, "--name=$name")
     std.sys.arg(mut command, config.image)
     for value in ["--signal=KILL", "20s", "/bin/sh", "/opt/smithers-code/run"] { std.sys.arg(mut command, value) }
+    if source_size is .Some(size) {
+        std.sys.arg(mut command, "--tools")
+        std.sys.arg(mut command, "$size")
+    }
     command
 }
 
@@ -89,28 +93,65 @@ priv fn cleanup(config: ContainerConfig, name: str) needs { std.sys.Process, std
 }
 
 @derive(Copy)
-priv enum GuestError { OutputLimit, TimedOut, Transport }
+priv enum GuestError { OutputLimit, TimedOut, Transport, Protocol, CallLimit }
 
 priv fn remaining(started: u64) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     wall_limit_ns - std.num.min(now - std.num.min(now, started), wall_limit_ns)
 }
 
-priv fn stream_guest(mut child: std.sys.IoChild, source: str, started: u64) -> str
-    needs { std.sys.Process, std.sys.Clock } fails { GuestError } {
-    let input = std.bytes.of_str(source)
+priv fn write_guest(mut child: std.sys.IoChild, bytes: [u8], started: u64)
+    needs { std.sys.Clock } fails { GuestError } {
     let wrote = 0u64
-    while wrote < input.len() {
+    while wrote < bytes.len() {
         if remaining(started) == 0 { fail GuestError.TimedOut }
-        try { wrote += child.write_some(input[wrote..input.len()])? } catch {
+        try { wrote += child.write_some(bytes[wrote..bytes.len()])? } catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .WouldBlock) { fail GuestError.Transport }
                 std.sys.Clock.sleep(std.time.millis(1))
             },
         }
     }
-    child.close_stdin()
+}
+
+priv struct GuestOutput { output: str, protocol: ToolStreamState }
+
+@derive(Copy)
+priv struct ToolStream {
+    header: ToolStreamState = .Header,
+    calls: u64 = 0,
+}
+
+priv fn process_guest_line(mut child: std.sys.IoChild, mut stream: ToolStream, line: std.bytes.Bytes, mut output: std.bytes.Bytes,
+    catalog: Vec<str>, started: u64, complete: bool) needs { std.sys.Clock, ReadOnlyTools } fails { GuestError } {
+    let text = std.text.from_utf8_lossy(line.view_of())
+    if stream.header == .Header && complete {
+        stream.header = startup_line(text)
+        if stream.header != .Unrecognized { return }
+    } else if stream.header == .Ready && text.starts_with(frame_prefix) {
+        if !complete { fail GuestError.Protocol }
+        let budget = remaining(started)
+        if budget == 0 { fail GuestError.TimedOut }
+        if !tool_slot(stream.calls, budget) { fail GuestError.CallLimit }
+        let frame = try { line.clone().into_str()? } catch { _ => fail GuestError.Protocol }
+        let request = decode_tool_line(frame)?
+        let response = invoke_tool(request, catalog, stream.calls, budget)
+        stream.calls += 1
+        write_guest(mut child, std.bytes.of_str(response), started)?
+        return
+    }
+    output.push_bytes(line.view_of())
+    if complete { output.push_byte(10u8) }
+}
+
+priv fn stream_guest(mut child: std.sys.IoChild, program: Program, started: u64) -> GuestOutput
+    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools } fails { GuestError } {
+    write_guest(mut child, std.bytes.of_str(program.source), started)?
+    if program.tools.is_none() { child.close_stdin() }
     let output = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let stream = ToolStream {}
+    let total = 0u64
     loop {
         let timeout_ns = remaining(started)
         if timeout_ns == 0 { fail GuestError.TimedOut }
@@ -122,16 +163,31 @@ priv fn stream_guest(mut child: std.sys.IoChild, source: str, started: u64) -> s
             },
         }
         if read == 0 { break }
-        if !room_for(output.len(), chunk.len()) { fail GuestError.OutputLimit }
-        output.push_bytes(chunk.view_of())
+        if !room_for(total, chunk.len()) { fail GuestError.OutputLimit }
+        total += chunk.len()
+        if program.tools is .Some(catalog) {
+            for byte in chunk.view_of() {
+                if byte == 10u8 {
+                    process_guest_line(mut child, mut stream, line, mut output, catalog, started, true)?
+                    line = std.bytes.Bytes.new()
+                } else {
+                    line.push_byte(byte)
+                }
+            }
+        } else {
+            output.push_bytes(chunk.view_of())
+        }
     }
-    std.text.from_utf8_lossy(output.view_of())
+    if program.tools is .Some(catalog) && line.len() > 0 {
+        process_guest_line(mut child, mut stream, line, mut output, catalog, started, false)?
+    }
+    GuestOutput { output: std.text.from_utf8_lossy(output.view_of()), protocol: stream.header }
 }
 
-priv fn launch_guest(config: ContainerConfig, name: str, source: str) -> Execution
-    needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
+priv fn launch_guest(config: ContainerConfig, name: str, program: Program) -> Execution
+    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools } fails { SandboxError } {
     let watch = start_watch(config, name)?
-    let answer: Result<Execution, SandboxError> = try { .Ok(execute_guest(config, name, source)?) } catch {
+    let answer: Result<Execution, SandboxError> = try { .Ok(execute_guest(config, name, program)?) } catch {
         error => .Err(error),
     }
     let cleaned: Result<(), SandboxError> = try { cleanup(config, name)?; .Ok(()) } catch { error => .Err(error) }
@@ -139,24 +195,29 @@ priv fn launch_guest(config: ContainerConfig, name: str, source: str) -> Executi
     answer?
 }
 
-priv fn execute_guest(config: ContainerConfig, name: str, source: str) -> Execution
-    needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
+priv fn execute_guest(config: ContainerConfig, name: str, program: Program) -> Execution
+    needs { std.sys.Process, std.sys.Clock, ReadOnlyTools } fails { SandboxError } {
     let started = std.sys.Clock.now()
+    let framed = program.tools.is_some()
+    let source_size: Option<u64> = if framed { .Some(program.source.len()) } else { .None }
     let child = try {
-        std.sys.spawn_io(guest_command(config, name), std.sys.SpawnOptions {
+        std.sys.spawn_io(guest_command(config, name, source_size), std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
         })?
     } catch { _ => fail SandboxError.Unavailable { stage: .Launch } }
-    let output = try { stream_guest(mut child, source, started)? } catch {
+    let output = try { stream_guest(mut child, program, started)? } catch {
         error => {
             child.abort()
             return match error {
                 .OutputLimit => Execution { status: "output_limit" },
                 .TimedOut => Execution { status: "timed_out" },
+                .Protocol => Execution { status: "protocol_failed" },
+                .CallLimit => Execution { status: "call_limit" },
                 .Transport => fail SandboxError.RuntimeFailed { stage: .Transport },
             }
         },
     }
+    if framed { child.close_stdin() }
     let exit = try { child.wait()? } catch {
         std.sys.IoError { kind, .. } => {
             // `wait` consumes the handle and reaps on timeouts and cancellation.
@@ -165,12 +226,12 @@ priv fn execute_guest(config: ContainerConfig, name: str, source: str) -> Execut
         },
     }
     let status = match exit {
-        .Code { code: 0 } => "completed",
+        .Code { code: 0 } => if framed && output.protocol != .Ready { "protocol_failed" } else { "completed" },
         .Code { code: 40 } => "compile_failed",
         .Code { code: 41 } => "program_failed",
         .Code { code: 124 } | .Code { code: 137 } | .Signal { number: 9 } => "terminated",
         .Code { code: 125 } | .Code { code: 126 } | .Code { code: 127 } | .Unknown => fail SandboxError.Unavailable { stage: .Launch },
         _ => "program_failed",
     }
-    Execution { status, output: move output }
+    Execution { status, output: move output.output }
 }
