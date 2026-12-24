@@ -9,7 +9,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/artifacts` | Local binary content-addressed storage and verification, shared filesystem layout and publication fencing, and effect preflight | Remote tiers, transfer and retention, crash cleanup, and artifact-backed workflow outcomes |
 | `@smthrs/canonical` | Canonical JSON and persisted key vectors, including numeric, surrogate, and duplicate-key cases | Schema adapters and JavaScript-only payload codecs used by flow declarations |
 | `@smthrs/capability` | Claim parsing, normalization, bounded glob matching, permission and authorization previews | Apply grants and ceilings at every production dispatch boundary |
-| `@smthrs/core` | Bounded Markdown discovery and typed Agent Skills parsing with failsafe YAML | Full Markdown flow metadata, lowering, placement, and callable declaration discovery |
+| `@smthrs/core` | Bounded Markdown discovery, typed Agent Skills parsing with failsafe YAML, and Markdown descriptor limits | Integration of Markdown lowering and placement with the execution engine, and callable declaration discovery |
 | `@smthrs/crypto` | Injected native digest and compatible key format | Full digest service contract and platform conformance |
 | `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
@@ -51,7 +51,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/model` | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding, finite JSON tool arguments, and a direct Anthropic Messages route with credential injection and streaming HTTP | Other provider protocols and credential stores, route selection, bounded retries, and quota scheduling |
 | `@smthrs/model-host` | | Provider-neutral execution, durable chat, streaming and cancellation |
 | `@smthrs/plugin` | | Native plugin resolution, injected hooks, and configuration execution |
-| `@smthrs/registry` | Local discovery preview, measured and verified Markdown prompts, delegation narrowing, and effect authority projection | Compose full Markdown and module descriptors, schema publishing, registry resolution, and authored workflow execution |
+| `@smthrs/registry` | Local discovery preview, measured Markdown descriptors and prompts, delegation narrowing, and effect authority projection | Bulk discovery with composed descriptors, module descriptors, schema publishing, registry resolution, and authored workflow execution |
 | `@smthrs/eval-agent` | | Offline agent regression and character evaluation |
 | `@smthrs/eval-swebench` | | Native harness integration and the published benchmark scoring workflow |
 | `@smthrs/scorers` | | Durable observations and typed workflow scorers |

@@ -140,6 +140,8 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `registry measure-markdown PATH` returns a source reference for a local Markdown file. Pass that reference to `registry load-markdown` to read its body, or pass it as `body` alongside string `args` to `registry run-prompt`. Loading verifies the exact source bytes before interpreting frontmatter or rendering the prompt.
 
+`registry describe-markdown` accepts one JSON object on standard input with `path`, `provenance` (`source` and `root`), and optional `name` and `naming`. It returns the Markdown descriptor and discovery warnings. The descriptor binds the same bytes used to parse its frontmatter and includes declared model seats, capabilities, effects, placement, sandbox settings, budget, and deadline. Omitted capabilities grant nothing by default. A trusted project source can request `undeclaredCapabilities` of `all`. Pack provenance always disables that default grant. Invalid sandbox settings, budgets, deadlines, and capability lists yield a null descriptor.
+
 `registry parse-skill < SKILL.md` validates an Agent Skills document and returns its name, description, tool names, extra metadata, and Markdown body. The parser uses failsafe YAML scalar semantics and bounds alias expansion before returning metadata.
 
 `registry project-effects` projects an authored capability list and effect declaration into the registry's effect tier, path envelope, and conflict policy. An optional delegate grant narrows the capability list before projection.
@@ -731,6 +733,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `SkillDocument.lean` models the skill name grammar, expanded YAML accounting, and reserved-key admission. Seed 81877 tests skill names and Unicode tool separators and generates 132 pinned Smithers comparisons. The native fixture covers failsafe scalars, recursive aliases, duplicate keys, and typed metadata validation.
 
 `RegistryAuthority.lean` models delegation narrowing, monotone effect tiers, and lexical relative-path admission. Seed 81929 covers write path classification and delegation and generates 240 comparisons with the pinned registry. The native fixture checks that malformed declarations and broader capabilities retain conservative effects.
+
+`MarkdownDescriptor.lean` models duration scaling and its integer bounds, descriptor refusal on invalid limits, sandbox placement, and omitted authority. Seed 81967 exercises duration and DNS name boundaries and generates descriptor comparisons with the pinned registry. The native fixture also checks source identity, explicit capability denial, pack provenance, and stale-body rejection through the public commands.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
