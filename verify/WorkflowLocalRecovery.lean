@@ -79,16 +79,24 @@ inductive FailedDrive where
   | cleanupFailed
   deriving DecidableEq
 
+inductive DriveCause where
+  | unresolvedAttempt
+  | invalidResult
+  | outputLimit
+  | retryable
+  deriving DecidableEq
+
 /--
 `release_failed_drive` writes an abandonment marker and releases its lease
 in one SQL transaction. A concurrent transfer makes that cleanup unnecessary.
 `ensure_released` stops the watcher when its cleanup did not commit.
 -/
-def afterDriveError (stillOwned releaseCommitted unresolved : Bool) : FailedDrive :=
+def afterDriveError (stillOwned releaseCommitted : Bool) (cause : DriveCause) : FailedDrive :=
   if !stillOwned then .relinquishedElsewhere
   else if !releaseCommitted then .cleanupFailed
-  else if unresolved then .quarantined
-  else .released
+  else match cause with
+    | .unresolvedAttempt | .invalidResult | .outputLimit => .quarantined
+    | .retryable => .released
 
 def mayKeepWatching (failed : FailedDrive) : Bool :=
   match failed with
@@ -96,15 +104,21 @@ def mayKeepWatching (failed : FailedDrive) : Bool :=
   | .released | .quarantined | .relinquishedElsewhere => true
 
 theorem an_unresolved_drive_leaves_a_quarantined_wait :
-    afterDriveError true true true = .quarantined := rfl
+    afterDriveError true true .unresolvedAttempt = .quarantined := rfl
+
+theorem an_invalid_result_leaves_a_quarantined_wait :
+    afterDriveError true true .invalidResult = .quarantined := rfl
+
+theorem an_oversized_result_leaves_a_quarantined_wait :
+    afterDriveError true true .outputLimit = .quarantined := rfl
 
 theorem a_retryable_drive_releases_the_round :
-    afterDriveError true true false = .released := rfl
+    afterDriveError true true .retryable = .released := rfl
 
-theorem failed_cleanup_of_an_owned_round_stops_the_watcher (unresolved : Bool) :
-    mayKeepWatching (afterDriveError true false unresolved) = false := rfl
+theorem failed_cleanup_of_an_owned_round_stops_the_watcher (cause : DriveCause) :
+    mayKeepWatching (afterDriveError true false cause) = false := rfl
 
-theorem cleanup_cannot_claim_the_successors_lease (committed unresolved : Bool) :
-    afterDriveError false committed unresolved = .relinquishedElsewhere := rfl
+theorem cleanup_cannot_claim_the_successors_lease (committed : Bool) (cause : DriveCause) :
+    afterDriveError false committed cause = .relinquishedElsewhere := rfl
 
 end Smithers.WorkflowLocalRecovery

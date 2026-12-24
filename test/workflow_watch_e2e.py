@@ -55,6 +55,17 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-watch-") as scratch:
     timer = call(workflow, run("c-timer", "system/sleep", {"millis": 250}))
     failing = call(workflow, run("a-failing", "system/wait-for", {"name": "reject"}))
     transient = call(workflow, run("d-transient", "system/wait-for", {"name": "retry"}))
+    permanent = {"e-invalid": ("invalid-result", "invalid_result"),
+                 "f-oversized": ("oversized-result", "output_limit")}
+    for run_id, (action, _) in permanent.items():
+        waiting_run = run(run_id, "system/wait-for", {"name": run_id})
+        waiting_run["definition"]["steps"].append({
+            "node": {"id": "producer", "kind": "step", "priority": 0, "dependsOn": [run_id]},
+            "action": action, "input": None,
+        })
+        parked = call(workflow, waiting_run)
+        assert parked["status"] == "suspended"
+        assert call(signal, {"token": parked["waitingToken"], "value": True})["_tag"] == "Completed"
     assert call(signal, {"token": transient["waitingToken"], "value": 17})["_tag"] == "Completed"
     assert all(row["status"] == "suspended" for row in (waiting, timer, failing))
     assert call(signal, {"token": failing["waitingToken"], "value": "readable"})["_tag"] == "Completed"
@@ -123,6 +134,16 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-watch-") as scratch:
             wait_for(lambda: any(row["runId"] == "d-transient" and row.get("status") == "completed"
                                  for row in records()),
                      "the same watcher did not re-drive its released run")
+            for run_id, (_, expected) in permanent.items():
+                wait_for(lambda: any(row["runId"] == run_id and row.get("error") == expected for row in records()),
+                         f"watch did not report {expected} for {run_id}")
+            with sqlite3.connect(db) as sql:
+                for run_id in permanent:
+                    assert sql.execute("""SELECT status,waiting_reason,owner_pid,claim_pid,waiting_token
+                        FROM flows_runs WHERE run_id = ?""", (run_id,)).fetchone() == (
+                            "suspended", "quarantine", None, None, None)
+            ready = call([binary, "workflow-ready", "--state", db, "--json"], {"limit": 200})
+            assert not set(permanent).intersection(row["runId"] for row in ready["runs"])
             seen = [row for row in records() if row["runId"] == "a-failing"]
             assert seen and all(row["error"] == "plan_changed" for row in seen)
             assert proc.poll() is None
