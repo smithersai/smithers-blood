@@ -181,6 +181,14 @@ The reader sees the events and compaction floor in one SQLite snapshot. Journal 
 
 `--companion` derives the same UTF-8 digest-based stream ID as Smithers JS. `--snapshot` uses the same stable-file mode as `runs get`.
 
+## Inspect time-travel effect evidence
+
+```sh
+dist/smithers-blood journal effects RUN_ID --state /absolute/path/to/engine.sqlite --json [--after SEQ]
+```
+
+The command reads the retained effect-boundary suffix from one SQLite snapshot and returns one record per effect at its latest legal state. Inherited effects retain their original run ID. The projection refuses a compacted cursor, incomplete history, corrupt boundary payloads, and conflicting identities or terminal records. This projection supplies evidence for time travel. Rewind and compensation remain open.
+
 ## Append a fenced journal event
 
 ```sh
@@ -354,6 +362,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `AttemptSettlement.lean` models the choice of a typed outcome in `settlement_fields` and the guards and atomic publication in `settle_attempt`. It assumes SQLite preserves the read snapshot through commit and the journal verifies the original start receipt. Native and upstream fixtures exercise terminal replays, aborted settlement, preservation of recorded crossing output, a superseded incarnation, and settlement with a compacted start receipt.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
+
+`EffectBoundary.lean` models `merge_route` after effect identity normalization and sequence sorting. The model admits exact duplicates and one forward terminal transition. The SQLite fixture covers generated histories, malformed evidence, conflicting results, and suffixes beyond the retained-history and page limits.
 
 `JournalAppend.lean` models `next_sequence` and the decision order in `write_durable` and `append_in`. It proves monotonic allocation above active and retired floors, fence precedence, and preservation of stored content on retries, conflicts, and failed writes. The model assumes the SQL queries return the correct floors and identity match, the compacted fingerprint identifies the same canonical content, and SQLite provides atomic transactions. The native tests exercise competing writers, retention floors, and rollback after a trigger rejects publication.
 
