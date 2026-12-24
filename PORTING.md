@@ -34,7 +34,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/secrets` | Structured masking and journal redaction | Secret binding, egress replacement, cross-chunk scrubbing, and rotation |
 | `@smthrs/step-cache` | Sealed SQLite cache writes and verified reads across runtimes | Full cache lifetime, workload policy, and remote storage |
 | `@smthrs/sync` | | Read-path workspace sync protocol, independent server and client, and recovery |
-| `@smthrs/time-travel` | Snapshot anchors, archive schema upgrades and queries, attempt and state history, fork reservations and fork publication with carried children, lineage traversal with native child evidence, checkpoints, crossing inspection, and compensation preflight | Provision fork lanes, execute rewinds and restores, and complete compensations, with interruption recovery |
+| `@smthrs/time-travel` | Snapshot anchors, archive schema upgrades and queries, attempt and state history, fork reservations and fork publication with carried children and provisioned Jujutsu lanes, lineage traversal with native child evidence, checkpoints, crossing inspection, and compensation preflight | Execute rewinds and restores, and complete compensations, with interruption recovery |
 
 ## Agent packages
 

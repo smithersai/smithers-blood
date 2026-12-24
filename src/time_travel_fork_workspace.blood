@@ -1,0 +1,286 @@
+namespace smithers.time_travel;
+
+@derive(Copy)
+pub enum WorkspaceStage { Repository, Resolve, List, Add, Restore, Forget }
+
+@derive(Copy)
+pub enum WorkspaceError {
+    InvalidConfig, InvalidRevision, Busy, Occupied, OwnershipLost,
+    IoFailed, CommandFailed { stage: WorkspaceStage },
+}
+
+pub struct WorkspaceConfig {
+    pub repository: str,
+    pub directory: str,
+    pub executable: str,
+}
+
+@derive(std.Json)
+pub struct ForkWorkspaceLane {
+    pub name: str,
+    pub path: str,
+}
+
+pub service ForkWorkspace {
+    fn provision(run: str, revision: Option<str>) -> ForkWorkspaceLane fails { WorkspaceError };
+    fn forget(run: str) fails { WorkspaceError };
+}
+
+@derive(std.Json)
+priv struct WorkspaceOwner {
+    run: str,
+    repository: str,
+}
+
+pub fn fork_workspace_name(run: str) -> str {
+    let units = std.utf16.utf8_to_utf16(run)
+    let prefix = ""
+    let hash = 2166136261u64
+    for index in 0..units.len() {
+        let unit = units[index].to_u64()
+        hash = ((hash ^ unit) * 16777619) & 4294967295
+        if index < 64 {
+            let byte = if unit < 128 { unit.to_u8() } else { 0u8 }
+            if std.text.is_ascii_alnum(byte) || byte == '.' || byte == '-' || byte == '_' {
+                prefix.push_byte(byte)
+            } else {
+                prefix.push("-")
+            }
+        }
+    }
+    let digits = "0123456789abcdef"
+    let suffix = ""
+    for index in 0..8u64 {
+        let shift = (7 - index) * 4
+        suffix.push_byte(digits.byte((hash >> shift) & 15) & 127)
+    }
+    "smithers-fork-$prefix-$suffix"
+}
+
+priv fn revision_id(text: str) -> bool {
+    if text.len() < 6 || text.len() > 64 { return false }
+    let hex = true
+    let change = true
+    for index in 0..text.len() {
+        let c = text.byte(index)
+        hex = hex && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
+        change = change && c >= 'k' && c <= 'z'
+    }
+    hex || change
+}
+
+priv fn resolve_workspace_config(config: WorkspaceConfig) -> WorkspaceConfig
+    needs { std.sys.Fs } fails { std.sys.IoError, WorkspaceError } {
+    if !config.repository.starts_with("/") || !config.directory.starts_with("/") ||
+        !config.executable.starts_with("/") { fail WorkspaceError.InvalidConfig }
+    let repository = std.sys.Fs.resolve(config.repository)?
+    let directory = std.sys.Fs.resolve(config.directory)?
+    let executable = std.sys.Fs.resolve(config.executable)?
+    if !text_valid(repository) || !text_valid(directory) || !text_valid(executable) ||
+        repository == directory || repository.starts_with("$directory/") || directory.starts_with("$repository/") {
+        fail WorkspaceError.InvalidConfig
+    }
+    let directory_stat = std.sys.Fs.lstat(directory)?
+    if !(directory_stat.kind is .Dir) || (directory_stat.mode & 511u16) != 448u16 ||
+        !(std.sys.Fs.lstat(repository)?.kind is .Dir) || !(std.sys.Fs.lstat(executable)?.kind is .File) {
+        fail WorkspaceError.InvalidConfig
+    }
+    WorkspaceConfig { repository: move repository, directory: move directory, executable: move executable }
+}
+
+priv fn jj_workspace_run(config: WorkspaceConfig, location: str, args: Vec<str>, stage: WorkspaceStage,
+    ignore_working_copy: bool) -> str needs { std.sys.Process } fails { WorkspaceError } {
+    let command = std.sys.command(config.executable)
+    command.env = .Some(["XDG_CONFIG_HOME=${config.directory}/.smithers-jj-config", "JJ_CONFIG=/dev/null", "LC_ALL=C"])
+    command.timeout_ns = 30000000000
+    for value in ["--no-pager", "--color=never", "--config=fsmonitor.backend=\"none\"",
+        "--config=snapshot.max-new-file-size=0", "--config=user.name=\"Smithers\"",
+        "--config=user.email=\"smithers@localhost\"", "--repository", location.clone()] {
+        std.sys.arg(mut command, value)
+    }
+    if ignore_working_copy { std.sys.arg(mut command, "--ignore-working-copy") }
+    for arg in args { std.sys.arg(mut command, arg) }
+    let result = try { std.sys.run_bytes(command, 1024 * 1024)? } catch {
+        std.sys.IoError { .. } => fail WorkspaceError.CommandFailed { stage },
+    }
+    if result.truncated || result.timed_out || !(result.status is .Code { code: 0 }) {
+        fail WorkspaceError.CommandFailed { stage }
+    }
+    try { result.stdout.into_str()? } catch { std.Malformed { .. } => fail WorkspaceError.CommandFailed { stage } }
+}
+
+priv fn workspace_stdout_line(text: str) -> str {
+    if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+}
+
+priv fn require_workspace_source(config: WorkspaceConfig)
+    needs { std.sys.Process } fails { WorkspaceError } {
+    let source = jj_workspace_run(config, config.repository, ["workspace", "root"], .Repository, true)?
+    if workspace_stdout_line(source) != config.repository { fail WorkspaceError.InvalidConfig }
+}
+
+priv fn jj_has_workspace(config: WorkspaceConfig, name: str) -> bool
+    needs { std.sys.Process } fails { WorkspaceError } {
+    let output = jj_workspace_run(config, config.repository, ["workspace", "list", "-T", "name ++ \"\\n\""], .List, true)?
+    for row in output.split("\n") { if row == name { return true } }
+    false
+}
+
+priv fn workspace_commit(config: WorkspaceConfig, revision: str) -> str
+    needs { std.sys.Process } fails { WorkspaceError } {
+    if !revision_id(revision) { fail WorkspaceError.InvalidRevision }
+    let result = jj_workspace_run(config, config.repository,
+        ["log", "--no-graph", "--revisions=exactly($revision, 1)", "-T", "commit_id"], .Resolve, true)?
+    let commit = workspace_stdout_line(result)
+    if commit.len() != 40 && commit.len() != 64 { fail WorkspaceError.InvalidRevision }
+    for index in 0..commit.len() {
+        let c = commit.byte(index)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { fail WorkspaceError.InvalidRevision }
+    }
+    "exactly(commit_id($commit), 1)"
+}
+
+priv fn workspace_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn open_workspace_lock(config: WorkspaceConfig) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError, WorkspaceError } {
+    let fd = std.sys.Fs.open("${config.directory}/.smithers-fork.lock", .ReadWriteCreateNoFollow)?
+    let refusal: Option<WorkspaceError> = try {
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .File) {
+            .Some(WorkspaceError.OwnershipLost)
+        } else {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            .None
+        }
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .Some(WorkspaceError.Busy),
+        std.sys.IoError { .. } => .Some(WorkspaceError.IoFailed),
+    }
+    if refusal is .Some(error) {
+        std.sys.Fs.close(move fd)?
+        fail error
+    }
+    move fd
+}
+
+priv fn require_jj_config_directory(config: WorkspaceConfig)
+    needs { std.sys.Fs } fails { std.sys.IoError, WorkspaceError } {
+    let path = "${config.directory}/.smithers-jj-config"
+    if workspace_entry(path)?.is_none() { std.sys.Fs.create_dir_mode(path, 448)? }
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .Dir) || (info.mode & 511u16) != 448u16 { fail WorkspaceError.OwnershipLost }
+}
+
+priv fn workspace_lane(config: WorkspaceConfig, run: str) -> ForkWorkspaceLane fails { WorkspaceError } {
+    if !text_valid(run) { fail WorkspaceError.InvalidConfig }
+    let name = fork_workspace_name(run)
+    let path = "${config.directory}/$name"
+    ForkWorkspaceLane { name: move name, path: move path }
+}
+
+priv fn lane_owner_path(config: WorkspaceConfig, lane: ForkWorkspaceLane) -> str {
+    "${config.directory}/.${lane.name}.json"
+}
+
+priv fn provision_jj_lane(config: WorkspaceConfig, run: str, revision: Option<str>) -> ForkWorkspaceLane
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, WorkspaceError } {
+    let target = workspace_lane(config, run)?
+    let receipt = lane_owner_path(config, target)
+    let lock = open_workspace_lock(config)?
+    defer std.sys.Fs.close(move lock)?
+    require_jj_config_directory(config)?
+    require_workspace_source(config)?
+    if workspace_entry(receipt)?.is_some() || workspace_entry(target.path)?.is_some() ||
+        jj_has_workspace(config, target.name)? { fail WorkspaceError.Occupied }
+    let pinned = if revision is .Some(id) { Option.Some(workspace_commit(config, id)?) } else { Option<str>.None }
+    let ownership = std.json.encode(WorkspaceOwner { repository: config.repository.clone(), run: run.clone() })
+    let ownership_bytes = std.bytes.of_str(ownership)
+    std.sys.Fs.write_durable(receipt, ownership_bytes.view_of(), .Stable)?
+    let args: Vec<str> = ["workspace", "add", "--name=${target.name}"]
+    if pinned is .Some(commit) { args.push("--revision=parents($commit)") }
+    args.push("--")
+    args.push(target.path.clone())
+    let _ = jj_workspace_run(config, config.repository, args, .Add, false)?
+    if pinned is .Some(commit) {
+        let _ = jj_workspace_run(config, target.path, ["restore", "--from=$commit"], .Restore, false)?
+    }
+    move target
+}
+
+priv fn forget_jj_lane(config: WorkspaceConfig, run: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, WorkspaceError } {
+    let target = workspace_lane(config, run)?
+    let receipt = lane_owner_path(config, target)
+    let lock = open_workspace_lock(config)?
+    defer std.sys.Fs.close(move lock)?
+    require_jj_config_directory(config)?
+    require_workspace_source(config)?
+    let registered = jj_has_workspace(config, target.name)?
+    let existing = workspace_entry(target.path)?
+    let .Some(info) = workspace_entry(receipt)? else {
+        if registered || existing.is_some() { fail WorkspaceError.OwnershipLost }
+        return
+    }
+    if !(info.kind is .File) || info.len > 32768 { fail WorkspaceError.OwnershipLost }
+    let owner = try { std.json.decode<WorkspaceOwner>(std.sys.Fs.read_text(receipt)?)? } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => fail WorkspaceError.OwnershipLost,
+        _ => ?,
+    }
+    if owner.run != run || owner.repository != config.repository { fail WorkspaceError.OwnershipLost }
+    if existing is .Some(stat) {
+        if !(stat.kind is .Dir) || std.sys.Fs.resolve(target.path)? != target.path {
+            fail WorkspaceError.OwnershipLost
+        }
+    }
+    if registered {
+        let root = jj_workspace_run(config, config.repository, ["workspace", "root", "--name=${target.name}"], .List, true)?
+        if workspace_stdout_line(root) != target.path { fail WorkspaceError.OwnershipLost }
+        let _ = jj_workspace_run(config, config.repository, ["workspace", "forget", "--", target.name.clone()], .Forget, true)?
+    }
+    if existing.is_some() { std.sys.Fs.remove_tree(target.path)? }
+    std.sys.Fs.remove(receipt)?
+}
+
+pub layer ForkWorkspace.Jj(move config: WorkspaceConfig): ForkWorkspace needs { std.sys.Fs, std.sys.Process } {
+    fn provision(run: str, revision: Option<str>) -> ForkWorkspaceLane fails { WorkspaceError } {
+        try { provision_jj_lane(resolve_workspace_config(config)?, run, revision)? } catch {
+            std.sys.IoError { .. } => fail WorkspaceError.IoFailed,
+            _ => ?,
+        }
+    }
+
+    fn forget(run: str) fails { WorkspaceError } {
+        try { forget_jj_lane(resolve_workspace_config(config)?, run)? } catch {
+            std.sys.IoError { .. } => fail WorkspaceError.IoFailed,
+            _ => ?,
+        }
+    }
+}
+
+test "fork workspace names retain the pinned UTF-16 identity" {
+    assert fork_workspace_name("a/b") == "smithers-fork-a-b-3a8e75c1"
+    assert fork_workspace_name("a:b") == "smithers-fork-a-b-08bd8540"
+    assert fork_workspace_name("雪🚀") == "smithers-fork-----75b72c40"
+    assert fork_workspace_name("parent:雪🚀:fork:1:1") == "smithers-fork-parent-----fork-1-1-5e0fd1ce"
+}
+
+test "fork workspace name budget contains generated Unicode and separators" (seed: u64, mut tape: std.Tape) {
+    let widths = [0u64, 1, 31, 32, 63, 64, 65, 96]
+    let chars = ["x", ":", "雪", "🚀", "/", ".", "_", "-"]
+    let input = ""
+    let count = widths[tape.pick(widths.len())]
+    for _ in 0..count { input.push(chars[tape.pick(chars.len())]) }
+    let name = fork_workspace_name(input)
+    let units = std.utf16.utf8_to_utf16(input).len()
+    assert name.len() == 23 + std.num.min(64, units)
+    assert name.starts_with("smithers-fork-")
+    for index in 0..name.len() {
+        let byte = name.byte(index)
+        assert std.text.is_ascii_alnum(byte) || byte == '-' || byte == '.' || byte == '_'
+    }
+}

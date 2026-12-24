@@ -1,0 +1,129 @@
+namespace smithers.time_travel;
+
+pub enum ForkLifecycleError {
+    AssessmentFailed,
+    WorkspaceFailed { run: str, error: WorkspaceError },
+    CleanupFailed { run: str, error: WorkspaceError },
+}
+
+@derive(std.Json)
+pub struct ProvisionedFork {
+    @std.Json(rename: "runId")
+    pub run: str,
+    pub edge: Edge,
+    pub workspace: ForkWorkspaceLane,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ForkReapReport {
+    pub forgotten: Vec<str>,
+    pub retry: Vec<str>,
+}
+
+priv fn admit_fork_edit(request: ForkRequest)
+    needs { FrameHistory, smithers.step_cache.CacheStore }
+    fails { SnapshotStoreError, ForkLifecycleError } {
+    let .Some(edit) = request.edit else { return }
+    if !smithers.run_store.durable_identifier(edit.key) { fail SnapshotStoreError.Invalid }
+    let has_children = request.rebinding is .Some(rebinding) &&
+        rebinding.children is .Some(children) && !children.is_empty()
+    if !has_children {
+        let attempts = FrameHistory.attempts_at(request.parent, request.frame)?
+        let admitted = for attempt in attempts {
+            if attempt.key == edit.key { break true }
+        } else { false }
+        if !admitted { fail SnapshotStoreError.NotFound }
+    }
+    let cached = try { smithers.step_cache.CacheStore.get(smithers.step_cache.Lookup { key_digest: edit.key.clone() })? } catch {
+        _ => fail ForkLifecycleError.AssessmentFailed,
+    }
+    if cached.is_some() { fail SnapshotStoreError.Invalid }
+}
+
+priv fn warn_fork(request: ForkRequest, change: Option<str>) -> Vec<str>
+    needs { smithers.journal.Journal, CompensationHandlers, smithers.step_cache.CacheStore, std.sys.Random }
+    fails { ForkLifecycleError } {
+    try {
+        let effects = inspect(request.parent, .Some(request.frame.seq))?
+        let plan = assess(move effects, RewindTarget { change_id: change.clone() })?
+        let warnings: Vec<str> = []
+        for assessment in plan.assessments {
+            let label = "${assessment.effect.kind} (${assessment.effect.id})"
+            let residue = assessment.residue
+            let message = if assessment.classification == "warning" { "$label: $residue" } else {
+                "$label has rewind classification ${assessment.classification}. The fork may execute this effect again. $residue"
+            }
+            warnings.push(move message)
+        }
+        if change.is_none() {
+            warnings.push("Frame ${request.frame.lineage_id}@${request.frame.seq} has no recorded jj pointer. The fork starts from the default workspace revision.")
+        }
+        move warnings
+    } catch { _ => fail ForkLifecycleError.AssessmentFailed }
+}
+
+priv fn forget_provisioned(run: str) needs { ForkWorkspace } fails { ForkLifecycleError } {
+    try { ForkWorkspace.forget(run)? } catch { error => fail ForkLifecycleError.CleanupFailed { run: run.clone(), error } }
+}
+
+pub fn provision_fork(request: ForkRequest) -> ProvisionedFork
+    needs { Forks, ForkIntents, ForkWorkspace, Snapshots, FrameHistory, smithers.journal.Journal,
+        CompensationHandlers, smithers.step_cache.CacheStore, std.sys.Random }
+    fails { SnapshotStoreError, ForkLifecycleError } {
+    if request.child.is_some() { fail SnapshotStoreError.Invalid }
+    Forks.preflight(request.parent, request.frame)?
+    admit_fork_edit(request)?
+    let snapshot = Snapshots.at(request.parent, request.frame)?
+    let change: Option<str> = if snapshot is .Some(anchor) { .Some(anchor.change_id.clone()) } else { .None }
+    let warnings = warn_fork(request, change)?
+    let child = ForkIntents.reserve(request.parent, request.frame)?
+    if !ForkIntents.renew(child)? { fail SnapshotStoreError.FenceLost }
+    let lane = try { ForkWorkspace.provision(child, change)? } catch {
+        error => {
+            if error is .CommandFailed { stage } && (stage is .Add || stage is .Restore) {
+                forget_provisioned(child)?
+            }
+            fail ForkLifecycleError.WorkspaceFailed { run: child.clone(), error }
+        },
+    }
+    let scoped = ForkRequest { parent: request.parent.clone(), frame: request.frame.clone(), child: .Some(child.clone()),
+        edit: request.edit.clone(), rebinding: request.rebinding.clone() }
+    let fork = try { Forks.create(scoped)? } catch {
+        error => {
+            // A read of the durable publication decides whether a failed
+            // storage response leaves a committed run with a live workspace.
+            let published = Forks.published(request.parent, request.frame, child)?
+            if published is .Some(proven) {
+                move proven
+            } else {
+                forget_provisioned(child)?
+                fail error
+            }
+        },
+    }
+    ProvisionedFork { run: fork.run.clone(), edge: fork.edge.clone(), workspace: move lane, warnings: move warnings }
+}
+
+pub fn reap_fork_workspaces(stale_before: u64) -> ForkReapReport
+    needs { ForkIntents, ForkWorkspace } fails { SnapshotStoreError } {
+    let claims = ForkIntents.abandon(stale_before)?
+    let removed: Vec<str> = []
+    let pending: Vec<str> = []
+    for claim in claims {
+        let cleaned = try {
+            ForkWorkspace.forget(claim.child)?
+            true
+        } catch {
+            WorkspaceError.InvalidConfig | WorkspaceError.InvalidRevision | WorkspaceError.Busy |
+            WorkspaceError.Occupied | WorkspaceError.OwnershipLost | WorkspaceError.IoFailed |
+            WorkspaceError.CommandFailed { .. } => false,
+        }
+        if cleaned && ForkIntents.forget(claim.child, claim.reclaimed)? {
+            removed.push(claim.child.clone())
+        } else {
+            pending.push(claim.child.clone())
+        }
+    }
+    ForkReapReport { forgotten: move removed, retry: move pending }
+}
