@@ -41,6 +41,13 @@ def entries(db, run, *flags, error=None):
     return json.loads(proc.stdout)
 
 
+def checkpoint(db, run):
+    proc = subprocess.run([binary, "journal", "checkpoint", run, "--state", db, "--json"],
+                          capture_output=True, timeout=8)
+    assert proc.returncode == 0 and not proc.stderr, proc
+    return json.loads(proc.stdout)["checkpoint"]
+
+
 def insert(db, run, seq, kind, payload, meta="null"):
     source = "fixture-source"
     event_id = f"flows:event:{len(run.encode('utf-16-le')) // 2}:{run}{len(source)}:{source}{seq}"
@@ -67,7 +74,11 @@ with tempfile.TemporaryDirectory(prefix="smithers-journal-") as directory:
         assert entries(db, run, "--companion", "run-store") == {"entries": [claim], "hasMore": False}
         assert entries(db, run, "--event-type", "type-2' OR 1=1 --") == {"entries": [], "hasMore": False}
         assert entries(db, run, "--limit", "1") == {"entries": records[:1], "hasMore": True}
-        assert entries(db, run, "--after", "9007199254740991") == {"entries": [], "hasMore": False}
+        assert entries(db, run, "--after", "9007199254740990") == {"entries": [], "hasMore": False}
+        entries(db, run, "--after", "9007199254740991", error=b"JournalError: invalid_event")
+        assert checkpoint(db, "missing") is None
+        assert checkpoint(db, run) == {"runId": run, "seq": 60, "state": "private-checkpoint-state",
+                                       "createdAtMs": 1, "compactedAtMs": None}
 
         rng = random.Random(seed)
         for _ in range(144):
@@ -88,12 +99,19 @@ with tempfile.TemporaryDirectory(prefix="smithers-journal-") as directory:
         peer.execute("UPDATE flows_journal_checkpoints SET compacted_at_ms = 2 WHERE run_id = ?", (run,))
         peer.execute("DELETE FROM flows_journal_events WHERE run_id = ? AND seq < 60", (run,))
         peer.commit()
-        compacted = b"JournalError: compacted (checkpointSeq 60)"
+        compacted = b'{"error":"compacted","checkpointSeq":60}'
         entries(db, run, error=compacted)
+        entries(db, run, "--after", "58", error=compacted)
         entries(db, run, "--order", "desc", "--limit", "18", error=compacted)
         entries(db, run, "--order", "desc", "--limit", "17", "--event-type", "type-0", error=compacted)
         assert entries(db, run, "--order", "desc", "--limit", "1") == {"entries": records[-1:], "hasMore": True}
         assert entries(db, run, "--after", "59") == {"entries": records[30:], "hasMore": False}
+        assert checkpoint(db, run)["compactedAtMs"] == 2
+        peer.execute("INSERT INTO flows_journal_checkpoints VALUES (?, 80, ?, 3, NULL)", (run, '{"ready":true}'))
+        peer.commit()
+        assert checkpoint(db, run) == {"runId": run, "seq": 80, "state": {"ready": True},
+                                       "createdAtMs": 3, "compactedAtMs": None}
+        entries(db, run, "--after", "58", error=compacted)
         entries(db, run, "--limit", "10001", error=b"JournalError: invalid_event")
         entries(db, run, *(part for _ in range(65) for part in ("--event-type", "type-0")), error=b"JournalError: invalid_event")
 
@@ -108,12 +126,27 @@ with tempfile.TemporaryDirectory(prefix="smithers-journal-") as directory:
         peer.execute("UPDATE flows_journal_events SET payload_json = ? WHERE run_id = 'broken'", ("true\0ignored",))
         peer.commit()
         entries(db, "broken", error=b"JournalError: decode_failed")
+        for invalid in ("[1,]", "/* comment */ null", "{'key':1}", "[Infinity]", "[0x10]", '"raw\nnewline"'):
+            peer.execute("UPDATE flows_journal_events SET payload_json = ? WHERE run_id = 'broken'", (invalid,))
+            peer.commit()
+            entries(db, "broken", error=b"JournalError: decode_failed")
+        for valid in (r'"\ud800"', '  {"duplicate":1,"duplicate":2}', "1e999", "[" * 128 + "null" + "]" * 128):
+            peer.execute("UPDATE flows_journal_events SET payload_json = ? WHERE run_id = 'broken'", (valid,))
+            peer.commit()
+            assert entries(db, "broken")["entries"][0]["payload"] == json.loads(valid)
+        insert(peer, "sentinel", 0, "type-0", "null")
+        peer.execute("UPDATE flows_journal_events SET source_seq = 9007199254740991 WHERE run_id = 'sentinel'")
+        peer.commit()
+        entries(db, "sentinel", error=b"JournalError: decode_failed")
 
         # Each payload fits the per-entry cap. The combined page exceeds it.
         huge = '"' + "a" * (9 * 1024 * 1024) + '"'
         for seq in range(4):
             insert(peer, "large", seq, "type-0", huge)
         peer.commit()
-        entries(db, "large", "--event-type", "type-0", error=b"JournalError: read_failed (page_byte_limit)")
+        entries(db, "large", "--event-type", "type-0", error=b"JournalError: page_byte_limit")
+        insert(peer, "over-entry", 0, "type-0", huge, huge)
+        peer.commit()
+        entries(db, "over-entry", "--limit", "1", error=b"JournalError: entry_byte_limit")
 
 print(f"Journal entries passed 144 generated queries (seed {seed}), compaction, WAL isolation and byte limits.")

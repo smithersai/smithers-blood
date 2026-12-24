@@ -47,10 +47,20 @@ theorem admitted_bytes_debit_exactly (remaining bytes : Nat) (h : bytes ≤ rema
     remaining - bytes + bytes = remaining := by
   exact Nat.sub_add_cancel h
 
+/-- The checkpoint query sorts by descending sequence and reads its head. -/
+theorem descending_head_is_latest (latest : Nat) (older : List Nat)
+    (ordered : List.Pairwise (fun a b : Nat => b ≤ a) (latest :: older)) :
+    ∀ sequence ∈ latest :: older, sequence ≤ latest := by
+  intro sequence present
+  rcases List.mem_cons.mp present with same | rest
+  · exact same.symm ▸ Nat.le_refl latest
+  · exact (List.pairwise_cons.mp ordered).1 sequence rest
+
 #print axioms stale_iff_missing_predecessor
 #print axioms one_extra_candidate_is_sufficient
 #print axioms retained_bodies_are_bounded
 #print axioms desc_compaction_gate
 #print axioms admitted_bytes_debit_exactly
+#print axioms descending_head_is_latest
 
 end Smithers.JournalEntries

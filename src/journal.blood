@@ -8,7 +8,7 @@ const max_page_text: u64 = 32 * 1024 * 1024;
 
 @derive(Copy)
 pub enum JournalError {
-    InvalidEvent, DecodeFailed, PageLimit,
+    InvalidEvent, DecodeFailed, EntryLimit, PageLimit,
     ReadFailed { stage: smithers.sqlite.Stage, code: Option<i32> },
     Compacted { checkpoint_seq: u64 },
 }
@@ -53,8 +53,22 @@ pub struct EntriesPage {
     pub has_more: bool,
 }
 
+@derive(std.Json)
+pub struct Checkpoint {
+    @std.Json(rename: "runId")
+    pub run_id: str,
+    pub seq: u64,
+    @std.Json(raw: true)
+    pub state: str,
+    @std.Json(rename: "createdAtMs")
+    pub created_at_ms: u64,
+    @std.Json(rename: "compactedAtMs")
+    pub compacted_at_ms: Option<u64>,
+}
+
 pub service Journal {
     fn entries(options: EntriesOptions) -> EntriesPage fails { JournalError };
+    fn latest_checkpoint(run_id: str, companion: Option<str>) -> Option<Checkpoint> fails { JournalError };
 }
 
 pub layer Journal.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): Journal needs {
@@ -72,19 +86,37 @@ pub layer Journal.Sqlite(move path: str, mode: smithers.sqlite.OpenMode): Journa
             _ => ?,
         }
     }
+
+    fn latest_checkpoint(run_id: str, companion: Option<str>) -> Option<Checkpoint> fails { JournalError } {
+        if mode is .Writer { fail JournalError.InvalidEvent }
+        let run = resolve_stream(run_id, companion)?
+        try { read_checkpoint(path, mode, run)? } catch {
+            smithers.sqlite.Error { stage, code } => {
+                if stage is .Decode { fail JournalError.DecodeFailed }
+                fail JournalError.ReadFailed { stage, code: .Some(code) }
+            },
+            std.sys.IoError { .. } => fail JournalError.ReadFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
 }
 
 priv fn stream_id(options: EntriesOptions) -> str fails { JournalError } {
-    if !smithers.run_store.durable_identifier(options.run_id) || options.limit == 0 || options.limit > max_page ||
-        options.event_types.len() > max_event_types || (options.after ?? 0) > max_seq {
+    if options.limit == 0 || options.limit > max_page ||
+        options.event_types.len() > max_event_types || (options.after ?? 0) >= max_seq {
         fail JournalError.InvalidEvent
     }
     for kind in options.event_types {
         if !smithers.run_store.durable_identifier(kind) { fail JournalError.InvalidEvent }
     }
-    let .Some(stream) = options.companion else { return options.run_id.clone() }
+    resolve_stream(options.run_id, options.companion)?
+}
+
+priv fn resolve_stream(run_id: str, companion: Option<str>) -> str fails { JournalError } {
+    if !smithers.run_store.durable_identifier(run_id) { fail JournalError.InvalidEvent }
+    let .Some(stream) = companion else { return run_id.clone() }
     if !smithers.run_store.durable_identifier(stream) { fail JournalError.InvalidEvent }
-    let digest = std.crypto.sha256(std.bytes.of_str(options.run_id))
+    let digest = std.crypto.sha256(std.bytes.of_str(run_id))
     let hex = "0123456789abcdef"
     let builder = std.bytes.Bytes.with_capacity(64)
     for byte in digest {
@@ -95,6 +127,31 @@ priv fn stream_id(options: EntriesOptions) -> str fails { JournalError } {
     let run = "flows.companion/$stream/$suffix"
     if !smithers.run_store.durable_identifier(run) { fail JournalError.InvalidEvent }
     run
+}
+
+priv fn read_checkpoint(path: str, mode: smithers.sqlite.OpenMode, run: str) -> Option<Checkpoint>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, JournalError } {
+    let db = smithers.sqlite.open(path, mode)?
+    defer smithers.sqlite.close(move db)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT run_id, seq, state_json, created_at_ms, compacted_at_ms,
+               CASE WHEN length(CAST(state_json AS BLOB)) <= ?2 THEN json_valid(state_json) END
+        FROM main.flows_journal_checkpoints WHERE run_id = ?1 ORDER BY seq DESC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(max_entry_text))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    check_json_result(stmt, 5)?
+    let .Some(seq) = sequence(stmt, 1)? else { fail JournalError.DecodeFailed }
+    let .Some(state) = smithers.sqlite.text(stmt, 2, max_entry_text)? else { fail JournalError.DecodeFailed }
+    if state.contains("\0") { fail JournalError.DecodeFailed }
+    let .Some(created_at_ms) = smithers.sqlite.natural(stmt, 3)? else { fail JournalError.DecodeFailed }
+    .Some(Checkpoint {
+        run_id: named(stmt, 0)?, seq, state: move state, created_at_ms,
+        compacted_at_ms: smithers.sqlite.natural(stmt, 4)?,
+    })
 }
 
 priv fn stale_cursor(after: Option<u64>, floor: u64) -> bool {
@@ -110,7 +167,7 @@ priv fn compaction_floor(db: smithers.sqlite.Connection, run: str) -> Option<u64
     defer smithers.sqlite.finalize(move stmt)?
     smithers.sqlite.bind_text(stmt, 1, .Some(run.clone()))?
     if !smithers.sqlite.next(stmt)? { fail JournalError.DecodeFailed }
-    smithers.sqlite.natural(stmt, 0)?
+    sequence(stmt, 0)?
 }
 
 priv fn selection(options: EntriesOptions) -> str {
@@ -156,12 +213,25 @@ priv fn named(stmt: smithers.sqlite.Statement, col: i32) -> str
     move value
 }
 
+priv fn sequence(stmt: smithers.sqlite.Statement, col: i32) -> Option<u64>
+    needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, JournalError } {
+    let seq = smithers.sqlite.natural(stmt, col)?
+    if (seq ?? 0) >= max_seq { fail JournalError.DecodeFailed }
+    seq
+}
+
+priv fn check_json_result(stmt: smithers.sqlite.Statement, col: i32)
+    needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, JournalError } {
+    let .Some(valid) = smithers.sqlite.natural(stmt, col)? else { fail JournalError.EntryLimit }
+    if valid != 1 { fail JournalError.DecodeFailed }
+}
+
 priv fn decode_entry(stmt: smithers.sqlite.Statement) -> Entry
     needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, JournalError } {
-    if smithers.sqlite.natural(stmt, 9)? != .Some(1) { fail JournalError.DecodeFailed }
-    let .Some(seq) = smithers.sqlite.natural(stmt, 1)? else { fail JournalError.DecodeFailed }
-    let .Some(event_id) = smithers.sqlite.text(stmt, 2, 8192)? else { fail JournalError.DecodeFailed }
-    let .Some(source_seq) = smithers.sqlite.natural(stmt, 4)? else { fail JournalError.DecodeFailed }
+    check_json_result(stmt, 9)?
+    let .Some(seq) = sequence(stmt, 1)? else { fail JournalError.DecodeFailed }
+    let .Some(event_id) = smithers.sqlite.text(stmt, 2, max_entry_text)? else { fail JournalError.DecodeFailed }
+    let .Some(source_seq) = sequence(stmt, 4)? else { fail JournalError.DecodeFailed }
     let .Some(emitted_at_ms) = smithers.sqlite.natural(stmt, 5)? else { fail JournalError.DecodeFailed }
     let .Some(payload) = smithers.sqlite.text(stmt, 7, max_entry_text)? else { fail JournalError.DecodeFailed }
     let .Some(meta) = smithers.sqlite.text(stmt, 8, max_entry_text)? else { fail JournalError.DecodeFailed }
@@ -192,11 +262,15 @@ priv fn read_page(path: str, mode: smithers.sqlite.OpenMode, run: str, options: 
     smithers.sqlite.bind_natural(ids, index, .Some(options.limit + 1))?
     let body = smithers.sqlite.prepare(db, """
         SELECT run_id, seq, event_id, source_id, source_seq, emitted_at_ms, event_type, payload_json, meta_json,
-               json_valid(payload_json) AND json_valid(meta_json)
-        FROM main.flows_journal_events WHERE run_id = ? AND seq = ?
+               CASE WHEN length(CAST(run_id AS BLOB)) + length(CAST(event_id AS BLOB)) +
+                         length(CAST(source_id AS BLOB)) + length(CAST(event_type AS BLOB)) +
+                         length(CAST(payload_json AS BLOB)) + length(CAST(meta_json AS BLOB)) <= ?3
+                    THEN json_valid(payload_json) AND json_valid(meta_json) END
+        FROM main.flows_journal_events WHERE run_id = ?1 AND seq = ?2
         """)?
     defer smithers.sqlite.finalize(move body)?
     smithers.sqlite.bind_text(body, 1, .Some(run.clone()))?
+    smithers.sqlite.bind_natural(body, 3, .Some(max_entry_text))?
     let entries: Vec<Entry> = []
     let remaining = max_page_text
     let has_more = false
