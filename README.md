@@ -90,6 +90,8 @@ Pass the same frame request to `provision-fork --state state.sqlite --json --rep
 
 After an interrupted attempt, pass `{"staleBeforeMs":1000}` to `reap-fork-lanes` with the same flags and configuration. It acknowledges a cleanup claim after removing the lane it owns. The `retry` field lists claims whose cleanup remains pending.
 
+Use `write-audit`, `update-audit`, `pending-audits`, and `record-receipt` with `time-travel` and the same state flags to manage rewind evidence. An in-progress audit on an existing quiescent run fences new work. A failed audit restores its saved wait, and a completed audit clears that wait. Updates and compensation receipts retain the original audit ID. These commands persist recovery evidence for a rewind.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
@@ -623,6 +625,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `PlanStructuredEffects.lean` models conservative glob inclusion, tree-root boundaries, and progress through recursive wildcards. The native fixture checks filegroup expansion, exclusions in static overlap, tree ancestry, and invalid declarations. Seed 79411 compares the matcher with an independent recursive oracle, and the pinned interpreter comparison includes literal and structured plans.
 
 `PlanLiteralEffects.lean` models alias folding, conflict strategy precedence, the reverse-path check before inferring an ordering edge, and preservation of older annotations across generations. Seed 79379 checks the native path fold and rejects inaccessible workspace aliases. Native and pinned JavaScript fixtures cover write conflicts, reader dependency inference, explicit sequencing, removals, and append-only annotations.
+
+`TimeTravelRewindAudit.lean` models the single active quarantine in `claim_audit_wait`, the token-scoped restoration in `end_audit_wait`, and joint publication of the audit and the run. Native claim and takeover paths check the quarantine while holding SQLite's writer lock. Seed 80111 checks the audit patch and 24 saved wait combinations. The native fixture races audit openers, exercises activation after a JS quarantine, and injects failures in both wait capture and restoration. The pinned JS store opens and settles audit and receipt rows across both runtimes.
 
 `TimeTravelForkWorkspace.lean` models name and hash bounds, the ownership check in `forget_jj_lane`, the ordering in `provision_fork`, and the cleanup acknowledgment fence. It assumes the configured workspace directory is private and the injected Jujutsu executable follows its command contract. Seed 80089 exercises workspace-name boundaries, including UTF-16 and path separators. The native fixture uses Jujutsu 0.39.0 to check a hidden commit, a refused database write, a hard-killed coordinator, and protection of an unrelated workspace directory.
 

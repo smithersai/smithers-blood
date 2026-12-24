@@ -358,7 +358,49 @@ try {
     }
     assert.deepEqual(childReceipts("blood"), childReceipts("js"))
   }
-  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations with seed ${seed}.`)
+  const waiting = {waiting_reason: "deferred", waiting_wake_at_ms: 42, waiting_token: "old", waiting_request: '{"kept":null}'}
+  const auditFrame = {lineageId: "audit-lineage", seq: 6}
+  const jsAudit = {id: "audit-from-js", runId: "audit-js-run", frame: auditFrame, status: "in_progress" as const,
+    rateLimit: {allowed: true}}
+  const bloodAudit = {id: "audit-from-blood", runId: "audit-blood-run", frame: auditFrame,
+    status: "in_progress" as const, detail: null}
+  {
+    using sql = new Database(blood)
+    const run = sql.query(`INSERT INTO flows_runs
+      (run_id,status,created_at_ms,state_json,waiting_reason,waiting_wake_at_ms,waiting_token,waiting_request)
+      VALUES (?,'pending',0,'{}',?,?,?,?)`)
+    for (const id of [jsAudit.runId, bloodAudit.runId]) run.run(id, ...Object.values(waiting))
+  }
+  await store(store => store.writeAudit(jsAudit))
+  assert.equal(native(blood, ["time-travel", "write-audit"], bloodAudit), true)
+  const pending = await store(store => store.pendingAudits())
+  const json = value => JSON.parse(JSON.stringify(value))
+  const byId = (a, b) => a.id.localeCompare(b.id)
+  assert.deepEqual(native(blood, ["time-travel", "pending-audits"]).sort(byId), json(pending).sort(byId))
+  function auditWait(id: string) {
+    using sql = new Database(blood)
+    return sql.query("SELECT waiting_reason,waiting_wake_at_ms,waiting_token,waiting_request FROM flows_runs WHERE run_id=?").get(id)
+  }
+  for (const audit of [jsAudit, bloodAudit]) {
+    const held = auditWait(audit.runId)
+    assert.equal(held.waiting_token, `time-travel:${audit.id}`)
+    assert.deepEqual(JSON.parse(held.waiting_request), waiting)
+  }
+  assert.equal(native(blood, ["time-travel", "update-audit"], {id: jsAudit.id, patch: {status: "failed", detail: null}}), true)
+  await store(store => store.updateAudit(bloodAudit.id, {status: "completed", rateLimit: null}))
+  assert.deepEqual(auditWait(jsAudit.runId), waiting)
+  assert.deepEqual(auditWait(bloodAudit.runId), Object.fromEntries(Object.keys(waiting).map(key => [key, null])))
+  assert.deepEqual(await store(store => store.pendingAudits()), [])
+  assert.deepEqual(native(blood, ["time-travel", "pending-audits"]), [])
+  const receipt = {id: "receipt-js", auditId: jsAudit.id, effectId: "old-effect", receipt: {opaque: [true, null]}}
+  await store(store => store.recordReceipt(receipt))
+  assert.equal(native(blood, ["time-travel", "record-receipt"], {...receipt, id: "receipt-blood", auditId: bloodAudit.id}), true)
+  {
+    using sql = new Database(blood)
+    const values = sql.query("SELECT receipt_json FROM flows_time_travel_receipts WHERE id IN ('receipt-js','receipt-blood') ORDER BY id").all()
+    assert.deepEqual(values.map(value => JSON.parse(value.receipt_json)), [receipt.receipt, receipt.receipt])
+  }
+  console.log(`Matched the pinned time-travel schema, 51 snapshot queries, 25 lineage queries, 48 attempt and archive queries, 75 state queries, 8 root fork and 2 carried fork publications, and cross-runtime fork reservations and rewind audits with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }
