@@ -87,4 +87,43 @@ theorem only_allowed_claims_authorize (claims : List (Nat × Effect))
     subst effect
     exact hypothesis (fun claim present => granted claim (List.mem_cons_of_mem _ present))
 
+/-- A filesystem restriction can match the original spelling or its
+    lexical form. The matcher supplies a conservative overlap for each. -/
+def overlap (written normalized : Bool) : Bool := written || normalized
+
+theorem normalized_overlap_preserves_restriction (written : Bool) :
+    ruleUpdate .allow .deny false (overlap written true) = .deny := by
+  simp [overlap, ruleUpdate, priority]
+
+/-- Whether a rule can update the private-network subset. The claim's other
+    actions are folded independently. -/
+def acceptsPrivateRule (selectorIsExact : Bool) (rule : Effect) : Bool :=
+  selectorIsExact || (if rule = .allow then false else true)
+
+def privateUpdate (prior : Effect) (rule : Bool × Effect) : Effect :=
+  if acceptsPrivateRule rule.1 rule.2 then rule.2 else prior
+
+theorem broad_allow_does_not_approve_private_network (prior : Effect) :
+    privateUpdate prior (false, .allow) = prior := by rfl
+
+theorem explicit_allow_can_approve_private_network (prior : Effect) :
+    privateUpdate prior (true, .allow) = .allow := by rfl
+
+theorem only_broad_rules_cannot_grant_private_network (rules : List Effect) (prior : Effect)
+    (unapproved : prior ≠ .allow) :
+    rules.foldl (fun state rule => privateUpdate state (false, rule)) prior ≠ .allow := by
+  induction rules generalizing prior with
+  | nil => exact unapproved
+  | cons rule rest hypothesis =>
+    apply hypothesis
+    cases rule <;> simp [privateUpdate, acceptsPrivateRule, unapproved]
+
+/-- The result on a multi-action claim is at least the private subset result. -/
+def combine (general privateNet : Effect) : Effect :=
+  if priority privateNet > priority general then privateNet else general
+
+theorem combined_authority_requires_the_private_subset (general privateNet : Effect)
+    (missing : privateNet ≠ .allow) : combine general privateNet ≠ .allow := by
+  cases general <;> cases privateNet <;> simp_all [combine, priority]
+
 end Smithers.AgentAuthorization

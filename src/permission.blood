@@ -19,19 +19,30 @@ pub struct Rule {
 }
 
 @derive(Copy)
-pub enum PermissionError { InvalidCapabilityAction, InvalidResource, PolicyLimit }
+pub enum PermissionError { InvalidCapabilityAction, InvalidResource, PolicyLimit, MatchBudgetExceeded }
+
+pub struct Policy { priv rulesets: Vec<Vec<Rule>> }
+
+pub fn Policy.prepare(move rulesets: Vec<Vec<Rule>>) -> Policy fails { PermissionError } {
+    validate_rules(rulesets)?
+    Policy { rulesets: move rulesets }
+}
 
 pub service Permission {
     fn evaluate(request: smithers.capability.Capability) -> RuleEffect fails { PermissionError };
 }
 
-pub layer Permission.Rules(move rulesets: Vec<Vec<Rule>>): Permission {
+pub layer Permission.Rules(move policy: Policy): Permission {
     fn evaluate(request: smithers.capability.Capability) -> RuleEffect fails { PermissionError } {
-        evaluate_rules(rulesets, request)?
+        let budget = WorkBudget.init()
+        try { Policy.evaluate(policy, request, mut budget)? } catch {
+            PermissionError.MatchBudgetExceeded => .Deny,
+            _ => ?,
+        }
     }
 }
 
-pub fn validate_rules(rulesets: Vec<Vec<Rule>>) fails { PermissionError } {
+priv fn validate_rules(rulesets: Vec<Vec<Rule>>) fails { PermissionError } {
     if rulesets.len() > max_rulesets { fail PermissionError.PolicyLimit }
     let remaining = max_rules
     for rules in rulesets {
@@ -58,7 +69,6 @@ priv fn final_effect(configured: RuleEffect, last: RuleEffect) -> RuleEffect {
     if configured is .Deny { .Deny } else { last }
 }
 
-@derive(Copy)
 pub struct WorkBudget { priv remaining: u64 = max_evaluation_work }
 
 pub fn WorkBudget.init() -> WorkBudget { WorkBudget {} }
@@ -69,34 +79,28 @@ pub fn WorkBudget.charge(mut budget: WorkBudget, work: u64) -> bool {
     true
 }
 
-priv fn evaluate_rules(rulesets: Vec<Vec<Rule>>, request: smithers.capability.Capability) -> RuleEffect fails { PermissionError } {
+/// A prepared policy owns validated rules. Callers can share the same
+/// work budget across every exact or patterned claim in a call.
+pub fn Policy.evaluate(policy: Policy, request: smithers.capability.Capability,
+    mut budget: WorkBudget) -> RuleEffect fails { PermissionError } {
     if !smithers.capability.is_action(request.action) { fail PermissionError.InvalidCapabilityAction }
     if !smithers.capability.resource_within_limit(request.resource) { fail PermissionError.InvalidResource }
-    validate_rules(rulesets)?
-    let budget = WorkBudget.init()
-    evaluate_validated(rulesets, request, mut budget)
-}
-
-/// Request and rules are validated before dispatch; the caller can share a
-/// work budget across a catalog entry's capability claims.
-pub fn evaluate_validated(rulesets: Vec<Vec<Rule>>, request: smithers.capability.Capability,
-    mut budget: WorkBudget) -> RuleEffect {
     let .Some(forms) = smithers.capability.resource_forms(request.action, request.resource) else { return .Deny }
     let primary = std.utf16.utf8_to_utf16(request.resource)
     let alternate: Option<Vec<u16>> = if forms.alternate is .Some(text) { .Some(std.utf16.utf8_to_utf16(text)) } else { .None }
     let alternate_length = if alternate is .Some(units) { units.len() } else { 0u64 }
     let configured = RuleEffect.Ask
     let result = RuleEffect.Ask
-    for index in 0..rulesets.len() {
-        for rule in rulesets[index] {
+    for index in 0..policy.rulesets.len() {
+        for rule in policy.rulesets[index] {
             if !applicable(rule.effect, rule.pattern.action, request.action) { continue }
             let pattern = std.utf16.utf8_to_utf16(rule.pattern.resource)
             let passes = if rule.pattern.resource.ends_with(" *") { 2u64 } else { 1u64 }
             let base = 1 + pattern.len() + primary.len() + alternate_length
             let work = base * passes + pattern.len() * (primary.len() + alternate_length) * passes
-            if !WorkBudget.charge(mut budget, work) { return .Deny }
-            let first = smithers.capability.match_units(pattern, primary)
-            let second: Option<bool> = if alternate is .Some(units) { .Some(smithers.capability.match_units(pattern, units)) } else { .None }
+            if !WorkBudget.charge(mut budget, work) { fail PermissionError.MatchBudgetExceeded }
+            let first = match_form(pattern, primary)?
+            let second: Option<bool> = if alternate is .Some(units) { .Some(match_form(pattern, units)?) } else { .None }
             if matched(rule.effect, first, second) {
                 result = rule.effect
                 if index == 0 { configured = result }
@@ -104,6 +108,12 @@ pub fn evaluate_validated(rulesets: Vec<Vec<Rule>>, request: smithers.capability
         }
     }
     final_effect(configured, result)
+}
+
+priv fn match_form(pattern: Vec<u16>, resource: Vec<u16>) -> bool fails { PermissionError } {
+    try { smithers.capability.match_units(pattern, resource)? } catch {
+        smithers.capability.MatchError.WorkLimit => fail PermissionError.MatchBudgetExceeded,
+    }
 }
 
 test "permission rules preserve configured denial and the last applicable rule" (seed: u64, mut tape: std.Tape) {
@@ -133,5 +143,7 @@ test "permission rules preserve configured denial and the last applicable rule" 
         rulesets.push(move rules)
     }
     let verdict: RuleEffect = if configured == .Deny { .Deny } else { expected }
-    assert evaluate_rules(rulesets, request)? == verdict
+    let policy = Policy.prepare(move rulesets)?
+    let budget = WorkBudget.init()
+    assert Policy.evaluate(policy, request, mut budget)? == verdict
 }

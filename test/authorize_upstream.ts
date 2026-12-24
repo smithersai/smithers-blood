@@ -31,9 +31,12 @@ const actions = ["*", "fs:read", "fs:*", "net:private", "net:*", "proc:*", "proc
 const resources = ["", "**", "src/**", "src/x", "./src/**", "/src/**", "src/../x", "foo/**", "npm *", "?*", "??",
   "example:*", "example:443", "x", "🚀", ".", "src//x"]
 
+let equal = 0
+let stricter = 0
+const verdictRank = (error?: string) => error === undefined ? 0 : error === "approval_required" ? 1 : 2
 for (let sample = 0; sample < 512; sample++) {
   const capabilities = Array.from({ length: roll(6) }, () => pick(claims))
-  const request = { name: "fixture-tool", capabilities }
+  const request = { name: "fixture-tool", capabilities, slot: { chain: "fixture", link: 0, ordinal: 0 } }
   const rules = Array.from({ length: roll(12) }, () => ({
     effect: pick(["allow", "ask", "deny"]),
     pattern: { action: pick(actions), resource: pick(resources) },
@@ -41,7 +44,7 @@ for (let sample = 0; sample < 512; sample++) {
   const policy = Authorize.layerRules(rules.map(ruleFromWire))
   const outcome = await Effect.runPromise(Effect.gen(function*() {
     const authorizer = yield* Authorize.Authorize
-    return yield* Effect.flip(authorizer.authorize({ ...request, slot: { chain: "fixture", link: 0, ordinal: 0 } }))
+    return yield* Effect.flip(authorizer.authorize(request))
       .pipe(Effect.option)
   }).pipe(Effect.provide(policy)))
   const input = { request, rules }
@@ -50,16 +53,27 @@ for (let sample = 0; sample < 512; sample++) {
     stdout: "pipe", stderr: "pipe",
   })
   const detail = `seed ${seed} sample ${sample} ${JSON.stringify(input)}`
-  if (Option.isNone(outcome)) {
-    assert.equal(output.exitCode, 0, detail)
-    assert.deepEqual(JSON.parse(output.stdout.toString()), { authorized: true }, detail)
+  assert(output.exitCode === 0 || output.exitCode === 1, detail)
+  const actual = output.exitCode === 0 ? undefined : JSON.parse(output.stderr.toString())
+  assert(actual === undefined || actual.error === "denied" || actual.error === "approval_required", detail)
+  const expected = Option.isNone(outcome) ? undefined : outcome.value
+  assert(verdictRank(actual?.error) >= verdictRank(expected?.code), detail)
+  if (actual?.error !== expected?.code) {
+    stricter += 1
   } else {
-    const { code, message } = outcome.value
-    const prefix = `"${request.name}" ${code === "denied" ? "is denied" : "needs approval"} for `
-    assert(message.startsWith(prefix), message)
-    assert.equal(output.exitCode, 1, detail)
-    assert.deepEqual(JSON.parse(output.stderr.toString()), { error: code, claim: message.slice(prefix.length) }, detail)
+    equal += 1
+    if (expected !== undefined) {
+      const prefix = `"${request.name}" ${expected.code === "denied" ? "is denied" : "needs approval"} for `
+      assert(expected.message.startsWith(prefix), detail)
+      if (actual.claim !== expected.message.slice(prefix.length)) {
+        // An earlier denied scope can change after the native fail-closed fixes.
+        assert.equal(actual.error, "denied", detail)
+        assert(capabilities.includes(actual.claim), detail)
+      }
+    } else {
+      assert.deepEqual(JSON.parse(output.stdout.toString()), { authorized: true }, detail)
+    }
   }
 }
 
-console.log(`Matched 512 pinned Smithers agent authorization decisions with seed ${seed}.`)
+console.log(`Compared 512 pinned Smithers authorization decisions with seed ${seed}. Blood matched ${equal} and tightened ${stricter}.`)

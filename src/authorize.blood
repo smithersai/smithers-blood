@@ -1,11 +1,21 @@
 namespace smithers.authorize;
 
 priv const max_claims: u64 = 128;
+priv const max_ordinal: u64 = 9007199254740991;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CallSlot {
+    pub chain: str,
+    pub link: u64,
+    pub ordinal: u64,
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 pub struct Request {
     pub name: str,
+    pub slot: CallSlot,
     pub capabilities: Vec<str>,
 }
 
@@ -19,47 +29,81 @@ pub service Authorize {
     fn authorize(request: Request) fails { AuthorizeError };
 }
 
-pub layer Authorize.Rules(move rulesets: Vec<Vec<smithers.permission.Rule>>): Authorize {
+pub layer Authorize.Rules(move rules: Vec<smithers.permission.Rule>): Authorize {
     fn authorize(request: Request) fails { AuthorizeError } {
         if !smithers.run_store.durable_identifier(request.name) || request.capabilities.len() > max_claims ||
-            rulesets.len() != 1 { fail AuthorizeError.AuthorizeUnavailable }
-        try { smithers.permission.validate_rules(rulesets)? } catch { _ => fail AuthorizeError.AuthorizeUnavailable }
-        if request.capabilities.is_empty() { authorize_claims(rulesets, ["*"])? }
-        else { authorize_claims(rulesets, request.capabilities)? }
+            !smithers.run_store.durable_identifier(request.slot.chain) || request.slot.link > max_ordinal ||
+            request.slot.ordinal > max_ordinal { fail AuthorizeError.AuthorizeUnavailable }
+        let policy = prepare_policy(rules)?
+        if request.capabilities.is_empty() { authorize_claims(rules, policy, ["*"])? }
+        else { authorize_claims(rules, policy, request.capabilities)? }
     }
+}
+
+priv fn prepare_policy(rules: Vec<smithers.permission.Rule>) -> smithers.permission.Policy fails { AuthorizeError } {
+    try { smithers.permission.Policy.prepare([rules.clone()])? }
+    catch { _ => fail AuthorizeError.AuthorizeUnavailable }
 }
 
 priv fn rank(effect: smithers.permission.RuleEffect) -> u8 {
     match effect { .Allow => 0, .Ask => 1, .Deny => 2 }
 }
 
-priv fn claim_verdict(rulesets: Vec<Vec<smithers.permission.Rule>>, claim: smithers.capability.CapabilityPattern,
-    mut budget: smithers.permission.WorkBudget) -> smithers.permission.RuleEffect fails { AuthorizeError } {
-    if smithers.capability.is_action(claim.action) && smithers.capability.literal_resource(claim.resource) {
-        return smithers.permission.evaluate_validated(rulesets,
-            smithers.capability.Capability { action: claim.action.clone(), resource: claim.resource.clone() }, mut budget)
+priv fn apply_pattern(rule: smithers.permission.Rule, claim: smithers.capability.CapabilityPattern,
+    forms: smithers.capability.ResourceForms, current: smithers.permission.RuleEffect) -> smithers.permission.RuleEffect {
+    if smithers.capability.covers(rule.pattern, claim, forms) { return rule.effect }
+    if rank(rule.effect) > rank(current) && smithers.capability.may_overlap(rule.pattern, claim, forms) {
+        return rule.effect
     }
-    let forms = smithers.capability.resource_forms(claim.action, claim.resource)
-    let verdict = smithers.permission.RuleEffect.Ask
-    for rule in rulesets[0] {
-        let work = 1 + 4 * (rule.pattern.resource.len() + claim.resource.len())
-        if !smithers.permission.WorkBudget.charge(mut budget, work) { fail AuthorizeError.AuthorizeUnavailable }
-        if smithers.capability.covers(rule.pattern, claim, forms) {
-            verdict = rule.effect
-        } else if rank(rule.effect) > rank(verdict) && smithers.capability.may_overlap(rule.pattern, claim) {
-            verdict = rule.effect
-        }
-    }
-    verdict
+    current
 }
 
-priv fn authorize_claims(rulesets: Vec<Vec<smithers.permission.Rule>>, claims: Vec<str>) fails { AuthorizeError } {
+priv fn exact_verdict(policy: smithers.permission.Policy, claim: smithers.capability.CapabilityPattern,
+    mut budget: smithers.permission.WorkBudget) -> smithers.permission.RuleEffect fails { AuthorizeError } {
+    try {
+        smithers.permission.Policy.evaluate(policy,
+            smithers.capability.Capability { action: claim.action.clone(), resource: claim.resource.clone() }, mut budget)?
+    } catch { _ => fail AuthorizeError.AuthorizeUnavailable }
+}
+
+priv fn claim_verdict(rules: Vec<smithers.permission.Rule>, policy: smithers.permission.Policy,
+    claim: smithers.capability.CapabilityPattern, mut budget: smithers.permission.WorkBudget)
+    -> smithers.permission.RuleEffect fails { AuthorizeError } {
+    if smithers.capability.is_action(claim.action) && smithers.capability.literal_resource(claim.resource) {
+        return exact_verdict(policy, claim, mut budget)?
+    }
+    let .Some(forms) = smithers.capability.resource_forms(claim.action, claim.resource) else { return .Deny }
+    let private_claim = smithers.capability.CapabilityPattern { action: "net:private", resource: claim.resource.clone() }
+    let private_forms = smithers.capability.ResourceForms {}
+    let includes_private = smithers.capability.action_selects(claim.action, private_claim.action)
+    let general = smithers.permission.RuleEffect.Ask
+    let private_net = smithers.permission.RuleEffect.Ask
+    for rule in rules {
+        let work = 1 + 8 * (rule.pattern.resource.len() + claim.resource.len())
+        if !smithers.permission.WorkBudget.charge(mut budget, work) { fail AuthorizeError.AuthorizeUnavailable }
+        let private_rule = rule.pattern.action == private_claim.action
+        if claim.action != private_claim.action {
+            general = apply_pattern(rule, claim, forms, general)
+        }
+        if includes_private && (private_rule || rule.effect != .Allow) {
+            private_net = apply_pattern(rule, private_claim, private_forms, private_net)
+        }
+    }
+    if claim.action == private_claim.action || (includes_private && rank(private_net) > rank(general)) {
+        return private_net
+    }
+    general
+}
+
+priv fn authorize_claims(rules: Vec<smithers.permission.Rule>, policy: smithers.permission.Policy,
+    claims: Vec<str>) fails { AuthorizeError } {
     let ask: Option<u64> = .None
     let budget = smithers.permission.WorkBudget.init()
     for index in 0..claims.len() {
         let claim = claims[index]
+        if claim.len() > smithers.capability.max_claim_bytes { fail AuthorizeError.AuthorizeUnavailable }
         let verdict: smithers.permission.RuleEffect = if smithers.capability.claim_pattern(claim) is .Some(pattern) {
-            claim_verdict(rulesets, pattern, mut budget)?
+            claim_verdict(rules, policy, pattern, mut budget)?
         } else { .Ask }
         if verdict is .Deny { fail AuthorizeError.Denied { claim: claim.clone() } }
         if verdict is .Ask && ask.is_none() { ask = .Some(index) }
@@ -85,8 +129,9 @@ test "agent authorization folds cover and overlap across claims" (seed: u64, mut
     let malformed = tape.pick(2) == 0
     let claims: Vec<str> = if malformed { ["malformed", "proc:spawn:test/**", "proc:spawn:test/a"] }
         else { ["proc:spawn:test/**", "proc:spawn:test/a"] }
+    let policy = prepare_policy(rules)?
     let result: Result<(), AuthorizeError> = try {
-        authorize_claims([move rules], claims)?
+        authorize_claims(rules, policy, claims)?
         .Ok(())
     } catch { error => .Err(error) }
     if projected == 2 {
@@ -102,4 +147,29 @@ test "agent authorization folds cover and overlap across claims" (seed: u64, mut
     } else {
         assert result is .Ok(())
     }
+}
+
+test "wildcard authorization preserves denied normalized members and private opt-in" (seed: u64, mut tape: std.Tape) {
+    let roots = ["secret", "src", "🚀", "雪"]
+    let folder = roots[tape.pick(roots.len())]
+    let form = tape.pick(4)
+    let prefix = match form { 0 => "$folder/", 1 => "./$folder/", 2 => "tmp/../$folder//", _ => "$folder/./" }
+    let member = "${prefix}key"
+    let rules: Vec<smithers.permission.Rule> = [
+        smithers.permission.Rule { effect: .Allow, pattern: smithers.capability.CapabilityPattern { action: "*", resource: "**" } },
+        smithers.permission.Rule { effect: .Deny, pattern: smithers.capability.CapabilityPattern {
+            action: "fs:read", resource: "$folder/key",
+        } },
+    ]
+    let policy = prepare_policy(rules)?
+    let work = smithers.permission.WorkBudget.init()
+    let exact = smithers.permission.Policy.evaluate(policy,
+        smithers.capability.Capability { action: "fs:read", resource: member }, mut work)?
+    assert exact is .Deny
+    let forest = smithers.capability.CapabilityPattern { action: "fs:read", resource: "${prefix}**" }
+    assert claim_verdict(rules, policy, forest, mut work)? is .Deny
+    let authorities = ["*", "net:*", "net:private"]
+    let action = authorities[tape.pick(authorities.len())]
+    let network = smithers.capability.CapabilityPattern { action: action.clone(), resource: "host:**" }
+    assert claim_verdict(rules, policy, network, mut work)? is .Ask
 }

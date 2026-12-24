@@ -55,4 +55,25 @@ for (let sample = 0; sample < 512; sample++) {
     `seed ${seed} sample ${sample} ${input}`)
 }
 
-console.log(`Matched 512 pinned Smithers permission evaluations with seed ${seed}.`)
+assert.equal(Capability.maxResourceLength, 4096)
+assert.equal(Capability.maxMatchWork, 4096 * 4096)
+const full = { action: "net:get", resource: "b".repeat(Capability.maxResourceLength) }
+const expensive = {
+  effect: "deny",
+  pattern: { action: "net:get", resource: "*" + "a".repeat(Capability.maxResourceLength - 1) },
+}
+const cover = { effect: "allow", pattern: { action: "net:get", resource: "**" } }
+for (const [count, expected] of [[1, "allow"], [3, "allow"], [5, "deny"]] as const) {
+  const rulesets = [[...Array.from({ length: count }, () => expensive), cover]]
+  assert.equal(Permission.evaluate(rulesets.map((rules) => rules.map(ruleFromWire)),
+    Capability.make(full.action, full.resource)), "allow")
+  const actual = Bun.spawnSync({
+    cmd: [binary, "permission", "evaluate", "--json"],
+    stdin: Buffer.from(JSON.stringify({ capability: full, rulesets })),
+    stdout: "pipe", stderr: "pipe",
+  })
+  assert.equal(actual.exitCode, 0, actual.stderr.toString())
+  assert.deepEqual(JSON.parse(actual.stdout.toString()), { effect: expected })
+}
+
+console.log(`Matched 512 pinned Smithers permission evaluations with seed ${seed} and checked the per-rule and cumulative budget boundaries.`)
