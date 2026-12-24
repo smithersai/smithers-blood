@@ -1,0 +1,231 @@
+namespace smithers.artifacts;
+
+pub const max_blob_bytes: u64 = 16 * 1024 * 1024;
+const max_batch: u64 = 4096;
+const max_components: u64 = 48;
+
+pub enum ArtifactStoreError {
+    InvalidDigest, InvalidConfiguration, DigestFailed, Unavailable, ResourceLimit,
+    ArtifactMissing { digest: str },
+    ArtifactCorruption { recorded_digest: str, measured_digest: str },
+}
+
+pub fn ArtifactStoreError.label(error: ArtifactStoreError) -> str {
+    match error {
+        .InvalidDigest => "invalid_digest",
+        .InvalidConfiguration => "invalid_configuration",
+        .DigestFailed => "digest_failed",
+        .Unavailable => "unavailable",
+        .ResourceLimit => "resource_limit",
+        .ArtifactMissing { .. } => "artifact_missing",
+        .ArtifactCorruption { .. } => "artifact_corruption",
+    }
+}
+
+pub service ArtifactStore {
+    fn put(bytes: [u8]) -> str fails { ArtifactStoreError };
+    fn get(digest: str) -> std.bytes.Bytes fails { ArtifactStoreError };
+    fn has(digest: str) -> bool fails { ArtifactStoreError };
+    fn find_missing(digests: Vec<str>) -> Vec<str> fails { ArtifactStoreError };
+}
+
+priv fn require_digest(digest: str) fails { ArtifactStoreError } {
+    if !smithers.keys.is_sha256_hex(digest) { fail ArtifactStoreError.InvalidDigest }
+}
+
+priv fn measure(bytes: [u8]) -> str needs { smithers.keys.Digest } fails { ArtifactStoreError } {
+    try { smithers.keys.sha256_bytes_hex(bytes)? } catch { _ => fail ArtifactStoreError.DigestFailed }
+}
+
+priv fn verify_artifact(digest: str, bytes: [u8]) needs { smithers.keys.Digest } fails { ArtifactStoreError } {
+    let measured = measure(bytes)?
+    if measured != digest {
+        fail ArtifactStoreError.ArtifactCorruption { recorded_digest: digest.clone(), measured_digest: move measured }
+    }
+}
+
+priv fn valid_component(part: str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && part.len() <= 255 && !part.contains("\0") && !part.contains("/")
+}
+
+priv fn walk_workspace(dir: std.os.DirFd, parts: Vec<str>, index: u64) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let child = dir.open_dir_at_nofollow(parts[index])?
+    if index + 1 == parts.len() { return move child }
+    defer std.os.DirFd.close_quiet(move child)
+    walk_workspace(child, parts, index + 1)?
+}
+
+priv fn open_workspace(path: str) -> std.os.DirFd needs { std.os.Libc } fails { ArtifactStoreError } {
+    if !path.starts_with("/") || path.len() > 4096 { fail ArtifactStoreError.InvalidConfiguration }
+    let parts = path.split("/")
+    if parts.len() <= 1 || parts.len() > max_components + 1 { fail ArtifactStoreError.InvalidConfiguration }
+    for index in 1..parts.len() {
+        if !valid_component(parts[index]) { fail ArtifactStoreError.InvalidConfiguration }
+    }
+    try {
+        let root = std.os.DirFd.open_dir_nofollow("/")?
+        defer std.os.DirFd.close_quiet(move root)
+        walk_workspace(root, parts, 1)?
+    } catch { std.os.Errno { .. } => fail ArtifactStoreError.InvalidConfiguration }
+}
+
+priv fn open_child(dir: std.os.DirFd, name: str) -> Option<std.os.DirFd>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(dir.open_dir_at_nofollow(name)?) } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => .None,
+        _ => ?,
+    }
+}
+
+priv fn ensure_child(dir: std.os.DirFd, name: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    try { dir.mkdir_at_bytes(std.bytes.of_str(name), 448u32)? } catch {
+        std.os.Errno { code } if code == std.os.EEXIST => return dir.open_dir_at_nofollow(name)?,
+        _ => ?,
+    }
+    dir.open_dir_at_nofollow(name)?
+}
+
+priv fn open_fanout(workspace: str, digest: str) -> Option<std.os.DirFd>
+    needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    let project = open_workspace(workspace)?
+    defer std.os.DirFd.close_quiet(move project)
+    let .Some(flows) = open_child(project, ".flows")? else { return .None }
+    defer std.os.DirFd.close_quiet(move flows)
+    let .Some(objects) = open_child(flows, "objects")? else { return .None }
+    defer std.os.DirFd.close_quiet(move objects)
+    open_child(objects, digest[..2])?
+}
+
+priv fn stat_entry(dir: std.os.DirFd, name: str) -> Option<std.sys.CStat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => .None,
+        _ => ?,
+    }
+}
+
+priv fn is_regular(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & 0xf000u16 == 0x8000u16 }
+
+priv fn present(dir: std.os.DirFd, digest: str) -> bool needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    let .Some(info) = stat_entry(dir, digest)? else { return false }
+    if !is_regular(info) { fail ArtifactStoreError.Unavailable }
+    true
+}
+
+priv fn read_sized(file: std.os.Fd, size: u64) -> std.bytes.Bytes
+    needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(size + 1, 0)
+    let used = 0u64
+    while used <= size {
+        let chunk = bytes.slice_mut(used, size + 1)
+        let count = file.pread(mut chunk, used)?
+        if count == 0 { break }
+        used += count
+    }
+    if used != size { fail ArtifactStoreError.Unavailable }
+    bytes.truncate(used)
+    move bytes
+}
+
+priv fn read_blob(dir: std.os.DirFd, name: str, limit: u64) -> Option<std.bytes.Bytes>
+    needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    let flags = std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let file = try { dir.open_at_bytes(std.bytes.of_str(name), flags, 0)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        _ => ?,
+    }
+    defer std.os.close(move file)?
+    let info = file.fstat()?
+    if !is_regular(info) { fail ArtifactStoreError.Unavailable }
+    let size = bounded_blob_size(std.sys.stat_size(info), limit)?
+    .Some(read_sized(file, size)?)
+}
+
+priv fn bounded_blob_size(size: i64, limit: u64) -> u64 fails { ArtifactStoreError } {
+    if size < 0 { fail ArtifactStoreError.Unavailable }
+    if size.to_u64() > limit { fail ArtifactStoreError.ResourceLimit }
+    size.to_u64()
+}
+
+test "artifact read size bounds agree with the signed file length" (seed: u64, mut tape: std.Tape) {
+    let limit = tape.pick(max_blob_bytes + 1)
+    let offset = tape.pick(7).to_i64() - 3
+    let size = (if tape.pick(2) == 0 { 0i64 } else { limit.to_i64() }) + offset
+    let result: Result<u64, ArtifactStoreError> = try { .Ok(bounded_blob_size(size, limit)?) }
+        catch { error => .Err(error) }
+    if size < 0 { assert result is .Err(.Unavailable) }
+    else if size > limit.to_i64() { assert result is .Err(.ResourceLimit) }
+    else { assert result is .Ok(length) && length.to_i64() == size }
+}
+
+test "artifact components refuse traversal and delimiter bytes" {
+    assert valid_component(".flows")
+    assert valid_component("workspace-🚀")
+    for path in ["", ".", "..", "a/b", "\0node"] { assert !valid_component(path) }
+}
+
+priv fn read_artifact(workspace: str, digest: str) -> std.bytes.Bytes
+    needs { std.os.Libc, smithers.keys.Digest } fails { std.os.Errno, ArtifactStoreError } {
+    require_digest(digest)?
+    let .Some(dir) = open_fanout(workspace, digest)? else { fail ArtifactStoreError.ArtifactMissing { digest: digest.clone() } }
+    defer std.os.DirFd.close(move dir)?
+    let .Some(bytes) = read_blob(dir, digest, max_blob_bytes)? else { fail ArtifactStoreError.ArtifactMissing { digest: digest.clone() } }
+    if !present(dir, digest)? { fail ArtifactStoreError.ArtifactMissing { digest: digest.clone() } }
+    verify_artifact(digest, bytes.view_of())?
+    move bytes
+}
+
+priv fn has_artifact(workspace: str, digest: str) -> bool needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    require_digest(digest)?
+    let .Some(dir) = open_fanout(workspace, digest)? else { return false }
+    defer std.os.DirFd.close(move dir)?
+    present(dir, digest)?
+}
+
+priv fn missing_artifacts(workspace: str, digests: Vec<str>) -> Vec<str>
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno, std.sys.IoError, ArtifactStoreError } {
+    if digests.len() > max_batch { fail ArtifactStoreError.ResourceLimit }
+    for digest in digests { require_digest(digest)? }
+    // Validate the workspace even if no digest needs an individual probe.
+    if digests.is_empty() {
+        let project = open_workspace(workspace)?
+        std.os.DirFd.close(move project)?
+    }
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let missing: Vec<str> = []
+    for digest in digests {
+        if seen.contains_str(digest) { continue }
+        seen.insert(digest.clone(), true)
+        if !has_artifact(workspace, digest)? { missing.push(digest.clone()) }
+    }
+    move missing
+}
+
+pub layer ArtifactStore.Filesystem(move workspace: str): ArtifactStore
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random, smithers.keys.Digest } {
+    fn put(bytes: [u8]) -> str fails { ArtifactStoreError } {
+        try { publish_artifact(workspace, bytes)? } catch {
+            std.os.Errno { .. } => fail ArtifactStoreError.Unavailable,
+            _ => ?,
+        }
+    }
+
+    fn get(digest: str) -> std.bytes.Bytes fails { ArtifactStoreError } {
+        try { read_artifact(workspace, digest)? } catch { std.os.Errno { .. } => fail ArtifactStoreError.Unavailable, _ => ? }
+    }
+
+    fn has(digest: str) -> bool fails { ArtifactStoreError } {
+        try { has_artifact(workspace, digest)? } catch { std.os.Errno { .. } => fail ArtifactStoreError.Unavailable, _ => ? }
+    }
+
+    fn find_missing(digests: Vec<str>) -> Vec<str> fails { ArtifactStoreError } {
+        try { missing_artifacts(workspace, digests)? } catch {
+            std.os.Errno { .. } => fail ArtifactStoreError.Unavailable,
+            std.sys.IoError { .. } => fail ArtifactStoreError.Unavailable,
+            _ => ?,
+        }
+    }
+}

@@ -100,6 +100,12 @@ For an idle standalone Blood action workflow, pass `{"runId":"RUN"}` to `time-tr
 
 Use `recovery-plan` to read pending audits and the evidence for completing or rolling them back. It checks the exact archive generation when one was recorded and uses the surviving journal for older audits. A live run that advanced beyond a committed rewind is reported as `advanced`. Pass `{"id":"AUDIT"}` to `recover-terminal` to resolve the audit for an already terminal run when the evidence permits and external recovery work is clear. Both commands take `--state state.sqlite --json`.
 
+## Store workflow artifacts
+
+Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
+
+The store uses Smithers' `.flows/objects/xx/DIGEST` layout and accepts blobs up to 16 MiB. Supply an absolute existing workspace path whose components are directories. Publication uses private files, stable writes, and the pinned Smithers per-digest claim names. A competing lease can return `unavailable` after a bounded wait. An abandoned mutation claim requires recovery with writers stopped. The native CLI currently exposes local reads and publication.
+
 ## Run a compiled Blood workflow
 
 A Blood host provides `smithers.workflow.Actions` to describe and invoke its compiled handlers. Each declaration pins an implementation version and whether an interrupted call is safe to repeat even if the old worker is still completing it. The runtime binds that declaration and the graph to a run before admitting work. It passes canonical JSON input and completed dependency values to each action.
@@ -637,6 +643,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowNativeRewind.lean` models preservation of the native workflow identity and key origins, clearing its settlement, and the irreversible-attempt cutoff in `require_native_rewind_effects`. Seed 80311 exercises the native state rewrite. The native fixture kills a worker after a later action starts, rewinds to an earlier completed attempt, releases the recorded owner, and resumes the saved workflow. It verifies preservation of retained effects and refusal across an irreversible attempt.
 
 `TimeTravelIdleRewind.lean` models the journal head comparison in `native_rewind_matches`, atomic archive and audit publication in `rewind_idle_workflow`, and retry validation in `prior_native_rewind`. SQLite supplies the write lock and transaction rollback. Seed 80347 exercises head and generation bounds. The native fixture injects ignored generation and receipt writes, races matching and distinct audit IDs, checks old-generation bytes, resumes through the worker, and rejects a receipt whose archive evidence was removed.
+
+`ArtifactStore.lean` models the read bound, digest check, mutation claim, and descriptor identity cleanup in the filesystem adapter. It assumes atomic filesystem links and rename, stable writes, and the pinned Smithers lease protocol for peers. Seed 80431 checks signed file bounds and binary payloads. Native tests cover concurrent puts, partial-write refusal, corruption and healing, and symlink and FIFO confinement. The pinned Smithers fixture reads and publishes 24 blobs in the shared layout and holds a real JS lease over a competing Blood put.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 

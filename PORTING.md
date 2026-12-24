@@ -6,7 +6,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 
 | Package | Native behavior exercised | Work needed for switching |
 | --- | --- | --- |
-| `@smthrs/artifacts` | Effect preflight reads existing evidence | Local content-addressed store, remote transport, upload/download and retention |
+| `@smthrs/artifacts` | Local binary content-addressed storage and verification, shared filesystem layout and publication fencing, and effect preflight | Remote tiers, transfer and retention, crash cleanup, and artifact-backed workflow outcomes |
 | `@smthrs/canonical` | Canonical JSON and persisted key vectors, including numeric, surrogate, and duplicate-key cases | Schema adapters and JavaScript-only payload codecs used by flow declarations |
 | `@smthrs/capability` | Claim parsing, normalization, bounded glob matching, permission and authorization previews | Apply grants and ceilings at every production dispatch boundary |
 | `@smthrs/core` | Bounded Markdown flow discovery | Metadata parity, Markdown lowering, placement, and callable declaration discovery |

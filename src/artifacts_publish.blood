@@ -1,0 +1,114 @@
+namespace smithers.artifacts;
+
+const max_lock_checks: u64 = 80;
+
+priv fn exclusive_file(dir: std.os.DirFd, leaf: str) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    dir.open_at_bytes(std.bytes.of_str(leaf), flags, 384u32)?
+}
+
+priv fn same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn remove_owned(dir: std.os.DirFd, leaf: str, file: std.os.Fd)
+    needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    let .Some(current) = stat_entry(dir, leaf)? else { return }
+    if !same_file(current, file.fstat()?) { fail ArtifactStoreError.Unavailable }
+    dir.unlink_at_bytes(std.bytes.of_str(leaf), 0)?
+}
+
+priv fn link_file(dir: std.os.DirFd, source: str, dest: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        dir.link_at_bytes(std.bytes.of_str(source), dir, std.bytes.of_str(dest), 0)?
+        true
+    } catch {
+        std.os.Errno { code } if code == std.os.EEXIST => false,
+        _ => ?,
+    }
+}
+
+priv fn acquire_digest_lock(dir: std.os.DirFd, stage: str, lock: str) -> bool
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    for check in 0..max_lock_checks {
+        if link_file(dir, stage, lock)? { return true }
+        if check + 1 < max_lock_checks { std.sys.Clock.sleep(std.time.millis(25)) }
+    }
+    false
+}
+
+priv fn replace_blob(objects: std.os.DirFd, fanout: std.os.DirFd, digest: str, token: str, bytes: [u8])
+    needs { std.os.Libc, std.sys.Clock }
+    fails { std.os.Errno, ArtifactStoreError } {
+    let scratch = "$digest.tmp-$token"
+    let staged = exclusive_file(fanout, scratch)?
+    defer std.os.close(move staged)?
+    defer remove_owned(fanout, scratch, staged)?
+    std.os.write_all(staged, bytes)?
+    std.os.sync(staged)?
+
+    let locks = ensure_child(objects, ".locks")?
+    defer std.os.DirFd.close(move locks)?
+    {
+        let stage = ".tmp-$token"
+        let owner = exclusive_file(locks, stage)?
+        defer std.os.close(move owner)?
+        defer remove_owned(locks, stage, owner)?
+        std.os.write_all(owner, std.bytes.of_str(token))?
+        let lock = "$digest.lock"
+        let claim = "$lock.reclaim-$token"
+        // Smithers FileLease matches reclaimers by owner token. Publish the
+        // fully written owner only after its exclusive mutation claim exists.
+        if !link_file(locks, stage, claim)? { fail ArtifactStoreError.Unavailable }
+        defer remove_owned(locks, claim, owner)?
+        if !acquire_digest_lock(locks, stage, lock)? { fail ArtifactStoreError.Unavailable }
+        defer remove_owned(locks, lock, owner)?
+
+        let .Some(published) = stat_entry(locks, lock)? else { fail ArtifactStoreError.Unavailable }
+        let .Some(authorized) = stat_entry(locks, claim)? else { fail ArtifactStoreError.Unavailable }
+        let owner_stat = owner.fstat()?
+        if !same_file(published, owner_stat) || !same_file(authorized, owner_stat) {
+            fail ArtifactStoreError.Unavailable
+        }
+        let .Some(pending) = stat_entry(fanout, scratch)? else { fail ArtifactStoreError.Unavailable }
+        if !same_file(pending, staged.fstat()?) { fail ArtifactStoreError.Unavailable }
+        let _ = present(fanout, digest)?
+        fanout.rename_at_bytes(std.bytes.of_str(scratch), fanout, std.bytes.of_str(digest))?
+        fanout.sync()?
+    }
+    locks.sync()?
+}
+
+priv fn require_directory(parent: std.os.DirFd, leaf: str, opened: std.os.DirFd)
+    needs { std.os.Libc } fails { std.os.Errno, ArtifactStoreError } {
+    let .Some(current) = stat_entry(parent, leaf)? else { fail ArtifactStoreError.Unavailable }
+    if !same_file(current, opened.fstatat(".", 0)?) { fail ArtifactStoreError.Unavailable }
+}
+
+priv fn publish_artifact(workspace: str, bytes: [u8]) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random, smithers.keys.Digest }
+    fails { std.os.Errno, ArtifactStoreError } {
+    if bytes.len() > max_blob_bytes { fail ArtifactStoreError.ResourceLimit }
+    let digest = measure(bytes)?
+    require_digest(digest)?
+    let seed = std.sys.Random.bytes(32)?
+    let token = measure(seed.view_of())?
+    require_digest(token)?
+    let project = open_workspace(workspace)?
+    defer std.os.DirFd.close(move project)?
+    let flows = ensure_child(project, ".flows")?
+    defer std.os.DirFd.close(move flows)?
+    let objects = ensure_child(flows, "objects")?
+    defer std.os.DirFd.close(move objects)?
+    let fanout = ensure_child(objects, digest[..2])?
+    defer std.os.DirFd.close(move fanout)?
+    replace_blob(objects, fanout, digest, token, bytes)?
+    require_directory(objects, digest[..2], fanout)?
+    require_directory(flows, "objects", objects)?
+    require_directory(project, ".flows", flows)?
+    objects.sync()?
+    flows.sync()?
+    project.sync()?
+    move digest
+}
