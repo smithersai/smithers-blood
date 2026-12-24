@@ -3,6 +3,8 @@ namespace smithers.persisted_plan;
 /// Reads the pinned SQL plan and verifies the envelope and ordered node records.
 pub service PlanStore {
     fn get(id: str) -> Option<Plan> fails { PlanStoreError };
+    fn record(input: RecordPlan) -> RecordResult fails { PlanStoreError };
+    fn append(plan: Plan) fails { PlanStoreError };
 }
 
 pub layer PlanStore.Sqlite(move path: str): PlanStore needs {
@@ -11,23 +13,55 @@ pub layer PlanStore.Sqlite(move path: str): PlanStore needs {
     fn get(id: str) -> Option<Plan> fails { PlanStoreError } {
         if !id_valid(id) { fail PlanStoreError.InvalidPlan { check: .Envelope } }
         let plan = try { read_plan(path, id)? } catch {
-            smithers.sqlite.Error { stage, code } => {
-                if stage is .Decode { fail PlanStoreError.DecodeFailed }
-                if code & 255 == smithers.sqlite.row_too_big { fail PlanStoreError.ResourceLimit }
-                if code & 255 == 19 { fail PlanStoreError.Constraint }
-                fail PlanStoreError.PersistenceFailed
-            },
+            smithers.sqlite.Error { stage, code } => fail plan_sql_error(stage, code),
             std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
             _ => ?,
         }
-        if plan is .Some(found) {
-            try { verify(found)? } catch {
-                PlanStoreError.InvalidPlan { .. } => fail PlanStoreError.DecodeFailed,
-                std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
-                _ => ?,
-            }
-        }
+        if plan is .Some(found) { verify_recorded(found)? }
         move plan
+    }
+
+    fn record(input: RecordPlan) -> RecordResult fails { PlanStoreError } {
+        if input.plan.generation != 0 { fail PlanStoreError.InvalidPlan { check: .Ordering } }
+        if input.created_at_ms > safe_integer.to_u64() { fail PlanStoreError.Constraint }
+        verify_submitted(input.plan)?
+        try { record_plan(path, input)? } catch {
+            smithers.sqlite.Error { stage, code } => fail plan_sql_error(stage, code),
+            std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+
+    fn append(plan: Plan) fails { PlanStoreError } {
+        if plan.generation == 0 { fail PlanStoreError.InvalidPlan { check: .Ordering } }
+        verify_submitted(plan)?
+        let previous = approval_digest(plan, plan.generation - 1)?
+        try { append_plan(path, plan, previous)? } catch {
+            smithers.sqlite.Error { stage, code } => fail plan_sql_error(stage, code),
+            std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
+            _ => ?,
+        }
+    }
+}
+
+priv fn plan_sql_error(stage: smithers.sqlite.Stage, code: i32) -> PlanStoreError {
+    if stage is .Decode { return .DecodeFailed }
+    if code & 255 == smithers.sqlite.row_too_big { return .ResourceLimit }
+    if code & 255 == 19 { return .Constraint }
+    .PersistenceFailed
+}
+
+priv fn verify_recorded(plan: Plan) needs { smithers.keys.Digest, std.sys.Random } fails { PlanStoreError } {
+    try { verify_submitted(plan)? } catch {
+        PlanStoreError.InvalidPlan { .. } => fail PlanStoreError.DecodeFailed,
+        _ => ?,
+    }
+}
+
+priv fn verify_submitted(plan: Plan) needs { smithers.keys.Digest, std.sys.Random } fails { PlanStoreError } {
+    try { verify(plan)? } catch {
+        std.sys.IoError { .. } => fail PlanStoreError.PersistenceFailed,
+        _ => ?,
     }
 }
 
@@ -36,6 +70,12 @@ priv fn read_plan(path: str, id: str) -> Option<Plan>
     fails { smithers.sqlite.Error, std.sys.IoError, PlanStoreError } {
     let db = smithers.sqlite.open(path, .Live)?
     defer smithers.sqlite.close(move db)?
+    read_plan_in(db, id)?
+}
+
+priv fn read_plan_in(db: smithers.sqlite.Connection, id: str) -> Option<Plan>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, PlanStoreError } {
     let stmt = smithers.sqlite.prepare(db, """
         SELECT p.flow, p.generation, p.base_digest, p.digest,
           n.node_json, n.ordinal, n.node_id, n.generation, n.kind, n.key_digest

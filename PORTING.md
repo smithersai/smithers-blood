@@ -24,7 +24,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/observability` | Typed CLI errors and journal evidence | Service-level tracing, metrics, redaction, and OTLP export |
 | `@smthrs/patterns` | | Higher-order flow combinators and rollback orchestration over the native interpreter |
 | `@smthrs/plan` | Bounded dependency graph, deterministic scheduling and round projections, and verified effect-free plans | Effect annotation and Unicode normalization parity, authored graph compiler, keyed plan diff, and reference resolution |
-| `@smthrs/plan-store` | Read and verify recorded effect-free plans from the pinned SQLite store | Admit generation zero and append generations atomically, plus verification of path effects |
+| `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for effect-free plans in the pinned SQLite store | Path effect verification, full Unicode name normalization, and native migration composition |
 | `@smthrs/platform-browser` | | Browser-host compatibility for headless workflow operations and host conformance |
 | `@smthrs/platform-bun` | Pinned Bun engine interoperability fixtures | Native host replacement and all Bun-backed host behaviors exercised |
 | `@smthrs/platform-cloudflare` | | Worker host, Postgres, durable object alarms, and deployment tests |

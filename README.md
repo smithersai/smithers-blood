@@ -33,14 +33,18 @@ printf '%s\n' '{"plan":{"planId":"demo","flow":"demo","nodes":[{"id":"compile","
 
 `smithers-blood plan admit` accepts the ready candidates, active permit counts, and optional concurrency limits. It follows the pinned Smithers policy for exact priority plus age, plan-order ties, saturation, and the separate agent cap. The graph coordinator verifies dependencies and cycles before admitting any node. At the CLI boundary, malformed numeric fields fail JSON validation with `InvalidInput`.
 
-## Verify a persisted Smithers plan
+## Verify and store a persisted Smithers plan
 
 ```sh
 smithers-blood plan verify < plan.json
 smithers-blood plan get ID --state state.sqlite --json
+smithers-blood plan record --state state.sqlite --json < record.json
+smithers-blood plan append --state state.sqlite --json < appended-plan.json
 ```
 
 These commands verify compiled plans whose path effect declarations are empty and whose layer and capability names are ASCII. They derive each node key from its material and earlier dependencies and check the base and current approval digests. The SQLite reader checks the plan and ordered node records in one statement and returns JSON `null` for a missing plan. It uses the verified `dependsOn` records for dependencies. Plans with additional effect declarations or layer and capability names that need Unicode normalization return `unsupported_plan`. A failed verification reports a stage such as `node_key` or `approval` without including the plan contents.
+
+`plan record` reads `{"plan":{...},"createdAtMs":0}` and records a verified generation-zero plan. Repeating the same admission returns `ExistingSame` even if the plan has grown. A competing base returns `Conflict` with the current digest. `plan append` reads the full next-generation plan and checks the existing envelope and verified prefix before committing the new nodes, edges, and digest together. Writes require the pinned plan migrations through 4004.
 
 ## Run a compiled Blood workflow
 
@@ -559,6 +563,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `WorkflowCatch.lean` models the cause scan in `catch_input`, the tag filter, and passing the first typed failure to the recovery workflow. It assumes that a retained child result was committed under the matching plan and owner. The native fixture covers selection, recovery across a durable wait, and cancellation through the active arm. Seed 79063 checks which mixed causes admit recovery and which error becomes the payload. `test/workflow_catch_upstream.ts` compares 24 normal, recovered, and unhandled outcomes with the pinned interpreter.
 
 `PersistedPlan.lean` models the earlier-node constraint, the redundant row identity comparison in `read_plan_node`, and the two approval digest checks in `verify`. It assumes the injected digest returns the key for the canonical input and SQLite supplies the selected snapshot. Native tests hold an append uncommitted, forge a derived edge, and corrupt redundant SQL columns. Seed 79229 checks material preimages, and `test/persisted_plan_upstream.ts` reads 32 plans written and appended by the pinned Smithers JS compiler and store.
+
+`PersistedPlanWrite.lean` models the prior-envelope match in `prefix_matches` and `advance_plan`, first-writer admission, and atomic publication in `append_plan`. It assumes SQLite serializes writers and rolls back the entire update. The native fixture races record and append processes and aborts an edge insert after the envelope update. Seed 79253 varies every envelope condition. The pinned JavaScript store reads Blood writes and appends a generation that Blood then verifies.
 
 `WorkflowRace.lean` models the first decisive prefix in the native race service, the quorum impossibility bound, and the atomic publication in `persist_race`. It assumes that each terminal child transition publishes its own revision under SQLite's writer lock. Seed 79141 checks varied settlement prefixes for all three modes. The native fixture verifies revision order, cancellation rollback, replay after deleting the winning child, and missing evidence. `test/workflow_race_upstream.ts` compares 21 verdicts across the three modes with the pinned interpreter.
 

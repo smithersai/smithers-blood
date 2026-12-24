@@ -1,6 +1,7 @@
 """Verify a compiled plan and read a single SQLite plan snapshot through the CLI."""
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -109,6 +110,8 @@ with tempfile.TemporaryDirectory(prefix="blood-persisted-plan-") as scratch:
                 ordinal INTEGER NOT NULL, node_id TEXT NOT NULL, generation INTEGER NOT NULL,
                 kind TEXT NOT NULL, key_digest TEXT NOT NULL, PRIMARY KEY(plan_id, node_id));
             CREATE TABLE flows_plan_edges (plan_id TEXT NOT NULL, from_node TEXT NOT NULL, to_node TEXT NOT NULL);
+            CREATE TABLE flows_migrations (migration_id INTEGER PRIMARY KEY);
+            INSERT INTO flows_migrations VALUES (4001), (4002), (4003), (4004);
         """)
         assert call(get) is None
         writer.execute("INSERT INTO flows_plans VALUES (?, ?, 0, ?, ?, 0)",
@@ -137,4 +140,57 @@ with tempfile.TemporaryDirectory(prefix="blood-persisted-plan-") as scratch:
         writer.commit()
         call(get, error="decode_failed")
 
-print("Persisted plan verified independent digest vectors, graph integrity, WAL snapshot, and corrupt rows.")
+    written = {**base, "planId": "native-origin"}
+    written["digest"] = written["baseDigest"] = approval(written, written["nodes"])
+    next_plan = {**advanced, "planId": "native-origin", "baseDigest": written["baseDigest"]}
+    next_plan["digest"] = approval(next_plan, next_plan["nodes"])
+    next_id = ["plan", "get", "native-origin", "--state", path, "--json"]
+    put_plan = ["plan", "record", "--state", path, "--json"]
+    append_plan = ["plan", "append", "--state", path, "--json"]
+    submitted = {"plan": written, "createdAtMs": 20}
+    call(append_plan, next_plan, error="constraint")
+    call(put_plan, {**submitted, "createdAtMs": 9007199254740992}, error="constraint")
+    call(put_plan, {"plan": next_plan, "createdAtMs": 20}, error="invalid_plan ordering")
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        receipts = list(workers.map(lambda _: call(put_plan, submitted)["_tag"], range(8)))
+    assert receipts.count("Recorded") == 1 and receipts.count("ExistingSame") == 7, receipts
+    assert call(next_id) == written
+
+    with sqlite3.connect(path) as writer:
+        writer.execute("""CREATE TRIGGER reject_plan_edge BEFORE INSERT ON flows_plan_edges
+            WHEN NEW.plan_id='native-origin' BEGIN SELECT RAISE(ABORT,'fixture rejected edge'); END""")
+    call(append_plan, next_plan, error="constraint")
+    with sqlite3.connect(path) as reader:
+        assert reader.execute("SELECT plan_id,digest,generation,created_at_ms FROM flows_plans WHERE plan_id=?",
+                              ("native-origin",)).fetchone() == ("native-origin", written["digest"], 0, 20)
+        assert reader.execute("SELECT node_id FROM flows_plan_nodes WHERE plan_id='native-origin'").fetchall() == [("root",)]
+        reader.execute("DROP TRIGGER reject_plan_edge")
+    assert call(next_id) == written
+
+    other_node = node("another", "compensable", [], [], [], 1)
+    alternate = {**next_plan, "nodes": [root, other_node]}
+    alternate["digest"] = approval(alternate, alternate["nodes"])
+
+    def race_append(candidate):
+        return subprocess.run([binary, *append_plan], input=canonical(candidate).encode(),
+                              capture_output=True, timeout=20)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        contenders = list(workers.map(race_append, [next_plan, alternate]))
+    assert sorted(reply.returncode for reply in contenders) == [0, 1], contenders
+    accepted = next_plan if contenders[0].returncode == 0 else alternate
+    successful = next(reply for reply in contenders if reply.returncode == 0)
+    refused = next(reply for reply in contenders if reply.returncode == 1)
+    assert json.loads(successful.stdout) == {"_tag": "Appended", "generation": 1, "digest": accepted["digest"]}
+    assert refused.stderr == b"constraint\n"
+    assert call(next_id) == accepted
+    assert call(put_plan, {**submitted, "createdAtMs": 200}) == {"_tag": "ExistingSame"}
+    changed_base = {**written, "flow": "DifferentWorkflow"}
+    changed_base["digest"] = changed_base["baseDigest"] = approval(changed_base, changed_base["nodes"])
+    assert call(put_plan, {"plan": changed_base, "createdAtMs": 30}) == {
+        "_tag": "Conflict", "digest": accepted["digest"],
+    }
+    call(append_plan, accepted, error="constraint")
+    assert call(next_id) == accepted
+
+print("Persisted plan passed digest verification, WAL snapshots, concurrent writes, rollback, and corrupt rows.")

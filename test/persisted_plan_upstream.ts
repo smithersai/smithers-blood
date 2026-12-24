@@ -116,13 +116,36 @@ try {
     }
   }
 
+  const nativeDatabase = join(scratch, "native-origin.sqlite")
+  const fresh = BunDatabase.layer({ filename: nativeDatabase, settings: {} })
+  const freshStore = PlanStore.layer.pipe(Layer.provide(DurableWriter.layer()), Layer.provide(fresh))
+  await Effect.runPromise(Migrations.run.pipe(Effect.provide(fresh)))
+  const make = (id: string) => Effect.runPromise(Plan.compile({ planId: id, flow: "MigrationWorkflow", nodes: [] }).pipe(
+    Effect.provide(NodeCrypto.layer),
+  ))
+  const origin = await make("native-origin")
+  const grown = await Effect.runPromise(Plan.append(origin, [draft("first", 1, [])]).pipe(Effect.provide(NodeCrypto.layer)))
+  const command = (verb: string, input: unknown) => invoke(["plan", verb, "--state", nativeDatabase, "--json"], input)
+  assert.deepEqual(command("record", { plan: origin, createdAtMs: 30 }), { _tag: "Recorded" })
+  assert.deepEqual(command("append", grown), { _tag: "Appended", generation: 1, digest: grown.digest })
+  const nativeRecord = await Effect.runPromise(Effect.gen(function*() {
+    const store = yield* PlanStore.PlanStore
+    assert.deepEqual(wire(Option.getOrThrow(yield* store.get(origin.planId))), wire(grown))
+    assert.deepEqual(yield* store.record(origin, 60), { _tag: "ExistingSame" })
+    const second = yield* Plan.append(grown, [draft("imported", 2, [{ _tag: "Pending", from: "first" }])])
+    yield* store.append(second)
+    return second
+  }).pipe(Effect.provide(freshStore), Effect.provide(NodeCrypto.layer)))
+  assert.deepEqual(invoke(["plan", "get", origin.planId, "--state", nativeDatabase, "--json"]), wire(nativeRecord))
+  assert.deepEqual(command("record", { plan: origin, createdAtMs: 60 }), { _tag: "ExistingSame" })
+
   const external = draft("file", 0, [])
   external.effects.writes.push("out")
   const scoped = await Effect.runPromise(Plan.compile({ planId: "writes", flow: "writes", nodes: [external] }).pipe(
     Effect.provide(NodeCrypto.layer),
   ))
   invoke(["plan", "verify"], scoped, "unsupported_plan")
-  console.log(`Verified 32 pinned JS plans and append generations in Blood with seed ${seed}.`)
+  console.log(`Verified 32 pinned JS plans and bidirectional plan writes with seed ${seed}.`)
 } finally {
   rmSync(scratch, { recursive: true })
 }

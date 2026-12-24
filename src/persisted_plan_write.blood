@@ -1,0 +1,141 @@
+namespace smithers.persisted_plan;
+
+priv fn writer_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, PlanStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT count(*) FROM main.flows_migrations WHERE migration_id BETWEEN 4001 AND 4004
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.natural(stmt, 0)? != .Some(4) || smithers.sqlite.next(stmt)? {
+        fail PlanStoreError.PersistenceFailed
+    }
+}
+
+priv fn admit_plan(db: smithers.sqlite.Connection, input: RecordPlan) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, PlanStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_plans (plan_id, flow, base_digest, digest, generation, created_at_ms)
+          VALUES (?1, ?2, ?3, ?3, 0, ?4) ON CONFLICT (plan_id) DO NOTHING RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(input.plan.id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(input.plan.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(input.plan.base_digest.clone()))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(input.created_at_ms))?
+    if !smithers.sqlite.next(stmt)? { return false }
+    if smithers.sqlite.next(stmt)? { fail PlanStoreError.PersistenceFailed }
+    true
+}
+
+priv fn store_node(db: smithers.sqlite.Connection, id: str, ordinal: u64, node: Node)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, PlanStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_plan_nodes (plan_id, node_id, generation, ordinal, kind, key_digest, node_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(node.id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(node.generation))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(ordinal))?
+    smithers.sqlite.bind_text(stmt, 5, .Some(node.kind.clone()))?
+    smithers.sqlite.bind_text(stmt, 6, .Some(node.key.clone()))?
+    smithers.sqlite.bind_text(stmt, 7, .Some(std.json.encode(node)))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail PlanStoreError.PersistenceFailed }
+}
+
+priv fn store_nodes(db: smithers.sqlite.Connection, plan: Plan, from: u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, PlanStoreError } {
+    if from > plan.nodes.len() { fail PlanStoreError.Constraint }
+    let edge = smithers.sqlite.prepare(db, """
+        INSERT INTO main.flows_plan_edges (plan_id, from_node, to_node) VALUES (?, ?, ?) RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move edge)?
+    for ordinal in from..plan.nodes.len() {
+        let node = plan.nodes[ordinal]
+        store_node(db, plan.id, ordinal, node)?
+        for parent in node.depends_on {
+            smithers.sqlite.bind_text(edge, 1, .Some(plan.id.clone()))?
+            smithers.sqlite.bind_text(edge, 2, .Some(parent.clone()))?
+            smithers.sqlite.bind_text(edge, 3, .Some(node.id.clone()))?
+            if !smithers.sqlite.next(edge)? || smithers.sqlite.next(edge)? { fail PlanStoreError.PersistenceFailed }
+            smithers.sqlite.reset(edge)?
+        }
+    }
+}
+
+priv fn record_plan(path: str, input: RecordPlan) -> RecordResult
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, PlanStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    writer_schema(db)?
+    let result = if admit_plan(db, input)? {
+        store_nodes(db, input.plan, 0)?
+        RecordResult { tag: "Recorded" }
+    } else {
+        let .Some(existing) = read_plan_in(db, input.plan.id)? else { fail PlanStoreError.PersistenceFailed }
+        verify_recorded(existing)?
+        if existing.base_digest == input.plan.base_digest { RecordResult { tag: "ExistingSame" } }
+        else { RecordResult { tag: "Conflict", digest: .Some(existing.digest.clone()) } }
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    move result
+}
+
+priv fn prefix_matches(current: Plan, requested: Plan, prior_digest: str) -> bool {
+    current.id == requested.id && current.generation + 1 == requested.generation &&
+        current.flow == requested.flow && current.base_digest == requested.base_digest && current.digest == prior_digest
+}
+
+priv fn advance_plan(db: smithers.sqlite.Connection, plan: Plan, prior_digest: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, PlanStoreError } {
+    let stmt = smithers.sqlite.prepare(db, """
+        UPDATE main.flows_plans SET digest=?1, generation=?2 WHERE plan_id=?3 AND generation=?4
+          AND flow=?5 AND base_digest=?6 AND digest=?7 RETURNING 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(plan.digest.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(plan.generation))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(plan.id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 4, .Some(plan.generation - 1))?
+    smithers.sqlite.bind_text(stmt, 5, .Some(plan.flow.clone()))?
+    smithers.sqlite.bind_text(stmt, 6, .Some(plan.base_digest.clone()))?
+    smithers.sqlite.bind_text(stmt, 7, .Some(prior_digest.clone()))?
+    if !smithers.sqlite.next(stmt)? { fail PlanStoreError.Constraint }
+    if smithers.sqlite.next(stmt)? { fail PlanStoreError.PersistenceFailed }
+}
+
+priv fn append_plan(path: str, plan: Plan, prior_digest: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, smithers.keys.Digest, std.sys.Random }
+    fails { smithers.sqlite.Error, std.sys.IoError, PlanStoreError } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    writer_schema(db)?
+    let .Some(current) = read_plan_in(db, plan.id)? else { fail PlanStoreError.Constraint }
+    verify_recorded(current)?
+    if !prefix_matches(current, plan, prior_digest) { fail PlanStoreError.Constraint }
+    let first = current.nodes.len()
+    if first >= plan.nodes.len() || plan.nodes[first].generation != plan.generation {
+        fail PlanStoreError.Constraint
+    }
+    advance_plan(db, plan, prior_digest)?
+    store_nodes(db, plan, first)?
+    smithers.sqlite.execute(db, "COMMIT")?
+}
+
+test "persisted plan append requires the complete prior envelope" (seed: u64, mut tape: std.Tape) {
+    let gen = tape.pick(10000)
+    let edits = tape.pick(32)
+    let current = Plan { id: "plan", flow: "workflow", generation: gen, base_digest: "base", digest: "prefix", nodes: [] }
+    let requested = Plan { id: if edits & 1 != 0 { "other-id" } else { "plan" },
+        flow: if edits & 2 != 0 { "other-flow" } else { "workflow" },
+        generation: gen + if edits & 4 != 0 { 2 } else { 1 },
+        base_digest: if edits & 8 != 0 { "other-base" } else { "base" },
+        digest: "advanced", nodes: [] }
+    let prefix = if edits & 16 != 0 { "other-prefix" } else { "prefix" }
+    assert prefix_matches(current, requested, prefix) == (edits == 0)
+}
