@@ -224,6 +224,15 @@ dist/smithers-blood retry decide < failure.json
 
 Supply `elapsedMs` since the first surviving attempt to apply the durable expiration window. The decision returns `RetryAfter` with `delayMs`, or `GiveUp` with `nonRetryable`, `exhausted`, or `expired`. Provider hints can raise a delay up to the policy and expiration caps. Supply `random` for repeatable decisions or use `--jitter` to sample the injected random service. This command makes the decision without scheduling another attempt.
 
+## Derive the next workflow round
+
+```sh
+dist/smithers-blood rounds id < round.json
+dist/smithers-blood rounds next < handoff.json
+```
+
+`rounds id` takes `rootExecutionId` and `ordinal`. Round zero uses the original execution ID. Later rounds derive their IDs from the root and ordinal, so a restarted worker derives the same ID. `rounds next` takes `round`, `flowName`, and an optional `maxRounds`. A budget of one admits round zero and refuses the first handoff.
+
 ## Verify
 
 ```sh
@@ -262,6 +271,8 @@ blood test -k 'attempt digests have exactly 64 lowercase hexadecimal bytes' --fu
 blood test -k 'attempt digests have exactly 64 lowercase hexadecimal bytes' --seeds 70919:1000
 blood test -k 'settlement preserves one encoded outcome or typed failure' --fuzz 10000
 blood test -k 'settlement preserves one encoded outcome or typed failure' --seeds 71143:1000
+blood test -k 'round advancement preserves safe ordinals and never opens the budget boundary' --fuzz 10000
+blood test -k 'round advancement preserves safe ordinals and never opens the budget boundary' --seeds 71411:1000
 blood test --asan -k 'SQLite transient binding owns text'
 python3 test/catalog_e2e.py dist/smithers-blood
 python3 test/discovery_e2e.py dist/smithers-blood
@@ -279,6 +290,7 @@ python3 test/journal_append_e2e.py dist/smithers-blood
 python3 test/journal_compaction_e2e.py dist/smithers-blood
 python3 test/keys_e2e.py dist/smithers-blood
 python3 test/retry_e2e.py dist/smithers-blood
+python3 test/round_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
@@ -323,6 +335,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `KeyIdentity.lean` models the choice of the last occurrence in each equal-name group in `write_value`, value-slot charging, and the UTF-16 length frame in `frame`. It assumes the object fields are grouped in ascending key and source order before emission and that the native UTF-8 and UTF-16 conversions preserve valid text. Native fixtures use an independent serializer and digest implementation. `test/keys_upstream.ts` checks the pinned canonicalizer and Effect digest layer, including generated finite binary64 values and both idempotency forms.
 
 `RetryPolicy.lean` models the delay ceiling in `ceiling`, provider-hint selection and give-up order in `decide`. The arithmetic model uses natural milliseconds and assumes admitted, nonnegative inputs. Fuzzing and the pinned JavaScript fixture exercise fractional jitter and binary64 backoff, including zero-delay retries and overlapping refusal reasons.
+
+`FlowRound.lean` models ordinal admission in `advance` and the strict budget check in `next`. It proves that an admitted handoff increments once within the safe ordinal range and stays below a supplied budget. The native fixture compares ID bytes against an independent serializer and digest and verifies that competing processes reopening the same handoff produce one persisted successor.
 
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
