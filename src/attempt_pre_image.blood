@@ -1,0 +1,161 @@
+namespace smithers.run_store;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PreImagePointer { pub commit_id: str, pub operation_id: str }
+
+@derive(std.Json)
+pub struct PreImageReceipt { pub pointer: PreImagePointer, pub seq: u64, pub reused: bool }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PreImageError { InvalidAttempt, NotFound, FenceLost, CancelRequested, StateChanged, InvalidEvidence, PersistenceFailed }
+
+pub service AttemptPreImages {
+    fn capture(id: AttemptId, admission: AttemptStart) -> PreImageReceipt fails { PreImageError, smithers.jj.JjError };
+}
+
+@derive(std.Json)
+priv struct StoredPreImage {
+    @std.Json(rename: "snapshotId") pub commit_id: Option<str> = .None,
+    @std.Json(rename: "snapshotOperationId") pub operation_id: Option<str> = .None,
+    @std.Json(rename: "snapshotWorkspace") pub workspace: Option<str> = .None,
+}
+
+priv fn pointer_valid(pointer: PreImagePointer) -> bool {
+    if pointer.commit_id.len() != 40 && pointer.commit_id.len() != 64 { return false }
+    if pointer.operation_id.len() != 128 { return false }
+    for id in [pointer.commit_id.clone(), pointer.operation_id.clone()] {
+        for at in 0..id.len() {
+            let byte = id.byte(at)
+            if !std.text.is_ascii_digit(byte) && (byte < 'a' || byte > 'f') { return false }
+        }
+    }
+    true
+}
+
+priv fn existing_pre_image(evidence: StoredPreImage, workspace: str) -> Option<PreImagePointer> fails { PreImageError } {
+    if evidence.commit_id.is_none() && evidence.operation_id.is_none() && evidence.workspace.is_none() { return .None }
+    let .Some(commit_id) = evidence.commit_id else { fail PreImageError.InvalidEvidence }
+    let .Some(operation_id) = evidence.operation_id else { fail PreImageError.InvalidEvidence }
+    if evidence.workspace != .Some(workspace.clone()) { fail PreImageError.InvalidEvidence }
+    let pointer = PreImagePointer { commit_id: commit_id.clone(), operation_id: operation_id.clone() }
+    if !pointer_valid(pointer) { fail PreImageError.InvalidEvidence }
+    .Some(move pointer)
+}
+
+priv fn pre_image_row(db: smithers.sqlite.Connection, id: AttemptId, admission: AttemptStart) -> Attempt
+    needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, smithers.journal.JournalError, RunStoreError, AttemptStoreError, PreImageError } {
+    let observer = owned_lease(db, id.run_id, admission.owner)?
+    if !(observer is .Updated { .. }) || !Consensus.holds(db, id.run_id, admission.owner)? { fail PreImageError.FenceLost }
+    if observer is .Updated { cancel_requested: true } { fail PreImageError.CancelRequested }
+    let .Some(row) = read_attempt(db, id)? else { fail PreImageError.NotFound }
+    if row.state != "running" || row.finished_at_ms.is_some() || !row.error.is_empty() || !row.outcome.is_empty() ||
+        !row.checkpoint.is_empty() { fail PreImageError.StateChanged }
+    let meta = try { std.json.decode<AdmittedAttempt>(row.meta)? } catch {
+        std.json.Bad { .. } => fail PreImageError.InvalidEvidence,
+    }
+    if meta.admitted_by != admission.owner { fail PreImageError.FenceLost }
+    if meta.tier != admission.tier || (meta.keyed ?? false) != admission.keyed || meta.effect_kind != admission.effect_kind {
+        fail PreImageError.InvalidAttempt
+    }
+    smithers.journal.AttemptJournal.verify_start(db, id, admission)?
+    move row
+}
+
+priv fn current_pre_image(db: smithers.sqlite.Connection, id: AttemptId, admission: AttemptStart, row: Attempt, workspace: str)
+    -> Option<PreImageReceipt>
+    needs { smithers.sqlite.Native, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, smithers.journal.JournalError, PreImageError } {
+    let stored = try { std.json.decode<StoredPreImage>(row.meta)? } catch {
+        std.json.Bad { .. } => fail PreImageError.InvalidEvidence,
+    }
+    let .Some(pointer) = existing_pre_image(stored, workspace)? else { return .None }
+    let seq = smithers.journal.AttemptJournal.verify_pre_image(db, id, admission, pointer)?
+    .Some(PreImageReceipt { pointer: pointer.clone(), seq, reused: true })
+}
+
+priv fn pre_image_meta(row: Attempt, pointer: PreImagePointer, workspace: str) -> str fails { PreImageError } {
+    let meta = try { smithers.canonical.parse(row.meta)? } catch { _ => fail PreImageError.InvalidEvidence }
+    let .Object { keys, values } = meta else { fail PreImageError.InvalidEvidence }
+    if meta.get_view("snapshotId").is_some() || meta.get_view("snapshotOperationId").is_some() ||
+        meta.get_view("snapshotWorkspace").is_some() { fail PreImageError.InvalidEvidence }
+    let details = std.json.object()
+    for at in 0..keys.len() { details.push(keys[at], values[at]) }
+    details.push("snapshotId", .Str { value: pointer.commit_id.clone() })
+    details.push("snapshotOperationId", .Str { value: pointer.operation_id.clone() })
+    details.push("snapshotWorkspace", .Str { value: workspace.clone() })
+    std.json.encode(details.finish())
+}
+
+priv fn read_pre_image(path: str, id: AttemptId, request: AttemptStart, workspace: str) -> Option<PreImageReceipt>
+    needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.journal.JournalError, RunStoreError, AttemptStoreError, PreImageError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+    smithers.sqlite.execute(db, "BEGIN")?
+    let row = pre_image_row(db, id, request)?
+    current_pre_image(db, id, request, row, workspace)?
+}
+
+priv fn write_pre_image(path: str, id: AttemptId, request: AttemptStart, workspace: str, pointer: PreImagePointer, now: u64) -> PreImageReceipt
+    needs { smithers.sqlite.Native, Consensus, smithers.journal.AttemptJournal, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, smithers.journal.JournalError, RunStoreError, AttemptStoreError, PreImageError } {
+    if !pointer_valid(pointer) { fail PreImageError.InvalidEvidence }
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let row = pre_image_row(db, id, request)?
+    if current_pre_image(db, id, request, row, workspace)? is .Some(prior) { return move prior }
+    let meta = pre_image_meta(row, pointer, workspace)?
+    write_attempt_edit(db, id, AttemptEdit { fields: AttemptPatch { meta } })?
+    let seq = smithers.journal.AttemptJournal.pre_image(db, id, request, pointer, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    PreImageReceipt { pointer: pointer.clone(), seq, reused: false }
+}
+
+pub layer AttemptPreImages.Sqlite(move path: str): AttemptPreImages
+    needs { smithers.sqlite.Native, smithers.jj.Jj, Consensus, smithers.journal.AttemptJournal,
+        std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock } {
+    fn capture(id: AttemptId, admission: AttemptStart) -> PreImageReceipt fails { PreImageError, smithers.jj.JjError } {
+        try {
+            validate_admission(id, admission)?
+            if admission.tier != "compensable" { fail PreImageError.InvalidAttempt }
+            let workspace = smithers.jj.Jj.root()?
+            if read_pre_image(path, id, admission, workspace)? is .Some(prior) { return move prior }
+            let captured = smithers.jj.Jj.snapshot()?
+            let pointer = PreImagePointer { commit_id: captured.commit_id.clone(), operation_id: captured.operation_id.clone() }
+            write_pre_image(path, id, admission, workspace, pointer, attempt_clock()?)?
+        } catch {
+            AttemptStoreError.InvalidAttempt | PreImageError.InvalidAttempt => fail PreImageError.InvalidAttempt,
+            PreImageError.NotFound => fail PreImageError.NotFound,
+            PreImageError.FenceLost => fail PreImageError.FenceLost,
+            PreImageError.CancelRequested => fail PreImageError.CancelRequested,
+            PreImageError.StateChanged => fail PreImageError.StateChanged,
+            PreImageError.InvalidEvidence | smithers.journal.JournalError.IdempotencyConflict => fail PreImageError.InvalidEvidence,
+            smithers.jj.JjError { code, module, method, message, tag } =>
+                fail smithers.jj.JjError { code, module, method, message, tag },
+            _ => fail PreImageError.PersistenceFailed,
+        }
+    }
+}
+
+test "attempt pre-image replays only a coherent immutable pointer from the selected workspace" (seed: u64, mut tape: std.Tape) {
+    let shape = tape.pick(16)
+    let commit = std.text.repeat("a", if shape & 1 == 0 { 40 } else { 12 })
+    let operation = std.text.repeat("0", if shape & 2 == 0 { 128 } else { 127 })
+    let stored = StoredPreImage { commit_id: .Some(commit.clone()), operation_id: .Some(operation.clone()),
+        workspace: if shape & 4 == 0 { .Some("/fixture") } else { .Some("/elsewhere") } }
+    let observed = try existing_pre_image(stored, "/fixture")
+    if shape & 7 == 0 {
+        assert observed is .Ok(.Some(pointer)) && pointer.commit_id == commit && pointer.operation_id == operation
+    } else {
+        assert observed is .Err(PreImageError.InvalidEvidence)
+    }
+    let partial = try existing_pre_image(StoredPreImage { commit_id: .Some(commit.clone()) }, "/fixture")
+    assert partial is .Err(PreImageError.InvalidEvidence)
+    assert existing_pre_image(StoredPreImage {}, "/fixture")?.is_none()
+}

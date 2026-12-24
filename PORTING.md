@@ -13,7 +13,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/crypto` | Injected native digest and compatible key format | Full digest service contract and platform conformance |
 | `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
-| `@smthrs/engine-store` | Attempts, durable waits, timers, approvals, and crossing evidence | Full engine-store boundary validation and compatibility across versions and backends |
+| `@smthrs/engine-store` | Attempts, owner-fenced pre-image publication, durable waits, timers, approvals, and crossing evidence | Connect workspace pre-images to authored dispatch, retry, and adoption, and complete store conformance across versions and backends |
 | `@smthrs/flow` | Compiled actions, nested payload projections, branches, child workflows, filtered recovery, races, and versioned action import | General authored graph compilation, schema operations, and full flow result semantics |
 | `@smthrs/flows` | Native compiled host services | Stable host and authoring APIs, exported together with platform conformance |
 | `@smthrs/jj` | Injected workspace root, status, operation-pinned snapshots, and restore under shared Smithers workspace and store locks | Wire the service into workflow checkpoints and capability dispatch, and complete diff, workspace mutation, revert, operation restore, and browser host parity |

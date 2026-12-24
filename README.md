@@ -136,6 +136,8 @@ Use `agent-session step JOURNAL SESSION FRAME MAX_FRAMES DOCKER UNIX_SOCKET IMAG
 
 `time-travel project-snapshots --state PATH --json` reads a run ID and optional inclusive cutoff from stdin. It projects committed snapshot and plan events into frame anchors for each lineage. A refresh resumes from existing anchors and publishes its changes in one SQLite transaction. Forks refresh through the selected frame. When a fork opens a Jujutsu lane, publication checks that the frame anchor and journal generation still match the evidence used to open it.
 
+`attempts capture-pre-image RUN --step KEY --attempt N --state PATH --json --repo PATH --jj PATH` captures the workspace for a running compensable attempt. Call it before dispatching the action body. The request reads the admission record from stdin. It publishes the immutable commit and operation in the attempt row and journal together. Repeating the same call returns the stored pointer after checking the workspace, owner, and journal receipt.
+
 ## Store workflow artifacts
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
@@ -715,6 +717,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `JujutsuRepository.lean` models revision admission, operation-pinned snapshots, lock publication and release, and same-host process reclamation. Seed 81631 covers identifier syntax, version admission, and lock owner parsing. The native fixture uses actual Jujutsu workspaces to test capture, restore, shared lock contention, and recovery. The differential fixture compares 18 snapshots against the pinned Node adapter.
 
 `SnapshotProjection.lean` models lineage isolation, carried and replaced pointers, inclusive frame cutoffs, atomic publication, and fork evidence fencing. Seed 81689 checks the lineage fold against a separate state model. Seed 81709 varies every field of the prepared fork evidence. The differential fixture compares 432 journal rows with pinned Smithers. The end-to-end fixtures cover capture and restore, projection resumption, concurrent refresh, rollback, and a frame anchor change while a provisional fork workspace opens.
+
+`AttemptPreImage.lean` models owner and cancellation checks, atomic publishing, first-writer replay, and workspace binding. Seed 81761 covers pointer shape and binding. The native fixture exercises two competing captures, publication rollback, an owner change during the host snapshot, journal projection, and restoration of the original workspace bytes.
 
 `WorkflowNativeFork.lean` models the preference for a child’s own attempts in `bind_attempt`, the inherited-key search, and the restartable native state in `fork_workflow_state`. It assumes the injected attempt store returns receipts from the fork's own run. Seed 80261 exercises key-origin validation. The native fixture runs a serial fork with an edited result, a fork of that fork, and a parallel fork, and checks action observations and original attempt rows.
 
