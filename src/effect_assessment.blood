@@ -1,0 +1,264 @@
+namespace smithers.time_travel;
+
+@derive(Copy, Eq)
+pub enum Classification { Blocking, Warning, Revertible }
+
+pub struct HandlerAssessment {
+    pub classification: Classification,
+    pub reason: str,
+    pub residue: str,
+}
+
+pub struct HandlerDeclaration {
+    pub kind: str,
+    pub tier: str,
+    pub compensation: Option<str> = .None,
+    pub requires_idempotency_key: bool = false,
+}
+
+/// The compiled adapter binds the declarations and any custom preflight logic.
+pub service CompensationHandlers {
+    fn declarations() -> Vec<HandlerDeclaration>;
+    fn residue(effect: EffectRecord) -> str;
+    fn assess(effect: EffectRecord) -> Option<HandlerAssessment> fails { TimeTravelError };
+}
+
+pub layer CompensationHandlers.Empty: CompensationHandlers {
+    fn declarations() -> Vec<HandlerDeclaration> { [] }
+    fn residue(effect: EffectRecord) -> str { effect.residue.clone() ?? "" }
+    fn assess(effect: EffectRecord) -> Option<HandlerAssessment> fails { TimeTravelError } { .None }
+}
+
+pub struct RewindTarget {
+    pub change_id: Option<str> = .None,
+    pub whole_repo: bool = false,
+    pub operation_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Assessment {
+    pub effect: EffectRecord,
+    pub classification: str,
+    pub reason: str,
+    pub residue: str,
+}
+
+@derive(std.Json)
+pub struct CompensationPlan {
+    pub effects: Vec<EffectRecord>,
+    pub assessments: Vec<Assessment>,
+    @std.Json(rename: "targetChangeId", omit_empty: true)
+    pub target_change_id: Option<str>,
+    @std.Json(rename: "targetOperationId", omit_empty: true)
+    pub target_operation_id: Option<str>,
+}
+
+priv fn encoded_assessment(effect: EffectRecord, move judgment: HandlerAssessment) -> Assessment {
+    let classification = match judgment.classification {
+        .Blocking => "blocking", .Warning => "warning", .Revertible => "revertible",
+    }
+    Assessment { effect: effect.clone(), classification, reason: move judgment.reason, residue: move judgment.residue }
+}
+
+priv fn sealed_assessment(effect: EffectRecord) -> HandlerAssessment
+    needs { smithers.step_cache.CacheStore } fails { TimeTravelError } {
+    let residue = effect.residue.clone() ?? "The sealed result cannot be re-derived without its recorded cache entry."
+    let .Some(key) = effect.cache_key else {
+        return HandlerAssessment { classification: .Blocking,
+            reason: "The sealed effect has no content-addressed cache key.", residue: move residue }
+    }
+    let hit = try { smithers.step_cache.CacheStore.get(smithers.step_cache.Lookup { key_digest: key.clone() })?.is_some() }
+        catch { error => fail TimeTravelError.CacheConsultFailed { key: key.clone(), error } }
+    if hit {
+        return HandlerAssessment { classification: .Warning,
+            reason: "The sealed result is present and replay remains a cache hit.", residue: move residue }
+    }
+    HandlerAssessment { classification: .Blocking, reason: "Sealed cache entry $key is missing.", residue: move residue }
+}
+
+priv fn compensable_assessment(target: RewindTarget) -> HandlerAssessment {
+    let .Some(change) = target.change_id else {
+        return HandlerAssessment { classification: .Blocking, reason: "The target frame has no recorded jj snapshot pointer.",
+            residue: "Workspace mutations cannot be restored to the selected frame." }
+    }
+    if target.whole_repo {
+        let .Some(operation) = target.operation_id else {
+            return HandlerAssessment { classification: .Blocking, reason: "The target frame has no recorded jj operation.",
+                residue: "Repository changes cannot be restored to the selected frame." }
+        }
+        return HandlerAssessment { classification: .Revertible, reason: "The repository will be restored to jj operation $operation.",
+            residue: "Repository state after the target frame stays reachable only through `jj op log`." }
+    }
+    HandlerAssessment { classification: .Revertible, reason: "The workspace will be restored to jj change $change.",
+        residue: "Workspace state after the target frame stays reachable only through `jj evolog` and `jj op log`." }
+}
+
+@derive(Copy, Eq)
+priv enum HandlerRoute { WrongTier, Incomplete, DescriptorMismatch, MissingKey, CheckHandler }
+
+priv fn handler_route(effect: EffectRecord, handler: HandlerDeclaration) -> HandlerRoute {
+    if handler.tier != effect.tier { return .WrongTier }
+    if effect.status != "succeeded" { return .Incomplete }
+    if effect.compensation.is_some() && effect.compensation != handler.compensation { return .DescriptorMismatch }
+    if handler.requires_idempotency_key && effect.idempotency_key.is_none() { return .MissingKey }
+    .CheckHandler
+}
+
+priv fn irreversible_assessment(effect: EffectRecord, candidate: Option<HandlerDeclaration>) -> HandlerAssessment
+    needs { CompensationHandlers } fails { TimeTravelError } {
+    let kind = effect.kind
+    let id = effect.id
+    let .Some(handler) = candidate else {
+        return HandlerAssessment { classification: .Blocking, reason: "No compensation handler is registered for $kind.",
+            residue: effect.residue.clone() ?? "The $kind effect remains outside the journal." }
+    }
+    let reason = match handler_route(effect, handler) {
+        .WrongTier => {
+            let expected = handler.tier
+            let actual = effect.tier
+            "Handler $kind is registered for $expected, not $actual."
+        },
+        .Incomplete => {
+            let status = effect.status
+            "Effect $id has $status completion state."
+        },
+        .DescriptorMismatch => {
+            let .Some(recorded) = effect.compensation else { fail TimeTravelError.InvalidEvidence }
+            if handler.compensation is .Some(owned) {
+                "Effect $id recorded compensation $recorded, but handler $kind implements $owned."
+            } else {
+                "Effect $id recorded compensation $recorded, which handler $kind does not declare."
+            }
+        },
+        .MissingKey => "Effect $id recorded no idempotency key, which handler $kind requires.",
+        .CheckHandler => {
+            if CompensationHandlers.assess(effect)? is .Some(judgment) { return judgment.clone() }
+            return HandlerAssessment { classification: .Revertible, reason: "Handler $kind can compensate the recorded effect.",
+                residue: CompensationHandlers.residue(effect) }
+        },
+    }
+    HandlerAssessment { classification: .Blocking, reason: move reason, residue: CompensationHandlers.residue(effect) }
+}
+
+priv fn validate_target(target: RewindTarget) fails { TimeTravelError } {
+    if target.change_id is .Some(id) && !smithers.run_store.durable_identifier(id) { fail TimeTravelError.InvalidTarget }
+    if target.whole_repo && target.operation_id is .Some(id) && !smithers.run_store.durable_identifier(id) {
+        fail TimeTravelError.InvalidTarget
+    }
+}
+
+priv fn handler_registry(registrations: Vec<HandlerDeclaration>) -> std.SecureMap<str, HandlerDeclaration>
+    needs { std.sys.Random } fails { TimeTravelError, std.sys.IoError } {
+    let declarations: std.SecureMap<str, HandlerDeclaration> = std.SecureMap.new()?
+    for handler in registrations {
+        if !smithers.run_store.durable_identifier(handler.kind) || handler.compensation == .Some("") ||
+            (handler.tier != "sealed" && handler.tier != "compensable" && handler.tier != "irreversible") {
+            fail TimeTravelError.InvalidHandler { kind: handler.kind.clone() }
+        }
+        if declarations.contains_str(handler.kind) { fail TimeTravelError.DuplicateHandler { kind: handler.kind.clone() } }
+        declarations.insert(handler.kind.clone(), handler.clone())
+    }
+    declarations
+}
+
+pub fn assess(move effects: Vec<EffectRecord>, target: RewindTarget) -> CompensationPlan
+    needs { CompensationHandlers, smithers.step_cache.CacheStore, std.sys.Random }
+    fails { TimeTravelError, std.sys.IoError } {
+    validate_target(target)?
+    let declarations = handler_registry(CompensationHandlers.declarations())?
+    effects.sort_by_key { effect => effect.seq }
+    let assessments: Vec<Assessment> = []
+    for effect in effects {
+        let judgment = match effect.tier {
+            "sealed" => sealed_assessment(effect)?,
+            "compensable" => compensable_assessment(target),
+            "irreversible" => irreversible_assessment(effect, declarations.get_cloned_str(effect.kind))?,
+            _ => fail TimeTravelError.InvalidEvidence,
+        }
+        assessments.push(encoded_assessment(effect, move judgment))
+    }
+    CompensationPlan { effects: move effects, assessments: move assessments, target_change_id: target.change_id.clone(),
+        target_operation_id: if target.whole_repo { target.operation_id.clone() } else { .None } }
+}
+
+test "compensation handler authorization respects tier completion descriptor and key" (seed: u64, mut tape: std.Tape) {
+    let mask = tape.pick(32)
+    let effect = EffectRecord {
+        id: "effect", kind: "external", tier: "irreversible", status: if mask & 8 != 0 { "succeeded" } else { "unknown" },
+        run_id: "run", lineage_id: "run", compensation: if mask & 4 != 0 { .Some("revision-1") } else { .None },
+        idempotency_key: if mask & 1 != 0 { .Some("key") } else { .None },
+    }
+    let handler = HandlerDeclaration {
+        kind: "external", tier: if mask & 16 != 0 { "irreversible" } else { "sealed" },
+        compensation: if mask & 2 != 0 { .Some("revision-1") } else { .Some("revision-2") },
+        requires_idempotency_key: true,
+    }
+    let oracle: HandlerRoute = match mask {
+        n if n < 16 => .WrongTier,
+        n if n < 24 => .Incomplete,
+        28 | 29 => .DescriptorMismatch,
+        24 | 26 | 30 => .MissingKey,
+        _ => .CheckHandler,
+    }
+    assert handler_route(effect, handler) == oracle
+}
+
+priv layer CompensationHandlers.Fixture: CompensationHandlers {
+    fn declarations() -> Vec<HandlerDeclaration> {
+        [HandlerDeclaration { kind: "external", tier: "irreversible", compensation: .Some("revision-1") }]
+    }
+
+    fn residue(effect: EffectRecord) -> str {
+        let id = effect.id
+        "Residue of $id"
+    }
+
+    fn assess(effect: EffectRecord) -> Option<HandlerAssessment> fails { TimeTravelError } {
+        if effect.status != "succeeded" { fail TimeTravelError.InvalidEvidence }
+        if effect.id != "warn" { return .None }
+        .Some(HandlerAssessment { classification: .Warning, reason: "Fixture defers compensation", residue: "Existing consequence" })
+    }
+}
+
+test "a compiled compensation handler refines only admitted evidence" {
+    provide { CompensationHandlers.Fixture } {
+        let handlers = CompensationHandlers.declarations()
+        assert handlers.len() == 1
+        let declaration = handlers[0].clone()
+        let effect = EffectRecord {
+            id: "warn", kind: "external", tier: "irreversible", status: "intended",
+            run_id: "run", lineage_id: "run", compensation: .Some("revision-1"),
+        }
+        let blocked = irreversible_assessment(effect, .Some(declaration.clone()))?
+        assert blocked.classification == .Blocking
+        assert blocked.reason == "Effect warn has intended completion state."
+        assert blocked.residue == "Residue of warn"
+        effect.status = "succeeded"
+        let warning = irreversible_assessment(effect, .Some(declaration.clone()))?
+        assert warning.classification == .Warning && warning.residue == "Existing consequence"
+        effect.id = "eligible"
+        let allowed = irreversible_assessment(effect, .Some(declaration.clone()))?
+        assert allowed.classification == .Revertible && allowed.residue == "Residue of eligible"
+    }
+}
+
+
+test "effect handler registry rejects duplicate kinds and malformed declarations" {
+    provide { std.sys.Random.Fixed } {
+        let first = HandlerDeclaration { kind: "external", tier: "irreversible" }
+        let pair: Vec<HandlerDeclaration> = [first.clone(), HandlerDeclaration { kind: "external", tier: "compensable" }]
+        let duplicate = try { let _ = handler_registry(pair)?; false } catch {
+            TimeTravelError.DuplicateHandler { kind } => kind == "external",
+            _ => ?,
+        }
+        assert duplicate
+        let invalid: Vec<HandlerDeclaration> = [HandlerDeclaration { kind: "external", tier: "unknown" }]
+        let malformed = try { let _ = handler_registry(invalid)?; false } catch {
+            TimeTravelError.InvalidHandler { kind } => kind == "external",
+            _ => ?,
+        }
+        assert malformed
+        let admitted: Vec<HandlerDeclaration> = [move first]
+        assert handler_registry(admitted)?.get_cloned_str("external") is .Some(_)
+    }
+}

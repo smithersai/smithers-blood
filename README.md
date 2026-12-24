@@ -214,7 +214,13 @@ The reader sees the events and compaction floor in one SQLite snapshot. Journal 
 dist/smithers-blood journal effects RUN_ID --state /absolute/path/to/engine.sqlite --json [--after SEQ]
 ```
 
-The command reads the retained effect-boundary suffix from one SQLite snapshot and returns one record per effect at its latest legal state. Inherited effects retain their original run ID. The projection refuses a compacted cursor, incomplete history, corrupt boundary payloads, and conflicting identities or terminal records. This projection supplies evidence for time travel. Rewind and compensation remain open.
+The command reads the retained effect-boundary suffix from one SQLite snapshot and returns one record per effect at its latest legal state. Inherited effects retain their original run ID. The projection refuses a compacted cursor, incomplete history, corrupt boundary payloads, and conflicting identities or terminal records. This projection supplies evidence for time travel.
+
+```sh
+dist/smithers-blood journal assess-effects RUN_ID --state /absolute/path/to/engine.sqlite --json [--after SEQ] [--target-change ID] [--whole-repo --target-operation ID]
+```
+
+The preflight classifies each crossed effect in journal order. It looks up sealed results in the step cache and checks the selected frame's Jujutsu pointers for workspace restoration. A compiled host can inject `CompensationHandlers` to refine the verdict for a completed irreversible effect with matching evidence. The CLI has no registered compensation handlers. Rewind execution and rollback remain open.
 
 ## Append a fenced journal event
 
@@ -389,6 +395,8 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 `AttemptSettlement.lean` models the choice of a typed outcome in `settlement_fields` and the guards and atomic publication in `settle_attempt`. It assumes SQLite preserves the read snapshot through commit and the journal verifies the original start receipt. Native and upstream fixtures exercise terminal replays, aborted settlement, preservation of recorded crossing output, a superseded incarnation, and settlement with a compacted start receipt.
 
 `JournalEntries.lean` models the compaction predicate, the sequence-only lookahead, the byte debit and the sorted checkpoint selection. It assumes the SQL statements read one snapshot and give the matcher the correct event set. Native tests compare ordered, filtered pages with an independent oracle and exercise compaction, WAL visibility, corrupt JSON and byte limits.
+
+`EffectAssessment.lean` models `handler_route`, the sealed cache verdict and the workspace pointer guards. The model assumes the journal and cache services return validated evidence. Native tests exercise the sorted preflight, suffix inspection, typed handler refinement, and a failed cache lookup. `test/effect_assessment_upstream.ts` compares the plan with the pinned JavaScript preflight after the engine migrations.
 
 `EffectCrossing.lean` models the atomic admission and terminal writes in `start_attempt` and `settle_attempt`, and the two terminal receipt lookups in `finish_effect`. The model assumes SQLite holds the writer lock and permits rollback across both stores. The native fixture inspects intent while a real process is inside its handler, kills the process, exercises interruption, and injects failures into each commit. `test/effect_crossing_upstream.ts` compares emitted records with the pinned JavaScript producer after the full engine migrations.
 

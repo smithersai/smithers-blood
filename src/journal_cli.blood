@@ -5,19 +5,21 @@ priv struct JournalCommand {
     mode: sqlite.OpenMode,
     options: journal.EntriesOptions,
     verb: JournalVerb,
+    target: time_travel.RewindTarget,
 }
 
 @derive(Copy)
-priv enum JournalVerb { Entries, Effects, Checkpoint, Append, SaveCheckpoint, Compact }
+priv enum JournalVerb { Entries, Effects, AssessEffects, Checkpoint, Append, SaveCheckpoint, Compact }
 
 priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError } {
     if args.len() < 3 || args[2].starts_with("--") { fail RunUsageError {} }
     let verb: JournalVerb = match args[1] {
-        "entries" => .Entries, "effects" => .Effects, "checkpoint" => .Checkpoint, "append" => .Append,
+        "entries" => .Entries, "effects" => .Effects, "assess-effects" => .AssessEffects, "checkpoint" => .Checkpoint, "append" => .Append,
         "save-checkpoint" => .SaveCheckpoint, "compact" => .Compact, _ => fail RunUsageError {},
     }
     let options = journal.EntriesOptions { run_id: args[2].clone() }
     let path: Option<str> = .None
+    let target = time_travel.RewindTarget {}
     let json = false
     let writes = verb is .Append || verb is .SaveCheckpoint || verb is .Compact
     let mode: sqlite.OpenMode = if writes { .Writer } else { .Live }
@@ -28,6 +30,7 @@ priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError 
         i += 1
         if flag != "--event-type" && !seen.insert(flag.clone()) { fail RunUsageError {} }
         if flag == "--json" { json = true; continue }
+        if verb is .AssessEffects && flag == "--whole-repo" { target.whole_repo = true; continue }
         if flag == "--snapshot" {
             if writes { fail RunUsageError {} }
             mode = .Snapshot
@@ -37,13 +40,16 @@ priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError 
         let value = args[i]
         i += 1
         if !(verb is .Entries) && flag != "--state" && !(verb is .Checkpoint && flag == "--companion") &&
-            !(verb is .Effects && flag == "--after") {
+            !((verb is .Effects || verb is .AssessEffects) && flag == "--after") &&
+            !(verb is .AssessEffects && (flag == "--target-change" || flag == "--target-operation")) {
             fail RunUsageError {}
         }
         match flag {
             "--state" => { path = .Some(value.clone()) },
             "--companion" => { options.companion = .Some(value.clone()) },
             "--after" => { options.after = .Some(run_epoch(value)?) },
+            "--target-change" => { target.change_id = .Some(value.clone()) },
+            "--target-operation" => { target.operation_id = .Some(value.clone()) },
             "--order" => { options.order = match value { "asc" => .Asc, "desc" => .Desc, _ => fail RunUsageError {} } },
             "--event-type" => { options.event_types.push(value.clone()) },
             "--limit" => { options.limit = run_epoch(value)? },
@@ -52,7 +58,7 @@ priv fn journal_options(args: Vec<str>) -> JournalCommand fails { RunUsageError 
     }
     let .Some(db) = path else { fail RunUsageError {} }
     if !json || db.is_empty() { fail RunUsageError {} }
-    JournalCommand { path: db, mode, options: move options, verb }
+    JournalCommand { path: db, mode, options: move options, verb, target: move target }
 }
 
 @derive(std.Json)
@@ -96,8 +102,9 @@ priv fn journal_failure(reply: JournalFailure) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb) -> u8
-    needs { journal.Journal, journal.Appender, journal.Checkpointer, journal.Compactor, std.sys.Stdio, std.sys.Random } {
+priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb, target: time_travel.RewindTarget) -> u8
+    needs { journal.Journal, journal.Appender, journal.Checkpointer, journal.Compactor, std.sys.Stdio, std.sys.Random,
+        time_travel.CompensationHandlers, step_cache.CacheStore } {
     try {
         match verb {
             .Checkpoint => {
@@ -106,6 +113,10 @@ priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb) -> u8
             },
             .Entries => { write_document(journal.Journal.entries(options)?)? },
             .Effects => { write_document(time_travel.inspect(options.run_id, options.after)?)? },
+            .AssessEffects => {
+                let effects = time_travel.inspect(options.run_id, options.after)?
+                write_document(time_travel.assess(move effects, target)?)?
+            },
             .Append => {
                 let bytes = read_input(4 * 1024 * 1024)?
                 let raw = try { bytes.into_str()? } catch { std.Malformed { .. } => fail journal.JournalError.InvalidEvent }
@@ -158,6 +169,12 @@ priv fn journal_query(options: journal.EntriesOptions, verb: JournalVerb) -> u8
             error: "compacted", checkpoint_seq: .Some(checkpoint_seq),
         }),
         time_travel.TimeTravelError.InvalidEvidence => journal_failure(JournalFailure { error: "invalid_effect_boundary" }),
+        time_travel.TimeTravelError.InvalidTarget => journal_failure(JournalFailure { error: "invalid_rewind_target" }),
+        time_travel.TimeTravelError.InvalidHandler { .. } => journal_failure(JournalFailure { error: "invalid_effect_handler" }),
+        time_travel.TimeTravelError.DuplicateHandler { .. } => journal_failure(JournalFailure { error: "duplicate_effect_handler" }),
+        time_travel.TimeTravelError.CacheConsultFailed { error: step_cache.CacheStoreError.PersistenceFailed { stage, code }, .. } =>
+            journal_failure(JournalFailure { error: "effect_cache_lookup_failed", stage: .Some(stage.label()), sqlite_code: code }),
+        time_travel.TimeTravelError.CacheConsultFailed { .. } => journal_failure(JournalFailure { error: "effect_cache_lookup_failed" }),
         time_travel.TimeTravelError.EvidenceLimit => journal_failure(JournalFailure { error: "effect_boundary_limit" }),
         std.sys.IoError { .. } => journal_failure(JournalFailure { error: "io_error" }),
         InputTooLarge {} => journal_failure(JournalFailure { error: "invalid_event" }),
