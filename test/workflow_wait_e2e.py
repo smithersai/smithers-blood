@@ -173,4 +173,30 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-wait-") as scratch:
         call(workflow, create(invalid, request), error="wait_for_request_invalid " + error)
         assert fields(invalid) is None
 
+    # Every parking path rechecks the consensus lease in its own transaction. Hand the
+    # lease to a successor at the renewal before the park while the run row stays put.
+    with sqlite3.connect(db) as writer:
+        writer.execute("""CREATE TRIGGER lease_handoff AFTER UPDATE OF heartbeat_at_ms ON flows_runs
+            WHEN NEW.run_id LIKE 'fenced-%' AND OLD.status = 'running' AND NEW.status = 'running'
+            BEGIN UPDATE flows_consensus_leases SET owner_nonce = 'successor' WHERE run_id = NEW.run_id; END""")
+
+    def lone_step(action, input_):
+        return {"name": flow, "steps": [{"node": {"id": "gate", "kind": "step", "priority": 0, "dependsOn": []},
+                                         "action": action, "input": input_}]}
+
+    member = {"name": "a", "child": {"definition": lone_step("system/wait-for", {"name": "a"}), "payload": None}}
+    for kind, action, input_ in [
+        ("event", "system/wait-for", {"name": "gate"}),
+        ("timer", "system/sleep", {"millis": 9000000}),
+        ("review", "system/human-task", {"name": "gate", "kind": "confirm", "prompt": "Ready?"}),
+        ("race", "system/race", {"members": [member, {**member, "name": "b"}], "mode": "race", "count": 1}),
+    ]:
+        run = "fenced-" + kind
+        call(workflow, {"runId": run, "hostId": host, "definition": lone_step(action, input_)}, error="fence_lost")
+        status, owner_pid, *waiting = fields(run)
+        assert status == "running" and owner_pid is not None and waiting == [None, None, None], (kind, fields(run))
+        with sqlite3.connect(db) as reader:
+            assert reader.execute("SELECT owner_nonce FROM flows_consensus_leases WHERE run_id = ?", (run,)).fetchall() == [
+                ("successor",)], kind
+
 print("Workflow waits passed park, repeated restart, two chained signals, cancellation, stored interruption, and consumption rollback recovery.")
