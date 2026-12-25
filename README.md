@@ -9,16 +9,20 @@ The first slice is an offline Control flow catalog. `catalog replay` reads recor
 Install Blood 0.0.19, Clang 16 or newer, and the SQLite 3.37 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
 
 ```sh
-mkdir -p dist
+mkdir -p dist flows/hello
+blood pkg fetch
 blood check
 blood lint
 blood build smithers.main -o dist/smithers-blood
+printf '%s\n' '---' 'description: Example flow' '---' 'Say hello.' > flows/hello/SKILL.md
 dist/smithers-blood ls --flow-root ./flows --json
 printf '%s\n' '[{"page":{"_tag":"flows","items":[{"flowId":"hello","description":"Example flow"}]}}]' \
   | dist/smithers-blood catalog replay
 ```
 
 `catalog replay` takes a JSON array of records. Omit `cursor` on the initial record. Put the prior page's `nextCursor` in the record for its continuation. Input order is independent of cursor order.
+
+`blood pkg fetch` downloads the locked `yaml` package that the other commands need. Store each flow as `NAME/flow.mdx` or `NAME/SKILL.md` under the flow root, with a `description` in its frontmatter. Directories can nest, so `release/notes/SKILL.md` is listed as `release/notes`. `flow.mdx` wins when both files exist. If the root holds Markdown files but no entry file, `ls` prints the empty catalog and a hint on standard error.
 
 Local listing reads path-named Markdown entries through open directory descriptors. It reads bounded metadata, preserves nested flow names and the Markdown input schema, and reports root-level, duplicate-entry, unreadable, and oversized inputs. The scanner skips symlink entries. Module entries preserve discovery precedence and currently produce a diagnostic. The explicit directory replaces project source resolution for now. Featured projections, full metadata diagnostics, and module descriptor extraction remain open.
 

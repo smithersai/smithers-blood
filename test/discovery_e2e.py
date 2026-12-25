@@ -32,6 +32,16 @@ def entry(root, name, contents, filename="flow.mdx"):
     return path
 
 
+def quick_start(readme):
+    """The commands of the README's first shell block that run once the build exists."""
+    section = readme.split("\n## Build and try it\n", 1)[1]
+    block = section.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    lines = block.splitlines()
+    toolchain = [line for line in lines if line.startswith("blood ")]
+    assert toolchain[0] == "blood pkg fetch", toolchain
+    return "\n".join(line for line in lines if line not in toolchain)
+
+
 with tempfile.TemporaryDirectory(prefix="smithers-blood-discovery-") as temp:
     project = Path(temp).resolve()
     root = project / "flows"
@@ -130,5 +140,34 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-discovery-") as temp:
     empty.mkdir()
     assert run(empty) == {"_tag": "flows", "items": []}
     assert list(root.glob(".flows")) == []
+
+    # A root whose Markdown files all miss the entry names keeps its empty catalog and says why.
+    stray = project / "stray"
+    entry(stray, ".", good, "hello.md")
+    entry(stray, "release", good, "flow.md")
+    entry(stray, "node_modules", good, "skipped.md")
+    entry(stray, "release", "not Markdown", "notes.txt")
+    listing = [binary, "ls", "--flow-root", stray, "--json"]
+    result = subprocess.run(listing, capture_output=True, timeout=12)
+    assert result.returncode == 0 and json.loads(result.stdout) == {"_tag": "flows", "items": []}, result
+    assert result.stderr.decode() == (
+        "No flow entries found. Markdown files ignored: 2. "
+        "Store each flow as NAME/flow.mdx or NAME/SKILL.md under the flow root.\n"
+    ), result.stderr
+    # Supporting Markdown beside a real entry is normal and stays quiet.
+    entry(stray, "release", good, "SKILL.md")
+    assert [item["flowId"] for item in run(stray)["items"]] == ["release"]
+
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    checkout = project / "checkout"
+    (checkout / "dist").mkdir(parents=True)
+    (checkout / "dist/smithers-blood").symlink_to(binary)
+    result = subprocess.run(
+        ["sh", "-eu", "-c", quick_start(readme.read_text(encoding="utf-8"))],
+        cwd=checkout, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0 and not result.stderr, result
+    pages = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [[item["flowId"] for item in page["items"]] for page in pages] == [["hello"], ["hello"]], pages
 
 print("Descriptor-backed local discovery passed metadata, order, limits, and confinement fixtures.")
