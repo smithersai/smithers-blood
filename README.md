@@ -299,7 +299,7 @@ These commands read the engine's `flows_runs` table through an injected RunStore
 
 Use `--snapshot` for an offline, checkpointed single-file copy that will stay unchanged for the entire read. It opens the copy with SQLite's immutable mode and refuses any adjacent WAL, shared-memory, or rollback-journal file. Keep the default mode for databases that a live engine may open. [SQLite read-only WAL behavior](https://www.sqlite.org/wal.html#read_only_databases)
 
-`list` and `count` share the `--run-id`, `--status`, `--parent`, `--since`, and `--until` filters. Time bounds are inclusive epoch milliseconds. `list` defaults to newest first and 100 records, accepts `--sort oldest`, and reports truncation at the selected limit of up to 200. Cursor pagination and the Control journal's product-status projection are still open.
+`list` and `count` share the `--run-id`, `--status`, `--parent`, `--since`, and `--until` filters. Time bounds are inclusive epoch milliseconds. `list` defaults to newest first and 100 records, accepts `--sort oldest`, and reports truncation at the selected limit of up to 200. Only rows inside the requested page are decoded. `count` rejects both `--sort` and `--limit`. Cursor pagination and the Control journal's product-status projection are still open.
 
 ## Create a durable run record
 
