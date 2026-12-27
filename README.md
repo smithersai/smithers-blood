@@ -13,6 +13,7 @@ mkdir -p dist
 blood check
 blood lint
 blood build smithers.main -o dist/smithers-blood
+dist/smithers-blood --help
 dist/smithers-blood ls --flow-root ./flows --json
 printf '%s\n' '[{"page":{"_tag":"flows","items":[{"flowId":"hello","description":"Example flow"}]}}]' \
   | dist/smithers-blood catalog replay
