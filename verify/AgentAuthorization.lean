@@ -29,6 +29,16 @@ theorem uncovered_rule_cannot_relax (previous rule : Effect) (overlap : Bool) :
     exact Nat.le_of_lt selected.1
   next refused => exact Nat.le_refl _
 
+/-- Without a covering match, a sequence of rules can only preserve or
+    strengthen the initial restriction, regardless of overlap. -/
+theorem uncovered_rules_cannot_relax (previous : Effect) (rules : List (Effect × Bool)) :
+    priority previous ≤
+      priority (rules.foldl (fun state r => ruleUpdate state r.1 false r.2) previous) := by
+  induction rules generalizing previous with
+  | nil => exact Nat.le_refl _
+  | cons rule rest ih =>
+    exact Nat.le_trans (uncovered_rule_cannot_relax previous rule.1 rule.2) (ih _)
+
 theorem complete_match_replaces_prior_effect (previous rule : Effect) (overlap : Bool) :
     ruleUpdate previous rule true overlap = rule := rfl
 
