@@ -11,7 +11,8 @@ def check_tool(executable, expected):
     output = subprocess.check_output(
         [executable, "--version"], stderr=subprocess.STDOUT, timeout=10, text=True
     ).strip()
-    if output.split()[:2] != expected.split():
+    # Release builds of jj append their commit: "jj 0.39.0-d9689cd9b51b...".
+    if output.partition("-")[0].split()[:2] != expected.split():
         raise SystemExit(f"Expected {expected}, got {output!r} from {executable}")
     print(output)
 
