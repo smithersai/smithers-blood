@@ -196,6 +196,27 @@ with tempfile.TemporaryDirectory(prefix="smithers-run-claim-") as directory:
             "_tag": "GuardFailed",
         }
 
+        # The consensus lease is a separate fence and outranks the request guards. A run
+        # row that still names this owner cannot carry a transition the lease refuses.
+        def ownership():
+            return [peer.execute(f"SELECT * FROM {table} WHERE run_id = ?", (run,)).fetchall()
+                    for table in ("flows_runs", "flows_consensus_leases")] + [events(peer, run)]
+
+        peer.execute("CREATE TEMP TABLE held_lease AS SELECT * FROM flows_consensus_leases WHERE run_id = ?", (run,))
+        for divergence in ("UPDATE flows_consensus_leases SET owner_nonce = 'successor' WHERE run_id = ?",
+                           "DELETE FROM flows_consensus_leases WHERE run_id = ?"):
+            assert peer.execute(divergence, (run,)).rowcount == 1
+            peer.commit()
+            before = ownership()
+            for request_state in ("absent", "present"):
+                assert command(db, "transition-owned", run, {
+                    "owner": owner, "toStatus": "completed", "guard": {"cancelRequested": request_state},
+                }) == {"_tag": "FenceLost"}
+                assert ownership() == before
+            peer.execute("DELETE FROM flows_consensus_leases WHERE run_id = ?", (run,))
+            peer.execute("INSERT INTO flows_consensus_leases SELECT * FROM held_lease")
+            peer.commit()
+
         claimant = {**owner, "pid": 941}
         for table in ("flows_runs", "flows_consensus_leases"):
             peer.execute(f"""UPDATE {table} SET claim_host_id = ?, claim_pid = ?, claim_nonce = ?, claimed_at_ms = 60

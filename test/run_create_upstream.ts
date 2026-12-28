@@ -561,15 +561,17 @@ try {
     assert.deepEqual(JSON.parse(row.stateJson).result, result)
     const events = yield* journal.entries({ runId: workflowId, limit: 10 })
     assert.deepEqual(events.entries.map((entry) => entry.eventType), [
+      "flows.engine.run-decision",
       "flows.engine.attempt-started", "flows.engine.attempt-finished",
       "flows.engine.attempt-started", "flows.engine.attempt-finished",
+      "flows.engine.run-decision",
     ])
-    for (const index of [1, 3]) {
+    for (const index of [2, 4]) {
       const payload = events.entries[index]!.payload as { runId: string; stepKeyDigest: string; attempt: number }
       const attempt = yield* attempts.get({ runId: payload.runId, stepKeyDigest: payload.stepKeyDigest, attempt: payload.attempt })
       assert.equal(attempt._tag, "Some")
       assert.equal(attempt.value.state, "succeeded")
-      assert.deepEqual(JSON.parse(JSON.stringify(attempt.value.outcome)), result.outputs[(index - 1) / 2].value)
+      assert.deepEqual(JSON.parse(JSON.stringify(attempt.value.outcome)), result.outputs[(index - 2) / 2].value)
     }
   }).pipe(Effect.provide(runStore)))
   console.log("Pinned Smithers migrations, ownership recovery, journal, step attempts, workflow admission, and results interoperated with Blood.")
