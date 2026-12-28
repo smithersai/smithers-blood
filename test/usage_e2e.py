@@ -1,4 +1,5 @@
 """Exercise installed help without a workspace, state database or provider."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,8 @@ binary = Path(sys.argv[1]).resolve()
 
 def invoke(*args, success=False):
     result = subprocess.run([binary, *args], cwd=home, capture_output=True, text=True,
+                            env={**os.environ, "HOME": home, "XDG_CONFIG_HOME": home,
+                                 "XDG_DATA_HOME": home, "XDG_STATE_HOME": home},
                             stdin=subprocess.DEVNULL, timeout=15)
     assert result.returncode == (0 if success else 2), (args, result)
     if success:
