@@ -23,6 +23,19 @@ printf '%s\n' '[{"page":{"_tag":"flows","items":[{"flowId":"hello","description"
 
 Local listing reads path-named Markdown entries through open directory descriptors. It reads bounded metadata, preserves nested flow names and the Markdown input schema, and reports root-level, duplicate-entry, unreadable, and oversized inputs. The scanner skips symlink entries. Module entries preserve discovery precedence and currently produce a diagnostic. The explicit directory replaces project source resolution for now. Featured projections, full metadata diagnostics, and module descriptor extraction remain open.
 
+## Benchmark catalog replay
+
+After building the CLI, run `python3 bench/catalog.py dist/smithers-blood` on Linux or macOS.
+The benchmark replays one page and 16 reverse-ordered pages. Each contains
+100 public flows and one reserved flow. It checks the entire JSON result,
+including cursor order, Unicode descriptions, input schemas and filtering.
+
+Each case warms up once and reports nine wall-clock samples and their median
+in nanoseconds. Timing includes process startup, stdin and stdout. Fixture
+creation and output verification are outside the timer. The final line gives
+the largest child process peak resident size across both cases in bytes.
+Compare builds on the same machine with the same compiler and Python version.
+
 ## Rehearse a workflow plan
 
 `smithers-blood plan rehearse` reads a compiled plan projection and prints the start and settlement trace. It runs the Blood admission policy and dependency coordinator on a virtual clock. Virtual durations are optional and default to one millisecond per node, aligned with the persisted plan order. The input uses the Smithers `planId`, `flow`, `nodes`, `kind`, `priority`, and `dependsOn` fields. Rehearsal simulates successful settlements and skips digest validation and execution. Completions at the same virtual time settle in plan order, with a fresh admission pass after each settlement.
