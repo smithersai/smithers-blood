@@ -33,7 +33,7 @@ def entry(root, name, contents, filename="flow.mdx"):
 
 
 def quick_start(readme):
-    """The commands of the README's first shell block that run once the build exists."""
+    """The README's first shell block without the commands that build the binary."""
     section = readme.split("\n## Build and try it\n", 1)[1]
     block = section.split("```sh\n", 1)[1].split("\n```", 1)[0]
     lines = block.splitlines()
@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-discovery-") as temp:
         cwd=checkout, capture_output=True, timeout=30,
     )
     assert result.returncode == 0 and not result.stderr, result
-    pages = [json.loads(line) for line in result.stdout.splitlines()]
+    pages = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b"{")]
     assert [[item["flowId"] for item in page["items"]] for page in pages] == [["hello"], ["hello"]], pages
 
 print("Descriptor-backed local discovery passed metadata, order, limits, and confinement fixtures.")

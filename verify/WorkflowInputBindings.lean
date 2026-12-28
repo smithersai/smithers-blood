@@ -81,6 +81,41 @@ theorem no_reference_leaves_canonical_input_unchanged (input : List UInt8)
     materialize settled [.literal input] = some input := by
   simp [materialize]
 
+/-- A subtemplate can be resolved separately, even when both sides use
+    the same source or a replacement itself contains the bytes of null. -/
+theorem materialize_append (settled : Nat → Option (List UInt8)) (left right : List Piece) :
+    materialize settled (left ++ right) =
+      (materialize settled left).bind (fun xs =>
+        (materialize settled right).map (fun ys => xs ++ ys)) := by
+  induction left with
+  | nil => simp [materialize]
+  | cons piece rest ih =>
+    cases piece with
+    | literal bytes =>
+      simp only [List.cons_append, materialize, ih]
+      cases materialize settled rest <;> cases materialize settled right <;> simp [List.append_assoc]
+    | boundNull source =>
+      simp only [List.cons_append, materialize, ih]
+      cases settled source <;> cases materialize settled rest <;>
+        cases materialize settled right <;> simp [List.append_assoc]
+
+theorem missing_reference_anywhere_prevents_materialization
+    (settled : Nat → Option (List UInt8)) (before after : List Piece)
+    (source : Nat) (missing : settled source = none) :
+    materialize settled (before ++ .boundNull source :: after) = none := by
+  rw [materialize_append, missing_reference_prevents_the_whole_input settled source after missing]
+  cases materialize settled before <;> rfl
+
+/-- For child calls, only the payload contains bound leaves. The surrounding
+    bytes include the serialized definition and the envelope delimiters. -/
+theorem child_envelope_bytes_are_preserved
+    (settled : Nat → Option (List UInt8)) (opening closing : List UInt8)
+    (payload : List Piece) (resolved : List UInt8)
+    (ready : materialize settled payload = some resolved) :
+    materialize settled (.literal opening :: (payload ++ [.literal closing])) =
+      some (opening ++ resolved ++ closing) := by
+  simp [materialize, materialize_append, ready, List.append_assoc]
+
 /-- append_input_fragment compares the fragment's size to what remains
     before appending either static bytes or the resolved value. -/
 def admits (budget used size : Nat) : Prop := size ≤ budget - used

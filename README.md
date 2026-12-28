@@ -6,25 +6,45 @@ The first slice is an offline Control flow catalog. `catalog replay` reads recor
 
 ## Build and try it
 
-Install Blood 0.0.19, Clang 16 or newer, and the SQLite 3.37 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Install Blood 0.0.19, Clang 16 or newer, and the SQLite 3.42 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
 
 ```sh
-mkdir -p dist flows/hello
+mkdir -p dist
 blood pkg fetch
 blood check
 blood lint
 blood build smithers.main -o dist/smithers-blood
-printf '%s\n' '---' 'description: Example flow' '---' 'Say hello.' > flows/hello/SKILL.md
-dist/smithers-blood ls --flow-root ./flows --json
+dist/smithers-blood --help
+flow_root="$(mktemp -d)"
+mkdir "$flow_root/hello"
+printf '%s\n' '---' 'description: Example flow' '---' 'Say hello.' > "$flow_root/hello/SKILL.md"
+dist/smithers-blood ls --flow-root "$flow_root" --json
 printf '%s\n' '[{"page":{"_tag":"flows","items":[{"flowId":"hello","description":"Example flow"}]}}]' \
   | dist/smithers-blood catalog replay
 ```
 
 `catalog replay` takes a JSON array of records. Omit `cursor` on the initial record. Put the prior page's `nextCursor` in the record for its continuation. Input order is independent of cursor order.
 
-`blood pkg fetch` downloads the locked `yaml` package that the other commands need. Store each flow as `NAME/flow.mdx` or `NAME/SKILL.md` under the flow root, with a `description` in its frontmatter. Directories can nest, so `release/notes/SKILL.md` is listed as `release/notes`. `flow.mdx` wins when both files exist. If the root holds Markdown files but no entry file, `ls` prints the empty catalog and a hint on standard error.
+Store each flow as `NAME/flow.mdx` or `NAME/SKILL.md` under the flow root, with a `description` in its frontmatter. Directories can nest, so `release/notes/SKILL.md` is listed as `release/notes`. `flow.mdx` wins when both files exist. If the root holds Markdown files but no entry file, `ls` prints the empty catalog and a hint on standard error.
 
 Local listing reads path-named Markdown entries through open directory descriptors. It reads bounded metadata, preserves nested flow names and the Markdown input schema, and reports root-level, duplicate-entry, unreadable, and oversized inputs. The scanner skips symlink entries. Module entries preserve discovery precedence and currently produce a diagnostic. The explicit directory replaces project source resolution for now. Featured projections, full metadata diagnostics, and module descriptor extraction remain open.
+
+On a fresh checkout, `blood pkg fetch` downloads the locked YAML dependency before `blood check`. After building, run `python3 test/catalog_e2e.py dist/smithers-blood`. The [replay tests](test/catalog_e2e.py) shuffle recorded pages and compare the command’s output with the expected flow order. A repeated cursor must produce an error on standard error, no standard output and exit status 1.
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md)
+
+## Benchmark catalog replay
+
+After building the CLI, run `python3 bench/catalog.py dist/smithers-blood` on Linux or macOS.
+The benchmark replays one page and 16 reverse-ordered pages. Each contains
+100 public flows and one reserved flow. It checks the entire JSON result,
+including cursor order, Unicode descriptions, input schemas and filtering.
+
+Each case warms up once and reports nine wall-clock samples and their median
+in nanoseconds. Timing includes process startup, stdin and stdout. Fixture
+creation and output verification are outside the timer. The final line gives
+the largest child process peak resident size across both cases in bytes.
+Compare builds on the same machine with the same compiler and Python version.
 
 ## Rehearse a workflow plan
 
@@ -158,7 +178,7 @@ printf '%s\n' '{"runId":"build-summary","hostId":"local-host","definition":{"nam
   | dist/smithers-blood workflow-example /absolute/path/to/engine.sqlite observations
 ```
 
-Omit `definition` on a later call to load the submitted graph and input from the database. Takeover uses the existing lease and liveness-evidence checks. A replacement worker replays committed outcomes and can adopt an interrupted replay-safe attempt under the same attempt number. An unresolved non-repeatable action requires operator resolution. A definition can set `"concurrency":{"steps":4,"agents":2}`. When every step is an ordinary replayable action, a completed step opens ready dependents while unrelated handlers continue. Outputs are returned in persisted plan order. Mixed workflows run eligible independent batches in parallel and drive batches with irreversible actions, retry policies, or durable waits serially. Full Smithers workflow interpreter parity remains open.
+Omit `definition` on a later call to load the submitted graph and input from the database. Takeover uses the existing lease and liveness-evidence checks. A replacement worker replays committed outcomes and can adopt an interrupted replay-safe attempt under the same attempt number. An unresolved non-repeatable action requires operator resolution. A definition can set `"concurrency":{"steps":4,"agents":2}`. When every step is an ordinary replayable action, a completed step opens ready dependents while unrelated handlers continue. This streaming path returns outputs in persisted plan order. Serial execution reports outputs in settlement order. Mixed workflows run eligible independent batches in parallel and drive batches with irreversible actions, retry policies, or durable waits serially. Full Smithers workflow interpreter parity remains open.
 
 Replay-safe steps can declare a `retry` policy using the same fields as `retry decide`. The runner restores the retry origin from the attempt history and derives the wake time from the recorded failure. A restart retains that wake time and its expiration window, including the stable jitter sample for that attempt. Admission checks the deadline again after SQLite grants the write transaction. Each permitted retry starts the next attempt number.
 
@@ -166,7 +186,7 @@ For a conditional step, set `when` to `{"step":"check","equals":true}` and inclu
 
 The SQLite worker renews the run's lease during a compiled action. A scoped task invokes its own executable with a bounded stdin request so each pulse owns its SQLite connection and C-string arena. The task tolerates transient writes within the 19-second lease budget and reserves one second for reconfirmation. It joins before the handler result can settle.
 
-Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to stop at a safe boundary after cancellation or lost ownership. The worker records a cancellation acknowledgement and retains previously completed outputs. An interrupted attempt remains in its last recorded state. The settlement transaction checks cancellation and both owner fences before writing a new result or completion entry. Outside effects that require exclusive ownership need their own fence.
+Compiled handlers can use `Call.interrupted()` or `Call.wait_interrupted()` to stop at a safe boundary after cancellation or lost ownership. The worker records a cancellation acknowledgement and retains previously completed outputs. If cancellation precedes replay, the replacement worker restores committed action results from stored attempts, using the latest attempt for a retried step. It keeps results already collected in this drive, leaves pending waits untouched and does not invoke handlers or reconstruct system steps without stored attempts. An interrupted attempt remains in its last recorded state. The settlement transaction checks cancellation and both owner fences before writing a new result or completion entry. Outside effects that require exclusive ownership need their own fence.
 
 A step with action `system/wait-for` accepts input `{"name":"review"}` or an absolute `{"token":"…"}` addressed to the same flow and execution. At an unresolved wait, the worker commits the waiting token and releases its lease in the same transaction. The workflow command returns `status: "suspended"` and `waitingToken`. Submit that token with `deferred signal`, then call the workflow command again with the same run ID and host ID to resume. The first recorded value feeds dependent steps, including after a restart. A stored failure ends the workflow with its cause. This path requires the pinned engine migrations that include deferred consumption.
 
@@ -202,7 +222,7 @@ The readiness and drain commands accept a page `limit` and an optional `after` c
 
 A compiled host can set `effect_kind` on a non-replayable action to journal an irreversible crossing. The attempt and its intent commit before the handler runs. Successful settlement commits the result and its terminal boundary together. An observed failure or cancellation records `unknown` for the crossing. A killed or fenced worker can leave an open intent, and the runner refuses to call the handler again. The boundary uses the journal's existing output limits and redaction rules.
 
-`workflow-next-wake` reads the run, pending completions, and pending clocks from one SQLite snapshot. It prints an epoch millisecond value when the host should check again or JSON `null` when it should wait for an external change. Active claim and lease deadlines take precedence over pending work. A later execution still claims the run and checks its exact waiting evidence. Workflows configured with several step permits settle runnable independent ordinary actions before parking the run on a durable wait.
+`workflow-next-wake` reads the run, pending completions, and pending clocks from one SQLite snapshot. It prints an epoch millisecond value when the host should check again or JSON `null` when it should wait for an external change. Active claim and lease deadlines take precedence over pending work. The wake time schedules a recheck and does not guarantee that a new worker can take ownership. A later execution still claims the run and checks its exact waiting evidence. Workflows configured with several step permits settle runnable independent ordinary actions before parking the run on a durable wait.
 
 ## Validate HumanTask answers
 
@@ -303,7 +323,7 @@ These commands read the engine's `flows_runs` table through an injected RunStore
 
 Use `--snapshot` for an offline, checkpointed single-file copy that will stay unchanged for the entire read. It opens the copy with SQLite's immutable mode and refuses any adjacent WAL, shared-memory, or rollback-journal file. Keep the default mode for databases that a live engine may open. [SQLite read-only WAL behavior](https://www.sqlite.org/wal.html#read_only_databases)
 
-`list` and `count` share the `--run-id`, `--status`, `--parent`, `--since`, and `--until` filters. Time bounds are inclusive epoch milliseconds. `list` defaults to newest first and 100 records, accepts `--sort oldest`, and reports truncation at the selected limit of up to 200. Cursor pagination and the Control journal's product-status projection are still open.
+`list` and `count` share the `--run-id`, `--status`, `--parent`, `--since`, and `--until` filters. Time bounds are inclusive epoch milliseconds. `list` defaults to newest first and 100 records, accepts `--sort oldest`, and reports truncation at the selected limit of up to 200. Only rows inside the requested page are decoded. `count` rejects both `--sort` and `--limit`. Cursor pagination and the Control journal's product-status projection are still open.
 
 ## Create a durable run record
 
@@ -562,6 +582,8 @@ blood test -k 'round advancement preserves safe ordinals and never opens the bud
 blood test -k 'round advancement preserves safe ordinals and never opens the budget boundary' --seeds 71411:1000
 blood test -k 'workflow dispatch consults terminal evidence before permitting an action' --fuzz 10000
 blood test -k 'workflow dispatch consults terminal evidence before permitting an action' --seeds 71713:1000
+blood test -k 'cancellation restores only unambiguous successful outcomes' --fuzz 10000
+blood test -k 'cancellation restores only unambiguous successful outcomes' --seeds 71713:1000
 blood test -k 'action lease budgets reserve a bounded reconfirmation at the tolerance cutoff' --fuzz 10000
 blood test -k 'action lease budgets reserve a bounded reconfirmation at the tolerance cutoff' --seeds 72139:1000
 blood test -k 'guarded attempt settlement refuses only an observed cancellation' --fuzz 10000
@@ -652,7 +674,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `FlowRound.lean` models ordinal admission in `advance` and the strict budget check in `next`. It proves that an admitted handoff increments once within the safe ordinal range and stays below a supplied budget. The native fixture compares ID bytes against an independent serializer and digest and verifies that competing processes reopening the same handoff produce one persisted successor.
 
-`WorkflowReplay.lean` models the dispatch decision in `route_attempt` and the ownership rebind in `adopt_attempt`. It assumes SQLite enforces transaction isolation and verifies the start receipt. The native fixture kills a worker mid-action and starts a replacement with only the run ID, host ID, and liveness evidence. It checks adoption without another start event, replay of terminal results, refusal to repeat an uncertain non-repeatable action, dependency ordering, and cancellation.
+`WorkflowReplay.lean` models the dispatch decision in `route_attempt` and the ownership rebind in `adopt_attempt`. It also proves that cancellation restores only missing, successful action values without an error and stays within the output budget when each restored value fits. It assumes SQLite enforces transaction isolation and verifies the start receipt. The native fixture kills a worker mid-action and starts a replacement with only the run ID, host ID, and liveness evidence. It checks adoption without another start event, replay of terminal results, refusal to repeat an uncertain non-repeatable action, dependency ordering, and cancellation.
 
 `WorkflowRetry.lean` checks the integer-millisecond schedule in `retry_window`, wake classification in `await_retry`, and expiration admission in `start_attempt`. The fixture kills a worker during backoff, then checks that the replacement keeps the original schedule and the retry expires if the replacement starts too late. A separate SQLite lock fixture checks that a blocked admission cannot use a timestamp sampled before acquiring its write lock.
 
@@ -756,7 +778,7 @@ The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful s
 
 `BoundChildPayload.lean` models payload-only destination checks in `binding_destination` and the resolved identity in `await_bound_child`. It assumes a deterministic digest service, a stable compiled action catalog, and the same committed predecessor outputs on replay. The native child fixture verifies restart, the one attached child row, and refusal before child admission when a destination or source is invalid. Seed 79667 covers destination paths. The pinned JS fixture checks 16 computed child IDs and their returned payloads.
 
-`WorkflowInputBindings.lean` models the ordered null spans in `locate_bindings` and the byte accounting in `append_input_fragment`. It assumes the layout walks the canonical input in its serialized order. The native fixture tests invalid destinations, multiple sources, oversized expansions, serial and parallel replay, and missing results before attempt admission. Seed 79631 exercises splice positions and intact string literals. The pinned interpreter fixture compares 24 nested payloads, including an own `__proto__` property and a reference that resolves to null.
+`WorkflowInputBindings.lean` models the ordered null spans in `locate_bindings` and the byte accounting in `append_input_fragment`. It assumes the layout walks the canonical input in its serialized order. The composition proof shows that a missing source anywhere prevents materialization. When all bound leaves are within a child payload, successful replacement preserves the surrounding envelope bytes. The proof assumes the span layout and does not verify the parser. The native fixture tests invalid destinations, multiple sources, oversized expansions, serial and parallel replay, and missing results before attempt admission. Seed 79631 exercises splice positions and intact string literals. The pinned interpreter fixture compares 24 nested payloads, including an own `__proto__` property and a reference that resolves to null.
 
 `EngineMigrations.lean` models the recorded-name boundary, package ownership and cursor rules in `route` and `pending`, atomic publication in `run`, and sequence reservation in `append_legacy_fact`. It assumes SQLite serializes writers and commits or rolls back the schema, journal, and ledger together. The native fixture covers eight concurrent installers, normal workflow and plan calls, an older schema, and a failed last receipt after staged schema and backfill writes. Seed 79601 exercises the package cursor rules. `test/engine_migrations_upstream.ts` compares the complete SQLite schema, ledger, copied leases, and journal bytes on fresh and populated databases with the pinned Smithers migrator.
 
