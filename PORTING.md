@@ -1,4 +1,7 @@
-# Smithers Blood parity
+# Smithers Blood parity (DEPRECATED · ARCHIVED)
+
+> [!CAUTION]
+> **Deprecated and archived (2026-12-28).** All Anomaly Blood projects have been discontinued. This porting inventory is frozen as a historical record.
 
 The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect `4.1.1`. This inventory follows its declared workspace package paths. Blood's [README](README.md#verify) identifies executable fixtures, replay seeds, and the limits of each verified model. A native slice can pass those checks while the rest of its package still needs a port. [Pinned Smithers workspace](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6)
 

@@ -1,6 +1,9 @@
-# Smithers Blood
+# Smithers Blood (DEPRECATED · ARCHIVED)
 
-This is an experiment to rewrite the non-UI parts of Smithers in Anomaly's Blood. It targets Smithers revision `22e35152` with Effect 4.1.1. [Smithers source](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6) · [Blood parity inventory](PORTING.md)
+> [!CAUTION]
+> **Deprecated and archived (2026-12-28).** All Anomaly Blood experiments across the portfolio have been discontinued following the failed Blood performance evaluation. This repository is archived and unmaintained. Use [smithersai/smithers](https://github.com/smithersai/smithers) instead.
+
+This was an experiment to rewrite the non-UI parts of Smithers in Anomaly's Blood. It targeted Smithers revision `22e35152` with Effect 4.1.1. [Smithers source](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6) · [Blood parity inventory](PORTING.md)
 
 The first slice is an offline Control flow catalog. `catalog replay` reads recorded flow pages from standard input, follows opaque cursors, bounds the catalog, preserves input schemas, filters reserved flows, and shows the public fields of discovery warnings. Blood's `Control` service separates the catalog reader from the replay adapter. Standard input, output, and map seeding also use injected services.
 
