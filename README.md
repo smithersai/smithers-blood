@@ -14,7 +14,9 @@ blood check
 blood lint
 blood build smithers.main -o dist/smithers-blood
 dist/smithers-blood --help
-dist/smithers-blood ls --flow-root ./flows --json
+flow_root="$(mktemp -d)"
+printf '# Hello\n' > "$flow_root/hello.md"
+dist/smithers-blood ls --flow-root "$flow_root" --json
 printf '%s\n' '[{"page":{"_tag":"flows","items":[{"flowId":"hello","description":"Example flow"}]}}]' \
   | dist/smithers-blood catalog replay
 ```
