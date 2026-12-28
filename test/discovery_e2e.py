@@ -145,15 +145,25 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-discovery-") as temp:
     stray = project / "stray"
     entry(stray, ".", good, "hello.md")
     entry(stray, "release", good, "flow.md")
+    entry(stray, "release", good, "Flow-notes.mdx")
+    (stray / "linked.md").symlink_to(stray / "hello.md")
     entry(stray, "node_modules", good, "skipped.md")
     entry(stray, "release", "not Markdown", "notes.txt")
     listing = [binary, "ls", "--flow-root", stray, "--json"]
     result = subprocess.run(listing, capture_output=True, timeout=12)
     assert result.returncode == 0 and json.loads(result.stdout) == {"_tag": "flows", "items": []}, result
     assert result.stderr.decode() == (
-        "No flow entries found. Markdown files ignored: 2. "
+        "No flow entries found. Markdown files ignored: 3. "
         "Store each flow as NAME/flow.mdx or NAME/SKILL.md under the flow root.\n"
     ), result.stderr
+    # An entry that was found but rejected, or a directory too deep to read, has its own warning.
+    for path, contents, code in (("hello", "no frontmatter", None), ("/".join("d" * 33), good, "max_depth_exceeded")):
+        warned = project / f"warned-{code}"
+        entry(warned, ".", good, "notes.md")
+        entry(warned, path, contents)
+        listing = run(warned)
+        assert listing["items"] == [] and listing["warnings"], listing
+        assert code is None or listing["warnings"][0]["code"] == code, listing
     # Supporting Markdown beside a real entry is normal and stays quiet.
     entry(stray, "release", good, "SKILL.md")
     assert [item["flowId"] for item in run(stray)["items"]] == ["release"]
@@ -164,10 +174,11 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-discovery-") as temp:
     (checkout / "dist/smithers-blood").symlink_to(binary)
     result = subprocess.run(
         ["sh", "-eu", "-c", quick_start(readme.read_text(encoding="utf-8"))],
-        cwd=checkout, capture_output=True, timeout=30,
+        cwd=checkout, capture_output=True, timeout=30, env={**os.environ, "TMPDIR": str(project)},
     )
     assert result.returncode == 0 and not result.stderr, result
     pages = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b"{")]
     assert [[item["flowId"] for item in page["items"]] for page in pages] == [["hello"], ["hello"]], pages
+    assert not any("warnings" in page for page in pages), pages
 
 print("Descriptor-backed local discovery passed metadata, order, limits, and confinement fixtures.")

@@ -7,13 +7,12 @@ import sys
 import tempfile
 
 
-def check_tool(executable, expected):
+def check_tool(executable, *accepted):
     output = subprocess.check_output(
         [executable, "--version"], stderr=subprocess.STDOUT, timeout=10, text=True
     ).strip()
-    # Release builds of jj append their commit: "jj 0.39.0-d9689cd9b51b...".
-    if output.partition("-")[0].split()[:2] != expected.split():
-        raise SystemExit(f"Expected {expected}, got {output!r} from {executable}")
+    if " ".join(output.split()[:2]) not in accepted:
+        raise SystemExit(f"Expected {accepted[0]}, got {output!r} from {executable}")
     print(output)
 
 
@@ -23,7 +22,8 @@ if (platform.system(), platform.machine()) != (system, arch):
         f"Expected {system} {arch}, got {platform.system()} {platform.machine()}"
     )
 check_tool("blood", "blood 0.0.19")
-check_tool(jj, "jj 0.39.0")
+# The official jj binaries append the commit they were built from.
+check_tool(jj, "jj 0.39.0", "jj 0.39.0-d9689cd9b51b4139d2842fcf6c30f65f4eed8cd1")
 
 # The CLI refuses a symlink in any ancestor of the state database.
 with tempfile.TemporaryDirectory() as directory:
