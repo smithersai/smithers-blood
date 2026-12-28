@@ -10,6 +10,7 @@ Install Blood 0.0.19, Clang 16 or newer, and the SQLite 3.37 or newer system lib
 
 ```sh
 mkdir -p dist
+blood pkg fetch
 blood check
 blood lint
 blood build smithers.main -o dist/smithers-blood
@@ -24,6 +25,10 @@ printf '%s\n' '[{"page":{"_tag":"flows","items":[{"flowId":"hello","description"
 `catalog replay` takes a JSON array of records. Omit `cursor` on the initial record. Put the prior page's `nextCursor` in the record for its continuation. Input order is independent of cursor order.
 
 Local listing reads path-named Markdown entries through open directory descriptors. It reads bounded metadata, preserves nested flow names and the Markdown input schema, and reports root-level, duplicate-entry, unreadable, and oversized inputs. The scanner skips symlink entries. Module entries preserve discovery precedence and currently produce a diagnostic. The explicit directory replaces project source resolution for now. Featured projections, full metadata diagnostics, and module descriptor extraction remain open.
+
+On a fresh checkout, `blood pkg fetch` downloads the locked YAML dependency before `blood check`. After building, run `python3 test/catalog_e2e.py dist/smithers-blood`. The [replay tests](test/catalog_e2e.py) shuffle recorded pages and compare the command’s output with the expected flow order. A repeated cursor must produce an error on standard error, no standard output and exit status 1.
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md)
 
 ## Benchmark catalog replay
 
