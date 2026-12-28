@@ -1,6 +1,7 @@
 """Check the pinned workflow tools before fetching packages or building."""
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +12,8 @@ def check_tool(executable, expected):
     output = subprocess.check_output(
         [executable, "--version"], stderr=subprocess.STDOUT, timeout=10, text=True
     ).strip()
-    if output.split()[:2] != expected.split():
+    # Release builds of jj append the full commit ID to the version.
+    if not re.match(re.escape(expected) + r"(?:-[0-9a-f]{40})?(?:\s|$)", output):
         raise SystemExit(f"Expected {expected}, got {output!r} from {executable}")
     print(output)
 
