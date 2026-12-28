@@ -111,7 +111,10 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-wait-") as scratch:
     assert call(workflow, create("cancel-wait", {"token": cancel_token}))["waitingToken"] == cancel_token
     assert call([binary, "runs", "cancel", "cancel-wait", "--state", db, "--json"])["_tag"] == "CancelRequested"
     assert call(signal, {"token": cancel_token, "value": True}) == {"_tag": "NotWaiting"}
-    assert resume("cancel-wait")["status"] == "cancelled"
+    expected_cancel = {"status": "cancelled", "outputs": [{"id": "pre", "value": 2}]}
+    actual = resume("cancel-wait")
+    assert actual == expected_cancel, actual
+    assert resume("cancel-wait") == expected_cancel
     assert fields("cancel-wait") == ("cancelled", None, None, None, None)
     assert not completion_events("cancel-wait")
 
@@ -172,6 +175,53 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-wait-") as scratch:
     ]:
         call(workflow, create(invalid, request), error="wait_for_request_invalid " + error)
         assert fields(invalid) is None
+
+    # The cancellation is claimed by a fresh process. Only durable action
+    # successes should be restored. Never re-invoke an effect or consume a wait.
+    for name, action, value, expected in [
+        ("cancel-text", "echo-input", "snow 雪", "snow 雪"),
+        ("cancel-null", "echo-input", None, None),
+        ("cancel-false", "echo-input", False, False),
+        ("cancel-zero", "echo-input", 0, 0),
+        ("cancel-object", "echo-input", {"z": 1, "a": [True]}, {"a": [True], "z": 1}),
+        ("cancel-list", "echo-input", [None, 0, "ok"], [None, 0, "ok"]),
+        ("cancel-count", "count-lines", "first\nsecond\nthird", 3),
+        ("cancel-retry", "flaky", None, 2),
+        ("cancel-irreversible", "publish-summary", None, []),
+    ]:
+        plan = create(name)
+        first = plan["definition"]["steps"][0]
+        first.update(action=action, input=value)
+        if action == "flaky":
+            first["retry"] = {"initialMs": 5, "factor": 2, "maxMs": 20, "maxAttempts": 2}
+        parked = call(workflow, plan)
+        assert parked["status"] == "suspended" and parked["outputs"] == [{"id": "pre", "value": expected}]
+        assert resume(name) == parked
+        observed = set(observations.iterdir())
+        assert call([binary, "runs", "cancel", name, "--state", db, "--json"])["_tag"] == "CancelRequested"
+        cancelled = resume(name)
+        assert cancelled == {"status": "cancelled", "outputs": parked["outputs"]}, (name, cancelled)
+        assert resume(name) == cancelled
+        assert set(observations.iterdir()) == observed
+        assert not completion_events(name)
+
+    for width in (1, 3):
+        name = f"cancel-wave-{width}"
+        plan = create(name)
+        steps = plan["definition"]["steps"]
+        steps.insert(1, {"node": {"id": "other", "kind": "step", "priority": 0, "dependsOn": []},
+                         "action": "echo-input", "input": {"kept": True}})
+        steps[2]["node"]["dependsOn"].append("other")
+        plan["definition"]["concurrency"] = {"steps": width}
+        parked = call(workflow, plan)
+        assert parked["status"] == "suspended" and len(parked["outputs"]) == 2
+        observed = set(observations.iterdir())
+        assert call([binary, "runs", "cancel", name, "--state", db, "--json"])["_tag"] == "CancelRequested"
+        cancelled = resume(name)
+        assert cancelled["status"] == "cancelled"
+        assert {item["id"]: item["value"] for item in cancelled["outputs"]} == {"pre": 2, "other": {"kept": True}}
+        assert len(cancelled["outputs"]) == 2 and resume(name) == cancelled
+        assert set(observations.iterdir()) == observed
 
     # Every parking path rechecks the consensus lease in its own transaction. Hand the
     # lease to a successor at the renewal before the park while the run row stays put.

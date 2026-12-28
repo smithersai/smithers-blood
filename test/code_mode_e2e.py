@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import itertools
 import json
 import os
 import sqlite3
@@ -223,13 +224,18 @@ else:
 ''')
     driver.chmod(0o700)
 
+    elapsed = []
+
     def call(source, endpoint=socket, image_id=image, tools=False):
         arguments = [binary, "code-mode", driver, endpoint, image_id]
         if tools:
             arguments.append("--tools")
-        return subprocess.run(arguments, input=source,
-                              capture_output=True, timeout=12, check=False,
-                              env=dict(os.environ, BLOOD_CODE_MODE_HOST_FIXTURE="example"))
+        started = time.monotonic()
+        result = subprocess.run(arguments, input=source,
+                                capture_output=True, timeout=12, check=False,
+                                env=dict(os.environ, BLOOD_CODE_MODE_HOST_FIXTURE="example"))
+        elapsed.append(time.monotonic() - started)
+        return result
 
     for code in (b"", b"hello\0there", b"x" * 65537, b"\xff"):
         result = call(code)
@@ -287,8 +293,11 @@ else:
             "--signal=KILL", "20s", "/bin/sh", "/opt/smithers-code/run",
         ], args
         names.append(name)
-    removals = [args for args in calls if args[1:3] == ["container", "rm"]]
-    assert len(set(names)) == len(names) and [args[-1] for args in removals] == names
+    removals = [args[-1] for args in calls if args[1:3] == ["container", "rm"]]
+    assert len(set(names)) == len(names) and [name for name, _ in itertools.groupby(removals)] == names, removals
+    # The host retries a removal only after it has used its full 1.5 second budget, and tries at most three times.
+    for name, seconds in zip(names, elapsed[-len(names):]):
+        assert removals.count(name) <= min(3, 1 + seconds // 1.5), (name, seconds, removals)
 
     # When the client dies, the independent watchdog reads EOF and removes the guest.
     host_process = subprocess.Popen([binary, "code-mode", driver, socket, image], stdin=subprocess.PIPE,

@@ -512,6 +512,39 @@ priv fn finish(request: RunRequest, state: RunState, move result: RunResult) -> 
     fail WorkflowError.FenceLost
 }
 
+priv fn restored_value(id: str, row: smithers.run_store.Attempt, replayable: bool, remaining: u64)
+    -> Option<StepValue> fails { WorkflowError } {
+    if !(route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), replayable) is .ReplayValue) {
+        return .None
+    }
+    .Some(StepValue { id: id.clone(), value: bounded_result(id, row.outcome, remaining)? })
+}
+
+/// Cancellation may be the first observation of a new worker. Read the
+/// durable successes the normal dispatcher has not replayed yet. Do not
+/// admit an attempt, invoke an action, or consume a pending wait here.
+priv fn restore_cancelled(request: RunRequest, prepared: Prepared, slots: Vec<Option<StepValue>>,
+    used: u64, mut outputs: Vec<StepValue>) needs { smithers.keys.Digest, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    let remaining = result_budget - used
+    for index in 0..request.definition.steps.len() {
+        let step = request.definition.steps[index]
+        if slots[index].is_some() || system_action(step.action) { continue }
+        let declaration = prepared.declarations[index]
+        let binding = bind_attempt(request.run_id, request.owner, step, declaration, prepared.key_origins)?
+        let id = binding.id
+        if step.retry.is_some() {
+            let .Some(history) = smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? else { continue }
+            if history.earliest_attempt == 0 { fail WorkflowError.PersistenceFailed }
+            id.attempt = history.latest
+        }
+        let .Some(row) = smithers.run_store.AttemptStore.get(id)? else { continue }
+        let .Some(artifact) = restored_value(step.node.id, row, declaration.replayable, remaining)? else { continue }
+        remaining -= std.json.encode(artifact).len()
+        outputs.push(move artifact)
+    }
+}
+
 priv struct StepFailure { step: str, cause: str, position: u64 = 0 }
 
 priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> RunResult
@@ -539,6 +572,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
     let drain_before_parking = blocking && prepared.policy.step_limit() > 1
     while !prepared.graph.complete() {
         if cancelled(request)? {
+            restore_cancelled(request, prepared, slots, bytes, mut outputs)?
             return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })?
         }
         if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
@@ -595,6 +629,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
                 },
                 .Cancelled => {
                     if parallel.is_none() {
+                        restore_cancelled(request, prepared, slots, bytes, mut outputs)?
                         return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })?
                     }
                     wave_cancelled = true
@@ -610,7 +645,10 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
             }
             try { prepared.graph.settle(order)? } catch { _ => fail WorkflowError.InvalidDefinition }
         }
-        if wave_cancelled { return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })? }
+        if wave_cancelled {
+            restore_cancelled(request, prepared, slots, bytes, mut outputs)?
+            return finish(request, state, RunResult { status: "cancelled", outputs: move outputs, skipped: move skipped })?
+        }
         if wave_failure is .Some(failure) {
             if failure.cause.len() > result_budget - bytes { fail WorkflowError.OutputLimit }
             return finish(request, state, RunResult { status: "failed", failed_step: .Some(failure.step.clone()),
@@ -847,4 +885,77 @@ test "workflow payload replay compares canonical JSON and distinguishes absence"
     let stored = RunState { flow_name: "flow", workflow_key: "plan", payload: forms[original].clone(),
         definition: Definition { name: "flow", steps: [] } }
     assert same_submission("flow", "plan", candidate, stored) == (original == proposed)
+}
+
+priv fn cancellation_sample(state: str, outcome: str, error: str) -> smithers.run_store.Attempt {
+    smithers.run_store.Attempt { run_id: "run", step_key_digest: "key", attempt: 1,
+        state: state.clone(), started_at_ms: 0, outcome: outcome.clone(), error: error.clone(), meta: "{}" }
+}
+
+test "cancellation restores a non-repeatable success without re-execution" {
+    let .Some(step) = restored_value("publish", cancellation_sample("succeeded", "false", ""), false, 100)? else { assert false; return }
+    assert step.id == "publish" && step.value == "false"
+}
+
+test "cancellation distinguishes explicit null from an absent outcome" {
+    assert restored_value("step", cancellation_sample("succeeded", "", ""), true, 100)?.is_none()
+    let .Some(step) = restored_value("step", cancellation_sample("succeeded", "null", ""), true, 100)? else { assert false; return }
+    assert step.value == "null"
+}
+
+test "cancellation does not adopt a running attempt" {
+    assert restored_value("busy", cancellation_sample("running", "", ""), true, 0)?.is_none()
+    assert restored_value("busy", cancellation_sample("running", "3", ""), true, 0)?.is_none()
+}
+
+test "cancellation omits failures and conflicting terminal fields" {
+    assert restored_value("failed", cancellation_sample("failed", "", "{}"), false, 0)?.is_none()
+    assert restored_value("conflict", cancellation_sample("succeeded", "1", "{}"), true, 0)?.is_none()
+}
+
+test "cancellation ignores unrecognized or suspended attempts" {
+    assert restored_value("future", cancellation_sample("unknown", "3", ""), true, 0)?.is_none()
+    assert restored_value("wait", cancellation_sample("suspended", "3", ""), true, 0)?.is_none()
+}
+
+test "cancellation canonicalizes nested action values" {
+    let .Some(step) = restored_value("step", cancellation_sample("succeeded", r#"{"z":0,"a":[1]}"#, ""), true, 100)? else {
+        assert false; return
+    }
+    assert step.value == r#"{"a":[1],"z":0}"#
+}
+
+test "cancellation rejects malformed committed JSON" {
+    let result: Result<Option<StepValue>, WorkflowError> = try {
+        .Ok(restored_value("bad", cancellation_sample("succeeded", "[", ""), true, 100)?)
+    } catch { error => .Err(error) }
+    assert result is .Err(.InvalidResult)
+}
+
+test "cancellation accounts for escaped identifiers at the byte limit" {
+    let id = "雪\""
+    let bytes = std.json.encode(StepValue { id: id.clone(), value: "42" }).len()
+    assert restored_value(id, cancellation_sample("succeeded", "42", ""), true, bytes)?.is_some()
+    let result: Result<Option<StepValue>, WorkflowError> = try {
+        .Ok(restored_value(id, cancellation_sample("succeeded", "42", ""), true, bytes - 1)?)
+    } catch { error => .Err(error) }
+    assert result is .Err(.OutputLimit)
+}
+
+test "cancellation never treats durable waits or value nodes as host attempts" {
+    for name in ["system/wait-for", "system/sleep", "system/child", "system/catch", "system/race",
+        "system/input", "system/succeed", "system/fail", smithers.human_task.tag] {
+        assert system_action(name)
+    }
+    assert !system_action("echo-input") && !system_action("publish-external")
+}
+
+test "cancellation restores only unambiguous successful outcomes" (seed: u64, mut tape: std.Tape) {
+    let state = ["running", "succeeded", "failed", "unknown", "suspended"][tape.pick(5)]
+    let mask = tape.pick(8)
+    let outcome = if mask & 1 == 0 { "" } else { std.json.encode(tape.pick(1024)) }
+    let error = if mask & 2 == 0 { "" } else { "true" }
+    let result = restored_value("work", cancellation_sample(state, outcome, error), mask & 4 != 0, 100)?
+    assert result.is_some() == (state == "succeeded" && mask & 3 == 1)
+    if result is .Some(step) { assert step.id == "work" && step.value == outcome }
 }

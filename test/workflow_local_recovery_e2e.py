@@ -168,9 +168,16 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-recovery-") as directory
                         {"token": parked["waitingToken"], "value": True})["_tag"] == "Completed"
             wait_for(lambda: runs()["j-parked-claim"] == ("completed", None),
                      "a released suspended claim did not wake on its original token")
+            assert watcher.poll() is None, errors.read_text()
             db.rename(home / "retired.sqlite")
             assert watcher.wait(10) == 1
-            assert json.loads(errors.read_text().splitlines()[-1])["stage"] == "filesystem"
+            # The move can land after the watcher's file check. SQLite then cannot open the file, or sees that it moved.
+            failure = json.loads(errors.read_text().splitlines()[-1])
+            assert failure["error"] == "persistence_failed", failure
+            assert failure["stage"] == "filesystem" or failure["sqliteCode"] in (14, 1032), failure
+            missing = subprocess.run([binary, "workflow-watch", db, observations], capture_output=True, timeout=10,
+                                     input=json.dumps({"hostId": host, "recoverLocal": True}).encode())
+            assert missing.returncode == 1 and json.loads(missing.stderr)["stage"] == "filesystem", missing
     finally:
         for child in children:
             if child.poll() is None:

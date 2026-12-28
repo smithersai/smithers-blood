@@ -131,6 +131,28 @@ with tempfile.TemporaryDirectory(prefix="smithers-blood-runs-") as directory:
             invoke(db, ["get", name], "RunStoreError: decode_failed")
         invoke(db, ["list", "--limit", "1"], "RunStoreError: decode_failed")
 
+    # Only the presence of the first excluded row is needed for truncation.
+    # Malformed metadata must still fail if requested inside the page.
+    edge = root / "page.sqlite"
+    with closing(sqlite3.connect(edge)) as writer:
+        writer.executescript(schema)
+        insert(writer, "first", 10)
+        insert(writer, "last", 30)
+        writer.execute("PRAGMA ignore_check_constraints=ON")
+        insert(writer, "middle", 20, other={"claim_host_id": "orphan"})
+        writer.commit()
+
+    for order, expected in [("oldest", "first"), ("newest", "last")]:
+        for mode in [[], ["--snapshot"]]:
+            args = ["list", "--sort", order, *mode]
+            page = invoke(edge, [*args, "--limit", "1"])
+            assert page["truncated"] and [row["runId"] for row in page["runs"]] == [expected], page
+            invoke(edge, [*args, "--limit", "2"], "RunStoreError: decode_failed")
+            single = invoke(edge, [*args, "--limit", "1", "--run-id", expected])
+            assert single == {"runs": page["runs"], "truncated": False}, single
+        invoke(edge, ["count", "--sort", order], "Usage:", code=2)
+    assert invoke(edge, ["count"]) == {"count": 3}
+
     for readonly in (False, True):
         offline = root / ("read-only-snapshot" if readonly else "offline")
         offline.mkdir()

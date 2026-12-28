@@ -64,4 +64,32 @@ theorem successful_rebind_makes_same_worker_ineligible (old : Admission) (worker
     rebind rebound worker true true true true = rebound := by
   simp [rebind, different]
 
+/-- Cancellation looks up only an absent, attempt-backed slot. System
+    actions (including external waits) have no attempt to restore. -/
+def restores (present system : Bool) (state : AttemptState) (value error repeatable : Bool) : Bool :=
+  !present && !system && decide (route state value error repeatable = .replayValue)
+
+theorem only_committed_values_are_restored (present system : Bool) (state : AttemptState)
+    (value error repeatable : Bool) :
+    restores present system state value error repeatable = true ↔
+      present = false ∧ system = false ∧ state = .succeeded ∧ value = true ∧ error = false := by
+  cases state <;> cases value <;> cases error <;> cases repeatable <;> simp [restores, route]
+
+theorem live_output_is_not_duplicated (system : Bool) (state : AttemptState)
+    (value error repeatable : Bool) :
+    restores true system state value error repeatable = false := rfl
+
+theorem cancellation_does_not_consume_a_wait (present : Bool) (state : AttemptState)
+    (value error repeatable : Bool) :
+    restores present true state value error repeatable = false := by
+  simp [restores]
+
+theorem nonrepeatable_success_is_recovered :
+    restores false false .succeeded true false false = true := rfl
+
+theorem cancellation_preserves_output_budget (budget used size : Nat)
+    (within : used ≤ budget) (fits : size ≤ budget - used) :
+    used + size ≤ budget ∧ budget - used - size = budget - (used + size) := by
+  omega
+
 end Smithers.WorkflowReplay
