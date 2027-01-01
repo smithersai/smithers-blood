@@ -40,7 +40,11 @@ priv struct Stored {
     result: Option<smithers.workflow.RunResult> = .None,
 }
 
-priv struct Saved { observation: Observation, plan: Plan }
+priv struct Saved {
+    observation: Observation,
+    plan: Plan,
+    recovery: Option<smithers.run_store.Snapshot> = .None,
+}
 
 // Only a locally registered graph can be driven. A foreign Plan, or a
 // stored document with a different declaration, cannot select host code.
@@ -82,7 +86,13 @@ priv fn Runtime.load(runtime: Runtime, run_id: str) -> Option<Saved>
         workflow_key: stored.workflow_key.clone(), status: record.metadata.status.clone(),
         created_at_ms: record.metadata.created_at_ms, started_at_ms: record.metadata.started_at_ms,
         finished_at_ms: record.metadata.finished_at_ms, result: terminal_result(record.metadata.status, stored.result)? }
-    .Some(Saved { observation: move observation, plan: move plan })
+    let row = record.metadata
+    let saved = Saved { observation: move observation, plan: move plan }
+    if row.status == "running" && row.claim.is_none() && row.claimed_at_ms.is_none() {
+        saved.recovery = .Some(smithers.run_store.Snapshot { status: "running",
+            owner: row.owner.clone(), heartbeat_at_ms: row.heartbeat_at_ms })
+    }
+    .Some(move saved)
 }
 
 /// Observe without requiring a live interpreter, changing ownership or
@@ -160,30 +170,76 @@ pub fn Runtime.drive(runtime: Runtime, request: Execution, owner: smithers.run_s
                 move saved.plan
             },
         }
-        let versions = bindings(checked)?
-        provide { Interpreted(move versions) } {
-            verify(checked)?
-            if request is .Run { .. } { let _ = admit(checked)? }
-            let input = checked.raw.submission
-            try {
-                let result = smithers.workflow.run(smithers.workflow.RunRequest {
-                    run_id: input.run_id.clone(), owner: owner.clone(), evidence: .None,
-                    definition: input.definition.clone(), payload: input.payload.clone(), resume_existing: true,
-                })?
-                Run { raw: move result }
-            } catch {
-                std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
-                smithers.run_store.RunStoreError.InvalidRun => fail Error { code: "invalid_run" },
-                smithers.run_store.RunStoreError.NotFoundRow => fail Error { code: "run_not_found" },
-                smithers.run_store.AttemptStoreError.InvalidAttempt => fail Error { code: "invalid_attempt" },
-                smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.AttemptStoreError.DecodeFailed =>
-                    fail Error { code: "decode_failed" },
-                smithers.run_store.RunStoreError.Constraint { .. } | smithers.run_store.AttemptStoreError.Constraint { .. } =>
-                    fail Error { code: "constraint" },
-                smithers.run_store.RunStoreError.PersistenceFailed { .. } |
-                smithers.run_store.AttemptStoreError.PersistenceFailed { .. } => fail Error { code: "persistence_failed" },
-                error => fail failure(error),
-            }
+        let mode: DriveMode = if request is .Run { .. } { .Submit } else { .Resume }
+        drive_checked(checked, owner, move mode)?
+    }
+}
+
+/// Reacquire only a stale, running, top-level workflow on this host.
+/// The trusted host supplies the liveness probe. A normal resume never
+/// probes or assumes that an expired lease proves the owner is gone.
+pub fn Runtime.recover(runtime: Runtime, run_id: str, claimant: smithers.run_store.Owner) -> Run
+    needs { Interpreter, smithers.run_store.HostLiveness, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait,
+        smithers.workflow.ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    provide { smithers.keys.Digest.Native } {
+        let .Some(saved) = runtime.load(run_id)? else { fail Error { code: "run_not_found" } }
+        let .Some(expected) = saved.recovery else { fail Error { code: "recovery_precondition_changed" } }
+        let .Some(owner) = expected.owner else { fail Error { code: "recovery_precondition_changed" } }
+        let .Some(at) = expected.heartbeat_at_ms else { fail Error { code: "recovery_precondition_changed" } }
+        match smithers.run_store.local_evidence(owner, claimant, at) {
+            .Refused { reason } => fail Error { code: move reason },
+            .Eligible { evidence } => drive_checked(saved.plan, claimant, .Recover {
+                evidence: move evidence, snapshot: expected.clone(),
+            })?,
+        }
+    }
+}
+
+priv enum DriveMode {
+    Submit, Resume,
+    Recover { evidence: smithers.run_store.LivenessEvidence, snapshot: smithers.run_store.Snapshot },
+}
+
+priv fn drive_checked(checked: Plan, owner: smithers.run_store.Owner, move mode: DriveMode) -> Run
+    needs { Interpreter, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait,
+        smithers.workflow.ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    let versions = bindings(checked)?
+    provide { Interpreted(move versions) } {
+        verify(checked)?
+        let input = checked.raw.submission
+        let request = smithers.workflow.RunRequest {
+            run_id: input.run_id.clone(), owner: owner.clone(), evidence: .None,
+            definition: input.definition.clone(), payload: input.payload.clone(), resume_existing: true,
+        }
+        match move mode {
+            .Submit => { let _ = admit(checked)? },
+            .Resume => (),
+            .Recover { evidence, snapshot } => {
+                request.evidence = .Some(move evidence)
+                request.recovery = .Some(move snapshot)
+            },
+        }
+        try {
+            let result = smithers.workflow.run(request)?
+            Run { raw: move result }
+        } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+            smithers.run_store.RunStoreError.InvalidRun => fail Error { code: "invalid_run" },
+            smithers.run_store.RunStoreError.NotFoundRow => fail Error { code: "run_not_found" },
+            smithers.run_store.AttemptStoreError.InvalidAttempt => fail Error { code: "invalid_attempt" },
+            smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.AttemptStoreError.DecodeFailed =>
+                fail Error { code: "decode_failed" },
+            smithers.run_store.RunStoreError.Constraint { .. } | smithers.run_store.AttemptStoreError.Constraint { .. } =>
+                fail Error { code: "constraint" },
+            smithers.run_store.RunStoreError.PersistenceFailed { .. } |
+            smithers.run_store.AttemptStoreError.PersistenceFailed { .. } => fail Error { code: "persistence_failed" },
+            error => fail failure(error),
         }
     }
 }

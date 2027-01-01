@@ -125,7 +125,7 @@ let result = host.resume(receipt.run_id)?
 let message = result.value<str>("publish")?
 ```
 
-Choose an absolute database path in an existing, trusted directory and a stable host ID. `flows.sqlite` resolves the parent directory, creates or migrates the engine database and refuses a symlink at the database file. Pass an absolute path to a trusted matching `smithers-blood` executable. The workflow engine runs in process. During long actions its lease service can launch the supplied executable with the fixed `workflow-pulse` argument to renew ownership. Keep this path under application control. Never derive it from a workflow payload.
+Choose an absolute database path in an existing, trusted directory and a stable host ID unique to one PID namespace. `flows.sqlite` resolves the parent directory, creates or migrates the engine database and refuses a symlink at the database file. Pass an absolute path to a trusted matching `smithers-blood` executable. The workflow engine runs in process. During long actions its lease service can launch the supplied executable with the fixed `workflow-pulse` argument to renew ownership. Keep this path under application control. Never derive it from a workflow payload.
 
 ### Choose an operation
 
@@ -138,12 +138,28 @@ Choose an absolute database path in an existing, trusted directory and a stable 
 | `host.observe(id)` | Reads status, timestamps and any final result from one snapshot without an interpreter. Returns `.None` for an unknown ID. |
 | `host.signal(id, name, value)` | Completes the matching active `Node.wait_for`. A second delivery at the same wait returns `.Existing` and preserves the first value. Wrong or inactive waits return `.NotWaiting`. |
 | `host.resume(id)` | Reopens the stored input and uses the registered workflow. Restores settled attempts and returns the stored result for a finished run. A missing ID fails with `run_not_found`. |
+| `host.recover_local(id)` | Attempts to take over a stale, running, top-level workflow after its local worker has exited. |
 
 For a suspended run, `waiting_token()` identifies an event wait and `wake_at()` gives the epoch millisecond deadline for `Node.sleep`. The caller schedules the next resume after delivering a signal or reaching a deadline. A suspended observation has no final result. To recover in another application process, register the same workflow and versions, open the same database and call `resume` with the original ID.
 
-This adapter drives top-level, replayable workflows. The engine can repeat an interrupted action, so use idempotent handlers and change the declared version when semantics change. The host creates a fresh owner nonce for every drive. It supplies no takeover evidence and cannot steal another worker’s active claim. A domain failure is a saved failed `Run`. Authorization, identity and storage errors remain failures of the operation.
+This adapter drives top-level, replayable workflows. The engine can repeat an interrupted action, so use idempotent handlers and change the declared version when semantics change. The host creates a fresh owner nonce for every drive. Ordinary `run` and `resume` calls supply no takeover evidence. They return `busy` when another worker owns the run, even if its heartbeat is old. A domain failure is a saved failed `Run`. Authorization, identity and storage errors remain failures of the operation.
 
 For hosts with their own stores, `Runtime.submit`, `Runtime.drive`, `Runtime.observe` and `Runtime.signal` take explicit engine services. The [SQLite adapter](sqlite/src/durable.blood) shows the complete wiring.
+
+### Recover a worker that exited mid-action
+
+Call `host.recover_local(id)?` only when the database records a running workflow. The host checks for a heartbeat **more than 30 seconds old**, the same host ID, a different valid PID and a signal-zero response of `ESRCH`. The probe sends no signal. A stopped or unresponsive process still owns its work. Separate containers with independent PID namespaces need distinct host IDs.
+
+| Result | What to do |
+| --- | --- |
+| `owner_alive` | Leave the run alone. PID reuse or a permission error also preserves ownership. |
+| `liveness_unconfirmed` | Check the process service. An unknown result cannot justify a takeover. |
+| `recovery_precondition_changed` | Read status again. Use `resume` for pending and suspended runs, and `observe` for finished runs. A fresh heartbeat, a different host or an outstanding claim also prevents recovery. |
+| `busy` | Another worker changed the row or lease. Read status again before making a new decision. |
+
+With a trusted supervisor, provide `smithers.run_store.HostLiveness` to `host.recover(id)` or `Runtime.recover`. Its `inspect(owner, claimant)` receives both full identities, including their nonces. Only return `.Missing` when the previous process is known to have exited. A custom probe cannot bypass the local host and heartbeat checks. The engine checks the original owner, nonce, status and heartbeat again before activation. A renewal invalidates the decision even if the new heartbeat is still stale. This path keeps the same PID off limits even after a nonce change.
+
+The [process test](example/check_recovery.py) starts a second action after consuming the approval, stops its process, checks refusal, then terminates it and checks recovery. It ages the two lease timestamps only in a private fixture. The [race test](sqlite/src/recovery_tests.blood) changes a heartbeat from inside the probe and verifies that the old decision is refused.
 
 ### Recover a retry after restart
 
@@ -167,8 +183,9 @@ Only this demo deliberately freezes the first process’s clock and injects a vi
 After building both executables, run
 
 ```sh
-blood test --guard --engine native packages/flows/example/src
+blood test --guard --engine native packages/flows/example/src packages/flows/sqlite/src
 python3 packages/flows/example/check_restart.py
+python3 packages/flows/example/check_recovery.py
 ```
 
 The [native tests](example/src/durable_tests.blood) replace the interpreter across handles and make repeat invocation of a settled step fail. The [process test](example/check_restart.py) reads the engine journal and checks that two distinct processes performed exactly two successful action attempts and consumed one signal.

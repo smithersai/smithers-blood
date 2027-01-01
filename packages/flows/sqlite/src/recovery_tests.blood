@@ -1,0 +1,73 @@
+namespace flows;
+
+priv layer IdentityWorker: Interpreter {
+    fn version(action: str) -> Option<str> { .None }
+    fn invoke(call: Call) -> Outcome { assert false; Outcome.unresolved() }
+}
+
+priv fn refresh_lease(path: str) needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let db = smithers.sqlite.open(path, .Writer)?
+        defer smithers.sqlite.close(move db)?
+        smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+        smithers.sqlite.execute(db, "UPDATE flows_runs SET heartbeat_at_ms=heartbeat_at_ms+1 WHERE run_id='recover'")?
+        smithers.sqlite.execute(db, "UPDATE flows_consensus_leases SET heartbeat_at_ms=heartbeat_at_ms+1 WHERE run_id='recover'")?
+        smithers.sqlite.execute(db, "COMMIT")?
+    }
+}
+
+// A renewal races the process check. Even the new heartbeat is stale, so
+// an implementation that merely reads the latest row a second time loses.
+priv layer RacingProbe(move path: str, renew: bool): smithers.run_store.HostLiveness
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs } {
+    fn inspect(owner: smithers.run_store.Owner, claimant: smithers.run_store.Owner) -> smithers.run_store.ProcessWitness {
+        assert owner.pid == 2147483601 && owner.nonce == "old" && owner.host_id == "local"
+        assert claimant.pid != owner.pid && claimant.nonce != owner.nonce && claimant.host_id == "local"
+        if renew {
+            try { refresh_lease(path)? } catch { _ => { assert false; return .Unknown } }
+        }
+        .Missing
+    }
+}
+
+test "a recovery probe cannot follow a changed heartbeat even when both readings are stale" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, IdentityWorker } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "recovery", |dir| {
+            let path = "$dir/run.sqlite"
+            let runtime = Runtime.make([Flow.make("identity", [Node.input("source")])?])?
+            let host = sqlite(runtime, path, "local", "/usr/bin/false")?
+            let receipt = host.submit(runtime.plan("identity", "recover", "value")?)?
+            assert receipt.status == "pending"
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, """
+                    UPDATE flows_runs SET status='running', started_at_ms=created_at_ms,
+                    owner_host_id='local', owner_pid=2147483601, owner_nonce='old', heartbeat_at_ms=created_at_ms
+                    WHERE run_id='recover'
+                    """)?
+                smithers.sqlite.execute(db, """
+                    INSERT INTO flows_consensus_leases(run_id,owner_host_id,owner_pid,owner_nonce,granted_at_ms,heartbeat_at_ms)
+                    SELECT run_id,owner_host_id,owner_pid,owner_nonce,started_at_ms,heartbeat_at_ms
+                    FROM flows_runs WHERE run_id='recover'
+                    """)?
+            }
+            std.sys.Clock.Test.advance(std.time.millis(32000))
+            let foreign = sqlite(runtime, path, "other", "/usr/bin/false")?
+            provide { RacingProbe(path.clone(), true) } {
+                let remote = try { let _ = foreign.recover("recover")?; "" } catch { Error { code } => code.clone(), _ => ? }
+                assert remote == "recovery_precondition_changed"
+                let code = try { let _ = host.recover("recover")?; "" } catch { Error { code } => code.clone(), _ => ? }
+                assert code == "busy"
+                assert host.observe("recover")? is .Some(row) && row.status == "running" && row.result.is_none()
+            }
+            provide { RacingProbe(path.clone(), false) } {
+                let finished = host.recover("recover")?
+                assert finished.status() == "completed" && finished.value<str>("source")? == "value"
+                assert host.resume("recover")?.json() == finished.json()
+            }
+        })?
+    }
+}
