@@ -156,8 +156,8 @@ test("writes", async () => {
         return dict(phase=phase, project="packages/" + name, script=command,
                     files=["./src/" + f for f in files or ("case.test.ts",)])
 
-    def schedule(targets, batches, threshold=1, **settings):
-        result = invoke("plan", *options(targets, threshold), **settings)
+    def schedule(targets, batches, threshold=1, extra=(), **settings):
+        result = invoke("plan", *options(targets, threshold), *extra, **settings)
         assert not marker.exists()
         assert result == dict(
             schema="smithers.opencode.schedule.v1", base=base, commit=commit, batches=batches,
@@ -166,9 +166,9 @@ test("writes", async () => {
         ), result
         return result
 
-    def run(targets, batches, code, threshold=1):
-        plan = schedule(targets, batches, threshold)
-        pair = invoke("run", *options(targets, threshold), code=code)
+    def run(targets, batches, code, threshold=1, extra=()):
+        plan = schedule(targets, batches, threshold, extra)
+        pair = invoke("run", *options(targets, threshold), *extra, code=code)
         assert pair["schema"] == "smithers.opencode.pair.v1"
         assert pair["base"] == base and pair["commit"] == commit
         assert pair["runtime"] == "Bun " + bun_version
@@ -221,6 +221,21 @@ test("writes", async () => {
             assert row["skipped"] == row["errors"] == row["snapshots"] == 0 and row["diagnostics"] == []
             assert row["assertions"] == len(b["files"]) and row["elapsedMs"] >= 0
             assert row["failures"] == ([sha256(f"{private} {name}".encode()).hexdigest()] if failed else [])
+
+    # Splitting is explicit, deterministic and symmetric. No selected
+    # file ever moves into an audit batch when a group is subdivided.
+    for mode in ("plan", "run"):
+        for cap in ("0", "-1", "01", "1.5", "100001", "9" * 32):
+            reject(mode, *options(primary), "--batch-files", cap)
+        reject(mode, *options(primary), "--batch-files", "1", "--batch-files", "2")
+        reject(mode, *options(edited + ",packages/z-new"), "--batch-files", "1")
+    for cap in ("2", "100000"):
+        schedule(primary, batches, extra=("--batch-files", cap))
+    smaller = [dict(selected, files=[f]) for f in selected["files"]]
+    split = run(primary, [*smaller, *audit], 1, extra=("--batch-files", "1"))
+    for key in ("files", "selected", "shared", "added", "cleared"):
+        assert split[key] == report[key]
+    assert split["merge"]["falseGreen"] is True and split["parent"]["falseGreen"] is True
 
     complete = run(edited + ",packages/cleared", [selected, audit[1]], 0)
     assert complete["merge"]["falseGreen"] is False and complete["parent"]["falseGreen"] is True
