@@ -1,0 +1,128 @@
+namespace smithers.electric;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Mode { Log, Live, Subset }
+
+@derive(Eq, std.Json)
+pub struct Resume {
+    pub handle: str,
+    pub offset: str,
+    @std.Json(omit_empty) pub cursor: Option<str> = .None,
+}
+
+/// The host maps its chosen endpoint and headers onto this request. The
+/// collection never interprets a caller's identity as a URL.
+@derive(Eq, std.Json)
+pub struct Request {
+    pub id: str,
+    pub shape: str,
+    pub owner: u64,
+    pub session: u64,
+    pub sequence: u64,
+    pub mode: Mode,
+    pub resume: Option<Resume>,
+    pub subset: Option<smithers.tanstack.Window> = .None,
+}
+
+pub fn Request.offset(request: Request) -> str {
+    if request.resume is .Some(at) { return at.offset.clone() }
+    "-1"
+}
+
+/// The five optional fields correspond to Electric's response headers
+/// and Retry-After. A terminated body is a transport failure, while a
+/// complete but malformed body goes through ordinary validation.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Response {
+    pub status: u64,
+    pub body: str = "",
+    pub handle: Option<str> = .None,
+    pub offset: Option<str> = .None,
+    pub schema: Option<str> = .None,
+    pub cursor: Option<str> = .None,
+    pub retry_after: Option<str> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RequestFailed {
+    @std.Json(omit_empty) pub status: Option<u64> = .None,
+    @std.Json(omit_empty) pub retry_after_ms: Option<u64> = .None,
+}
+
+pub enum Reply { Received { response: Response }, Failed { failure: RequestFailed }, Aborted }
+
+pub service ShapeSource { fn request(request: Request) -> Reply; }
+
+@derive(Copy, Eq, std.Json)
+pub enum Code {
+    SyncFailed, AwaitTimeout, Closed, Stale, Conflict, Unreadable, Schema, Storage, Limit,
+    UnknownReceipt, UnknownSubscription, MutationRefused, TransactionFailed, Unsupported, InvalidRequest,
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Error {
+    @std.Json(rename: "_tag") pub code: Code,
+    @std.Json(omit_empty) pub status: Option<u64> = .None,
+}
+
+priv fn error(code: Code) -> Error { Error { code } }
+
+@derive(Copy, Eq, std.Json)
+pub enum Tag { Sent, Succeeded, Failed, Stopped }
+
+@derive(Copy, Eq, std.Json)
+pub struct SyncEvent {
+    @std.Json(rename: "_tag") pub tag: Tag,
+    @std.Json(omit_empty) pub status: Option<u64> = .None,
+    @std.Json(omit_empty) pub error: Option<Error> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Decision { Preserve, Clear, Accept }
+
+@derive(Copy, Eq, std.Json)
+pub enum Outcome { Validated, Http, RequestFailed, Unreadable, Aborted }
+
+@derive(Eq)
+pub struct Assessment {
+    pub outcome: Outcome,
+    pub accepted: Decision,
+    pub event: Option<SyncEvent> = .None,
+    pub retry: Option<RequestFailed> = .None,
+    pub rows: Option<u64> = .None,
+}
+
+priv fn on_failure(mode: Mode) -> Decision { if mode == .Subset { .Preserve } else { .Clear } }
+
+/// One request-layer decision. Sent precedes the source call, this optional
+/// event follows it. The collection separately interprets non-retryable
+/// responses, transaction installation, and the end of the retry schedule.
+pub fn assess(mode: Mode, reply: Reply, now_ms: u64) -> Assessment {
+    if reply is .Failed { failure } {
+        return Assessment { outcome: if failure.status.is_some() { .Http } else { .RequestFailed },
+            accepted: on_failure(mode), retry: .Some(failure),
+            event: .Some(SyncEvent { tag: .Failed }) }
+    }
+    let .Received { response } = reply else { return Assessment { outcome: .Aborted, accepted: .Preserve } }
+    let status = response.status
+    if status >= 500 || status == 429 {
+        let retry = RequestFailed { status: .Some(status) }
+        if response.retry_after is .Some(value) { retry.retry_after_ms = retry_after_ms(value, now_ms) }
+        return Assessment { outcome: .Http, accepted: on_failure(mode), retry: .Some(retry),
+            event: .Some(SyncEvent { tag: .Failed, status: .Some(status) }) }
+    }
+    if status < 200 || status >= 300 { return Assessment { outcome: .Http, accepted: on_failure(mode) } }
+    let subset = mode == .Subset
+    let missing = !subset && (response.handle.is_none() || response.offset.is_none() ||
+        (mode == .Live && response.cursor.is_none()) || (mode == .Log && response.schema.is_none()))
+    let rows: Option<u64> = if status == 204 && !subset { .Some(0) }
+        else if status == 204 || status == 205 { .None }
+        else { rows_in(response.body, subset) }
+    if missing || rows.is_none() { return Assessment { outcome: .Unreadable, accepted: .Preserve } }
+    Assessment { outcome: .Validated, accepted: if subset { .Preserve } else { .Accept }, rows,
+        event: .Some(SyncEvent { tag: .Succeeded }) }
+}

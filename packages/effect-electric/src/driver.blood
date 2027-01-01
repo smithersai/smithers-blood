@@ -1,0 +1,213 @@
+namespace smithers.electric;
+
+@derive(Copy, Eq)
+pub enum Progress {
+    Waiting, Aborted, Retrying { due: u64 }, Refetch, Subset, Buffered,
+    Held { receipt: Receipt }, Queued { receipt: Receipt }, Installed { receipt: Receipt },
+}
+
+priv fn latest<A: std.Clone>(c: Collection<A>) -> Image<A> {
+    if c.buffer is .Some(partial) { return partial.image.clone() }
+    if !c.pending.is_empty() { return c.pending[c.pending.len()-1].projection.image.clone() }
+    c.image.clone()
+}
+
+/// Begin at most one transport request at a time. Use this pair of methods
+/// when the host delivers responses asynchronously, or use pump for a
+/// synchronous ShapeSource. A retry reuses the failed request's position.
+pub fn Collection.next_request<A: std.Clone>(mut c: Collection<A>, now: u64, subset: Option<smithers.tanstack.Window> = .None)
+    -> Option<Request> fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if c.halted || c.flight.is_some() { return .None }
+    let target = if c.retry is .Some(backoff) {
+        if now < backoff.due { return .None }
+        backoff.subset
+    } else { subset }
+    if target is .Some(window) && (!c.config.progressive || window.offset > max_safe || window.limit > max_safe) {
+        fail error(.InvalidRequest)
+    }
+    c.retry = .None
+    c.sequence += 1
+    let mode = if target.is_some() { Mode.Subset } else if c.streaming { Mode.Live } else { Mode.Log }
+    let resume = if c.buffer is .Some(b) { b.image.resume.clone() }
+        else if !c.pending.is_empty() { c.pending[c.pending.len()-1].projection.image.resume.clone() }
+        else { c.image.resume.clone() }
+    let request = Request { id: c.config.id.clone(), shape: c.config.identity.clone(), owner: c.owner, session: c.session,
+        sequence: c.sequence, mode, resume: move resume, subset: target }
+    c.flight = .Some(request.clone())
+    emit(mut c, SyncEvent { tag: .Sent })
+    .Some(move request)
+}
+
+priv fn cancel_writes<A>(mut c: Collection<A>) {
+    for write in mut c.writes {
+        if waiting(write.result) { write.result = .Rejected }
+        write.changes.clear()
+    }
+}
+
+priv fn stop<A: std.Json + std.Clone>(mut c: Collection<A>, fault: Error) fails { Error } {
+    halt(mut c, fault)
+    c.subset.clear()
+    cancel_writes(mut c)
+    refresh(mut c)?
+}
+
+/// Explicit eviction and an expired handle both invalidate in-flight work.
+/// An empty checkpoint is installed before another session can request rows.
+pub fn Collection.evict<A: std.Json + std.Clone>(mut c: Collection<A>) needs { smithers.tanstack.Storage } fails { Error } {
+    if c.closed { fail error(.Closed) }
+    retire(mut c)
+    let fresh = empty<A>(c.config, c.image.revision + 1)
+    let raw = try { store(c.config, c.codec.schema, fresh, .Some(c.saved.clone()))? }
+        catch { fault => { stop(mut c, fault)?; fail fault } }
+    c.image = move fresh
+    c.saved = move raw
+    c.halted = false
+    c.subset.clear()
+    cancel_writes(mut c)
+    refresh(mut c)?
+}
+
+priv fn install<A: std.Json + std.Clone>(mut c: Collection<A>, move pending: Pending<A>)
+    needs { smithers.tanstack.Storage } fails { Error } {
+    let image = pending.projection.image.clone()
+    image.revision = c.image.revision + 1
+    let raw = store(c.config, c.codec.schema, image, .Some(c.saved.clone()))?
+    c.image = move image
+    c.saved = move raw
+    c.subset.clear()
+    for message in pending.projection.delivered { c.messages.push(message.clone()) }
+    if c.messages.len() > 1000 { c.messages.drop_front(c.messages.len() - 1000) }
+    for i in 0..c.writes.len() {
+        if c.writes[i].result is .AwaitTxId { txid } && has_txid(c, txid) {
+            c.writes[i].result = .Persisted
+            c.writes[i].changes.clear()
+        }
+    }
+    refresh(mut c)?
+    // A held receipt can install valid rows, but cannot certify a later
+    // response, a failed poll, an abandoned request, or an evicted session.
+    if c.accepted == .Some(pending.token) && c.image.resume.is_some() {
+        c.certified = .Some(pending.token)
+        for listener in mut c.listeners { listener.applied.push(pending.token) }
+    }
+}
+
+priv fn flush<A: std.Json + std.Clone>(mut c: Collection<A>) needs { smithers.tanstack.Storage } fails { Error } {
+    while !c.pending.is_empty() && c.pending[0].completed {
+        let next = c.pending[0].clone()
+        install(mut c, move next)?
+        c.pending.drop_front(1)
+    }
+}
+
+pub fn Collection.complete_receipt<A: std.Json + std.Clone>(mut c: Collection<A>, receipt: Receipt, installed: bool)
+    needs { smithers.tanstack.Storage } fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if c.owner != receipt.owner || c.session != receipt.session { fail error(.Stale) }
+    let i = for i in 0..c.pending.len() {
+        if c.pending[i].token == receipt && !c.pending[i].completed { break i }
+    } else { fail error(.UnknownReceipt) }
+    if !installed {
+        stop(mut c, error(.Storage))?
+        fail error(.Storage)
+    }
+    c.pending[i].completed = true
+    try { flush(mut c)? } catch { fault => { stop(mut c, fault)?; fail fault } }
+}
+
+priv fn subset_rows<A: std.Json + std.Clone>(mut c: Collection<A>, response: Response) fails { Error } {
+    let draft = Projection<A> { image: empty<A>(c.config, c.image.revision) }
+    draft.image.entries = c.subset.clone()
+    let _ = project(mut draft, c.codec, response, .Subset)?
+    let _ = try { smithers.tanstack.local(c.config.id, c.codec.schema, values(draft.image.entries))? }
+        catch { _ => fail error(.Schema) }
+    if c.image.resume.is_none() {
+        c.subset = move draft.image.entries
+        refresh(mut c)?
+    }
+}
+
+priv fn ingest<A: std.Json + std.Clone + std.Storable>(mut c: Collection<A>, request: Request, response: Response, hold: bool)
+    -> Progress needs { smithers.tanstack.Storage } fails { Error } {
+    if request.mode == .Subset { subset_rows(mut c, response)?; return .Subset }
+    let .Some(handle) = response.handle else { fail error(.Unreadable) }
+    let .Some(offset) = response.offset else { fail error(.Unreadable) }
+    if handle.is_empty() || offset.is_empty() { fail error(.Unreadable) }
+    let token = Receipt { owner: request.owner, session: request.session, sequence: request.sequence }
+    c.accepted = .Some(token)
+    let draft = if c.buffer is .Some(previous) { previous.clone() } else { Projection { image: latest(c) } }
+    draft.image.resume = .Some(Resume { handle: handle.clone(), offset: offset.clone(), cursor: response.cursor.clone() })
+    let codec = c.codec
+    let boundary = project(mut draft, codec, response, request.mode)?
+    if boundary == .Reset { c.evict()?; return .Refetch }
+    validate_image(c.config, c.codec.schema, draft.image)?
+    if boundary == .Buffer {
+        c.buffer = .Some(move draft)
+        return .Buffered
+    }
+    c.buffer = .None
+    if boundary == .Live { c.streaming = true }
+    c.pending.push(Pending { token, projection: move draft, completed: !hold })
+    flush(mut c)?
+    if hold { return .Held { receipt: token } }
+    if !c.pending.is_empty() { .Queued { receipt: token } } else { .Installed { receipt: token } }
+}
+
+priv fn failed_attempt<A: std.Json + std.Clone>(mut c: Collection<A>, request: Request, assessment: Assessment,
+    reply: Reply, now: u64) -> Progress needs { Retry, smithers.tanstack.Storage } fails { Error } {
+    let status: Option<u64> = match reply {
+        .Received { response } => .Some(response.status),
+        .Failed { failure } => failure.status,
+        .Aborted => .None,
+    }
+    if assessment.outcome == .Aborted { return .Aborted }
+    if assessment.retry is .Some(failure) {
+        c.failures += 1
+        if respecting_retry_after_ms(c.failures, failure) is .Some(delay) && now <= max_safe && delay <= max_safe - now {
+            let due = now + delay
+            c.retry = .Some(RetryWait { due, subset: request.subset })
+            return .Retrying { due }
+        }
+    }
+    c.failures = 0
+    if status == .Some(409) && request.mode != .Subset { c.evict()?; return .Refetch }
+    let fault = if assessment.outcome == .Unreadable { error(.Unreadable) } else { Error { code: .SyncFailed, status } }
+    if request.mode != .Subset { stop(mut c, fault)? }
+    fail fault
+}
+
+/// The validated hook observes the complete response after wire validation,
+/// before schema conversion and before any installation receipt can settle.
+pub fn Collection.receive_with<A: std.Json + std.Clone + std.Storable>(mut c: Collection<A>, request: Request, reply: Reply,
+    now: u64, hold: bool, validated: |Response| -> ()) -> Progress needs { Retry, smithers.tanstack.Storage } fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if c.flight != .Some(request.clone()) { fail error(.Stale) }
+    c.flight = .None
+    let assessment = assess(request.mode, reply, now)
+    if assessment.accepted == .Clear { c.accepted = .None }
+    if assessment.event is .Some(event) { emit(mut c, event) }
+    if assessment.outcome != .Validated { return failed_attempt(mut c, request, assessment, reply, now)? }
+    c.failures = 0
+    let .Received { response } = reply else { fail error(.InvalidRequest) }
+    validated(response)
+    try { ingest(mut c, request, response, hold)? } catch {
+        fault => {
+            if !c.halted && request.mode != .Subset { stop(mut c, fault)? }
+            fail fault
+        },
+    }
+}
+
+pub fn Collection.receive<A: std.Json + std.Clone + std.Storable>(mut c: Collection<A>, request: Request, reply: Reply,
+    now: u64, hold: bool = false) -> Progress needs { Retry, smithers.tanstack.Storage } fails { Error } {
+    c.receive_with(request,reply,now,hold) { _ => () }?
+}
+
+pub fn Collection.pump<A: std.Json + std.Clone + std.Storable>(mut c: Collection<A>, now: u64, hold: bool = false)
+    -> Progress needs { ShapeSource, Retry, smithers.tanstack.Storage } fails { Error } {
+    let .Some(request) = c.next_request(now)? else { return .Waiting }
+    let reply = ShapeSource.request(request)
+    c.receive(request, reply, now, hold)?
+}

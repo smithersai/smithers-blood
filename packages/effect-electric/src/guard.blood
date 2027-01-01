@@ -1,0 +1,144 @@
+namespace smithers.electric;
+
+pub const default_max_guarded_body_bytes: u64 = 16 * 1024 * 1024;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Validation { Current, Superseded, Failed }
+
+@derive(Copy, Eq)
+pub enum Access { Allow, Drop, Replay }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Refusal { SseRefused, ValidateFailed, ValidateSuperseded, ReplayRequired, GuardedBodyTooLarge }
+
+/// The host supplies one immutable decision context. The validator runs
+/// once per finite response, including a bodyless poll. Access is called
+/// only for inserts and updates and receives only their current value.
+pub struct RowAccess<T> {
+    pub key_columns: Vec<str>,
+    pub context: T,
+    pub validate: fn(T) -> Validation,
+    pub access: fn(T, std.json.Value) -> Access,
+    pub limit: u64 = default_max_guarded_body_bytes,
+}
+
+@derive(std.Json)
+pub struct Guarded {
+    pub status: u64,
+    pub body: Option<std.json.Value> = .None,
+    pub reason: Option<Refusal> = .None,
+    pub retry_after: Option<str> = .None,
+    pub cache_control: str = "private, no-store",
+    pub offset: Option<str> = .None,
+    pub handle: Option<str> = .None,
+    pub cursor: Option<str> = .None,
+    pub schema: Option<str> = .None,
+}
+
+priv fn unavailable(reason: Refusal) -> Guarded {
+    Guarded { status:503, reason:.Some(reason), retry_after:.Some(if reason == .SseRefused { "5" } else { "1" }) }
+}
+
+priv fn invalid() -> Guarded { Guarded { status:502 } }
+
+priv fn oversized() -> Guarded { Guarded { status:502, reason:.Some(.GuardedBodyTooLarge) } }
+
+priv fn validate<T>(rules: RowAccess<T>) -> Option<Guarded> {
+    match (rules.validate)(rules.context) {
+        .Failed => .Some(unavailable(.ValidateFailed)),
+        .Superseded => .Some(unavailable(.ValidateSuperseded)),
+        .Current => .None,
+    }
+}
+
+priv fn accepted(response: Response, body: Option<std.json.Value>) -> Guarded {
+    Guarded { status: response.status, body: body.clone(), handle: response.handle.clone(),
+        offset: response.offset.clone(), schema: response.schema.clone(), cursor: response.cursor.clone() }
+}
+
+priv fn stripped(item: std.json.DocNode, deletion: Option<std.json.Value>) -> std.json.Value {
+    let row = std.json.object()
+    let fields = item.fields()
+    while fields.next(item) is .Some(field) {
+        let name = field.key_str()
+        if name == "old_value" { continue }
+        if name == "value" && deletion is .Some(keys) { row.push(name, keys) }
+        else { row.push(name, field.value.to_value()) }
+    }
+    row.finish()
+}
+
+priv fn key_only(keys: Vec<str>, value: std.json.DocNode) -> Option<std.json.Value> {
+    let seen = Set.new<str>()
+    let out = std.json.object()
+    for key in keys {
+        if !seen.insert(key.clone()) { continue }
+        let .Some(column) = value.get(key) else { return .None }
+        out.push(key, column.to_value())
+    }
+    .Some(out.finish())
+}
+
+/// Finite successful responses and 304 only. A withheld response returns
+/// neither the unfiltered body nor a cursor. The host routes other HTTP
+/// statuses independently and never uses this path for streaming responses.
+pub fn guard_response<T>(rules: RowAccess<T>, response: Response, sse: bool = false) -> Guarded {
+    if sse { return unavailable(.SseRefused) }
+    if response.status == 204 || response.status == 205 || response.status == 304 {
+        if validate(rules) is .Some(stop) { return stop.clone() }
+        return accepted(response,.None)
+    }
+    if response.status != 200 { return invalid() }
+    if response.body.len() > rules.limit || response.body.len() > default_max_guarded_body_bytes { return oversized() }
+    if rules.key_columns.is_empty() || !smithers.canonical.value_starts_at_most(response.body,100000) { return invalid() }
+    let .Ok(doc) = try std.json.Doc.parse_with(response.body,std.json.ParseOptions {surrogates:.Reject}) else {
+        return invalid()
+    }
+    let root = doc.root()
+    if !root.is_array() || !smithers.canonical.unique_members(root,128) { return invalid() }
+    if validate(rules) is .Some(stop) { return stop.clone() }
+    let retry = false
+    let visible = std.buf.new<std.json.Value>()
+    let messages = root.elems()
+    while messages.next(root) is .Some(item) {
+        if !is_message(item) { return invalid() }
+        if item.get("key").is_none() {
+            if item.get("value").is_some() { return invalid() }
+            std.buf.push(mut visible,stripped(item,.None))
+            continue
+        }
+        let .Some(value) = item.get("value") else { return invalid() }
+        let .Some(keys) = key_only(rules.key_columns,value) else { return invalid() }
+        let .Some(header) = item.get("headers") else { return invalid() }
+        let .Some(operation) = header.get("operation") else { return invalid() }
+        if operation.as_str() == .Some("delete") {
+            std.buf.push(mut visible,stripped(item,.Some(move keys)))
+        } else {
+            match (rules.access)(rules.context, value.to_value()) {
+                .Allow => std.buf.push(mut visible,stripped(item,.None)),
+                .Drop => {},
+                .Replay => { retry = true },
+            }
+        }
+    }
+    if retry { return unavailable(.ReplayRequired) }
+    accepted(response,.Some(.List { items: move visible }))
+}
+
+/// A complete finite body assembled from pre-supplied chunks. Count bytes
+/// before decoding and validate UTF-8 once to allow split code points.
+pub fn guard_chunks<T>(rules: RowAccess<T>, response: Response, chunks: Vec<Vec<u8>>) -> Guarded {
+    if response.status != 200 { return guard_response(rules,response) }
+    let bytes: Vec<u8> = []
+    for chunk in chunks {
+        if bytes.len() > rules.limit || chunk.len() > rules.limit - bytes.len() ||
+            chunk.len() > default_max_guarded_body_bytes - bytes.len() { return oversized() }
+        for byte in chunk { bytes.push(byte) }
+    }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return invalid() }
+    let whole = response.clone()
+    whole.body = move text
+    guard_response(rules,whole)
+}

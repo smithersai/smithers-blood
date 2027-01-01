@@ -1,0 +1,176 @@
+namespace smithers.electric;
+
+priv layer ZeroJitter: Jitter { fn per_mille() -> u64 { 1000 } }
+
+test "a network error retries from the same position and Retry-After sets a minimum until reconnect" {
+    provide { smithers.tanstack.Storage.Memory, ZeroJitter, Retry.Exponential(Backoff {}) } {
+        let c = open()?
+        let sub = c.subscribe()?
+        let input: Vec<Reply> = [
+            first(), .Failed { failure: RequestFailed {} },
+            .Received { response: Response { status: 503, retry_after: .Some("12") } }, next(2),
+        ]
+        provide { ShapeSource.Scripted(move input) } {
+            assert c.pump(0)? is .Installed { .. }
+            assert c.current_applied()?
+            assert c.pump(100)? == .Retrying { due: 1100 }
+            assert !c.current_applied()? && c.retry_at() == .Some(1100)
+            assert c.pump(1099)? == .Waiting
+            assert c.pump(1100)? == .Retrying { due: 13100 }
+            c.reconnect()?
+            assert c.pump(1200)? is .Installed { .. }
+            assert c.pump(1200)? == .Aborted && c.current_applied()?
+        }
+        let events = c.sync(sub)?
+        let tags = [Tag.Sent,.Succeeded,.Sent,.Failed,.Sent,.Failed,.Sent,.Succeeded,.Sent]
+        assert tags.len() == events.len()
+        for i in 0..tags.len() { assert events[i].tag == tags[i] }
+        assert events[3].status.is_none() && events[5].status == .Some(503)
+        assert head(c)? == 2 && c.applied(sub)?.len() == 2
+    }
+}
+
+test "schedule exhaustion and a refused poll stop with a status and reconnect starts a fresh session" {
+    for status in [403u64,429,503] {
+        provide { smithers.tanstack.Storage.Memory, Retry.Fixed(10,0) } {
+            let c = open()?
+            let sub = c.subscribe()?
+            let _ = step(mut c,first())?
+            let first_try = take(mut c)?
+            let refusal = try c.receive(first_try,response(status),2)
+            assert refusal is .Err(e) && e.status == .Some(status)
+            assert !c.current_applied()? && c.next_request(10)?.is_none() && c.state() == .Stopped
+            let events = c.sync(sub)?
+            assert events.len() == (if status == 403 { 4u64 } else { 5u64 })
+            let listener = c.subscribe()?
+            let late = c.sync(listener)?
+            assert late.len() == 1 && late[0].tag == .Stopped
+            assert late[0].error is .Some(fault) && fault.code == .SyncFailed && fault.status == .Some(status)
+            c.reconnect()?
+            let again = take(mut c)?
+            assert again.offset() == "1_0" && again.mode == .Log && again.session > first_try.session
+            assert c.receive(again,next(2),5)? is .Installed { .. }
+        }
+    }
+}
+
+test "a complete malformed response never advances the cursor, while a failed read retries" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(25, 2) } {
+        let c = open()?
+        let _ = step(mut c,first())?
+        let sub = c.subscribe()?
+        let _ = c.sync(sub)?
+        let poll = take(mut c)?
+        assert c.receive(poll,.Failed { failure: RequestFailed {} },20)? == .Retrying { due: 45 }
+        let retry = take(mut c,45)?
+        assert retry.resume == poll.resume && retry.mode == poll.mode && retry.sequence != poll.sequence
+        assert (try c.receive(retry,log("99_0","[{"),45)) is .Err(Error {code:.Unreadable,..})
+        let events = c.sync(sub)?
+        assert events.len() == 4 && events[1].tag == .Failed && events[3].tag == .Stopped
+        assert events[3].error is .Some(failure) && failure.status.is_none()
+        assert head(c)? == 1 && c.applied(sub)?.is_empty()
+        c.reconnect()?
+        let req = take(mut c)?
+        assert req.offset() == "1_0"
+        let wrong = Reply.Received { response: Response {status:204,handle:.Some("a"),offset:.Some("2_0"),cursor:.Some("wrong")} }
+        assert (try c.receive(req,wrong,47)) is .Err(Error {code:.Unreadable,..})
+    }
+}
+
+test "a late receipt after a failed poll is visible but never current until the next success" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(10,2) } {
+        let c = open()?
+        let listener = c.subscribe()?
+        let .Held { receipt } = step(mut c,first(),true)? else { assert false; return }
+        assert step(mut c,response(429))? == .Retrying {due:10}
+        c.complete_receipt(receipt,true)?
+        assert head(c)? == 1 && !c.current_applied()? && c.applied(listener)?.is_empty()
+        let poll = take(mut c,10)?
+        assert poll.offset() == "1_0" && poll.mode == .Live
+        let empty = Reply.Received { response: Response {status:204,handle:.Some("h"),offset:.Some("1_0"),cursor:.Some("11")} }
+        assert c.receive(poll,empty,10)? is .Installed { .. }
+        assert c.current_applied()? && c.applied(listener)?.len() == 1
+    }
+}
+
+test "a failed or refused subset never invalidates the accepted main cursor and a 204 is no snapshot" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        let window = smithers.tanstack.Window { limit: 1 }
+        let .Some(req) = c.next_request(0,.Some(window))? else { assert false; return }
+        let subset = log("ignored",r#"{"metadata":{"xmin":"1","xmax":"5","xip_list":[]},"data":[{"key":"opaque","value":{"id":"a","text":"hello","n":8},"headers":{"operation":"insert","txids":[51]}}]}"#)
+        assert c.receive(req,subset,0)? == .Subset && head(c)? == 8
+        assert !c.current_applied()? && c.resume().is_none() && !c.await_txid(51,0,1)?
+        let _ = step(mut c,first())?
+        assert c.current_applied()? && head(c)? == 1
+        for code in [503u64,403,204] {
+            let .Some(at) = c.next_request(0,.Some(window))? else { assert false; return }
+            assert (try c.receive(at,response(code),0)) is .Err(_)
+            assert c.state() == .Active && c.current_applied()? && head(c)? == 1
+        }
+        assert take(mut c)?.offset() == "1_0"
+    }
+}
+
+test "an expired handle and a must-refetch control reset the stored cursor without reporting applied" {
+    for reply in [response(409),log("ignored",r#"[{"headers":{"control":"must-refetch"}}]"#)] {
+        provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+            let c = open()?
+            let _ = step(mut c,first())?
+            let watch = c.subscribe()?
+            assert step(mut c,reply)? == .Refetch
+            assert c.resume().is_none() && !c.current_applied()? && c.applied(watch)?.is_empty()
+            assert take(mut c)?.offset() == "-1" && c.to_array()?.is_empty()
+            assert open()?.resume().is_none()
+        }
+    }
+}
+
+test "server hints include obsolete HTTP dates, require the correct weekday and cap valid delays" {
+    let now = 1793613600000u64
+    for header in ["Mon, 02 Nov 2026 10:00:30 GMT","Monday, 02-Nov-26 10:00:30 GMT","Mon Nov  2 10:00:30 2026"] {
+        assert retry_after_ms(header,now) == .Some(30000)
+    }
+    assert retry_after_ms(" 005 ",now) == .Some(5000)
+    assert retry_after_ms("99999999999999999999999999999",now) == .Some(max_retry_after_ms)
+    for invalid in ["5s","-1","1.5","Tue, 02 Nov 2026 10:00:30 GMT", "Mon, 31 Feb 2026 10:00:30 GMT"] {
+        assert retry_after_ms(invalid,now).is_none()
+    }
+    assert backoff_ms(Backoff {},1,800) == .Some(800)
+    assert backoff_ms(Backoff {},4,1200) == .Some(9600)
+    assert backoff_ms(Backoff {},2000,1200) == .Some(12000)
+    assert backoff_ms(Backoff {retries:.Some(2)},3,1000).is_none()
+}
+
+test "the validated hook observes a complete response exactly once even if column decoding later stops it" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        let callbacks = 0u64
+        let initial = take(mut c)?
+        let result = c.receive_with(initial,first(),0,false) { answer =>
+            callbacks += 1
+            assert answer.offset == .Some("1_0") && rows_in(answer.body) == .Some(1)
+        }?
+        assert result is .Installed { .. } && callbacks == 1
+        let invalid = take(mut c)?
+        let failed = try c.receive_with(invalid,next(-1),0,false) { _ => callbacks += 1 }
+        assert failed is .Err(Error {code:.Schema,..}) && callbacks == 2 && head(c)? == 1
+        c.reconnect()?
+        let replay = take(mut c)?
+        assert replay.offset() == "1_0"
+        let cut = try c.receive_with(replay,log("9_0","["),0,false) { _ => callbacks += 1 }
+        assert cut is .Err(Error {code:.Unreadable,..}) && callbacks == 2
+    }
+}
+
+test "an explicit source failure keeps its status on exhaustion, with no invented response event" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        let sub = c.subscribe()?
+        let failed = try step(mut c,.Failed {failure:RequestFailed {status:.Some(503)}})
+        assert failed is .Err(Error { code:.SyncFailed,status:.Some(503) })
+        let events = c.sync(sub)?
+        assert events.len() == 3 && events[1].tag == .Failed && events[1].status.is_none()
+        assert events[2].error is .Some(stopped) && stopped.status == .Some(503)
+    }
+}

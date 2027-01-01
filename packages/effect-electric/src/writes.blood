@@ -1,0 +1,108 @@
+namespace smithers.electric;
+
+@derive(Eq, std.Json)
+pub struct Ticket { pub collection: str, pub owner: u64, pub index: u64 }
+
+@derive(std.Json)
+pub struct Mutation {
+    pub ticket: Ticket,
+    pub operation: smithers.tanstack.Operation,
+    pub rows: Vec<std.json.Value>,
+}
+
+/// One homogeneous write batch. Insert and update supply modified rows,
+/// delete supplies original rows. A provider may complete asynchronously.
+pub service Writer { fn persist(batch: Mutation) -> WriteResult; }
+
+pub service Submissions {
+    fn record(batch: Mutation);
+    fn drain() -> Vec<Mutation>;
+}
+
+pub layer Submissions.Memory: Submissions {
+    let queue: std.sync.Mutex<Vec<Mutation>> = std.sync.Mutex.new([])
+    fn record(batch: Mutation) { queue.with { mut pending => pending.push(batch.clone()) } }
+    fn drain() -> Vec<Mutation> { queue.with { mut pending => std.mem.take(mut pending) } }
+}
+
+pub layer Writer.Buffered: Writer needs { Submissions } {
+    fn persist(batch: Mutation) -> WriteResult { Submissions.record(batch); .Deferred }
+}
+
+priv fn lookup<A>(c: Collection<A>, ticket: Ticket) -> WriteResult fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if ticket.collection != c.config.id || ticket.owner != c.owner || ticket.index >= c.writes.len() {
+        fail error(.UnknownReceipt)
+    }
+    c.writes[ticket.index].result
+}
+
+pub fn Collection.persisted<A>(c: Collection<A>, ticket: Ticket) -> bool fails { Error } {
+    match lookup(c, ticket)? {
+        .Persisted => true,
+        .Rejected => fail error(.TransactionFailed),
+        _ => false,
+    }
+}
+
+pub fn Collection.resolve<A: std.Json + std.Clone>(mut c: Collection<A>, ticket: Ticket, result: WriteResult)
+    fails { Error } {
+    let current = lookup(c, ticket)?
+    if !waiting(current) || result is .Deferred { fail error(.UnknownReceipt) }
+    if current is .AwaitTxId { .. } && !(result is .Rejected) { fail error(.UnknownReceipt) }
+    let next = result
+    if result is .AwaitTxId { txid } {
+        if txid > max_safe { next = .Rejected }
+        else if has_txid(c, txid) { next = .Persisted }
+    }
+    c.writes[ticket.index].result = next
+    if !waiting(next) {
+        c.writes[ticket.index].changes.clear()
+        refresh(mut c)?
+    }
+}
+
+priv fn prepare<A: std.Json + std.Clone + std.Storable>(c: Collection<A>, ops: Vec<smithers.tanstack.Mutation<A>>)
+    -> Vec<smithers.tanstack.Change<A>> fails { Error } {
+    try {
+        let temp = smithers.tanstack.local(c.config.id, c.codec.schema, c.view.to_array()?)?
+        let sub = temp.changes()?
+        let _ = temp.transact(ops)?
+        let batches = temp.drain(sub)?
+        if batches.is_empty() { return [] }
+        batches[0].clone()
+    } catch { _ => fail error(.MutationRefused) }
+}
+
+/// Validation precedes the writer effect. Deferred writes are optimistic
+/// until the handler settles or the matching transaction becomes visible.
+/// A handler outcome alone never changes the authoritative shape image.
+pub fn Collection.submit<A: std.Json + std.Clone + std.Storable>(mut c: Collection<A>,
+    ops: Vec<smithers.tanstack.Mutation<A>>) -> Ticket needs { Writer } fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if c.halted { fail error(.SyncFailed) }
+    let changes = prepare(c, ops)?
+    let ticket = Ticket { collection: c.config.id.clone(), owner: c.owner, index: c.writes.len() }
+    if changes.is_empty() {
+        c.writes.push(Write { changes: [], result: .Persisted })
+        return move ticket
+    }
+    let operation = changes[0].operation
+    let rows: Vec<std.json.Value> = []
+    for change in changes {
+        if change.operation != operation { fail error(.MutationRefused) }
+        for earlier in c.writes {
+            if !waiting(earlier.result) { continue }
+            for prior in earlier.changes { if prior.key == change.key { fail error(.Conflict) } }
+        }
+        let .Ok(row) = try std.json.decode<std.json.Value>(std.json.encode(change.value)) else {
+            fail error(.MutationRefused)
+        }
+        rows.push(row.clone())
+    }
+    c.writes.push(Write { changes: move changes, result: .Deferred })
+    refresh(mut c)?
+    let result = Writer.persist(Mutation { ticket: ticket.clone(), operation, rows: move rows })
+    if !(result is .Deferred) { c.resolve(ticket, result)? }
+    move ticket
+}

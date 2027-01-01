@@ -1,0 +1,90 @@
+namespace smithers.electric;
+
+priv fn verdict(current: Validation) -> Validation { current }
+
+priv fn decide(context: Validation, row: std.json.Value) -> Access {
+    assert context == .Current
+    let .Object { keys, values } = row else { return .Replay }
+    for i in 0..keys.len() {
+        if keys[i] == "state" && values[i] is .Str {value} {
+            if value == "ok" { return .Allow }
+            if value == "wait" { return .Replay }
+        }
+    }
+    .Drop
+}
+
+priv fn rules(current: Validation = .Current) -> RowAccess<Validation> {
+    RowAccess { key_columns:["team","id"], context:current, validate:verdict, access:decide }
+}
+
+priv fn guarded(body: str, status: u64 = 200) -> Response {
+    Response {status,body:body.clone(),handle:.Some("handle"),offset:.Some("3_0"),cursor:.Some("cursor")}
+}
+
+test "row projection strips old values everywhere, keeps only deletion keys, and drops hidden rows" {
+    let body = r#"[
+        {"key":"a","headers":{"operation":"insert"},"old_value":{"private":"old"},"value":{"team":"t","id":"a","state":"ok"}},
+        {"key":"b","headers":{"operation":"update"},"value":{"team":"t","id":"b","private":"hidden"}},
+        {"key":"c","headers":{"operation":"delete"},"old_value":{"private":"old"},"value":{"id":"c","team":"t","private":"delete"}},
+        {"headers":{"control":"up-to-date"},"old_value":{"private":"control"}}
+    ]"#
+    let result = guard_response(rules(),guarded(body))
+    assert result.status == 200 && result.cache_control == "private, no-store" && result.offset == .Some("3_0")
+    let data = std.json.encode(result.body)
+    assert !data.contains("private") && !data.contains("old_value")
+    assert rows_in(data) == .Some(2) && data.contains(r#""value":{"team":"t","id":"c"}"#)
+    assert data.contains("up-to-date") && !data.contains("hidden")
+}
+
+test "malformed messages, absent keys and unsupported successful replies leave no partial body or cursor" {
+    for bad in [
+        "[", "null",
+        r#"[{"key":"x","headers":{"operation":"delete"},"value":{"id":"x"}}]"#,
+        r#"[{"key":"x","headers":{"operation":"insert"},"value":{"team":"t","id":"x","id":"other"}}]"#,
+        r#"[{"headers":{"control":"up-to-date"},"value":{"extra":"oops"}}]"#,
+        r#"[{"headers":{"control":"up-to-date"}},{"key":"x","headers":{"operation":"delete"},"value":{}}]"#,
+    ] {
+        let result = guard_response(rules(),guarded(bad))
+        assert result.status == 502 && result.offset.is_none() && result.handle.is_none() && result.body.is_none()
+    }
+    let no_keys = rules()
+    no_keys.key_columns = []
+    assert guard_response(no_keys,guarded("[]")).status == 502
+    assert guard_response(rules(),guarded("[]",201)).status == 502
+    assert guard_response(rules(),guarded("[]",206)).status == 502
+}
+
+test "guarded long polls validate first and replay-required refusals never advance the cursor" {
+    let replay = guard_response(rules(),guarded(r#"[{"key":"a","headers":{"operation":"update"},"value":{"team":"t","id":"a","state":"wait"}}]"#))
+    assert replay.status == 503 && replay.reason == .Some(.ReplayRequired) && replay.retry_after == .Some("1")
+    assert replay.body.is_none() && replay.offset.is_none() && replay.cursor.is_none()
+    for code in [200u64,204,205,304] {
+        let stale = guard_response(rules(.Superseded),guarded("[]",code))
+        assert stale.status == 503 && stale.reason == .Some(.ValidateSuperseded) && stale.retry_after == .Some("1")
+        let failed = guard_response(rules(.Failed),guarded("[]",code))
+        assert failed.reason == .Some(.ValidateFailed) && failed.offset.is_none() && failed.body.is_none()
+        let accepted = guard_response(rules(),guarded("[]",code))
+        assert accepted.status == code && accepted.offset == .Some("3_0")
+        assert accepted.body.is_some() == (code == 200)
+    }
+    let sse = guard_response(rules(),guarded("[]"),true)
+    assert sse.reason == .Some(.SseRefused) && sse.retry_after == .Some("5") && sse.offset.is_none()
+}
+
+test "finite chunk guards enforce byte bounds before UTF-8 decoding across every split" {
+    let body = r#"[{"key":"x","headers":{"operation":"insert"},"value":{"team":"t","id":"x","state":"ok","text":"🚀"}}]"#
+    let input = std.bytes.of_str(body)
+    let exact = rules()
+    exact.limit = input.len()
+    for i in 0..input.len()+1 {
+        let chunks: Vec<Vec<u8>> = [input[..i].to_vec(),input[i..].to_vec()]
+        let result = guard_chunks(exact,guarded(""),chunks)
+        assert result.status == 200 && std.json.encode(result.body).contains("🚀")
+    }
+    exact.limit -= 1
+    let too_big = guard_chunks(exact,guarded(""),[input.clone()])
+    assert too_big.reason == .Some(.GuardedBodyTooLarge) && too_big.status == 502
+    let invalid = guard_chunks(exact,guarded(""),[[91,255],[93]])
+    assert invalid.status == 502 && invalid.reason.is_none() && invalid.body.is_none()
+}

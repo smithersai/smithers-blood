@@ -1,0 +1,169 @@
+namespace smithers.electric;
+
+@derive(Copy, Eq, std.Json)
+pub struct Receipt { pub owner: u64, pub session: u64, pub sequence: u64 }
+
+priv struct Pending<A> { token: Receipt, projection: Projection<A>, completed: bool }
+
+@derive(Copy)
+priv struct RetryWait { due: u64, subset: Option<smithers.tanstack.Window> }
+
+pub struct Subscription { priv id: str, priv owner: u64, priv index: u64 }
+priv struct Listener { index: u64, events: Vec<SyncEvent> = [], applied: Vec<Receipt> = [] }
+
+@derive(Copy, Eq)
+pub enum State { Active, Retrying, Stopped, Closed }
+
+@derive(Copy, Eq)
+pub enum WriteResult { Persisted, Rejected, Deferred, AwaitTxId { txid: u64 } }
+
+priv struct Write<A> {
+    changes: Vec<smithers.tanstack.Change<A>>,
+    result: WriteResult,
+}
+
+pub struct Collection<A> {
+    priv config: Shape,
+    priv codec: Codec<A>,
+    priv view: smithers.tanstack.Collection<A>,
+    priv image: Image<A>,
+    priv saved: str,
+    priv owner: u64,
+    priv session: u64 = 1,
+    priv sequence: u64 = 0,
+    priv closed: bool = false,
+    priv halted: bool = false,
+    priv streaming: bool = false,
+    priv flight: Option<Request> = .None,
+    priv retry: Option<RetryWait> = .None,
+    priv failures: u64 = 0,
+    priv buffer: Option<Projection<A>> = .None,
+    priv pending: Vec<Pending<A>> = [],
+    priv subset: Vec<Entry<A>> = [],
+    priv accepted: Option<Receipt> = .None,
+    priv certified: Option<Receipt> = .None,
+    priv messages: Vec<Delivered> = [],
+    priv writes: Vec<Write<A>> = [],
+    priv listeners: Vec<Listener> = [],
+    priv next_listener: u64 = 0,
+    priv last: Option<SyncEvent> = .None,
+}
+
+/// Claim the checkpoint with CAS. A later opener fences older writers,
+/// even if their outstanding request was issued for the same cursor.
+pub fn make<A: std.Json + std.Clone>(config: Shape, codec: Codec<A>) -> Collection<A>
+    needs { smithers.tanstack.Storage } fails { Error } {
+    if config.id.is_empty() || config.identity.is_empty() || config.version == 0 || config.version > max_safe {
+        fail error(.InvalidRequest)
+    }
+    let previous = try { smithers.tanstack.Storage.read(checkpoint_key(config))? } catch { _ => fail error(.Storage) }
+    let image = recover(config, codec.schema, previous)?
+    let view = try { smithers.tanstack.local(config.id, codec.schema, values(image.entries))? }
+        catch { _ => fail error(.Schema) }
+    let saved = store(config, codec.schema, image, previous)?
+    let owner = image.revision
+    Collection { config: config.clone(), codec, owner, view: move view, image: move image, saved: move saved }
+}
+
+pub fn Collection.state<A>(c: Collection<A>) -> State {
+    if c.closed { return .Closed }
+    if c.halted { return .Stopped }
+    if c.retry.is_some() { return .Retrying }
+    .Active
+}
+
+pub fn Collection.resume<A>(c: Collection<A>) -> Option<Resume> { c.image.resume.clone() }
+
+pub fn Collection.current_applied<A>(c: Collection<A>) -> bool fails { Error } {
+    if c.closed { fail error(.Closed) }
+    !c.halted && c.accepted.is_some() && c.certified == c.accepted && c.image.resume.is_some()
+}
+
+pub fn Collection.retry_at<A>(c: Collection<A>) -> Option<u64> {
+    if c.retry is .Some(wait) { return .Some(wait.due) }
+    .None
+}
+
+priv fn emit<A>(mut c: Collection<A>, event: SyncEvent) {
+    c.last = .Some(event)
+    for listener in mut c.listeners { listener.events.push(event) }
+}
+
+pub fn Collection.subscribe<A>(mut c: Collection<A>) -> Subscription fails { Error } {
+    if c.closed { fail error(.Closed) }
+    let index = c.next_listener
+    c.next_listener += 1
+    let listener = Listener { index }
+    if c.last is .Some(event) { listener.events.push(event) }
+    c.listeners.push(move listener)
+    Subscription { id: c.config.id.clone(), owner: c.owner, index }
+}
+
+priv fn locate<A>(c: Collection<A>, sub: Subscription) -> u64 fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if c.config.id == sub.id && c.owner == sub.owner {
+        for i in 0..c.listeners.len() { if c.listeners[i].index == sub.index { return i } }
+    }
+    fail error(.UnknownSubscription)
+}
+
+/// New subscribers replay one sync event. Applied receipts never replay.
+pub fn Collection.sync<A>(mut c: Collection<A>, sub: Subscription) -> Vec<SyncEvent> fails { Error } {
+    let i = locate(c, sub)?
+    std.mem.take(mut c.listeners[i].events)
+}
+
+pub fn Collection.applied<A>(mut c: Collection<A>, sub: Subscription) -> Vec<Receipt> fails { Error } {
+    let i = locate(c, sub)?
+    std.mem.take(mut c.listeners[i].applied)
+}
+
+pub fn Collection.unsubscribe<A>(mut c: Collection<A>, sub: Subscription) fails { Error } {
+    let i = locate(c, sub)?
+    if (try c.listeners.swap_remove(i)) is .Err(_) { fail error(.UnknownSubscription) }
+}
+
+priv fn retire<A>(mut c: Collection<A>) {
+    c.session += 1
+    c.flight = .None
+    c.retry = .None
+    c.streaming = false
+    c.failures = 0
+    c.buffer = .None
+    c.pending.clear()
+    c.accepted = .None
+    c.certified = .None
+    c.messages.clear()
+}
+
+priv fn halt<A>(mut c: Collection<A>, reason: Error) {
+    retire(mut c)
+    c.halted = true
+    emit(mut c, SyncEvent { tag: .Stopped, error: .Some(Error { code: .SyncFailed, status: reason.status }) })
+}
+
+pub fn Collection.reconnect<A>(mut c: Collection<A>) fails { Error } {
+    if c.closed { fail error(.Closed) }
+    if c.retry is .Some(wait) {
+        c.retry = .Some(RetryWait { due: 0, subset: wait.subset })
+    }
+    c.halted = false
+}
+
+pub fn Collection.close<A>(mut c: Collection<A>) {
+    if c.closed { return }
+    retire(mut c)
+    c.listeners.clear()
+    c.subset.clear()
+    c.writes.clear()
+    c.view.close()
+    c.closed = true
+}
+
+@inline
+pub fn scoped<A: std.Json + std.Clone + std.Storable, R: std.Storable>(config: Shape, codec: Codec<A>,
+    body: (mut Collection<A>) -> R fails E) -> R needs { smithers.tanstack.Storage } fails { Error, E } {
+    let collection = make(config, codec)?
+    defer collection.close()
+    body(mut collection)?
+}

@@ -1,0 +1,136 @@
+namespace electric_check;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Case {
+    mode: smithers.electric.Mode, response: smithers.electric.Response, failure: bool,
+    source_status: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Batch { body: str, subset: bool }
+
+@derive(std.Json)
+priv struct Delay { header: str, now: u64 }
+
+@derive(std.Json)
+priv struct Filter {
+    status: u64, keys: Vec<str>, validation: smithers.electric.Validation,
+    body: str, cut: u64, limit: u64,
+}
+
+@derive(std.Json)
+priv struct GuardResult {
+    status: u64, body: Option<std.json.Value>, reason: Option<smithers.electric.Refusal>,
+    retry: Option<str>, offset: Option<str>, cache: str,
+}
+
+priv fn check(context: smithers.electric.Validation) -> smithers.electric.Validation { context }
+
+priv fn access(_context: smithers.electric.Validation, row: std.json.Value) -> smithers.electric.Access {
+    let .Object { keys, values } = row else { return .Replay }
+    let retry = false
+    for i in 0..keys.len() {
+        if !(values[i] is .Bool { value: true }) { continue }
+        if keys[i] == "visible" { return .Allow }
+        if keys[i] == "retry" { retry = true }
+    }
+    if retry { .Replay } else { .Drop }
+}
+
+priv fn project(sample: Filter) -> GuardResult {
+    let rules = smithers.electric.RowAccess {
+        key_columns: sample.keys.clone(), context: sample.validation, limit: sample.limit,
+        validate: check, access,
+    }
+    let headers = smithers.electric.Response { status:sample.status, handle:.Some("h"),
+        offset:.Some("4_0"), cursor:.Some("cur") }
+    let bytes = std.bytes.of_str(sample.body)
+    let chunks: Vec<Vec<u8>> = [bytes[..sample.cut].to_vec(), bytes[sample.cut..].to_vec()]
+    let result = smithers.electric.guard_chunks(rules, headers, chunks)
+    GuardResult { status:result.status, body:result.body.clone(), reason:result.reason,
+        retry:result.retry_after.clone(), offset:result.offset.clone(), cache:result.cache_control.clone() }
+}
+
+@derive(std.Json)
+priv struct Input { guards: Vec<Filter>, requests: Vec<Case>, batches: Vec<Batch>, dates: Vec<Delay> }
+
+@derive(std.Json)
+priv struct Observation {
+    events: Vec<smithers.electric.SyncEvent>,
+    accepted: smithers.electric.Decision,
+    outcome: smithers.electric.Outcome,
+    validated: u64,
+}
+
+@derive(std.Json)
+priv struct Output {
+    guards: Vec<GuardResult> = [],
+    requests: Vec<Observation> = [],
+    batches: Vec<Option<u64>> = [],
+    dates: Vec<Option<u64>> = [],
+}
+
+@derive(std.Json)
+priv struct Row { id: str }
+
+priv fn key(row: Row) -> smithers.tanstack.Key { smithers.tanstack.text(row.id) }
+priv fn valid(row: Row) -> bool { !row.id.is_empty() }
+
+priv fn observe(specimen: Case, reply: smithers.electric.Reply) -> Observation fails { smithers.electric.Error } {
+    let codec = smithers.electric.Codec<Row> { schema:smithers.tanstack.Schema { key, valid } }
+    let shape = smithers.electric.Shape { id:"fixture",identity:"sample",progressive:true }
+    provide { smithers.tanstack.Storage.Memory, smithers.electric.Retry.Fixed(0,0) } {
+        let c = smithers.electric.make(shape,codec)?
+        defer c.close()
+        let sub = c.subscribe()?
+        if specimen.mode == .Live {
+            let .Some(initial) = c.next_request(0)? else { fail smithers.electric.Error { code: .InvalidRequest } }
+            let seed = smithers.electric.Response { status: 204, handle:.Some("h"), offset:.Some("0_0"), schema:.Some("{}") }
+            let _ = c.receive(initial,.Received { response: move seed },0)?
+            let _ = c.sync(sub)?
+        }
+        let limit: Option<smithers.tanstack.Window> = if specimen.mode == .Subset {
+            .Some(smithers.tanstack.Window { limit:2 })
+        } else { .None }
+        let .Some(request) = c.next_request(0,limit)? else { fail smithers.electric.Error { code: .InvalidRequest } }
+        assert request.mode == specimen.mode
+        let decision = smithers.electric.assess(request.mode,reply,0)
+        let validated = 0u64
+        let result = try c.receive_with(request,reply,0,false) { answer =>
+            assert std.json.encode(answer) == std.json.encode(specimen.response)
+            validated += 1
+        }
+        if decision.outcome == .Validated { assert result is .Ok(_) }
+        let events: Vec<smithers.electric.SyncEvent> = []
+        // Stopped is emitted by the outer collection. Only the inner
+        // request events belong in the comparison with Request.ts.
+        for event in c.sync(sub)? { if event.tag != .Stopped { events.push(event) } }
+        Observation { events:move events, accepted:decision.accepted, outcome:decision.outcome, validated }
+    }
+}
+
+priv fn run(input: Input) -> Output fails { smithers.electric.Error } {
+    let result = Output {}
+    for sample in input.guards { result.guards.push(project(sample)) }
+    for specimen in input.requests {
+        let reply: smithers.electric.Reply = if specimen.failure {
+            .Failed { failure: smithers.electric.RequestFailed {status:specimen.source_status} }
+        } else { .Received { response: specimen.response.clone() } }
+        result.requests.push(observe(specimen,reply)?)
+    }
+    for batch in input.batches { result.batches.push(smithers.electric.rows_in(batch.body, batch.subset)) }
+    for delay in input.dates { result.dates.push(smithers.electric.retry_after_ms(delay.header, delay.now)) }
+    move result
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.json.decode<Input>(std.sys.Stdio.read_all_bytes(4194304)?.into_str()?)?
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(std.json.encode(run(input)?)))?
+        0
+    } catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid fixture"); 2 },
+        _ => { std.sys.Stdio.eprintln("Fixture processing failed"); 2 },
+    }
+}

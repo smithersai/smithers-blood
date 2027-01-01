@@ -1,0 +1,117 @@
+namespace smithers.electric;
+
+/// The identity must cover the trusted endpoint, selected columns, filters,
+/// mappings and principal. It is an opaque, non-sensitive namespace.
+@derive(Eq, std.Json)
+pub struct Shape {
+    pub id: str,
+    pub identity: str,
+    pub version: u64 = 1,
+    pub progressive: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Snapshot { pub xmin: u64, pub xmax: u64, pub xip_list: Vec<u64> }
+
+pub fn Snapshot.visible(snapshot: Snapshot, txid: u64) -> bool {
+    if txid < snapshot.xmin { return true }
+    if txid >= snapshot.xmax { return false }
+    for active in snapshot.xip_list { if txid == active { return false } }
+    true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Entry<A> { key: str, row: A }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Image<A> {
+    id: str,
+    shape: str,
+    version: u64,
+    revision: u64,
+    resume: Option<Resume>,
+    entries: Vec<Entry<A>>,
+    txids: Vec<u64>,
+    snapshots: Vec<Snapshot>,
+}
+
+priv fn empty<A>(config: Shape, revision: u64) -> Image<A> {
+    Image { id: config.id.clone(), shape: config.identity.clone(), version: config.version, revision,
+        resume: .None, entries: [], txids: [], snapshots: [] }
+}
+
+priv fn values<A: std.Clone>(entries: Vec<Entry<A>>) -> Vec<A> {
+    let rows: Vec<A> = []
+    for item in entries { rows.push(item.row.clone()) }
+    move rows
+}
+
+priv fn checkpoint_key(config: Shape) -> str { "smithers:electric:${config.id}" }
+
+priv fn checkpoint<A: std.Json>(raw: str) -> Image<A> fails { Error } {
+    if !readable(raw) { fail error(.Limit) }
+    let .Ok(doc) = try std.json.Doc.parse_with(raw, std.json.ParseOptions { surrogates: .Reject }) else {
+        fail error(.Storage)
+    }
+    if !smithers.canonical.unique_members(doc.root(), 128) { fail error(.Storage) }
+    try { doc.decode<Image<A>>()? } catch { _ => fail error(.Storage) }
+}
+
+priv fn validate_image<A: std.Json + std.Clone>(config: Shape, schema: smithers.tanstack.Schema<A>, image: Image<A>)
+    fails { Error } {
+    if image.id != config.id || image.revision == 0 || image.revision >= max_safe { fail error(.Storage) }
+    if image.resume.is_none() && (!image.entries.is_empty() || !image.txids.is_empty() || !image.snapshots.is_empty()) {
+        fail error(.Storage)
+    }
+    if image.resume is .Some(at) && (at.handle.is_empty() || at.offset.is_empty()) { fail error(.Storage) }
+    let seen = Set.new<str>()
+    for entry in image.entries { if !seen.insert(entry.key.clone()) { fail error(.Storage) } }
+    for txid in image.txids { if txid > max_safe { fail error(.Storage) } }
+    for snapshot in image.snapshots {
+        if snapshot.xmin > snapshot.xmax { fail error(.Storage) }
+        for id in snapshot.xip_list { if id < snapshot.xmin || id >= snapshot.xmax { fail error(.Storage) } }
+    }
+    let _ = try { smithers.tanstack.local(config.id, schema, values(image.entries))? }
+        catch { _ => fail error(.Schema) }
+}
+
+priv fn store<A: std.Json + std.Clone>(config: Shape, schema: smithers.tanstack.Schema<A>, image: Image<A>,
+    previous: Option<str>) -> str needs { smithers.tanstack.Storage } fails { Error } {
+    let raw = std.json.encode(image)
+    let restored = checkpoint<A>(raw)?
+    validate_image(config, schema, restored)?
+    if std.json.encode(restored) != raw { fail error(.Storage) }
+    let saved = try { smithers.tanstack.Storage.replace(checkpoint_key(config), previous, raw)? }
+        catch { _ => fail error(.Storage) }
+    if !saved { fail error(.Conflict) }
+    move raw
+}
+
+priv fn recover<A: std.Json + std.Clone>(config: Shape, schema: smithers.tanstack.Schema<A>, previous: Option<str>)
+    -> Image<A> fails { Error } {
+    let .Some(raw) = previous else { return empty<A>(config, 1) }
+    if !readable(raw) { fail error(.Limit) }
+    let .Ok(doc) = try std.json.Doc.parse_with(raw, std.json.ParseOptions { surrogates: .Reject }) else {
+        fail error(.Storage)
+    }
+    let root = doc.root()
+    if !smithers.canonical.unique_members(root, 128) { fail error(.Storage) }
+    let .Some(id) = root.get("id") else { fail error(.Storage) }
+    let .Some(shape) = root.get("shape") else { fail error(.Storage) }
+    let .Some(version) = root.get("version") else { fail error(.Storage) }
+    let .Some(revision) = root.get("revision") else { fail error(.Storage) }
+    if id.as_str() != .Some(config.id.clone()) || shape.as_str() != .Some(config.identity.clone()) ||
+        !natural(revision) || !natural(version) { fail error(.Storage) }
+    let rev = (revision.as_f64() ?? 0.0).to_u64()
+    let stored = (version.as_f64() ?? 0.0).to_u64()
+    if rev == 0 || rev >= max_safe || stored == 0 || stored > config.version { fail error(.Storage) }
+    // An upgrade must work even when old rows no longer decode as A.
+    if stored < config.version { return empty<A>(config, rev + 1) }
+    let prior = checkpoint<A>(raw)?
+    validate_image(config, schema, prior)?
+    prior.revision = rev + 1
+    move prior
+}

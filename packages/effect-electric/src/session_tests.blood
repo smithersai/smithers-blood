@@ -1,0 +1,143 @@
+namespace smithers.electric;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Note { id: str, text: str, n: i64 }
+priv fn note(n: i64) -> Note { Note { id: "a", text: "hello", n } }
+priv fn identify(row: Note) -> smithers.tanstack.Key { smithers.tanstack.text(row.id) }
+priv fn valid(row: Note) -> bool { !row.id.is_empty() && row.n >= 0 }
+priv fn notes() -> Codec<Note> { Codec { schema: smithers.tanstack.Schema { key: identify, valid } } }
+priv fn shape() -> Shape { Shape { id:"notes:1", identity:"my-notes:v1", progressive: true } }
+priv fn open() -> Collection<Note> needs { smithers.tanstack.Storage } fails { Error } { make(shape(), notes())? }
+
+priv fn log(offset: str, body: str) -> Reply {
+    .Received { response: Response { status:200, handle:.Some("h"), offset:.Some(offset.clone()),
+        cursor:.Some("10"), schema:.Some("{}"), body:body.clone() } }
+}
+
+priv fn first() -> Reply {
+    log("1_0", r#"[{"key":"opaque","value":{"id":"a","text":"hello","n":1},"headers":{"operation":"insert","txids":[100]}},{"headers":{"control":"up-to-date"}}]"#)
+}
+
+priv fn next(n: i64) -> Reply {
+    log("${n}_0", "[{\"key\":\"opaque\",\"value\":{\"n\":$n},\"headers\":{\"operation\":\"update\",\"txids\":[102]}},{\"headers\":{\"control\":\"up-to-date\"}}]")
+}
+
+priv fn take(mut c: Collection<Note>, now: u64 = 0) -> Request fails { Error } {
+    let .Some(request) = c.next_request(now)? else { fail error(.InvalidRequest) }
+    move request
+}
+
+priv fn step(mut c: Collection<Note>, reply: Reply, hold: bool = false)
+    -> Progress needs { Retry, smithers.tanstack.Storage } fails { Error } {
+    let req = take(mut c)?
+    c.receive(req, reply, 0, hold)?
+}
+
+priv fn response(status: u64) -> Reply { .Received { response: Response { status } } }
+
+priv fn head(c: Collection<Note>) -> i64 fails { smithers.tanstack.Error } {
+    if c.get(smithers.tanstack.text("a"))? is .Some(row) { return row.n }
+    -1
+}
+
+test "a held commit applies once in order and cannot certify the response after it" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(10, 2) } {
+        let c = open()?
+        let stream = c.subscribe()?
+        let changes = c.changes()?
+        let .Held { receipt } = step(mut c,first(),true)? else { assert false; return }
+        assert !c.current_applied()? && c.applied(stream)?.is_empty() && head(c)? == -1
+        let req = take(mut c)?
+        assert req.offset() == "1_0" && req.mode == .Live
+        let .Queued { receipt: later } = c.receive(req,next(2),0)? else { assert false; return }
+        assert c.resume().is_none() && head(c)? == -1 && !c.await_txid(102,0,1)?
+        c.complete_receipt(receipt,true)?
+        assert head(c)? == 2 && c.current_applied()? && c.await_txid(102,0,1)?
+        let installed = c.applied(stream)?
+        assert installed.len() == 1 && installed[0] == later
+        let batches = c.drain(changes)?
+        assert batches.len() == 2 && batches[0][0].operation == .Insert && batches[1][0].operation == .Update
+        assert batches[1][0].previous_value is .Some(old) && old.n == 1
+        assert c.await_match(0,1) { change => change.operation == .Update && std.json.encode(change.value) == r#"{"n":2}"# }?
+        assert (try c.complete_receipt(receipt,true)) is .Err(Error {code:.UnknownReceipt,..})
+        let late = c.subscribe()?
+        let replay = c.sync(late)?
+        assert replay.len() == 1 && replay[0].tag == .Succeeded && c.applied(late)?.is_empty()
+        c.unsubscribe(late)?
+        assert (try c.sync(late)) is .Err(Error {code:.UnknownSubscription,..})
+        c.detach(changes)?
+    }
+}
+
+test "restart restores contiguous installed rows and txids before polling and fences the previous owner" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        assert step(mut c,first())? is .Installed { .. }
+        let req = take(mut c)?
+        let recovered = open()?
+        assert head(recovered)? == 1 && !recovered.current_applied()? && recovered.await_txid(100,0,5)?
+        assert !recovered.await_match(0,1) { _ => true }?
+        let fresh = take(mut recovered)?
+        assert fresh.offset() == "1_0" && fresh.mode == .Log && fresh.owner != req.owner
+        assert (try recovered.receive(req,next(9),0)) is .Err(Error {code:.Stale,..})
+        assert (try c.receive(req,next(9),0)) is .Err(Error {code:.Conflict,..})
+        assert c.state() == .Stopped && head(c)? == 1
+        assert recovered.receive(fresh,next(2),0)? is .Installed { .. }
+        assert head(recovered)? == 2 && head(open()?)? == 2
+    }
+}
+
+test "the log buffers pages through the commit boundary and rolls back all pages on a bad column" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        let fragment = log("p",r#"[{"key":"opaque","value":{"id":"a","text":"hello","n":1},"headers":{"operation":"insert"}}]"#)
+        assert step(mut c,fragment)? == .Buffered
+        assert c.resume().is_none() && c.to_array()?.is_empty()
+        let req = take(mut c)?
+        assert req.offset() == "p" && req.mode == .Log
+        assert (try c.receive(req,next(-1),0)) is .Err(Error {code:.Schema,..})
+        assert c.state() == .Stopped && c.resume().is_none() && c.to_array()?.is_empty()
+        c.reconnect()?
+        let again = take(mut c)?
+        assert again.offset() == "-1" && again.session > req.session
+        assert c.receive(again,fragment,0)? == .Buffered
+        assert step(mut c,next(2))? is .Installed { .. }
+        assert head(c)? == 2 && c.to_array()?[0].text == "hello"
+    }
+}
+
+test "partial updates, transaction visibility and delete are installed atomically" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        let _ = step(mut c,first())?
+        let empty = log("2_0",r#"[{"headers":{"control":"snapshot-end","xmin":"5","xmax":"10","xip_list":["6","9"]}},{"headers":{"control":"up-to-date"}}]"#)
+        let _ = step(mut c,empty)?
+        assert c.await_txid(4,0,1)? && c.await_txid(5,0,1)? && !c.await_txid(6,0,1)?
+        assert !c.await_txid(9,0,1)? && !c.await_txid(10,0,1)?
+        assert (try c.await_txid(9,1,1)) is .Err(Error {code:.AwaitTimeout,..})
+        let deletion = log("3_0",r#"[{"key":"opaque","value":{"id":"a"},"headers":{"operation":"delete","txids":[101]}},{"headers":{"control":"up-to-date"}}]"#)
+        let _ = step(mut c,deletion)?
+        assert c.to_array()?.is_empty() && c.await_txid(101,0,1)?
+        assert c.await_match(0,1) { msg => msg.operation == .Delete }?
+        c.close()
+        assert (try c.await_txid(101,0,1)) is .Err(Error {code:.SyncFailed,..})
+        assert (try c.current_applied()) is .Err(Error {code:.Closed,..})
+    }
+}
+
+test "eviction during a held installation retires the old session, clears evidence and resets storage" {
+    provide { smithers.tanstack.Storage.Memory, Retry.Fixed(0,0) } {
+        let c = open()?
+        let _ = step(mut c,first())?
+        let sub = c.subscribe()?
+        let .Held { receipt } = step(mut c,next(2),true)? else { assert false; return }
+        let req = take(mut c)?
+        c.evict()?
+        assert !c.current_applied()? && c.resume().is_none() && !c.await_txid(100,0,1)?
+        assert (try c.receive(req,next(3),0)) is .Err(Error { code:.Stale,.. })
+        assert (try c.complete_receipt(receipt,true)) is .Err(Error { code:.Stale,.. })
+        assert c.applied(sub)?.is_empty() && c.to_array()?.is_empty() && take(mut c)?.offset() == "-1"
+        assert open()?.to_array()?.is_empty()
+    }
+}

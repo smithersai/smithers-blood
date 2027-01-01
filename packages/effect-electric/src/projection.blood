@@ -1,0 +1,138 @@
+namespace smithers.electric;
+
+@derive(Copy)
+pub struct Codec<A> {
+    pub schema: smithers.tanstack.Schema<A>,
+    /// Optional column parser or renamer. Input may contain only a patch.
+    pub columns: Option<fn(std.json.Value) -> Option<std.json.Value>> = .None,
+}
+
+@derive(std.Json)
+pub struct Delivered { pub operation: smithers.tanstack.Operation, pub value: std.json.Value }
+
+priv struct Projection<A> {
+    image: Image<A>,
+    delivered: Vec<Delivered> = [],
+}
+
+@derive(Copy, Eq)
+priv enum Boundary { Buffer, Commit, Live, Reset }
+
+priv fn snapshot_id(node: std.json.DocNode) -> u64 fails { Error } {
+    let .Some(text) = node.as_str() else { fail error(.Schema) }
+    let .Some(number) = decimal(text) else { fail error(.Schema) }
+    number
+}
+
+priv fn read_snapshot(header: std.json.DocNode) -> Snapshot fails { Error } {
+    let .Some(low) = header.get("xmin") else { fail error(.Schema) }
+    let .Some(high) = header.get("xmax") else { fail error(.Schema) }
+    let .Some(list) = header.get("xip_list") else { fail error(.Schema) }
+    let ids: Vec<u64> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) { ids.push(snapshot_id(item)?) }
+    Snapshot { xmin: snapshot_id(low)?, xmax: snapshot_id(high)?, xip_list: move ids }
+}
+
+priv fn merged<A: std.Json>(before: A, patch: std.json.Value) -> std.json.Value fails { Error } {
+    let .Ok(row) = try std.json.decode<std.json.Value>(std.json.encode(before)) else { fail error(.Schema) }
+    let .Object { keys, values } = row else { fail error(.Schema) }
+    let .Object { keys: fields, values: changed } = patch else { fail error(.Schema) }
+    let replaced = Set.new<str>()
+    let out = std.json.object()
+    for i in 0..fields.len() {
+        let _ = replaced.insert(fields[i].clone())
+        out.push(fields[i], changed[i].clone())
+    }
+    for i in 0..keys.len() {
+        if !replaced.contains(keys[i]) { out.push(keys[i], values[i].clone()) }
+    }
+    out.finish()
+}
+
+priv fn remember<A>(mut image: Image<A>, header: std.json.DocNode) fails { Error } {
+    if header.get("txids") is .Some(txids) {
+        let items = txids.elems()
+        while items.next(txids) is .Some(next) {
+            if !natural(next) { fail error(.Schema) }
+            let id = (next.as_f64() ?? 0.0).to_u64()
+            let seen = for prior in image.txids { if id == prior { break true } } else { false }
+            if !seen { image.txids.push(id) }
+        }
+    }
+}
+
+priv fn position<A>(entries: Vec<Entry<A>>, key: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn erase<T>(mut items: Vec<T>, index: u64) {
+    let removed = try items.swap_remove(index)
+    assert removed is .Ok(_)
+}
+
+priv fn apply_change<A: std.Json + std.Clone>(mut draft: Projection<A>, codec: Codec<A>,
+    node: std.json.DocNode, header: std.json.DocNode) fails { Error } {
+    let .Some(k) = node.get("key") else { fail error(.Schema) }
+    let .Some(key) = k.as_str() else { fail error(.Schema) }
+    let .Some(field) = node.get("value") else { fail error(.Schema) }
+    let .Some(op) = header.get("operation") else { fail error(.Schema) }
+    let .Ok(operation) = try std.json.decode<smithers.tanstack.Operation>(std.json.encode(op.to_value())) else { fail error(.Schema) }
+    let patch = field.to_value()
+    if codec.columns is .Some(transform) {
+        let .Some(converted) = transform(patch) else { fail error(.Schema) }
+        patch = converted.clone()
+    }
+    if !(patch is .Object { .. }) { fail error(.Schema) }
+    let at = position(draft.image.entries, key)
+    if operation == .Delete {
+        if at is .Some(i) {
+            erase(mut draft.image.entries, i)
+        }
+    } else {
+        let value = if at is .Some(i) && operation == .Update {
+            merged(draft.image.entries[i].row, patch)?
+        } else { patch.clone() }
+        let row = try { smithers.tanstack.decode_row(codec.schema, std.json.encode(value))? }
+            catch { _ => fail error(.Schema) }
+        if at is .Some(i) {
+            if (codec.schema.key)(draft.image.entries[i].row) != (codec.schema.key)(row) { fail error(.Schema) }
+            draft.image.entries[i].row = row.clone()
+        } else {
+            draft.image.entries.push(Entry { key: key.clone(), row: row.clone() })
+        }
+    }
+    remember(mut draft.image, header)?
+    draft.delivered.push(Delivered { operation, value: move patch })
+}
+
+/// Called only after rows_in has validated every member. A whole HTTP
+/// response need not be a whole transaction. Until a boundary the draft
+/// is private, including its row-level transaction evidence.
+priv fn project<A: std.Json + std.Clone>(mut draft: Projection<A>, codec: Codec<A>, response: Response, mode: Mode)
+    -> Boundary fails { Error } {
+    if response.status == 204 && mode != .Subset { return .Live }
+    let .Ok(doc) = try std.json.Doc.parse(response.body) else { fail error(.Unreadable) }
+    let root = doc.root()
+    let list = if mode == .Subset {
+        let .Some(data) = root.get("data") else { fail error(.Unreadable) }
+        data
+    } else { root }
+    let boundary = if mode == .Subset { Boundary.Commit } else { Boundary.Buffer }
+    let messages = list.elems()
+    while messages.next(list) is .Some(node) {
+        let .Some(headers) = node.get("headers") else { fail error(.Unreadable) }
+        if node.get("key").is_some() { apply_change(mut draft, codec, node, headers)?; continue }
+        // Move patterns require the external client's tag index. Silently
+        // ignoring one could retain a row after it left the shape.
+        if headers.get("event").is_some() { fail error(.Unsupported) }
+        let .Some(control) = headers.get("control") else { fail error(.Unreadable) }
+        let .Some(name) = control.as_str() else { fail error(.Unreadable) }
+        if name == "must-refetch" { return .Reset }
+        if name == "up-to-date" { boundary = .Live }
+        if name == "subset-end" && boundary != .Live { boundary = .Commit }
+        if name == "snapshot-end" { draft.image.snapshots.push(read_snapshot(headers)?) }
+    }
+    boundary
+}
