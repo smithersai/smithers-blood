@@ -1,0 +1,117 @@
+namespace smithers.patterns;
+
+@derive(std.Json)
+pub struct DelegationWork {
+    pub leaf: DelegationLeaf,
+    pub tier: str,
+    pub goal: std.json.Value,
+    @std.Json(omit_empty: true) pub budget: Option<DelegationBudget> = .None,
+}
+
+@derive(std.Json)
+priv struct LeafReview {
+    pub stage: str = "leaf",
+    pub leaf: DelegationLeaf,
+    pub tier: str,
+    pub output: std.json.Value = .Null,
+}
+
+// Keep control outside user data. Even null and a forged Escalate marker
+// are ordinary approved outputs. Only rejected tiers add diagnostic entries.
+@derive(std.Json)
+priv struct LadderState {
+    pub path: str,
+    pub climb: bool = true,
+    pub review: bool = false,
+    pub output: std.json.Value = .Null,
+    pub attempts: Vec<std.json.Value> = [],
+}
+
+@derive(std.Json)
+priv struct LadderStep {
+    pub state: LadderState,
+    pub tier: str,
+    pub outcome: Settled,
+}
+
+priv fn ladder_step(input: LadderStep) -> smithers.workflow.ActionResult {
+    let state = input.state.clone()
+    let cause = std.json.object()
+    cause.push("tier", .Str { value: input.tier.clone() })
+    match input.outcome {
+        .Quarantined { error, .. } => {
+            if state.review { return stage_failure(error, .Some(state.path.clone())) }
+            cause.push("error", error)
+            state.attempts.push(cause.finish())
+        },
+        .Succeeded { value, .. } => {
+            if state.review {
+                state.review = false
+                state.climb = !accepted(value)
+                if state.climb {
+                    cause.push("rejected", .Bool(true))
+                    state.attempts.push(cause.finish())
+                    state.output = .Null
+                }
+            } else {
+                state.review = true
+                state.output = value.clone()
+            }
+        },
+    }
+    succeeded(state)
+}
+
+priv fn finish_leaf(state: LadderState) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+    if !state.climb && !state.review { return succeeded(state.output) }
+    let path = state.path
+    let error = DelegationError { code: "leaf_failed", path: path.clone(),
+        message: "No tier settled the leaf at $path", cause: .Some(decoded<std.json.Value>(std.json.encode(state.attempts))?) }
+    .Failed { error: std.json.encode(error) }
+}
+
+// Execution and review use separate guards. A failed execution must not
+// call the reviewer. An approved review must skip *both* later arms.
+priv fn gated_tier(id: str, field: str, prior: smithers.flow.Planned, action: smithers.flow.Action,
+    tier: str, request: smithers.flow.Input) -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let gate = smithers.flow.Node.succeed("gate-$id", smithers.flow.Input.from(prior.get(field)))
+    let call = captured(action)?.call(id, request)
+    let name = std.json.encode(tier)
+    let step = smithers.flow.Input.json("{\"tier\":$name,\"outcome\":null,\"state\":null}")?
+    step.bind(["outcome"], call.planned())
+    step.bind(["state"], prior)
+    let selected = call.and_then(primitive("delegate-step").call("step-$id", step))
+    choose(id, gate, true, selected, prior)?
+}
+
+priv fn add_ladder(mut body: Vec<smithers.flow.Node>, options: DelegationChain, slot: LeafSlot,
+    position: u64, prior: Vec<smithers.flow.Planned>, goal: std.json.Value, admission: smithers.flow.Planned)
+    -> smithers.flow.Planned fails { smithers.workflow.WorkflowError } {
+    let leaf = slot.leaf
+    let seed = smithers.flow.Input.literal(LadderState { path: leaf.path.clone() })
+    let initial = smithers.flow.Node.succeed("start-$position", seed)
+    initial.after(admission)
+    for i in slot.after.first..slot.after.end { initial.after(prior[i]) }
+    // Capacity applies to whole ladders, across *all* nested parallel groups.
+    // A slot opens again only once its previous occupant has settled.
+    let width = options.concurrency ?? options.max_depth
+    if position >= width { initial.after(prior[position - width]) }
+    let state = initial.planned()
+    body.push(move initial)
+    for i in 0..options.tier_order.len() {
+        let tier = options.tier_order[i]
+        let .Some(action) = options.execute.get_view(tier) else { fail smithers.workflow.WorkflowError.InvalidDefinition }
+        let work = DelegationWork { leaf: leaf.clone(), tier: tier.clone(), goal: goal.clone(), budget: options.budget }
+        let attempt = gated_tier("execute-$position-$i", "climb", state, action, tier, smithers.flow.Input.literal(work))?
+        let review = smithers.flow.Input.literal(LeafReview { leaf: leaf.clone(), tier: tier.clone() })
+        review.bind(["output"], attempt.planned().get("output"))
+        let decision = gated_tier("review-$position-$i", "review", attempt.planned(), options.review, tier, review)?
+        state = decision.planned()
+        body.push(move attempt)
+        body.push(move decision)
+    }
+    let finish = primitive("delegate-leaf").call("leaf-$position", smithers.flow.Input.from(state))
+    let output = finish.planned()
+    body.push(move finish)
+    move output
+}

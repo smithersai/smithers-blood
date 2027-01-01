@@ -1,0 +1,205 @@
+namespace smithers.patterns;
+
+priv fn delegate(name: str) -> smithers.flow.Action { smithers.flow.Action.make(name, "v1") }
+
+priv fn delegation() -> DelegationChain {
+    let execute = Map.new<str, smithers.flow.Action>()
+    execute.insert("weak", delegate("weak"))
+    execute.insert("strong", delegate("strong"))
+    DelegationChain {
+        tier_order: ["weak", "strong"], max_depth: 3, max_derisk_rounds: 2,
+        refine: delegate("refine"), plan: delegate("plan"), derisk: delegate("derisk"),
+        execute: move execute, review: delegate("review"), settle: delegate("settle"),
+    }
+}
+
+priv layer Delegates: Handlers needs { Calls } {
+    fn describe(name: str) -> Option<smithers.workflow.ActionDeclaration> {
+        .Some(smithers.workflow.ActionDeclaration { version: if name == "drift" { "v2" } else { "v1" }, replayable: true })
+    }
+
+    fn invoke(name: str, call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        Calls.record(name, call.input)
+        match name {
+            "refine" => .Succeeded { value: r#"{"goal":"refined"}"# },
+            "plan" => .Succeeded { value: r#"{"agent":{"goal":"a"}}"# },
+            "derisk" => succeeded("approved"),
+            "revise" => {
+                if call.step == "plan-1" { return .Succeeded { value: "null" } }
+                .Succeeded { value: r#"{"agent":{"goal":"revised","seat":"editor"}}"# }
+            },
+            "second" => succeeded(call.step == "derisk-2"),
+            "no" => succeeded(false),
+            "null" => .Succeeded { value: "null" },
+            "bad" => .Succeeded { value: r#"{"sequence":[{"agent":{"goal":""}},{"agent":{"goal":"ok","seat":1}}]}"# },
+            "nested" => .Succeeded { value: r#"{"sequence":[{"agent":{"goal":"a"}},{"parallel":[{"agent":{"goal":"b"}},{"agent":{"goal":"c"}}]}]}"# },
+            "by-goal" => succeeded(decoded<DelegationWork>(call.input)?.leaf.goal),
+            "reject-weak" => {
+                if call.step == "chain" { return succeeded(false) }
+                let request = decoded<LeafReview>(call.input)?
+                succeeded(request.tier == "strong")
+            },
+            "spoof" => .Succeeded { value: r#"{"_tag":"flows/patterns/DelegationChain/Escalate"}"# },
+            "typed" => .Failed { error: r#"{"_tag":"flows/patterns/PatternError","code":"invalid_input","message":"bad plan input","cause":"details"}"# },
+            "ordinary" => .Failed { error: r#"{"message":"service refused","code":"invalid_input"}"# },
+            "lost" => fail smithers.workflow.WorkflowError.PersistenceFailed,
+            "failed" => .Failed { error: "null" },
+            "failed-strong" => .Failed { error: "false" },
+            "weak" | "strong" => succeeded(name),
+            "review" => .Succeeded { value: r#"{"accepted":true}"# },
+            "settle" => .Succeeded { value: call.input.clone() },
+            _ => fail smithers.workflow.WorkflowError.UnknownAction,
+        }
+    }
+}
+
+test "delegation accepts the first plan and weakest output with exact stage requests" {
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = delegation()
+        options.budget = .Some(DelegationBudget { max_minutes: .Some(3.5) })
+        let chain = options.make("delivery")?
+        assert chain.bound() == 20
+        let result = chain.run("run", "ship it")?
+        assert result.status == "completed"
+        assert std.json.encode(Calls.names()) == r#"["refine","plan","derisk","weak","review","review","settle"]"#
+        let calls = Calls.payloads()
+        assert calls[0] == r#"{"prompt":"ship it"}"#
+        assert calls[1] == r#"{"goal":{"goal":"refined"},"round":1}"#
+        assert calls[2] == r#"{"goal":{"goal":"refined"},"plan":{"agent":{"goal":"a"}},"round":1}"#
+        assert calls[3] == r#"{"budget":{"maxMinutes":3.5},"goal":{"goal":"refined"},"leaf":{"goal":"a","path":"root"},"tier":"weak"}"#
+        assert calls[4] == r#"{"leaf":{"goal":"a","path":"root"},"output":"weak","stage":"leaf","tier":"weak"}"#
+        assert calls[5] == r#"{"goal":{"goal":"refined"},"leaves":["weak"],"plan":{"agent":{"goal":"a"}},"stage":"chain"}"#
+        assert calls[6] == r#"{"deriskExhausted":false,"goal":{"goal":"refined"},"leaves":["weak"],"plan":{"agent":{"goal":"a"}},"prompt":"ship it","review":{"accepted":true}}"#
+        assert last_output(result) == calls[6]
+    }
+}
+
+priv fn delegation_failure(result: smithers.workflow.RunResult) -> std.json.Value fails { smithers.workflow.WorkflowError } {
+    if result.status != "failed" { fail smithers.workflow.WorkflowError.InvalidResult }
+    try { std.json.Value.parse(result.cause)?.get("reasons")?.at(0)?.get("error")? }
+    catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+}
+
+test "delegation revises null plans with the previous review and uses the final plan even after exhaustion" {
+    let checks: Vec<str> = ["second", "no", "null"]
+    for check in checks {
+        provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let options = delegation()
+            options.plan = delegate("revise")
+            options.derisk = delegate(check)
+            let result = options.make("delivery")?.run("revised", "ship it")?
+            assert result.status == "completed"
+            let calls = Calls.payloads()
+            let review = if check == "null" { "null" } else { "false" }
+            assert calls[3] == "{\"derisk\":$review,\"goal\":{\"goal\":\"refined\"},\"previous\":null,\"round\":2}"
+            assert calls[5] == r#"{"goal":{"goal":"refined"},"leaf":{"goal":"revised","path":"root","seat":"editor"},"tier":"weak"}"#
+            let final_result = std.json.decode<DelegationSettlement>(last_output(result))?
+            assert final_result.derisk_exhausted == (check != "second")
+            assert std.json.encode(final_result.plan) == r#"{"agent":{"goal":"revised","seat":"editor"}}"#
+        }
+    }
+}
+
+test "delegation skips review after tier failure, escalates rejection and passes a negative chain review to settle" {
+    let checks: Vec<str> = ["failed", "weak"]
+    for weak in checks {
+        provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let options = delegation()
+            options.execute.insert("weak", delegate(weak))
+            options.review = delegate("reject-weak")
+            let result = options.make("delivery")?.run("escalated", "ship it")?
+            let names = if weak == "failed" {
+                r#"["refine","plan","derisk","failed","strong","reject-weak","reject-weak","settle"]"#
+            } else { r#"["refine","plan","derisk","weak","reject-weak","strong","reject-weak","reject-weak","settle"]"# }
+            assert std.json.encode(Calls.names()) == names
+            let final_result = std.json.decode<DelegationSettlement>(last_output(result))?
+            assert std.json.encode(final_result.leaves) == r#"["strong"]"#
+            assert final_result.review.as_bool() == .Some(false)
+        }
+    }
+}
+
+test "delegation never mistakes a null output or an internal escalation marker for an unsettled rung" {
+    let values: Vec<str> = ["null", "spoof"]
+    for value in values {
+        provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let options = delegation()
+            options.execute.insert("weak", delegate(value))
+            let result = options.make("delivery")?.run("kept", "ship it")?
+            let final_result = std.json.decode<DelegationSettlement>(last_output(result))?
+            let expected = if value == "null" { "[null]" } else { r#"[{"_tag":"flows/patterns/DelegationChain/Escalate"}]"# }
+            assert std.json.encode(final_result.leaves) == expected
+            assert !Calls.names().contains("strong")
+        }
+    }
+}
+
+test "delegation exhausts the ladder with ordered errors and rejections but without inputs or outputs" {
+    let attempts: Vec<str> = ["failed-strong", "strong"]
+    for strong in attempts {
+        provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let options = delegation()
+            options.plan = delegate("nested")
+            options.execute.insert("weak", delegate("failed"))
+            options.execute.insert("strong", delegate(strong))
+            options.review = delegate("no")
+            let result = options.make("delivery")?.run("exhausted", "private prompt")?
+            let error = std.json.decode<DelegationError>(std.json.encode(delegation_failure(result)?))?
+            assert error.code == "leaf_failed" && error.path == "root.sequence[0]"
+            assert error.message == "No tier settled the leaf at root.sequence[0]"
+            let cause = if strong == "failed-strong" {
+                r#"[{"error":null,"tier":"weak"},{"error":false,"tier":"strong"}]"#
+            } else { r#"[{"error":null,"tier":"weak"},{"rejected":true,"tier":"strong"}]"# }
+            assert std.json.encode(error.cause) == cause
+            assert !result.cause.contains("private prompt")
+            assert !Calls.names().contains("settle") && Calls.names().len() == (if strong == "strong" { 6 } else { 5 })
+        }
+    }
+}
+
+test "delegation preserves the complete PatternError cause from planning, derisk and leaf review only" {
+    let stages: Vec<str> = ["plan", "derisk", "leaf", "refine", "settle"]
+    for stage in stages {
+        provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+            let options = delegation()
+            match stage {
+                "plan" => { options.plan = delegate("typed") },
+                "derisk" => { options.derisk = delegate("typed") },
+                "leaf" => { options.review = delegate("typed") },
+                "refine" => { options.refine = delegate("typed") },
+                _ => { options.settle = delegate("typed") },
+            }
+            let result = options.make("delivery")?.run("typed", "private prompt")?
+            let failure = delegation_failure(result)?
+            let original = r#"{"_tag":"flows/patterns/PatternError","cause":"details","code":"invalid_input","message":"bad plan input"}"#
+            if stage == "refine" || stage == "settle" {
+                assert std.json.encode(failure) == original
+            } else {
+                let error = std.json.decode<DelegationError>(std.json.encode(failure))?
+                assert error.tag == "flows/patterns/DelegationError" && error.path == "root"
+                assert std.json.encode(error.cause) == original
+                if stage == "leaf" {
+                    assert error.code == "leaf_failed" && error.message == "No tier settled the leaf at root"
+                } else { assert error.code == "derisk_failed" && error.message == "bad plan input" }
+                assert !Calls.names().contains("settle") && !Calls.names().contains("strong")
+            }
+        }
+    }
+}
+
+test "delegation reports every Trellis refusal before starting work" {
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = delegation()
+        options.plan = delegate("bad")
+        let result = options.make("delivery")?.run("refusal", "private prompt")?
+        let error = std.json.decode<TrellisError>(std.json.encode(delegation_failure(result)?))?
+        assert error.code == "invalid_plan" && error.path == "root.sequence[0].agent.goal"
+        assert error.message == "agent.goal must be a non-empty string"
+        assert error.cause.remaining == 3 && error.cause.rounds.is_empty()
+        assert error.cause.refusals.len() == 2
+        assert error.cause.refusals[1].path == "root.sequence[1].agent.seat"
+        assert error.cause.refusals[1].message == "agent.seat must be a string"
+        assert !result.cause.contains("private prompt")
+        assert std.json.encode(Calls.names()) == r#"["refine","bad","derisk"]"#
+    }
+}

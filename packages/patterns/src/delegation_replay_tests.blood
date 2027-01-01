@@ -1,0 +1,176 @@
+namespace smithers.patterns;
+
+priv fn delegation_handoff(outcome: str) -> DelegationHandoff fails { smithers.workflow.WorkflowError } {
+    decoded<DelegationHandoff>("{\"input\":\"ship it\",\"execution\":{\"goal\":\"goal\",\"derisked\":$outcome}}")?
+}
+
+test "delegation snapshots tiers and labels, declares both arms and resumes a saved plan without re-planning" {
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = delegation()
+        options.plan = delegate("nested")
+        options.description = .Some("Write then check")
+        options.execute.insert("weak", delegate("by-goal"))
+        let chain = options.make("delivery")?
+        options.tier_order = ["strong"]
+        options.execute.insert("weak", delegate("failed"))
+        options.max_depth = 1
+        assert chain.name == "delivery" && chain.description == .Some("Write then check")
+        let planning = chain.planning_flow()?.plan("first", r#"{"input":"deliver"}"#)?
+        let result = std.json.decode<smithers.flow.Plan>(std.json.encode(planning))?.execute()?
+        assert result.status == "completed"
+        let handoff = last_output(result)
+        let checkpoint = std.json.decode<DelegationHandoff>(handoff)?
+        assert checkpoint.input.as_str() == .Some("deliver")
+        let execution = chain.execution_flow(checkpoint)?
+        let plan = execution.plan("second", handoff)?
+        assert std.json.encode(Calls.names()) == r#"["refine","nested","derisk"]"#
+        let guarded = 0u64
+        let starts = 0u64
+        for step in plan.submission.definition.steps {
+            if step.action.starts_with("flows/patterns/capture/") {
+                assert step.condition.is_some()
+                guarded += 1
+            }
+            if step.node.id == "start-1" || step.node.id == "start-2" {
+                assert step.node.depends_on.contains("leaf-0")
+                assert !step.node.depends_on.contains("leaf-1")
+                starts += 1
+            }
+        }
+        assert guarded == 12 && starts == 2
+        let replay = std.json.decode<smithers.flow.Plan>(std.json.encode(plan))?
+        let resumed = replay.execute()?
+        assert resumed.status == "completed"
+        let final_result = std.json.decode<DelegationSettlement>(last_output(resumed))?
+        assert std.json.encode(final_result.leaves) == r#"["a","b","c"]"#
+        assert final_result.prompt.as_str() == .Some("deliver")
+        let names = Calls.names()
+        assert names.len() == 11
+        assert names[3] == "by-goal" && names[4] == "review"
+        assert names[5] == "by-goal" && names[6] == "by-goal"
+        assert names[9] == "review" && names[10] == "settle"
+        assert !names.contains("strong")
+        assert std.json.encode(replay.execute()?) == std.json.encode(resumed)
+    }
+}
+
+test "delegation bounds whole ladders across nested parallel groups and waits for an entire sequence prefix" {
+    let options = delegation()
+    options.max_depth = 5
+    options.concurrency = .Some(2)
+    let chain = options.make("delivery")?
+    let request = delegation_handoff(r#"{"_tag":"Approved","output":{"sequence":[{"parallel":[{"agent":{"goal":"a"}},{"parallel":[{"agent":{"goal":"b"}},{"agent":{"goal":"c"}}]}]},{"agent":{"goal":"d"}}]}}"#)?
+    let flow = chain.execution_flow(request)?
+    assert flow.concurrency == 2
+    let seen = 0u64
+    for step in flow.definition().steps {
+        if step.node.id == "start-2" {
+            assert step.node.depends_on.contains("leaf-0")
+            assert !step.node.depends_on.contains("leaf-1")
+            seen += 1
+        }
+        if step.node.id == "start-3" {
+            assert step.node.depends_on.contains("leaf-0")
+            assert step.node.depends_on.contains("leaf-1")
+            assert step.node.depends_on.contains("leaf-2")
+            seen += 1
+        }
+    }
+    assert seen == 2
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let result = flow.execute("limited", std.json.encode(request))?
+        assert result.status == "completed"
+        let expected = r#"["weak","weak","review","review","weak","review","weak","review","review","settle"]"#
+        assert std.json.encode(Calls.names()) == expected
+    }
+}
+
+test "delegation validates each checkpoint outcome and declines over-budget plans before invoking members" {
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let chain = delegation().make("delivery")?
+        let malformed: Vec<str> = ["null", r#""plan""#, r#"{"_tag":"Approved"}"#,
+            r#"{"_tag":"Unknown","output":{"agent":{"goal":"a"}}}"#]
+        for outcome in malformed {
+            let request = delegation_handoff(outcome)?
+            let result = chain.execution_flow(request)?.execute("invalid", std.json.encode(request))?
+            let error = std.json.decode<DelegationError>(std.json.encode(delegation_failure(result)?))?
+            assert error.code == "derisk_failed" && error.path == "root"
+            assert error.message == "The execution round's derisk outcome is not a ReviewLoop outcome"
+        }
+        let plans: Vec<str> = [
+            "null", r#"{"sequence":[null,null,null,null]}"#,
+            r#"{"parallel":[{"sequence":[{"sequence":[{"agent":{"goal":"a"}}]}]}]}"#,
+            r#"{"sequence":[{"parallel":[A,A]},{"parallel":[A,A]}]}"#,
+        ]
+        let codes: Vec<str> = ["invalid_plan", "fanout_exceeded", "depth_exceeded", "fuel_exhausted"]
+        for i in 0..plans.len() {
+            let plan = plans[i].replace("A", r#"{"agent":{"goal":"ok"}}"#)
+            let request = delegation_handoff("{\"_tag\":\"Approved\",\"output\":$plan}")?
+            let result = chain.execution_flow(request)?.execute("refused", std.json.encode(request))?
+            let error = std.json.decode<TrellisError>(std.json.encode(delegation_failure(result)?))?
+            assert error.code == codes[i]
+        }
+        assert Calls.names().is_empty()
+    }
+}
+
+test "delegation rejects substituted handoffs and drift in a skipped tier before dispatch" {
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = delegation()
+        let request = delegation_handoff(r#"{"_tag":"Approved","output":{"agent":{"goal":"a"}}}"#)?
+        let flow = options.make("delivery")?.execution_flow(request)?
+        let changed = request.clone()
+        changed.input = .Null
+        let rejected = try {
+            let _ = flow.execute("mismatch", std.json.encode(changed))?
+            false
+        } catch {
+            smithers.workflow.WorkflowError.PlanChanged => true,
+            _ => ?,
+        }
+        assert rejected
+        options.execute.insert("strong", delegate("drift"))
+        let late = options.make("delivery")?.execution_flow(request)?
+        let drift = try {
+            let _ = late.execute("drift", std.json.encode(request))?
+            false
+        } catch {
+            smithers.workflow.WorkflowError.PlanChanged => true,
+            _ => ?,
+        }
+        assert drift && Calls.names().is_empty()
+    }
+}
+
+test "delegation does not escalate engine errors or wrap untagged review errors" {
+    provide { Recorded, Delegates, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = delegation()
+        options.review = delegate("ordinary")
+        let result = options.make("delivery")?.run("failed", "input")?
+        let error = delegation_failure(result)?
+        assert std.json.encode(error) == r#"{"code":"invalid_input","message":"service refused"}"#
+        options.execute.insert("weak", delegate("lost"))
+        let stopped = try {
+            let _ = options.make("delivery")?.run("interrupted", "input")?
+            false
+        } catch {
+            smithers.workflow.WorkflowError.PersistenceFailed => true,
+            _ => ?,
+        }
+        assert stopped && !Calls.names().contains("strong") && !Calls.names().contains("settle")
+    }
+}
+
+test "delegation fails closed on unsupported tier retries and oversized static declarations" {
+    let options = delegation()
+    let tier = delegate("weak")
+    tier.retry_policy = .Some(smithers.retry.RetryPolicy { initial_ms: 1.0, factor: 1.0, max_ms: 1.0,
+        max_attempts: .Some(2.0), expiration_ms: .None, jitter_ratio: .None, retryable: .None })
+    options.execute.insert("weak", move tier)
+    let refused: Option<Delegation> = try options.make("invalid")
+    assert refused.is_none()
+    options.execute.insert("weak", delegate("weak"))
+    options.max_derisk_rounds = 9007199254740991
+    let oversized: Option<Delegation> = try options.make("invalid")
+    assert oversized.is_none()
+}

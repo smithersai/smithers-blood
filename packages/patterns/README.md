@@ -97,6 +97,53 @@ Rungs receive `{input}`. An optional per-rung `escalate_if` receives `{result, l
 
 The result is `{level,result,exhausted:false}` on settlement. The optional fallback runs once with the original input at level `rungs.len()`. Without a fallback, exhaustion retains the final result and adds `accepted:false, exhausted:true`. A typed member failure propagates.
 
+## Delegation chains
+
+A delegation chain refines one prompt, revises the plan until approval or the round limit, then executes the admitted plan. The host registers every action through `Handlers`. The model can supply goals and optional seat labels. Only the trusted declaration chooses the actual tier actions.
+
+```blood
+let tiers = Map.new<str, smithers.flow.Action>()
+tiers.insert("weak", smithers.flow.Action.make("quick-answer", "v1"))
+tiers.insert("strong", smithers.flow.Action.make("expert-answer", "v1"))
+let options = smithers.patterns.DelegationChain {
+    tier_order: ["weak", "strong"], max_depth: 3, max_derisk_rounds: 2,
+    concurrency: .Some(2), execute: move tiers,
+    refine: smithers.flow.Action.make("refine", "v1"),
+    plan: smithers.flow.Action.make("plan", "v1"),
+    derisk: smithers.flow.Action.make("derisk", "v1"),
+    review: smithers.flow.Action.make("review", "v1"),
+    settle: smithers.flow.Action.make("settle", "v1"),
+}
+let chain = options.make("delivery")?
+let result = chain.run("request-42", "Review the release")?
+```
+
+Run this under the providers in [the executable examples](src/delegation_tests.blood). Check `result.status` first. On completion the final output is the settlement action's result. On a typed failure the result carries the failed step and engine cause. A host error, including interruption or an unknown outcome, propagates without trying another tier.
+
+The two native graphs use the callback payloads of Smithers [DelegationChain.run](https://github.com/smithersai/smithers/blob/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/smithers/flows/patterns/src/DelegationChain.ts). The TypeScript declaration wraps the planning loop in a separate ReviewLoop flow, which uses different revision payloads.
+
+| Stage | Handler input |
+| --- | --- |
+| refine | `{prompt}` |
+| plan | `{goal,round}` from round 1, adding `previous` and `derisk` on revisions |
+| derisk | `{goal,plan,round}` |
+| chosen tier | `{leaf:{goal,path,seat?},tier,goal,budget?}` |
+| leaf review | `{stage:"leaf",leaf,tier,output}` |
+| chain review | `{stage:"chain",goal,plan,leaves}` |
+| settle | `{prompt,goal,plan,leaves,review,deriskExhausted}` |
+
+For example, `{"sequence":[{"agent":{"goal":"write"}},{"parallel":[{"agent":{"goal":"test"}},{"agent":{"goal":"review","seat":"editor"}}]}]}` requires `max_depth` of at least 3. It limits nesting, container width and total leaves independently. Use `delegation_refusals(plan, max_depth)` for a pure preflight. The execution graph refuses a malformed plan as a unit, returning all diagnostic paths. A sequence waits for the entire earlier subtree. Parallel groups share a concurrency limit across the plan. Ordinal slots can delay a ready sibling until that slot's previous leaf settles. Results always follow plan order.
+
+Derisk and leaf review use `accepted`. Exhausted derisk keeps the last plan. A typed execution failure skips the leaf review, and a rejection advances the ladder. If no tier settles, `leaf_failed` records each tier's error or rejection in order. Tagged PatternError failures from plan, derisk or leaf review preserve the original JSON cause. Keep sensitive inputs out of host errors. The final chain review passes its verdict directly to settle, including a negative verdict.
+
+### Checkpoint and resume
+
+1. Call `chain.planning_flow()?.plan(run_id, payload)?` with a JSON payload such as `{"input":"ship it"}`. The successful final output is a serialized `DelegationHandoff` with the original input, goal and tagged derisk outcome.
+2. Store the handoff with its verified declaration and first-round identity. Decode the trusted output as `DelegationHandoff`. Use `chain.execution_flow(handoff)?.plan(next_id, payload)?` with that same serialized handoff as the second payload. The execution round checks it before dispatch. A forged but well-formed handoff cannot authenticate its own provenance.
+3. For a durable run, verify and submit each round through the workflow engine. Use `smithers.rounds.execution_id` with ordinal 1 for the second id. [Replay tests](src/delegation_replay_tests.blood) also show store-free JSON plan round trips. The `run` helper keeps no checkpoint and restarting it repeats planning.
+
+The declaration snapshots all tier bindings and exposes `chain.bound()` for the Smithers upper bound on stage calls. The engine's 10,000-node limit budgets eight nodes per planning round and four fixed execution nodes plus `2 + 10 * tiers` per actual leaf. Input, output and worker limits still apply. `DelegationBudget.max_minutes` is forwarded as `maxMinutes` for host enforcement. This adapter accepts replayable, single-attempt actions. The local engine cannot capture exhausted durable retry policies or nested flows as typed tier outcomes, so unsupported policies are rejected before refine. The chain never adds its own retries or launches agents.
+
 ## Native boundaries
 
 - The existing `Bounded`, `MapReduce`, `Panel` and `Runbook` constructors continue to work with ordinary workflow actions. See [their tests](src/patterns_tests.blood).
@@ -112,6 +159,10 @@ With a local checkout containing the pinned Smithers commit, regenerate both dig
 mkdir -p dist
 python3 packages/patterns/test/reference.py /path/to/smithers > dist/patterns-oracle.ts
 bun --no-install --no-env-file dist/patterns-oracle.ts
+python3 packages/patterns/test/delegation_reference.py /path/to/smithers > dist/delegation-oracle.ts
+bun --no-install --no-env-file dist/delegation-oracle.ts
 ```
 
 The fixtures exercise 1,738 signal combinations and 56 classification and verdict records. Native tests also verify the graph, chosen calls, compensation order, malformed inputs, implementation drift and JSON plan replay.
+
+[Delegation reference tests](src/delegation_reference_tests.blood) compare 480 ordered validation or leaf traces and 192 bound or refusal records against the pinned TypeScript functions. The scheduler tests use local scripted handlers.

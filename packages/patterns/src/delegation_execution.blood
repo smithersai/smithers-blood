@@ -1,0 +1,109 @@
+namespace smithers.patterns;
+
+@derive(std.Json)
+priv struct ResumeCheck { pub expected: DelegationHandoff, pub actual: std.json.Value = .Null }
+
+priv fn confirm_handoff(input: ResumeCheck) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+    let actual = decoded<DelegationHandoff>(std.json.encode(input.actual))?
+    if std.json.encode(actual) != std.json.encode(input.expected) { fail smithers.workflow.WorkflowError.PlanChanged }
+    succeeded(true)
+}
+
+@derive(std.Json)
+priv struct ChainReview {
+    pub stage: str = "chain",
+    pub goal: std.json.Value,
+    pub plan: std.json.Value,
+    pub leaves: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+pub struct DelegationSettlement {
+    pub prompt: std.json.Value,
+    pub goal: std.json.Value,
+    pub plan: std.json.Value,
+    pub leaves: Vec<std.json.Value>,
+    pub review: std.json.Value,
+    @std.Json(rename: "deriskExhausted") pub derisk_exhausted: bool,
+}
+
+priv fn invalid_outcome(name: str) -> smithers.flow.Flow fails { smithers.workflow.WorkflowError } {
+    let error = DelegationError { code: "derisk_failed",
+        message: "The execution round's derisk outcome is not a ReviewLoop outcome" }
+    smithers.flow.Flow.make(name, [smithers.flow.Node.fail_with("refused", smithers.flow.Input.literal(error))])?
+}
+
+priv fn refused_plan(name: str, scan: Admission) -> smithers.flow.Flow fails { smithers.workflow.WorkflowError } {
+    let first = scan.refusals[0]
+    let error = TrellisError { code: first.code.clone(), path: first.path.clone(), message: first.message.clone(),
+        cause: TrellisCause { remaining: scan.limit, refusals: scan.refusals.clone() } }
+    smithers.flow.Flow.make(name, [smithers.flow.Node.fail_with("refused", smithers.flow.Input.literal(error))])?
+}
+
+priv fn add_settlement(mut body: Vec<smithers.flow.Node>, options: DelegationChain, request: DelegationHandoff,
+    plan: std.json.Value, outputs: Vec<smithers.flow.Planned>, exhausted: bool) {
+    let goal = request.execution.goal
+    let leaves: Vec<std.json.Value> = []
+    for _ in outputs { leaves.push(.Null) }
+    let args = smithers.flow.Input.literal(ChainReview { goal: goal.clone(), plan: plan.clone(), leaves: leaves.clone() })
+    let settlement = DelegationSettlement { prompt: request.input.clone(), goal: goal.clone(),
+        plan: plan.clone(), leaves: move leaves, review: .Null, derisk_exhausted: exhausted }
+    let final_args = smithers.flow.Input.literal(settlement)
+    for i in 0..outputs.len() {
+        args.bind(["leaves", "$i"], outputs[i])
+        final_args.bind(["leaves", "$i"], outputs[i])
+    }
+    let review = options.review.call("chain", args)
+    final_args.bind(["review"], review.planned())
+    body.push(move review)
+    body.push(options.settle.call("settle", final_args))
+}
+
+/// The second round is specialized to this checkpoint. It rejects a different
+/// payload before any leaf action. The host owns checkpoint provenance.
+pub fn Delegation.execution_flow(chain: Delegation, request: DelegationHandoff) -> smithers.flow.Flow
+    fails { smithers.workflow.WorkflowError } {
+    let derisked = request.execution.derisked
+    let .Some(marker) = derisked.get_view("_tag") else { return invalid_outcome(chain.name)? }
+    let tag = marker.as_str() ?? ""
+    if tag != "Approved" && tag != "Exhausted" && tag != "Stalled" { return invalid_outcome(chain.name)? }
+    let .Some(plan) = derisked.get_view("output") else { return invalid_outcome(chain.name)? }
+    let options = chain.options
+    let scan = admit_delegation(plan, options.max_depth)
+    if !scan.refusals.is_empty() { return refused_plan(chain.name, scan)? }
+    let count = scan.slots.len()
+    if count == 0 || count > 9996 / (2 + 10 * options.tier_order.len()) {
+        fail smithers.workflow.WorkflowError.InvalidDefinition
+    }
+    let input = smithers.flow.Node.input("request")
+    let check = smithers.flow.Input.literal(ResumeCheck { expected: request.clone() })
+    check.bind(["actual"], input.planned())
+    let resume = primitive("delegate-resume").call("admission", check)
+    let admission = resume.planned()
+    let body: Vec<smithers.flow.Node> = [move input, move resume]
+    let outputs: Vec<smithers.flow.Planned> = []
+    for i in 0..count {
+        let output = add_ladder(mut body, options, scan.slots[i], i, outputs, request.execution.goal, admission)?
+        outputs.push(move output)
+    }
+    add_settlement(mut body, options, request, plan, outputs, tag == "Exhausted")
+    let flow = smithers.flow.Flow.make(chain.name, body)?
+    flow.concurrency = std.num.min(64u64, std.num.min(count, options.concurrency ?? options.max_depth))
+    move flow
+}
+
+/// Store-free convenience. For persistence, submit and checkpoint each
+/// planned flow separately. The returned result belongs to the final round.
+pub fn Delegation.run(chain: Delegation, run_id: str, prompt: str) -> smithers.workflow.RunResult
+    needs { smithers.workflow.Actions, smithers.keys.Digest, std.sys.Random, std.tasks.Tasks }
+    fails { smithers.workflow.WorkflowError, std.sys.IoError } {
+    let text = std.json.encode(prompt)
+    let first = chain.planning_flow()?.execute(run_id, "{\"input\":$text}")?
+    if first.status != "completed" { return move first }
+    if first.outputs.is_empty() { fail smithers.workflow.WorkflowError.InvalidResult }
+    let payload = first.outputs[first.outputs.len() - 1].value
+    let request = decoded<DelegationHandoff>(payload)?
+    let round = smithers.rounds.Round { root_execution_id: run_id.clone(), ordinal: 1 }
+    let next_id = try { smithers.rounds.execution_id(round)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+    chain.execution_flow(request)?.execute(next_id, payload)?
+}

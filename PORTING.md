@@ -8,7 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
-| [flow](packages/flow), [patterns](packages/patterns) | Nested calls, branches, timers, approvals, race, quorum, compensating sagas, discovered check suites and escalation | Full schema parity, DelegationChain and durable compensation for irreversible actions |
+| [flow](packages/flow), [patterns](packages/patterns) | Nested calls, branches, timers, approvals, race, quorum, compensating sagas, discovered check suites, escalation and [two-round delegation](packages/patterns/README.md) | Full schema parity, arbitrary nested actions in delegation and durable compensation for irreversible actions |
 | [flows](packages/flows) | Typed declarations, plan preflight, local execution, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe, resume and five typed human question kinds | Local execution uses one attempt. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
 | [core](packages/core) | Skill and Markdown lowering, permission ceilings, model gates, [durable SQLite dispatch](packages/core/sqlite) and restart | General discovery, provider adapters and remote enforcement |
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped grants in memory or via [kernel-sqlite](packages/kernel-sqlite), request handling and typed journal replay | Asynchronous replies and dispatch integration |

@@ -1,0 +1,195 @@
+namespace smithers.patterns;
+
+@derive(std.Json)
+pub struct DelegationError {
+    @std.Json(rename: "_tag") pub tag: str = "flows/patterns/DelegationError",
+    pub code: str,
+    pub path: str = "root",
+    pub message: str,
+    @std.Json(omit_empty: true) pub cause: Option<std.json.Value> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct DelegationBudget {
+    @std.Json(rename: "maxMinutes", omit_empty: true) pub max_minutes: Option<f64> = .None,
+}
+
+pub struct DelegationChain {
+    pub tier_order: Vec<str>,
+    pub max_depth: u64,
+    pub max_derisk_rounds: u64,
+    pub concurrency: Option<u64> = .None,
+    pub budget: Option<DelegationBudget> = .None,
+    pub description: Option<str> = .None,
+    pub refine: smithers.flow.Action,
+    pub plan: smithers.flow.Action,
+    pub derisk: smithers.flow.Action,
+    pub execute: Map<str, smithers.flow.Action>,
+    pub review: smithers.flow.Action,
+    pub settle: smithers.flow.Action,
+}
+
+/// All options and tier actions are captured before planning either round.
+pub struct Delegation {
+    pub name: str,
+    pub description: Option<str>,
+    priv options: DelegationChain,
+}
+
+priv fn delegation_bounds(options: DelegationChain) fails { DelegationError } {
+    if options.max_depth == 0 || options.max_derisk_rounds == 0 ||
+        options.max_depth > 9007199254740991 || options.max_derisk_rounds > 9007199254740991 {
+        fail DelegationError { code: "invalid_bounds", message: "maxDepth and maxDeriskRounds must be positive safe integers" }
+    }
+    if options.concurrency is .Some(width) && (width == 0 || width > 9007199254740991) {
+        fail DelegationError { code: "invalid_bounds",
+            message: "Delegation concurrency must be a positive safe integer, received $width" }
+    }
+    if options.tier_order.is_empty() {
+        fail DelegationError { code: "invalid_bounds", message: "tierOrder must name at least one tier, weakest first" }
+    }
+    let missing: Vec<str> = []
+    for tier in options.tier_order {
+        if options.execute.get_view(tier).is_none() { missing.push(tier.clone()) }
+    }
+    if !missing.is_empty() {
+        let names = ""
+        for i in 0..missing.len() {
+            if i > 0 { names.push(", ") }
+            names.push(missing[i])
+        }
+        fail DelegationError { code: "missing_tier", message: "execute has no flow for tier $names" }
+    }
+}
+
+// Keep the underlying engine's declaration and replay requirements even
+// for stages an early approval would skip. Refuse unsupported retries here,
+// before executing refine, instead of silently stripping the policy.
+pub fn DelegationChain.make(options: DelegationChain, name: str) -> Delegation
+    fails { DelegationError, smithers.workflow.WorkflowError } {
+    delegation_bounds(options)?
+    let _ = captured(options.refine)?
+    let _ = captured(options.plan)?
+    let _ = captured(options.derisk)?
+    let _ = captured(options.review)?
+    let _ = captured(options.settle)?
+    for tier in options.tier_order {
+        let .Some(action) = options.execute.get_view(tier) else { fail smithers.workflow.WorkflowError.InvalidDefinition }
+        let _ = captured(action)?
+    }
+    // Each revision adds 8 nodes. Each leaf adds two nodes plus a pair
+    // of 5-node gated transitions for every tier. Reject impossible graphs
+    // before building them. This also bounds arithmetic in bound().
+    if options.max_derisk_rounds > 1250 || options.tier_order.len() > 999 {
+        fail smithers.workflow.WorkflowError.InvalidDefinition
+    }
+    Delegation { name: name.clone(), description: options.description.clone(), options: options.clone() }
+}
+
+/// Counts stage calls, not the engine's routing steps or retry attempts.
+pub fn Delegation.bound(chain: Delegation) -> u64 {
+    let options = chain.options
+    4 + 2 * options.max_derisk_rounds + options.max_depth * 2 * options.tier_order.len()
+}
+
+@derive(std.Json)
+pub struct DelegationExecution { pub goal: std.json.Value, pub derisked: std.json.Value }
+
+@derive(std.Json)
+pub struct DelegationHandoff { pub input: std.json.Value, pub execution: DelegationExecution }
+
+@derive(std.Json)
+priv struct DeriskOutcome {
+    @std.Json(rename: "_tag") pub tag: str,
+    pub output: std.json.Value,
+    @std.Json(omit_empty: true) pub review: Option<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct DeriskStep { pub again: bool, pub derisked: DeriskOutcome }
+
+@derive(std.Json)
+priv struct DeriskDecision { pub output: std.json.Value, pub review: std.json.Value, pub last: bool }
+
+priv fn delegation_decide(input: DeriskDecision) -> smithers.workflow.ActionResult {
+    let approved = accepted(input.review)
+    let result = DeriskOutcome {
+        tag: if approved { "Approved" } else { "Exhausted" },
+        output: input.output.clone(),
+        review: if approved { .None } else { .Some(input.review.clone()) },
+    }
+    succeeded(DeriskStep { again: !approved && !input.last, derisked: move result })
+}
+
+priv fn stage_failure(error: std.json.Value, path: Option<str>) -> smithers.workflow.ActionResult {
+    let pattern: Option<PatternError> = try std.json.decode<PatternError>(std.json.encode(error))
+    if pattern is .Some(reason) && error.get_view("_tag").is_some() && reason.tag == "flows/patterns/PatternError" {
+        let refusal = if path is .Some(at) {
+            DelegationError { code: "leaf_failed", path: at.clone(), message: "No tier settled the leaf at $at",
+                cause: .Some(error.clone()) }
+        } else {
+            DelegationError { code: "derisk_failed", message: reason.message.clone(), cause: .Some(error.clone()) }
+        }
+        return .Failed { error: std.json.encode(refusal) }
+    }
+    .Failed { error: std.json.encode(error) }
+}
+
+priv fn checked_stage(stage: Settled) -> smithers.workflow.ActionResult {
+    match stage {
+        .Succeeded { value, .. } => succeeded(value),
+        .Quarantined { error, .. } => stage_failure(error, .None),
+    }
+}
+
+priv fn delegation_stage(action: smithers.flow.Action, id: str, request: smithers.flow.Input) -> smithers.flow.Node
+    fails { smithers.workflow.WorkflowError } {
+    let call = captured(action)?.call(id, request)
+    call.and_then(primitive("delegate-stage").call("checked-$id", smithers.flow.Input.from(call.planned())))
+}
+
+priv fn derisk_round(options: DelegationChain, goal: smithers.flow.Planned, round: u64,
+    previous: Option<smithers.flow.Planned>) -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let request = if previous is .Some(prior) {
+        let args = smithers.flow.Input.json("{\"goal\":null,\"round\":$round,\"previous\":null,\"derisk\":null}")?
+        args.bind(["previous"], prior.get("derisked").get("output"))
+        args.bind(["derisk"], prior.get("derisked").get("review"))
+        move args
+    } else { smithers.flow.Input.json("{\"goal\":null,\"round\":$round}")? }
+    request.bind(["goal"], goal)
+    let plan = delegation_stage(options.plan, "plan-$round", request)?
+    let check = smithers.flow.Input.json("{\"goal\":null,\"round\":$round,\"plan\":null}")?
+    check.bind(["goal"], goal)
+    check.bind(["plan"], plan.planned())
+    let review = delegation_stage(options.derisk, "derisk-$round", check)?
+    let args = smithers.flow.Input.literal(DeriskDecision { output: .Null, review: .Null, last: round == options.max_derisk_rounds })
+    args.bind(["output"], plan.planned())
+    args.bind(["review"], review.planned())
+    let verdict = primitive("delegate-decide").call("decision-$round", args)
+    let selected = plan.and_then(review).and_then(verdict)
+    let .Some(prior) = previous else { return move selected }
+    let gate = smithers.flow.Node.succeed("revise-$round", smithers.flow.Input.from(prior.get("again")))
+    choose("round-$round", gate, true, selected, prior)?
+}
+
+/// Receives {input}. Last output is the complete, serializable round handoff.
+pub fn Delegation.planning_flow(chain: Delegation) -> smithers.flow.Flow fails { smithers.workflow.WorkflowError } {
+    let options = chain.options
+    let request = smithers.flow.Node.input("request")
+    let input = request.planned().get("input")
+    let args = smithers.flow.Input.json(r#"{"prompt":null}"#)?
+    args.bind(["prompt"], input)
+    let refine = options.refine.call("refine", args)
+    let goal = refine.planned()
+    let body: Vec<smithers.flow.Node> = [move request, move refine]
+    for i in 0..options.max_derisk_rounds {
+        let prior: Option<smithers.flow.Planned> = if i == 0 { .None } else { .Some(body[i + 1].planned()) }
+        body.push(derisk_round(options, goal, i + 1, prior)?)
+    }
+    let handoff = smithers.flow.Input.json(r#"{"input":null,"execution":{"goal":null,"derisked":null}}"#)?
+    handoff.bind(["input"], input)
+    handoff.bind(["execution", "goal"], goal)
+    handoff.bind(["execution", "derisked"], body[body.len() - 1].planned().get("derisked"))
+    body.push(smithers.flow.Node.succeed("handoff", handoff))
+    smithers.flow.Flow.make(chain.name, body)?
+}
