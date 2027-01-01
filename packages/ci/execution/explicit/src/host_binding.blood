@@ -1,0 +1,100 @@
+namespace ci.execution.explicit;
+
+priv struct Binding {
+    permit: Permit, request: ci.chain.core.Requested, spec: Workspace, action: str, unit: str, observed: str,
+}
+
+priv fn approved_input(repo: ci.adapters.git.Repository, entries: Vec<ci.adapters.git.TreeEntry>, input: Operand)
+    -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.adapters.git.Error } {
+    for file in entries {
+        if file.path != input.name { continue }
+        if file.kind != "blob" || (file.mode != "100644" && file.mode != "100755") ||
+            (file.size ?? 1048577) > 1048576 { return false }
+        let data = ci.adapters.git.read_blob_bytes(repo, file.oid)?
+        return hash(data.view_of()) == input.sha256
+    }
+    false
+}
+
+// Reconstruct the inspected plan from the approved Git object, including
+// obligations inherited from the previous entry. The latest graph alone
+// cannot describe an audit of an older revision.
+priv fn frozen(repo: ci.adapters.git.Repository, state: ci.chain.core.State, index: u64, platform: str)
+    -> ci.chain.graph.Graph needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.adapters.observation.Error, ci.chain.EncodingError } {
+    let entry = state.spine[index]
+    let info = ci.adapters.git.commit_info(repo, entry.oid)?
+    let files = ci.adapters.observation.read_tree(repo, info.tree)?
+    let inspection = ci.adapters.observation.strict_inspection_of(files, platform)?
+    let previous: Vec<ci.chain.graph.Obligation> = if index > 0 { state.spine[index - 1].obligations.clone() } else { [] }
+    let required = ci.chain.obligations.freeze(inspection, previous)?
+    let graph = ci.chain.graph.make_graph(inspection, required, state.rules)?
+    let planned = ci.chain.obligations.planned_unit_ids(graph.required)
+    if graph.units.len() != 1 || entry.units.len() != 1 || planned.len() != 1 ||
+        info.oid != entry.oid || info.tree != entry.tree || info.parents != entry.parents ||
+        entry.obligations != graph.required { fail ci.chain.EncodingError.Invalid }
+    let unit = graph.units[0]
+    let subject = entry.subject
+    let inputs: Vec<(str, str)> = [(unit.id.clone(), unit.inputs.clone())]
+    if planned[0] != unit.id || entry.units[0].id != unit.id || entry.units[0].inputs != unit.inputs ||
+        entry.units[0].outputs != unit.outputs ||
+        subject.lineage != state.lineage || subject.epoch != state.epoch ||
+        subject.oid != entry.oid || subject.tree != entry.tree || subject.parents != entry.parents ||
+        subject.obligations != ci.chain.canonical_digest(graph.required)? ||
+        subject.graph != ci.chain.graph.graph_digest(graph)? || subject.plan != ci.chain.canonical_digest(planned)? ||
+        subject.inputs != ci.chain.canonical_digest(inputs)? ||
+        subject.tools != ci.chain.cache_triage.tools_of(state)? || subject.platform != inspection.platform ||
+        subject.env != inspection.env || subject.rules != state.rules || subject.trust != state.trust {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let .Some(latest) = state.graph else { fail ci.chain.EncodingError.Invalid }
+    let tip = state.spine[state.spine.len() - 1]
+    if state.cursor != .Some(tip.oid.clone()) || ci.chain.graph.graph_digest(latest)? != tip.subject.graph ||
+        latest.required != state.obligations || (index + 1 == state.spine.len() && latest != graph) {
+        fail ci.chain.EncodingError.Invalid
+    }
+    move graph
+}
+
+priv fn bind(repo: ci.adapters.git.Repository, receipts: str, state: ci.chain.core.State, approval: Approval,
+    wanted: ci.chain.core.Requested, cold: bool) -> Binding needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.adapters.observation.Error, ci.chain.EncodingError,
+            ci.execution.Error, ci.execution.runner.Failure } {
+    let index = ci.chain.commit.spine_index(state, approval.oid)
+    let .Measure { subject, units, fresh } = wanted.demand else { fail ci.chain.EncodingError.Invalid }
+    if index < 0 || cold != fresh { fail ci.chain.EncodingError.Invalid }
+    let entry = state.spine[index.to_u64()]
+    let platform = ci.execution.platform()?
+    let graph = frozen(repo, state, index.to_u64(), platform)?
+    let unit = entry.units[0]
+    if units.len() != 1 || units[0] != unit.id || subject != ci.chain.proof.subject_digest(entry.subject)? {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let permit = Permit {
+        isolation: approval.isolation, key: wanted.key.clone(), oid: approval.oid.clone(), tree: entry.tree.clone(),
+        graph: entry.subject.graph.clone(), partition: ci.chain.cache_triage.trust_scope_of(state)?,
+        platform: move platform, target: approval.target.clone(), inputs: unit.inputs.clone(),
+        cache: !fresh, comparison: approval.comparison.clone(),
+    }
+    let mirror = ci.adapters.git.git_dir(repo)
+    let parent = std.path.parent(mirror) ?? ""
+    let job = ci.execution.runner.Job {
+        key: permit.key.clone(), checkout: "$parent/measure-${ci.chain.digest(permit.key)}", tree: permit.tree.clone(),
+        platform: permit.platform.clone(), partition: permit.partition.clone(), graph: move graph,
+        targets: [permit.target.clone()], cache: permit.cache,
+    }
+    let spec = workspace(permit, job)?
+    let _ = private_directory(parent)?
+    if (std.path.parent(receipts) ?? "") != parent || receipts == job.checkout ||
+        private_directory(receipts)? == private_directory(mirror)? || std.sys.Fs.exists("$receipts/.git")? {
+        fail ci.execution.runner.Failure.Declarations
+    }
+    let _ = binary(spec.comparison, parent)?
+    let files = ci.adapters.git.list_tree(repo, entry.tree)?
+    if !approved_input(repo, files, spec.comparison.expected)? || !approved_input(repo, files, spec.comparison.actual)? {
+        fail ci.execution.runner.Failure.Lost
+    }
+    let action = action_of(job, spec)?
+    Binding { permit: move permit, request: wanted.clone(), spec: move spec, action: move action, unit: unit.id.clone(),
+        observed: job.graph.units[0].inputs.clone() }
+}

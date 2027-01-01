@@ -21,6 +21,8 @@ The local classifier leaves unmeasured inputs missing. An abstention keeps all r
 
 `opencode --base HEAD^1 --run` is a separate, opt-in test selection. Its success cannot issue a factory proof. `verify --wait` returns `build_unavailable` until a trusted measurement runner is connected. There is no promotion or external status write. A checkout containing arbitrary scripts is never a verification authority.
 
+The separate [trusted comparison example](../../../examples/ci/comparison/README.md) installs a narrowly scoped Blood runner. Its [check and verification contract](CHECK.md) covers proof validation, retry keys and interrupted writes.
+
 ## Commands
 
 | Task | Invocation | What to expect |

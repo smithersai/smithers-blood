@@ -48,23 +48,31 @@ priv fn handle_job(db: smithers.sqlite.Connection, client: Client, job: ci.facto
 
 // One writer owns acceptance through settlement. The kernel releases the
 // lock on process exit. Never unlink it or use a PID as the ownership test.
-priv fn write_request(db: smithers.sqlite.Connection, client: Client, call: ci.local.Call)
-    -> ci.factory.commands.Outcome needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
-    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError } {
-    let loc = client.location
+priv fn worker_file(loc: Location) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts: Vec<str> = [loc.repo.clone(), loc.line.clone()]
     let lock = std.path.join(loc.directory, "worker-${ci.chain.digest(std.json.encode(parts))}.lock")
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreateNoFollow, 0o600)?
-    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreateNoFollow, 0o600)?
+}
+
+priv fn lock_worker(fd: std.os.Fd, shared: bool) needs { std.sys.Fs } fails { ci.local.Error, std.sys.IoError } {
     let stat = std.sys.Fs.stat_fd(fd)?
     if !(stat.kind is .File) || stat.nlink != 1 { fail ci.local.Error.Invalid }
     // Settings and hints settle entirely inside BEGIN IMMEDIATE. Let those
     // peers reach the revision and replay checks while excluding a worker.
-    if call.method is "configure" | "hint" {
+    if shared {
         std.sys.Fs.lock(fd, .SharedNonBlocking)?
     } else {
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     }
+}
+
+priv fn write_request(db: smithers.sqlite.Connection, client: Client, call: ci.local.Call)
+    -> ci.factory.commands.Outcome needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError } {
+    let loc = client.location
+    let fd = worker_file(loc)?
+    defer std.sys.Fs.close(move fd)?
+    lock_worker(fd, call.method is "configure" | "hint")?
     let attempt = call.clone()
     if call.method is "attach" | "sync" {
         let head: Option<str> = try revision("HEAD")
@@ -133,6 +141,17 @@ priv fn factory_context(db: smithers.sqlite.Connection, client: Client, parsed: 
         context.stdin_text = .Some(move hint)
     }
     if parsed.revision_to_resolve is .Some(name) {
+        if name == "HEAD" && checkout_head && parsed.method == "verify" {
+            // A retry with a live key still means the originally accepted
+            // checkout. Never substitute the current tip or an older
+            // revision explicitly requested on a different invocation.
+            let key = parsed.key.clone() ?? context.random_key.clone()
+            if ci.local.pending_key(row, loc.origin, client.principal.id, parsed.method, now)? == .Some(key) {
+                let .Some(job) = ci.local.facts_of(row)?.pending else { fail ci.local.Error.Invalid }
+                let .Some(check) = job.verification else { fail ci.local.Error.Invalid }
+                if check.oid == job.target { context.resolved_oid = .Some(check.oid.clone()) }
+            }
+        }
         if name == "HEAD" && !checkout_head { context.resolved_oid = current_snapshot(loc)?.state.unsafe_head }
         if context.resolved_oid.is_none() {
             let found: Option<str> = try revision(name)

@@ -1,0 +1,95 @@
+namespace ci.execution.explicit;
+
+priv fn allow(state: ci.chain.core.State, tool: Tool, equal: bool) -> Approval
+    needs { std.sys.Fs, std.sys.Env } fails { ci.execution.Error, ci.chain.EncodingError, std.sys.IoError } {
+    let fixture = approved(state, tool, equal)?
+    Approval {
+        isolation: .TrustedPrivateHost, repo: "comparison", line: "main", oid: move fixture.oid,
+        comparison: move fixture.comparison,
+    }
+}
+
+test "trusted host audits real native equality and difference and verifies the exact saved measurement on restart" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        for tool in [Tool.Cmp, Tool.Diff] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare-audit", |dir| {
+                let (source, root, tip) = revisions(dir, tool)?
+                let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+                defer ci.adapters.git.cleanup(repo)?
+                let receipts = "$dir/receipts"
+                std.sys.Fs.create_dir_mode(receipts, 0o700)?
+                let base = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+                let state = ci.execution.derive_commit(base, repo, tip, 1)?.state
+                let journal = "$dir/journal"
+                let path = ci.journal.ready_database(journal)?
+                let approval = allow(base, tool, true)?
+                let ask = Request { oid: root.clone(), cold: true, speculative: true, run: 17 }
+                let first = {
+                    let db = smithers.sqlite.open(path, .Writer)?
+                    defer smithers.sqlite.close(move db)?
+                    seed(db, journal, state)?
+                    let first = run(db, journal, repo, receipts, state, approval, ask)?
+                    assert first.complete && first.cold && first.proof.fresh && first.speculative && !first.replayed && !first.promoted
+                    assert first.proof.subject.oid == root && first.proof.process_exit == 0
+                    let other = allow(state, tool, false)?
+                    let red = run(db, journal, repo, receipts, state, other,
+                        Request { oid: tip.clone(), cold: false, speculative: true, run: 18 })?
+                    assert !red.complete && !red.cold && !red.proof.fresh && !red.promoted && red.speculative
+                    assert red.proof.subject.oid == tip && red.proof.process_exit == 1
+                    move first
+                }
+                let reopened = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move reopened)?
+                ci.journal.initialize(reopened, journal)?
+                let again = run(reopened, journal, repo, receipts, state, approval, ask)?
+                assert again.replayed && again.proof == first.proof && again.key == first.key
+                let latest = ci.execution.line.load_line(reopened, journal, state.lineage)?
+                assert ci.chain.core.state_digest(latest)? == ci.chain.core.state_digest(state)?
+                assert latest.safe_head.is_none() && latest.proofs.is_empty() && latest.incident.is_none()
+            })?
+        }
+    }
+}
+
+test "only explicit forward verification promotes and a real difference retains the previous verified head" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare-verify", |dir| {
+            let (source, root, tip) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let base = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, base)?
+            let approval = allow(base, .Cmp, true)?
+            let ask = Request { oid: root.clone(), cold: false, speculative: false, run: 41 }
+            assert (try run(db, journal, repo, receipts, base, approval, ask)) is .Err(_)
+            approval.allow_promotion = true
+            ask.cold = true
+            assert (try run(db, journal, repo, receipts, base, approval, ask)) is .Err(_)
+            ask.cold = false
+            let first = run(db, journal, repo, receipts, base, approval, ask)?
+            assert first.complete && !first.cold && !first.speculative && !first.replayed && first.promoted
+            let anchor = ci.execution.line.load_line(db, journal, base.lineage)?
+            assert anchor.safe_head is .Some(head) && head.oid == root && head.proof == first.proof.id
+            assert (try run(db, journal, repo, receipts, base, approval, ask)) is .Err(_)
+            ask.run = 42
+            assert (try run(db, journal, repo, receipts, anchor, approval, ask)) is .Err(_)
+            let next = ci.execution.derive_commit(anchor, repo, tip, 1)?.state
+            ci.execution.line.commit_step(db, journal, anchor, ci.chain.core.Transition {
+                state: next.clone(), requests: [], facts: ["accepted"],
+            })?
+            assert (try run(db, journal, repo, receipts, next, approval, ask)) is .Err(_)
+            let second = allow(next, .Cmp, false)?
+            second.allow_promotion = true
+            ask.oid = tip.clone()
+            let red = run(db, journal, repo, receipts, next, second, ask)?
+            assert !red.complete && !red.promoted && !red.speculative && red.proof.process_exit == 1
+            let latest = ci.execution.line.load_line(db, journal, base.lineage)?
+            assert latest.safe_head == anchor.safe_head && latest.incident.is_some()
+        })?
+    }
+}

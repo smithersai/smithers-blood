@@ -1,0 +1,133 @@
+namespace ci;
+
+/// The CLI freezes this request under the same worker lock used by sync.
+/// It is data. Only the installed host can grant permission to measure it.
+pub struct Goal {
+    pub repo: str, pub line: str, pub oid: str,
+    pub cold: bool, pub speculative: bool, pub run: u64,
+}
+
+pub struct Observation { pub proof: ci.chain.proof.Proof, pub complete: bool }
+
+@derive(Copy, Eq)
+pub enum Refusal { Denied, Unavailable, Uncertain }
+
+/// This is a trusted local host boundary. A provider authenticates its
+/// execution evidence and the returned proof. No workflow or MCP request
+/// can install this service. A CLI compiled without a host only previews.
+pub service MeasurementRunner {
+    fn approved(goal: Goal) -> bool;
+    fn measure(journal: smithers.sqlite.Connection, directory: str, repo: ci.adapters.git.Repository,
+        receipts: str, state: ci.chain.core.State, goal: Goal) -> Observation fails { Refusal };
+}
+
+priv fn verify_result(before: ci.chain.core.State, after: ci.chain.core.State, goal: Goal, measured: Observation)
+    fails { Refusal, ci.chain.EncodingError } {
+    if before.lineage != after.lineage || before.epoch != after.epoch || before.repo != goal.repo ||
+        before.line != goal.line || before.cursor != after.cursor { fail Refusal.Uncertain }
+    if goal.speculative && ci.chain.core.state_digest(before)? != ci.chain.core.state_digest(after)? {
+        fail Refusal.Uncertain
+    }
+    let .Some(current) = ci.chain.heads.current_for(after, goal.oid) else { fail Refusal.Uncertain }
+    let proof = measured.proof
+    if proof.subject != current.subject || proof.fresh != goal.cold ||
+        !ci.chain.evidence.authorized(after, proof.issuer, .Proof) ||
+        !ci.chain.evidence.authorized(after, proof.issuer, .Measure) ||
+        ci.chain.proof.complete(proof, current)? != measured.complete { fail Refusal.Uncertain }
+    if !goal.speculative && measured.complete {
+        let .Some(anchor) = after.safe_head else { fail Refusal.Uncertain }
+        if anchor.oid != goal.oid || anchor.proof != proof.id { fail Refusal.Uncertain }
+    }
+}
+
+priv fn perform(loc: Location, goal: Goal) -> ci.local.view.Measurement
+    needs { MeasurementRunner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.Process }
+    fails { Refusal, Error, ci.local.view.Error, smithers.sqlite.Error, std.sys.IoError, ci.journal.Error,
+        ci.chain.EncodingError, ci.adapters.git.Error } {
+    let dir = journal_path(loc)
+    let journal = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+    defer smithers.sqlite.close(move journal)?
+    ci.journal.initialize(journal, dir)?
+    let before = read_state(journal, dir, loc)?
+    if before.incident.is_some() || ci.chain.heads.current_for(before, goal.oid).is_none() { fail Refusal.Denied }
+    let id: Option<std.Uuid> = try std.Uuid.v4()
+    let .Some(name) = id else { fail Refusal.Unavailable }
+    let receipts = factory_directory(loc.checkout, std.path.join(loc.directory, "receipts"))?
+    let isolated = ci.adapters.git.isolate(std.path.join(loc.directory, "git-${name.text()}"), loc.checkout, "local")?
+    defer ci.adapters.git.cleanup(isolated.repo)?
+    let measured = MeasurementRunner.measure(journal, dir, isolated.repo, receipts, before, goal)?
+    let after = read_state(journal, dir, loc)?
+    verify_result(before, after, goal, measured)?
+    ci.local.view.measurement_of(measured.proof, ci.local.view.Observation {
+        at: wall_ms(), cold: goal.cold, complete: measured.complete,
+    })?
+}
+
+priv fn outcome_patch(item: ci.local.view.Measurement) -> ci.factory.commands.OperationUpdate fails { ci.local.Error } {
+    let oid: Option<Option<str>> = .Some(.Some(item.oid.clone()))
+    if item.complete {
+        let .Ok(proof) = try std.json.Value.parse(std.json.encode(item.proof)) else { fail ci.local.Error.Invalid }
+        return ci.factory.commands.OperationUpdate {
+            oid, state: .Some("done"), proof: .Some(.Some(move proof)),
+        }
+    }
+    let issue = if item.proof.counts.failed > 0 {
+        issue_patch("failed_check", "A measured check failed.", "Inspect the failed attempt and fix the revision.")?
+    } else {
+        issue_patch("not_verified", "The receipt does not satisfy every required check.", "Inspect the revision.")?
+    }
+    issue.state = .Some("failed")
+    issue.oid = move oid
+    move issue
+}
+
+priv fn stop_check(db: smithers.sqlite.Connection, loc: Location, job: ci.local.Pending, fault: Refusal)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs }
+    fails { ci.local.Error, smithers.sqlite.Error } {
+    let update = match fault {
+        .Denied => issue_patch("not_approved", "This check is outside the host's approval.", "Review the exact revision and host policy.")?,
+        .Unavailable => issue_patch("build_unavailable", "No trusted measurement is available.", "Check the local runner and approved inputs.")?,
+        .Uncertain => issue_patch("interrupted", "The measurement outcome is unknown.", "Reconcile the attempt before starting a new one.")?,
+    }
+    if fault == .Uncertain { update.state = .Some("unknown") }
+    ci.local.advance(db, current_snapshot(loc)?, ci.local.Progress {
+        operation: job.operation.clone(), patch: .Some(move update),
+    }, wall_ms())?
+}
+
+priv fn drive_check(db: smithers.sqlite.Connection, loc: Location, job: ci.local.Pending, serial: u64)
+    needs { MeasurementRunner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock,
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error } {
+    let .Some(verification) = job.verification else { fail ci.local.Error.Invalid }
+    let goal = Goal {
+        repo: loc.repo.clone(), line: loc.line.clone(), oid: verification.oid.clone(),
+        cold: verification.cold, speculative: verification.speculative, run: serial,
+    }
+    if !MeasurementRunner.approved(goal) { return stop_check(db, loc, job, .Denied)? }
+    let running = ci.factory.commands.OperationUpdate { state: .Some("running") }
+    ci.local.advance(db, current_snapshot(loc)?, ci.local.Progress {
+        operation: job.operation.clone(), patch: .Some(move running),
+    }, wall_ms())?
+    if job.base != .Some(job.target.clone()) {
+        let sync = sync_job(db, loc, job)?
+        if sync.state != .Some("done") {
+            return ci.local.advance(db, current_snapshot(loc)?, ci.local.Progress {
+                operation: job.operation.clone(), patch: .Some(move sync),
+            }, wall_ms())?
+        }
+    }
+    let item = try { perform(loc, goal)? } catch {
+        Refusal.Denied => return stop_check(db, loc, job, .Denied)?,
+        Refusal.Unavailable => return stop_check(db, loc, job, .Unavailable)?,
+        _ => return stop_check(db, loc, job, .Uncertain)?,
+    }
+    let update = outcome_patch(item)?
+    let progress = ci.local.Progress { operation: job.operation.clone(), patch: .Some(update.clone()) }
+    if item.complete && !goal.speculative {
+        let .Some(.Some(proof)) = update.proof else { fail ci.local.Error.Invalid }
+        progress.events.push(ci.factory.commands.ChangeEvent { event_type: "head.safe", data: proof.clone() })
+    }
+    ci.local.settle_measured(db, current_snapshot(loc)?, progress, item, wall_ms())?
+}

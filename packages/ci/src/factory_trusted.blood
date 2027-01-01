@@ -1,0 +1,109 @@
+namespace ci;
+
+priv fn submit_check(db: smithers.sqlite.Connection, client: Client, plan: factory_check.Plan, target: str)
+    -> factory_check.Pending
+    needs { MeasurementRunner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs,
+        std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, ci.factory.commands.ErrorBody, factory_check.Error } {
+    let loc = client.location
+    let call = ci.local.Call {
+        principal: client.principal.clone(), method: plan.call.method.clone(), input: plan.call.input.encode(),
+        request: "req_verify", origin: .Some(loc.origin.clone()), target: .Some(target.clone()),
+    }
+    let result = ci.local.answer(db, current_snapshot(loc)?, call, wall_ms())?
+    let start = value_of(result.outcome)?
+    let pending = factory_check.after_start(plan, start)?
+    if result.pending is .Some(job) {
+        if result.running {
+            // This process acquired the exclusive worker lock, so a prior
+            // worker no longer owns it. No evidence authorizes a second run.
+            // Only project a decision that is already durable. Starting
+            // another sync here could fold a newer checkout into this job.
+            if job.next is .Some(step) {
+                let snapshot = current_snapshot(loc)?
+                if snapshot.cursor == .Some(step.oid.clone()) {
+                    publish_step(db, snapshot, job, step, job.done + 1, .None)?
+                }
+            }
+            stop_check(db, loc, job, .Uncertain)?
+        } else {
+            let .Some(dispatch) = result.dispatch else { fail ci.local.Error.Invalid }
+            if dispatch.method != "verify" || dispatch.operation != job.operation { fail ci.local.Error.Invalid }
+            let .Some(seq) = start.get_view("seq") else { fail ci.local.Error.Invalid }
+            let .Some(serial) = seq.as_u64() else { fail ci.local.Error.Invalid }
+            drive_check(db, loc, job, serial)?
+        }
+    } else if result.dispatch.is_some() || result.outcome.replayed != .Some(true) { fail ci.local.Error.Invalid }
+    move pending
+}
+
+priv fn checked_call(command: factory_check.Command) -> factory_check.Report
+    needs { MeasurementRunner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs,
+        std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { ci.local.Error, smithers.sqlite.Error, ci.factory.commands.ErrorBody, factory_check.Error,
+        factory_args.Usage, Error, std.sys.IoError } {
+    let loc = locate(command.parsed)?
+    let fd = worker_file(loc)?
+    defer std.sys.Fs.close(move fd)?
+    lock_worker(fd, false)?
+    let db = smithers.sqlite.open(loc.database, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    ci.local.initialize(db)?
+    let principal = ci.factory.commands.Principal { id: "local", scopes: ci.api.scopes() }
+    let client = Client { location: loc.clone(), principal: move principal }
+    let context = factory_context(db, client, command.parsed, true)?
+    let plan = factory_check.plan(command, context)?
+    let tip: Option<str> = if command.revision_to_resolve == .Some("HEAD") { context.resolved_oid.clone() }
+        else { try revision("HEAD") }
+    let .Some(target) = tip else { fail factory_args.Usage { message: "The checkout has no commits." } }
+    let pending = submit_check(db, client, plan, target)?
+    let reply = value_of(request(db, mut client, pending.call.method, pending.call.input.encode())?)?
+    match factory_check.settle(pending, reply)? {
+        .Finished { report } => report.clone(),
+        .Inspect { inspection } => {
+            let revision = value_of(request(db, mut client, inspection.call.method, inspection.call.input.encode())?)?
+            factory_check.inspected(inspection, revision)?
+        },
+    }
+}
+
+/// Entrypoint for a host that explicitly grants a measurement service.
+/// Bare check, inspection, MCP and all other commands retain the normal
+/// CLI behavior. Only these two calls can ever reach the installed runner.
+pub fn measured_command(args: Vec<str>) -> u8
+    needs { MeasurementRunner, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random,
+        std.sys.Stdio, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    if args.is_empty() || args.contains("--help") || args.contains("-h") {
+        let help = "Bloody Smithers  /  Trusted local factory\n\n  attach [--history 1]\n  check --unsafe [--key KEY] [--json]\n  verify [REV] [--wait] [--json]\n  status | sync | inspect [REV] | op ID | watch --once | detach\n\nOnly the compiled Blood policy can approve a measurement.\n"
+        return try { std.sys.Stdio.write_out(help)?; 0 } catch { std.sys.IoError { .. } => 4 }
+    }
+    if !(args[0] == "verify" || (args[0] == "check" && args.contains("--unsafe"))) { return factory_command(args) }
+    let message = try {
+        let .Some(command) = factory_check.route(args)? else { fail ci.local.Error.Invalid }
+        let report = checked_call(command)?
+        print_line(report.line)?
+        return report.exit
+    } catch {
+        factory_args.Usage { message } => {
+            std.sys.Stdio.eprintln("smithers-ci: ${factory_text.display(message)}")
+            return 2
+        },
+        ci.factory.commands.ErrorBody { code, message, remedy, retryable, request, current_rev } => {
+            if args.contains("--json") {
+                let body = ci.factory.commands.ErrorBody { code: code.clone(), message, remedy, retryable, request, current_rev }
+                if (try print_line(std.json.encode(body))) is .Err(_) { return 4 }
+            } else { std.sys.Stdio.eprintln("smithers-ci: ${factory_text.display(message)} ${factory_text.display(remedy)}") }
+            return factory_args.error_exit(code)
+        },
+        Error { message } => factory_text.display(message),
+        std.sys.IoError { kind: .WouldBlock, .. } => "Another worker owns this line. Retry with the same key.",
+        std.sys.IoError { .. } => "Could not access private verification state.",
+        smithers.sqlite.Error { .. } => "Could not read or commit the verification. Check its operation key.",
+        ci.local.Error.Conflict => "Verification state changed. Read the operation before retrying.",
+        ci.local.Error.Invalid | ci.local.Error.NotWal => "Invalid local verification state.",
+        factory_check.Error.InvalidOperation | factory_check.Error.MismatchedOperation | factory_check.Error.StaleOperation |
+        factory_check.Error.InvalidRevision | factory_check.Error.MismatchedRevision => "The response does not match this verification.",
+    }
+    std.sys.Stdio.eprintln("smithers-ci: $message")
+    4
+}

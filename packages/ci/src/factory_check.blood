@@ -1,0 +1,197 @@
+namespace ci.factory_check;
+
+/// The host selects this path only when a trusted runner is configured.
+/// Resolve HEAD against the checkout for this command, even if the line has
+/// a different unsafe head. A literal OID needs no checkout lookup.
+pub struct Command {
+    pub parsed: ci.factory_args.Parsed,
+    pub revision_to_resolve: Option<str>,
+    priv speculative: bool,
+}
+
+pub fn route(args: Vec<str>) -> Option<Command> fails { ci.factory_args.Usage } {
+    let parsed = ci.factory_args.parse(args)?
+    let speculative = parsed.verb == "check" && args.contains("--unsafe")
+    if !speculative && parsed.verb != "verify" { return .None }
+    // Key and revision recovery must look up the verification, never a
+    // pending sync. Keep the ordinary preview parser unchanged.
+    if speculative {
+        parsed.method = "verify"
+        parsed.revision_to_resolve = .Some("HEAD")
+    }
+    .Some(Command { revision_to_resolve: parsed.revision_to_resolve.clone(), parsed: move parsed, speculative })
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Speculative, Verify, Cold }
+
+priv struct Subject {
+    key: str, rev: u64, oid: str, kind: Kind, json: bool,
+}
+
+pub struct Plan {
+    pub call: ci.factory_args.Call,
+    priv subject: Subject,
+}
+
+priv fn usage(message: str) -> ci.factory_args.Usage { ci.factory_args.Usage { message: message.clone() } }
+
+/// Complete the same write envelope as the preview parser. Only an explicit
+/// speculative command replaces its sync with a non-promoting verification.
+pub fn plan(command: Command, context: ci.factory_args.Context) -> Plan fails { ci.factory_args.Usage } {
+    let parsed = command.parsed
+    if command.revision_to_resolve == .Some("HEAD") && context.resolved_oid.is_none() {
+        fail usage("The checkout has no commits.")
+    }
+    let call = ci.factory_args.build(parsed, context)?
+    if command.speculative {
+        let input = std.json.object()
+        let .Object { keys, values } = call.input else { fail usage("Invalid verification.") }
+        for i in 0..keys.len() { input.push(keys[i], values[i]) }
+        input.push("speculative", .Bool(true))
+        call.input = input.finish()
+    }
+    let .Some(target) = call.input.get_view("oid") else { fail usage("Unknown revision.") }
+    let .Some(oid) = target.as_str() else { fail usage("Unknown revision.") }
+    if call.method != "verify" || !ci.api.validate_input("verify", call.input.encode()).is_empty() {
+        fail usage("Invalid verification.")
+    }
+    let kind = if command.speculative { Kind.Speculative }
+        else if call.input.get_view("cold").is_some() { Kind.Cold } else { Kind.Verify }
+    let subject = Subject {
+        key: parsed.key.clone() ?? context.random_key.clone(), rev: parsed.rev ?? context.current_rev,
+        oid: move oid, kind, json: parsed.json,
+    }
+    Plan { call: move call, subject: move subject }
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidOperation, MismatchedOperation, StaleOperation, InvalidRevision, MismatchedRevision }
+
+/// A started write is an acknowledgement, never the final verdict. Drain
+/// the trusted host, then use this read, including on idempotent replay.
+pub struct Pending {
+    pub call: ci.factory_args.Call,
+    priv subject: Subject,
+    priv started: ci.factory.commands.Operation,
+}
+
+pub struct Inspection {
+    pub call: ci.factory_args.Call,
+    priv operation: std.json.Value,
+    priv proof: ci.factory.projection.Proof,
+    priv json: bool,
+}
+
+/// The caller prints line followed by one newline.
+@derive(Eq, std.Json)
+pub struct Report { pub exit: u8, pub line: str }
+
+pub enum Next { Finished { report: Report }, Inspect { inspection: Inspection } }
+
+priv fn read_call(method: str, name: str, value: str) -> ci.factory_args.Call {
+    let input = std.json.object()
+    input.push(name, .Str(value.clone()))
+    ci.factory_args.Call { method: method.clone(), input: input.finish() }
+}
+
+priv fn operation_for(subject: Subject, reply: std.json.Value) -> ci.factory.commands.Operation fails { Error } {
+    let wire = reply.encode()
+    if !ci.api.validate_output("operation", wire).is_empty() { fail Error.InvalidOperation }
+    let value: Option<ci.factory.commands.Operation> = try std.json.decode<ci.factory.commands.Operation>(wire)
+    let .Some(operation) = value else { fail Error.InvalidOperation }
+    if operation.key != subject.key || operation.rev != subject.rev || operation.oid != .Some(subject.oid.clone()) {
+        fail Error.MismatchedOperation
+    }
+    move operation
+}
+
+pub fn after_start(plan: Plan, started: std.json.Value) -> Pending fails { Error } {
+    let operation = operation_for(plan.subject, started)?
+    Pending {
+        call: read_call("operation", "id", operation.id),
+        subject: plan.subject.clone(), started: move operation,
+    }
+}
+
+priv fn check_progress(started: ci.factory.commands.Operation, current: ci.factory.commands.Operation) fails { Error } {
+    if started.id != current.id { fail Error.MismatchedOperation }
+    if current.seq < started.seq || (started.state == "running" && current.state == "accepted") {
+        fail Error.StaleOperation
+    }
+    if started.seq == current.seq || !(started.state is "accepted" | "running") {
+        let before = try { ci.chain.canonical_json(started)? } catch { _ => fail Error.InvalidOperation }
+        let after = try { ci.chain.canonical_json(current)? } catch { _ => fail Error.InvalidOperation }
+        if before != after { fail Error.StaleOperation }
+    }
+}
+
+priv fn proof_of(operation: ci.factory.commands.Operation) -> Option<ci.factory.projection.Proof> fails { Error } {
+    let .Some(value) = operation.proof else { return .None }
+    let proof: Option<ci.factory.projection.Proof> = try std.json.decode<ci.factory.projection.Proof>(value.encode())
+    let .Some(result) = proof else { fail Error.InvalidOperation }
+    // Wire counts have individually bounded integers. A claimed proof must
+    // also account for every required check, even on an idempotent replay.
+    let counts = result.counts
+    if counts.required != counts.passed_fresh + counts.reused { fail Error.InvalidOperation }
+    .Some(move result)
+}
+
+priv fn label(kind: Kind) -> str {
+    match kind { .Speculative => "Speculative check", .Verify => "Verification", .Cold => "Cold verification" }
+}
+
+/// Render and judge a single post-drain snapshot. Re-reading the operation
+/// independently for the exit status could pair output with another proof.
+pub fn settle(pending: Pending, reply: std.json.Value) -> Next fails { Error } {
+    let subject = pending.subject
+    let operation = operation_for(subject, reply)?
+    check_progress(pending.started, operation)?
+    let proof = proof_of(operation)?
+    let exit = match operation.state {
+        "done" | "failed" => 1u8,
+        "blocked" => 3u8,
+        _ => 4u8,
+    }
+    if operation.state == "done" && operation.issue.is_none() && proof is .Some(receipt) &&
+        receipt.oid == subject.oid && (subject.kind != Kind.Cold || receipt.cold) {
+        if subject.kind == Kind.Speculative {
+            return .Inspect { inspection: Inspection {
+                call: read_call("inspect", "oid", subject.oid), operation: reply.clone(),
+                proof: receipt.clone(), json: subject.json,
+            } }
+        }
+        exit = 0
+    }
+    let line = if subject.json { reply.encode() } else {
+        try { ci.factory_text.operation_text(label(subject.kind), reply)? } catch { _ => fail Error.InvalidOperation }
+    }
+    .Finished { report: Report { exit, line: move line } }
+}
+
+/// A speculative proof belongs to this operation. The inspection supplies
+/// decision context only, and need not carry any promoted proof.
+pub fn inspected(inspection: Inspection, revision: std.json.Value) -> Report fails { Error } {
+    if !ci.api.validate_output("inspect", revision.encode()).is_empty() { fail Error.InvalidRevision }
+    let .Some(oid) = revision.get_view("oid") else { fail Error.InvalidRevision }
+    let .Some(epoch) = revision.get_view("epoch") else { fail Error.InvalidRevision }
+    if oid.as_str() != .Some(inspection.proof.oid.clone()) || epoch.as_u64() != .Some(inspection.proof.epoch) {
+        fail Error.MismatchedRevision
+    }
+    let line = if inspection.json {
+        let out = std.json.object()
+        out.push("operation", inspection.operation)
+        out.push("revision", revision)
+        out.finish().encode()
+    } else {
+        let .Some(decision) = revision.get_view("originalDecision") else { fail Error.InvalidRevision }
+        let .Some(kind) = decision.get_view("kind") else { fail Error.InvalidRevision }
+        let .Some(why) = decision.get_view("why") else { fail Error.InvalidRevision }
+        let .Some(name) = kind.as_str_view() else { fail Error.InvalidRevision }
+        let .Some(reason) = why.as_str_view() else { fail Error.InvalidRevision }
+        let short = ci.factory_text.short(.Some(inspection.proof.oid.clone()))
+        let decision = "  Decision  ${ci.factory_text.display(name)} · ${ci.factory_text.display(reason)}"
+        "Speculative check · $short passed (never a safe proof)\n$decision\n  Verify    smithers-ci verify $short --wait"
+    }
+    Report { exit: 0, line: move line }
+}

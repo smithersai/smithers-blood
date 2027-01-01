@@ -1,0 +1,144 @@
+namespace ci.execution.explicit;
+
+test "a comparison cannot borrow authority from another checkout, journal, frozen plan or request" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare-authority", |dir| {
+            let (source, root, tip) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state)?
+            let approval = allow(state, .Cmp, true)?
+            let ask = Request { oid: root.clone(), cold: true, speculative: true, run: 8 }
+            let disabled = Approval {
+                repo: "comparison", line: "main", oid: root.clone(), comparison: approval.comparison.clone(),
+            }
+            assert disabled.isolation == .Disabled && !disabled.allow_promotion
+            assert (try run(db, journal, repo, receipts, state, disabled, ask)) is .Err(e) && e.detail == "comparison:unapproved"
+            for i in 0..13 {
+                let copy = approval.clone()
+                let request = ask.clone()
+                match i {
+                    0 => copy.repo = "another",
+                    1 => copy.line = "other",
+                    2 => copy.oid = tip.clone(),
+                    3 => request.oid = tip.clone(),
+                    4 => request.run = 9007199254740992,
+                    5 => copy.target = "//:other",
+                    6 => copy.comparison.executable = "/bin/sh",
+                    7 => copy.comparison.sha256 = ci.chain.digest("unexpected"),
+                    8 => copy.comparison.actual.name = "../actual.txt",
+                    9 => copy.comparison.actual.sha256 = ci.chain.digest("unexpected"),
+                    10 => copy.comparison.expected.sha256 = ci.chain.digest("unexpected"),
+                    11 => copy.comparison.tool = .Diff,
+                    _ => copy.comparison.expected.name = "ACTUAL.txt",
+                }
+                let detail = if i < 5 { "comparison:unapproved" } else { "comparison:binding" }
+                assert (try run(db, journal, repo, receipts, state, copy, request)) is .Err(e) && e.detail == detail
+            }
+            let other = ci.journal.ready_database("$dir/other")?
+            assert !other.is_empty()
+            assert (try run(db, "$dir/other", repo, receipts, state, approval, ask)) is .Err(e) &&
+                e.detail == "comparison:journal"
+            assert (try run(db, journal, repo, ci.adapters.git.git_dir(repo), state, approval, ask)) is .Err(e) &&
+                e.detail == "comparison:binding"
+            let stale = state.clone()
+            stale.seq += 1
+            assert (try run(db, journal, repo, receipts, stale, approval, ask)) is .Err(e) && e.detail == "comparison:stale"
+            stale.trust = "other"
+            assert (try run(db, journal, repo, receipts, stale, approval, ask)) is .Err(e) && e.detail == "comparison:unapproved"
+            // Even a journal that internally agrees with a changed plan
+            // must match an independent inspection of the approved commit.
+            for i in 0..5 {
+                let changed = state.clone()
+                match i {
+                    0 => changed.spine[0].subject.plan = ci.chain.digest("different-plan"),
+                    1 => changed.spine[0].units[0].inputs = ci.chain.digest("different-unit"),
+                    2 => changed.spine[0].subject.platform = ci.execution.platform()?,
+                    3 => changed.spine[0].subject.graph = ci.chain.digest("different-graph"),
+                    _ => changed.spine[0].subject.env = ci.chain.digest("different-env"),
+                }
+                let store = "$dir/other-$i"
+                let db2 = smithers.sqlite.open(ci.journal.ready_database(store)?, .Writer)?
+                defer smithers.sqlite.close(move db2)?
+                seed(db2, store, changed)?
+                assert (try run(db2, store, repo, receipts, changed, approval, ask)) is .Err(e) &&
+                    e.detail == "comparison:binding"
+            }
+            let empty = smithers.sqlite.prepare(db, "SELECT 1 FROM l1_effect UNION ALL SELECT 1 FROM l1_outbox")?
+            defer smithers.sqlite.finalize(move empty)?
+            assert !smithers.sqlite.next(empty)?
+            assert ci.execution.line.load_line(db, journal, state.lineage)?.safe_head.is_none()
+        })?
+    }
+}
+
+test "replayed evidence must match the entire proof, its original measurement step and the immutable receipt" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare-integrity", |dir| {
+            let (source, root, _) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state)?
+            let approval = allow(state, .Cmp, true)?
+            let ask = Request { oid: root.clone(), cold: true, speculative: true, run: 19 }
+            let green = run(db, journal, repo, receipts, state, approval, ask)?
+            assert green.complete && !green.replayed
+            let row = recorded(db, journal)?
+            let bound = prepare_host(repo, receipts, state, approval, row.request, true)?
+            let changed = green.proof.clone()
+            changed.rows[0].attempt = ci.chain.digest("another-attempt")
+            changed.id = ci.chain.proof.proof_id(changed)?
+            assert changed.id != green.proof.id
+            assert (try authenticate(db, journal, receipts, state, bound, changed)) is .Err(e) && e.detail == "comparison:proof"
+            smithers.sqlite.execute(db, "UPDATE l1_step SET facts = '[]' WHERE facts LIKE '%measurement:%'")?
+            assert (try run(db, journal, repo, receipts, state, approval, ask)) is .Err(e) && e.detail == "comparison:batch"
+            std.sys.Fs.remove("$receipts/receipt-${green.proof.receipt.digest}.json")?
+            assert (try run(db, journal, repo, receipts, state, approval, ask)) is .Err(e) && e.detail == "comparison:receipt"
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert latest.safe_head.is_none() && latest.proofs.is_empty() && latest.incident.is_none()
+        })?
+    }
+}
+
+test "a prior verifier settlement cannot be promoted even when a caller supplies a new run number" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare-settlement", |dir| {
+            let (source, root, _) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state)?
+            let approval = allow(state, .Cmp, true)?
+            approval.allow_promotion = true
+            let ask = Request { oid: root.clone(), cold: false, speculative: false, run: 20 }
+            let wanted = ci.chain.heads.schedule(state)?.requests[0]
+            assert ci.execution.line.claim(db, state.lineage, wanted.key)? == .New
+            assert ci.execution.line.settle(db, state.lineage, wanted.key, "{}")? == "{}"
+            for number in 20u64..22 {
+                ask.run = number
+                assert (try run(db, journal, repo, receipts, state, approval, ask)) is .Err(e) &&
+                    e.detail == "comparison:already_claimed"
+            }
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert latest.safe_head.is_none() && latest.proofs.is_empty() && latest.verifying.is_none()
+            assert ci.execution.line.pending_of(db, state.lineage, [.Measure])?.is_empty()
+        })?
+    }
+}

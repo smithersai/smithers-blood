@@ -1,0 +1,101 @@
+namespace ci.execution.explicit;
+
+// verify_once must consume the exact answer we have already admitted,
+// authenticated and settled. It has no authority to run another job.
+priv layer NoDispatch: ci.execution.verify.Runner {
+    fn measure(state: ci.chain.core.State, request: ci.chain.core.Requested)
+        -> ci.chain.core.Answer fails { ci.execution.line.LineError } {
+        fail ci.execution.line.port(state.lineage, "comparison:unexpected_dispatch")
+    }
+}
+
+priv fn admitted(state: ci.chain.core.State, binding: Binding, reply: ci.chain.core.Answer)
+    -> ci.chain.proof.Proof fails { ci.chain.EncodingError } {
+    let .Measure { subject, .. } = binding.request.demand else { fail ci.chain.EncodingError.Invalid }
+    let expected = ci.chain.evidence.Expected {
+        key: binding.request.key.clone(), subject: subject.clone(), capability: .Measure,
+    }
+    if reply.issuer != ci.execution.issuer { fail ci.chain.EncodingError.Invalid }
+    let .Accepted { body } = ci.chain.evidence.admit(state, expected, reply)? else { fail ci.chain.EncodingError.Invalid }
+    ci.chain.proof.decode_proof(body)?
+}
+
+priv fn confirm(state: ci.chain.core.State, after: ci.chain.core.State, applied: ci.execution.verify.Verification,
+    proof: ci.chain.proof.Proof, complete: bool) -> bool {
+    let oid = proof.subject.oid
+    if applied.oid.value != .Some(oid.clone()) || applied.complete != complete ||
+        after.verifying.is_some() || after.unsafe_head != state.unsafe_head || after.seq != state.seq ||
+        after.epoch != state.epoch || after.head_lock.is_some() { return false }
+    if !complete {
+        return applied.outcome == .Diverged && after.safe_head == state.safe_head &&
+            after.incident.is_some() && after.proofs == state.proofs
+    }
+    let .Some(anchor) = after.safe_head else { return false }
+    applied.outcome == .Verified && after.incident.is_none() && anchor.oid == oid && anchor.proof == proof.id &&
+        anchor.tree == proof.subject.tree && anchor.epoch == state.epoch && anchor.seq == state.seq &&
+        !after.revoked.contains(proof.id)
+}
+
+priv fn reserve(db: smithers.sqlite.Connection, lineage: str, key: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { ci.execution.line.LineError } {
+    if !(ci.execution.line.claim(db, lineage, key)? is .New) {
+        fail ci.execution.line.port(lineage, "comparison:already_claimed")
+    }
+}
+
+priv fn promote_tip(db: smithers.sqlite.Connection, directory: str, repo: ci.adapters.git.Repository, receipts: str,
+    state: ci.chain.core.State, approval: Approval, request: Request) -> Measurement
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Host }
+    fails { ci.execution.line.LineError } {
+    let lineage = state.lineage
+    let schedule = try { ci.chain.heads.schedule(state)? }
+        catch { _ => fail ci.execution.line.port(lineage, "comparison:schedule") }
+    if schedule.requests.len() != 1 { fail ci.execution.line.port(lineage, "comparison:no_request") }
+    let pending = schedule.state
+    let wanted = schedule.requests[0]
+    if ci.execution.verify.expected_request(pending)? != wanted {
+        fail ci.execution.line.port(lineage, "comparison:not_pending")
+    }
+    let binding = prepare_host(repo, receipts, state, approval, wanted, request.cold)?
+    // The verifier key includes the scheduled sequence. The outer run
+    // number is a separate, one-shot operation on this lineage.
+    let operation = try { ci.chain.canonical_digest(("ci/explicit/verify", lineage.clone(), request.run))? }
+        catch { _ => fail ci.execution.line.port(lineage, "comparison:operation") }
+    unchanged(db, directory, state)?
+    reserve(db, lineage, operation)?
+    reserve(db, lineage, wanted.key)?
+    ci.execution.line.commit_step(db, directory, state, ci.chain.core.Transition {
+        state: pending.clone(), requests: schedule.requests.clone(), facts: ["scheduled"],
+    })?
+    unchanged(db, directory, pending)?
+    if ci.execution.verify.pending_request(db, pending)? != wanted {
+        fail ci.execution.line.port(lineage, "comparison:pending_changed")
+    }
+    let options = ci.execution.runner.Options { issuer: ci.execution.issuer, platform: binding.permit.platform.clone() }
+    let answer = provide {
+        BoundEngine(authority(repo, receipts, binding)),
+        ci.execution.runner.LookupSink.Journal(directory.clone()),
+        ci.execution.runner.BuildRunner(repo.clone(), move options),
+    } {
+        ci.execution.verify.Runner.measure(pending, wanted)?
+    }
+    let proof = try { admitted(pending, binding, answer)? }
+        catch { _ => fail ci.execution.line.port(lineage, "comparison:answer") }
+    let complete = authenticate(db, directory, receipts, pending, binding, proof)?
+    unchanged(db, directory, pending)?
+    let wire = std.json.encode(answer)
+    if ci.execution.line.settle(db, lineage, wanted.key, wire)? != wire {
+        fail ci.execution.line.port(lineage, "comparison:settlement")
+    }
+    let verified = provide { NoDispatch } { ci.execution.verify.verify_once(db, directory, lineage)? }
+    let after = ci.execution.line.load_line(db, directory, lineage)?
+    if !confirm(state, after, verified, proof, complete) { fail ci.execution.line.port(lineage, "comparison:outcome") }
+    let identity = std.json.encode((wanted.key.clone(), proof.id.clone()))
+    if ci.execution.line.settle(db, lineage, operation, identity)? != identity {
+        fail ci.execution.line.port(lineage, "comparison:operation_changed")
+    }
+    Measurement {
+        key: wanted.key.clone(), proof: move proof, complete, cold: request.cold,
+        speculative: false, promoted: complete, replayed: false,
+    }
+}

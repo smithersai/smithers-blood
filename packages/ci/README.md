@@ -4,6 +4,8 @@ For an OpenCode pull request, start with [the selector](../../docs/opencode.md).
 
 For a local Git branch, start with [the factory CLI](local/CLI.md). It inspects the committed tree and records its history in a private directory. `check --unsafe` previews the decision and exits 3 when no tests ran. An unconfigured `verify` reports `build_unavailable`.
 
+To see the CLI actually measure a commit, run the [trusted comparison demo](../../examples/ci/comparison/README.md). Its [Blood runner](local/CHECK.md) accepts two known fixture commits. The demo exercises a real pass, a real failure and recovery after two interrupted writes.
+
 ## Follow one check
 
 The [real comparison test](execution/explicit/src/engine_tests.blood) creates two commits in a private fixture. A native tool compares two files at the first commit. The verifier accepts the proof. The next commit changes one file. Its failure opens an incident and leaves the safe head on the original commit. The [speculative test](execution/explicit/src/audit_tests.blood) exercises the same tools without moving a head or starting a repair. The [measurement view](local/README.md#show-actual-attempts) keeps the audit result separate from the proof that established the safe head.

@@ -1,0 +1,90 @@
+namespace ci.execution.explicit;
+
+// A settled audit need not call the installed engine again. Check the
+// original immutable receipt against this approval, not just its effect key.
+priv fn receipt_run(receipts: str, binding: Binding, digest: str) -> ci.execution.runner.Run
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, ci.execution.runner.Failure, ci.chain.EncodingError } {
+    if !ci.chain.proof.is_resolved_digest(digest) { fail ci.chain.EncodingError.Invalid }
+    let spec = binding.spec
+    let text = serialize(spec)?
+    let request = ci.chain.digest(text)
+    verify_file("$receipts/workspace-$request.json", text)?
+    verify_file("$receipts/claimed-${ci.chain.digest(spec.key)}", request)?
+    let path = "$receipts/receipt-$digest.json"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 8192)?.into_str()?
+    let receipt = ci.chain.decode_wire<Receipt>(raw)?
+    let same = spec.comparison.expected.sha256 == spec.comparison.actual.sha256
+    if receipt.version != 1 || receipt.request != request || receipt.session != ci.chain.digest("explicit-v1:$request") ||
+        receipt.action != binding.action || receipt.exit != (if same { 0 } else { 1 }) ||
+        receipt.elapsed_ms > 9007199254740991 || receipt.stderr_sha256 != ci.chain.digest("") ||
+        !ci.chain.proof.is_resolved_digest(receipt.stdout_sha256) ||
+        (receipt.stdout_sha256 == ci.chain.digest("")) != (same || spec.comparison.tool == .Cmp) ||
+        ci.chain.digest(raw) != digest || serialize(receipt)? != raw { fail ci.chain.EncodingError.Invalid }
+    verify_file(path, raw)?
+    run_from_receipt(spec, receipt, digest)
+}
+
+// Explicit comparisons emit no cache records. Their one measurement step
+// references the exact runner batch and leaves the scheduled state intact.
+// Do not use the latest measurement, which can be for a different request.
+priv fn stored_batch(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State,
+    binding: Binding, move engine: ci.execution.runner.Run) -> ci.execution.runner.Batch
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, std.Malformed, smithers.sqlite.Error, ci.journal.Error, ci.chain.EncodingError } {
+    let expected = ci.execution.runner.Batch {
+        lineage: state.lineage.clone(), request: binding.request.clone(), catastrophic: state.cache.catastrophic,
+        evidence: move engine.evidence, generation: .None, records: [],
+    }
+    let bytes = std.json.encode(expected)
+    let digest = ci.chain.digest(bytes)
+    let facts: Vec<str> = ["measurement:$digest"]
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT 1 FROM l1_step s JOIN l1_blob b ON b.digest = ? AND b.bytes = ?
+         WHERE s.lineage = ? AND s.before = ? AND s.after = s.before AND s.facts = ?
+           AND s.verdict IS NULL AND s.decision IS NULL LIMIT 2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(digest.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(bytes.len()))?
+    smithers.sqlite.bind_text(stmt, 3, .Some(state.lineage.clone()))?
+    smithers.sqlite.bind_text(stmt, 4, .Some(ci.chain.core.state_digest(state)?))?
+    smithers.sqlite.bind_text(stmt, 5, .Some(std.json.encode(facts)))?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.next(stmt)? { fail ci.chain.EncodingError.Invalid }
+    let .Some(blob) = ci.journal.get_blob(directory, digest)? else { fail ci.chain.EncodingError.Invalid }
+    let raw = blob.into_str()?
+    if raw != bytes { fail ci.chain.EncodingError.Invalid }
+    ci.chain.decode_wire<ci.execution.runner.Batch>(raw)?
+}
+
+priv fn exact_proof(state: ci.chain.core.State, binding: Binding, batch: ci.execution.runner.Batch,
+    proof: ci.chain.proof.Proof) -> bool fails { ci.chain.EncodingError } {
+    let .Some(current) = ci.chain.heads.current_for(state, binding.permit.oid) else { fail ci.chain.EncodingError.Invalid }
+    let required: Vec<str> = []
+    for item in ci.chain.obligations.required_of(current.obligations) { required.push(item.id.clone()) }
+    let observed = Map.new<str, str>()
+    observed.insert(binding.unit.clone(), binding.observed.clone())
+    let expected = ci.adapters.build.proof_of(batch.evidence, ci.adapters.build.ProofContext {
+        subject: current.subject.clone(), units: current.units.clone(), required: move required,
+        issuer: ci.execution.issuer, issued_seq: state.seq, fresh: !binding.permit.cache,
+        observed: move observed, proofs: current.admissible.clone(),
+    })?
+    if proof != expected { fail ci.chain.EncodingError.Invalid }
+    let denials = ci.chain.proof.denials(proof, current)?
+    if denials.is_empty() != batch.evidence.ok { fail ci.chain.EncodingError.Invalid }
+    for denial in denials {
+        if !(denial.condition is .ReceiptOkExitZero | .AdmissibleRows | .FreshMeansFresh) { fail ci.chain.EncodingError.Invalid }
+    }
+    denials.is_empty()
+}
+
+priv fn authenticate(db: smithers.sqlite.Connection, directory: str, receipts: str, state: ci.chain.core.State,
+    binding: Binding, proof: ci.chain.proof.Proof) -> bool
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.line.LineError } {
+    let engine = try { receipt_run(receipts, binding, proof.receipt.digest)? }
+        catch { _ => fail ci.execution.line.port(state.lineage, "comparison:receipt") }
+    let batch = try { stored_batch(db, directory, state, binding, move engine)? }
+        catch { _ => fail ci.execution.line.port(state.lineage, "comparison:batch") }
+    try { exact_proof(state, binding, batch, proof)? }
+        catch { _ => fail ci.execution.line.port(state.lineage, "comparison:proof") }
+}

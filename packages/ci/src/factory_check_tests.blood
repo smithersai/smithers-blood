@@ -1,0 +1,267 @@
+namespace ci.factory_check;
+
+priv const head: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const other: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn request(args: Vec<str>, oid: str = head) -> Plan fails { ci.factory_args.Usage } {
+    let .Some(command) = route(args)? else { fail ci.factory_args.Usage { message: "Expected verification." } }
+    plan(command, ci.factory_args.Context { resolved_oid: .Some(oid.clone()), current_rev: 11, random_key: "replay" })?
+}
+
+priv fn wire<T: std.Json>(value: T) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(std.json.encode(value))?
+}
+
+priv fn receipt(oid: str, cold: bool, required: u64 = 3) -> std.json.Value fails { std.json.Bad } {
+    wire(ci.factory.projection.Proof {
+        id: "receipt", oid: oid.clone(), epoch: 2, verified_at: "2026-01-01T00:00:00.000Z", cold,
+        plan: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        counts: ci.factory.projection.Counts {
+            required, passed_fresh: if cold { 3 } else { 2 }, reused: if cold { 0 } else { 1 },
+            failed: 0, incomplete: 0,
+        },
+    })?
+}
+
+priv fn operation(state: str, oid: str = head, proof: Option<std.json.Value> = .None, seq: u64 = 9)
+    -> ci.factory.commands.Operation fails { std.json.Bad } {
+    let issue: Option<std.json.Value> = match state {
+        "blocked" => .Some(std.json.Value.parse(r#"{"code":"no_checks","message":"No checks.","remedy":"Add a test."}"#)?),
+        "failed" => .Some(std.json.Value.parse(r#"{"code":"failed_check","message":"Test failed.","remedy":"Fix it."}"#)?),
+        _ => .None,
+    }
+    ci.factory.commands.Operation {
+        id: "op_1", key: "replay", rev: 11, seq, oid: .Some(oid.clone()), state: state.clone(),
+        issue: move issue, proof: proof.clone(),
+    }
+}
+
+priv fn detail() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{
+        "oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":2,"stepId":"step","parents":[],
+        "originalDecision":{"id":"dec","stepId":"step","epoch":2,"at":"2026-01-01T00:00:00.000Z",
+            "kind":"full_only","reason":"ordinary","model":null,"why":"全量 🩸"},
+        "verification":"not_requested","proof":null,"includedIn":null,
+        "counts":{"required":3,"passedFresh":2,"reused":1,"failed":0,"incomplete":0},
+        "checks":{"items":[],"next":null,"asOf":9},"blockers":[],"repair":null,"replacement":null,
+        "reproduceCmd":"smithers-ci verify HEAD --wait"
+    }"#)?
+}
+
+test "trusted speculative check targets verify at checkout HEAD" {
+    let .Some(command) = route(["--json", "check", "--unsafe"])? else { fail Error.InvalidOperation }
+    assert command.revision_to_resolve == .Some("HEAD")
+    assert (try plan(command, ci.factory_args.Context { random_key: "fresh" })).is_err()
+    let target = request(["--rev", "3", "check", "--key", "fresh", "--unsafe"])?
+    assert target.call.method == "verify"
+    assert target.call.input.encode() == r#"{"key":"fresh","rev":3,"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","speculative":true}"#
+    let .Some(named) = route(["verify", "topic", "--wait"])? else { fail Error.InvalidOperation }
+    let .Some(literal) = route(["verify", other, "--cold"])? else { fail Error.InvalidOperation }
+    assert named.revision_to_resolve == .Some("topic") && literal.revision_to_resolve.is_none()
+    assert request(["verify", other, "--cold"])?.call.input.encode() ==
+        r#"{"key":"replay","rev":11,"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cold":true}"#
+    assert (try request(["check", "--unsafe"], "bad")).is_err()
+}
+
+test "bare checks and other commands stay on the preview path and malformed flags never opt in" {
+    assert route(["check"])?.is_none()
+    assert route(["--json", "check", "--repo=--unsafe"])?.is_none()
+    assert route(["sync"])?.is_none() && route(["inspect"])?.is_none()
+    assert (try route(["verify", "--unsafe"])).is_err()
+    assert (try route(["check", "--unsafe", "--cold"])).is_err()
+    assert (try route(["check", "--unsafe", "--unsafe"])).is_err()
+    assert (try route(["check", "--unsafe=false"])).is_err()
+    assert (try route(["check", "--repo", "--unsafe"])).is_err()
+    let fallback = ci.factory_args.parse(["check", "--unsafe"])?
+    assert ci.factory_args.build(fallback, ci.factory_args.Context { random_key: "fresh" })?.method == "sync"
+}
+
+test "trusted verification cannot exit zero if drain leaves an accepted operation" {
+    let started = wire(operation("accepted")?)?
+    let pending = after_start(request(["verify"])?, started)?
+    let .Finished { report } = settle(pending, started)? else { fail Error.InvalidOperation }
+    assert report.exit == 4 && report.line == "Verification (op_1 · accepted) · aaaaaaaa"
+}
+
+// Reproduce the complete request and reply transcript from the unmodified
+// ab9230be dispatch and renderers. See ../test/check_reference.ts.
+test "ninety speculative, warm and cold command transcripts match FactoryCli" {
+    let commands: Vec<Vec<str>> = [
+        ["check", "--unsafe"], ["verify"], ["verify", "HEAD", "--cold", "--wait"], ["verify", other], ["verify", "branch"],
+    ]
+    let revision = detail()?
+    let rows: Vec<Vec<str>> = []
+    for i in 0..commands.len() {
+        let oid = if i >= 3 { other } else { head }
+        let wrong = if oid == head { other } else { head }
+        for json in [false, true] {
+            let args = commands[i].clone()
+            if json { args.push("--json") }
+            let start = request(args, oid)?
+            let pending = after_start(start, wire(operation("accepted", oid, .None, 7)?)?)?
+            assert start.call.method == "verify" && pending.call.method == "operation"
+            for state in ["accepted", "running", "done", "failed", "blocked", "unknown"] {
+                let proofs: Vec<Option<std.json.Value>> = [.None]
+                if state == "done" {
+                    proofs.push(.Some(receipt(oid, false)?))
+                    proofs.push(.Some(receipt(oid, true)?))
+                    proofs.push(.Some(receipt(wrong, false)?))
+                }
+                for proof in proofs {
+                    let reply = wire(operation(state, oid, proof)?)?
+                    let query = ""
+                    let output = match settle(pending, reply)? {
+                        .Finished { report } => report.clone(),
+                        .Inspect { inspection } => {
+                            assert inspection.call.method == "inspect"
+                            query = inspection.call.input.encode()
+                            inspected(inspection, revision)?
+                        },
+                    }
+                    rows.push([start.call.input.encode(), pending.call.input.encode(), move query, "${output.exit}", output.line.clone()])
+                }
+            }
+        }
+    }
+    assert rows.len() == 90
+    assert ci.chain.digest(std.json.encode(rows)) == "a9e40b099b0c4636d89b138510e247f44b8688912987adbb55b7b32bc827cb27"
+}
+
+test "a settlement cannot borrow the identity of another or an earlier operation" {
+    let plan = request(["verify"])?
+    let running = wire(operation("running")?)?
+    let pending = after_start(plan, running)?
+    let original = operation("done", head, .Some(receipt(head, true)?), 10)?
+    let reply = wire(original)?
+    let .Finished { report } = settle(pending, reply)? else { fail Error.InvalidOperation }
+    assert report.exit == 0
+    let replay = after_start(plan, reply)?
+    let .Finished { report: repeated } = settle(replay, reply)? else { fail Error.InvalidOperation }
+    assert repeated == report
+
+    let bad = original.clone()
+    bad.id = "op_2"
+    let switched = wire(bad)?
+    assert (try settle(pending, switched)) is .Err(.MismatchedOperation)
+    for i in 0..3 {
+        bad = original.clone()
+        if i == 0 { bad.key = "different" }
+        if i == 1 { bad.rev = 10 }
+        if i == 2 { bad.oid = .Some(other) }
+        let substituted = wire(bad)?
+        assert (try after_start(plan, substituted)) is .Err(.MismatchedOperation)
+        assert (try settle(pending, substituted)) is .Err(.MismatchedOperation)
+    }
+    bad = original.clone()
+    bad.seq = 9
+    let rewritten = wire(bad)?
+    assert (try settle(pending, rewritten)) is .Err(.StaleOperation)
+    bad.seq = 8
+    let stale = wire(bad)?
+    assert (try settle(pending, stale)) is .Err(.StaleOperation)
+    let reversed = wire(operation("accepted", head, .None, 10)?)?
+    assert (try settle(pending, reversed)) is .Err(.StaleOperation)
+    bad.seq = 11
+    bad.proof = .Some(receipt(head, false)?)
+    let changed = wire(bad)?
+    assert (try settle(replay, changed)) is .Err(.StaleOperation)
+    let partial = wire(operation("done", head, .Some(receipt(head, false, 4)?), 10)?)?
+    assert (try settle(pending, partial)) is .Err(.InvalidOperation)
+    assert (try after_start(plan, .Null)) is .Err(.InvalidOperation)
+    assert (try settle(pending, .Null)) is .Err(.InvalidOperation)
+}
+
+test "speculative success binds inspection to the measured epoch and escapes unsafe terminal text" {
+    let reply = wire(operation("done", head, .Some(receipt(head, false)?))?)?
+    let pending = after_start(request(["check", "--unsafe"])?, reply)?
+    let .Inspect { inspection } = settle(pending, reply)? else { fail Error.InvalidOperation }
+    let original = detail()?.encode()
+    let wrong_oid = std.json.Value.parse(original.replace(head, other))?
+    let wrong_epoch = std.json.Value.parse(original.replace(r#""epoch":2"#, r#""epoch":3"#))?
+    assert (try inspected(inspection, wrong_oid)) is .Err(.MismatchedRevision)
+    assert (try inspected(inspection, wrong_epoch)) is .Err(.MismatchedRevision)
+    assert (try inspected(inspection, .Null)) is .Err(.InvalidRevision)
+    let message = std.json.Value.parse(original.replace("全量 🩸", r#"a\n\u001b[2J\u202e"#))?
+    let report = inspected(inspection, message)?
+    assert report.exit == 0 && report.line.contains(r#"a\u000a\u001b[2J\u202e"#)
+    assert !report.line.contains("\u{1b}") && report.line.contains("never a safe proof")
+}
+
+test "factory enforces grants and same key replay without dispatching a second speculative job" {
+    let check = request(["check", "--unsafe", "--rev=0", "--json"])?
+    let input = check.call.input.encode()
+    let status = std.json.Value.parse(r#"{"repo":"orchard-press","line":"main","epoch":2}"#)?
+    let view = ci.factory.commands.View { status: move status, revisions: [detail()?] }
+    let store = ci.factory.commands.open_store(ci.factory.initial_settings(), view)
+    let actor = ci.factory.commands.Principal { id: "local", scopes: ["read"] }
+    let refused = ci.factory.commands.execute(store, actor, check.call.method, input, 100, "r1")
+    assert refused.dispatch.is_none() && refused.outcome.error is .Some(error) && error.code == "denied"
+    actor.scopes.push("run")
+    let accepted = ci.factory.commands.execute(store, actor, check.call.method, input, 101, "r2")
+    let .Some(job) = accepted.dispatch else { fail Error.InvalidOperation }
+    assert job.method == "verify" && job.input.encode() == input
+    let .Some(value) = accepted.outcome.value else { fail Error.InvalidOperation }
+    let pending = after_start(check, value)?
+    let update = ci.factory.commands.OperationUpdate {
+        state: .Some("done"), proof: .Some(.Some(receipt(head, false)?)),
+    }
+    let .Some(done) = ci.factory.commands.settle_operation(accepted.store, job.operation, update, 102)
+        else { fail Error.InvalidOperation }
+    let replay = ci.factory.commands.execute(done, actor, check.call.method, input, 103, "r3")
+    assert replay.dispatch.is_none() && replay.outcome.replayed == .Some(true)
+    let .Some(replayed) = replay.outcome.value else { fail Error.InvalidOperation }
+    let repeated = after_start(check, replayed)?
+    let settled = ci.factory.commands.read(done, actor, pending.call.method, pending.call.input, "r4")?
+    let .Inspect { inspection } = settle(pending, settled)? else { fail Error.InvalidOperation }
+    let .Inspect { inspection: again } = settle(repeated, settled)? else { fail Error.InvalidOperation }
+    let detail = ci.factory.commands.read(done, actor, inspection.call.method, inspection.call.input, "r5")?
+    let report = inspected(inspection, detail)?
+    assert report.exit == 0 && report == inspected(again, detail)?
+    let changed = request(["verify", "--rev=0"])?
+    let conflict = ci.factory.commands.execute(done, actor, changed.call.method, changed.call.input.encode(), 104, "r6")
+    assert conflict.dispatch.is_none() && conflict.outcome.error is .Some(error) && error.code == "conflict"
+}
+
+test "recovery looks up the verify key and revision and never borrows an interrupted sync key" {
+    let .Some(command) = route(["check", "--unsafe"])? else { fail Error.InvalidOperation }
+    let method = command.parsed.method
+    assert method == "verify" && command.parsed.revision_to_resolve == .Some("HEAD")
+    let start = request(["check", "--unsafe"])?
+    let origin = ci.chain.digest("checkout")
+    let actor = ci.factory.commands.Principal { id: "local", scopes: ["read", "run"] }
+    let row = ci.local.LineRecord {
+        preferences: ci.factory.Preferences {}, rev: 11, hint: .None, attached_at: .Some(0), detached_at: .None,
+        requests: [], log: ci.factory.events.empty_log(), facts: ci.local.empty_facts(0)?,
+    }
+    let status = std.json.Value.parse(r#"{"repo":"orchard-press","line":"main","epoch":2}"#)?
+    let view = ci.factory.commands.View { status: move status }
+    let accepted = ci.local.exchange(row, view, ci.local.Call {
+        principal: actor.clone(), method: method.clone(), input: start.call.input.encode(),
+        request: "r1", origin: .Some(origin.clone()),
+    }, 1)?
+    let .Some(record) = accepted.record else { fail Error.InvalidOperation }
+    let .Some(job) = accepted.result.dispatch else { fail Error.InvalidOperation }
+    let saved = record.clone()
+    saved.rev = 12
+    // exchange only owns the command request. The host owns the pending
+    // checkpoint. Supply both possible methods to exercise recovery.
+    let facts = ci.local.facts_of(saved)?
+    facts.origin = .Some(origin.clone())
+    for name in ["sync", "verify"] {
+        facts.pending = .Some(ci.local.Pending {
+            operation: job.operation.clone(), method: name.clone(), target: head, base: .None, history: .None,
+        })
+        saved.facts = wire(facts)?
+        let recovered = ci.local.pending_key(saved, origin, actor.id, method, 2)?
+        if name == "sync" { assert recovered.is_none(); continue }
+        let .Some(key) = recovered else { fail Error.InvalidOperation }
+        assert key == "replay"
+        assert ci.local.pending_key(saved, origin, "another", method, 2)?.is_none()
+        let rev = ci.local.request_rev(saved, actor.id, method, key, 2)?
+        assert rev == 11
+        let retried = plan(command, ci.factory_args.Context {
+            current_rev: rev, random_key: key.clone(), resolved_oid: .Some(head),
+        })?
+        assert retried.call.input.encode() == start.call.input.encode()
+    }
+}

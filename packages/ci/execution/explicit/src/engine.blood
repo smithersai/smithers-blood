@@ -84,21 +84,34 @@ priv fn record(directory: str, spec: Workspace, request: str, action: str, resul
     let text = serialize(receipt)?
     let digest = ci.chain.digest(text)
     publish(directory, "$directory/receipt-$digest.json", text)?
+    run_from_receipt(spec, receipt, digest)
+}
+
+// Reuse the exact wire shape when comparing the immutable on-disk
+// receipt with a recorded runner batch. This helper performs no writes.
+priv fn run_from_receipt(spec: Workspace, receipt: Receipt, digest: str) -> ci.execution.runner.Run {
+    let ok = receipt.exit == 0
     let target = ci.adapters.build.TargetExecutionEvidence {
         label: spec.target.clone(), rule: "coarse", run_status: if ok { .Ran } else { .Failed },
         status: if ok { .PassedFresh } else { .Failed }, fresh: ok,
-        key: action.clone(), planned_key: action.clone(), inputs: spec.inputs.clone(),
-        dependencies: [], duration_ms: result.elapsed_ms.to_f64(),
+        key: receipt.action.clone(), planned_key: receipt.action.clone(), inputs: spec.inputs.clone(),
+        dependencies: [], duration_ms: receipt.elapsed_ms.to_f64(),
         outputs: ci.chain.graph.Nullable { value: .None }, witness: ci.chain.graph.Nullable { value: .None },
     }
     let evidence = ci.adapters.build.ExecutionEvidence {
-        version: 1, session: move session, request: request.clone(), verb: "test",
+        version: 1, session: receipt.session.clone(), request: receipt.request.clone(), verb: "test",
         patterns: [spec.target.clone()], cold: true, cache_reads: .Some(0),
-        ok, receipt: move digest, targets: [move target], lookups: [],
+        ok, receipt: digest.clone(), targets: [move target], lookups: [],
     }
     ci.execution.runner.Run {
         key: spec.key.clone(), graph_digest: spec.graph.clone(), evidence: move evidence, generation: .None,
     }
+}
+
+// Stable across retries, equivalent commits and changes in cache mode.
+priv fn action_of(job: ci.execution.runner.Job, spec: Workspace) -> str fails { ci.execution.runner.Failure } {
+    ci.chain.digest(serialize(("explicit-v1", spec.platform.clone(),
+        job.graph.units[0].clone(), spec.comparison.clone()))?)
 }
 
 priv fn execute(repo: ci.adapters.git.Repository, directory: str, permit: Permit,
@@ -115,9 +128,7 @@ priv fn execute(repo: ci.adapters.git.Repository, directory: str, permit: Permit
     }
     let before = pin(repo, directory, job, spec)?
     verify_file(file, text)?
-    // Stable across retries, equivalent commits and changes in cache mode.
-    let action = ci.chain.digest(serialize(("explicit-v1", spec.platform.clone(),
-        job.graph.units[0].clone(), spec.comparison.clone()))?)
+    let action = action_of(job, spec)?
     publish(directory, "$directory/claimed-${ci.chain.digest(job.key)}", digest)?
     let result = std.sys.run_bytes(command(spec, job.checkout), 65536)?
     if pin(repo, directory, job, spec)? != before { fail ci.execution.runner.Failure.Lost }
@@ -125,24 +136,34 @@ priv fn execute(repo: ci.adapters.git.Repository, directory: str, permit: Permit
     record(directory, spec, digest, action, result)?
 }
 
+priv fn installed_discover(repo: ci.adapters.git.Repository, directory: str, permit: Permit, job: ci.execution.runner.Job)
+    -> ci.execution.runner.Discovery needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ci.execution.runner.Failure } {
+    try { discover_at(repo, directory, permit, job)? } catch {
+        std.sys.IoError { .. } => fail ci.execution.runner.Failure.Unavailable,
+        ci.adapters.git.Error { .. } | ci.adapters.observation.Error { .. } => fail ci.execution.runner.Failure.Lost,
+        _ => ?,
+    }
+}
+
+priv fn installed_run(repo: ci.adapters.git.Repository, directory: str, permit: Permit, job: ci.execution.runner.Job,
+    request: ci.adapters.build.SynthesizedRequest) -> ci.execution.runner.Run
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ci.execution.runner.Failure } {
+    try { execute(repo, directory, permit, job, request)? } catch {
+        std.sys.IoError { .. } => fail ci.execution.runner.Failure.Unavailable,
+        ci.adapters.git.Error { .. } | ci.adapters.observation.Error { .. } => fail ci.execution.runner.Failure.Lost,
+        _ => ?,
+    }
+}
+
 /// Opt in for one approved request on an isolated trusted machine.
 /// The caller holds an exclusive lease on the private scratch parent.
 pub layer Installed(move repo: ci.adapters.git.Repository, move directory: str, move permit: Permit):
     ci.execution.runner.Engine needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     fn discover(job: ci.execution.runner.Job) -> ci.execution.runner.Discovery fails { ci.execution.runner.Failure } {
-        try { discover_at(repo, directory, permit, job)? } catch {
-            std.sys.IoError { .. } => fail ci.execution.runner.Failure.Unavailable,
-            ci.adapters.git.Error { .. } | ci.adapters.observation.Error { .. } => fail ci.execution.runner.Failure.Lost,
-            _ => ?,
-        }
+        installed_discover(repo, directory, permit, job)?
     }
-
     fn run_with_evidence(job: ci.execution.runner.Job, request: ci.adapters.build.SynthesizedRequest)
         -> ci.execution.runner.Run fails { ci.execution.runner.Failure } {
-        try { execute(repo, directory, permit, job, request)? } catch {
-            std.sys.IoError { .. } => fail ci.execution.runner.Failure.Unavailable,
-            ci.adapters.git.Error { .. } | ci.adapters.observation.Error { .. } => fail ci.execution.runner.Failure.Lost,
-            _ => ?,
-        }
+        installed_run(repo, directory, permit, job, request)?
     }
 }
