@@ -1,0 +1,163 @@
+namespace smithers.build;
+
+priv fn outside(root: str, path: str) -> bool {
+    root != "/" && path != root && !path.starts_with("$root/")
+}
+
+priv fn tool(name: str, root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused, std.sys.IoError } {
+    let .Some(found) = std.sys.which(name, .BinaryOnly) else { fail Refused { message: "Cannot find $name on PATH." } }
+    let program = std.sys.Fs.resolve(found)?
+    if !outside(root, program) || !(std.sys.Fs.lstat(program)?.kind is .File) {
+        fail Refused { message: "Use a trusted $name installation outside the checkout." }
+    }
+    move program
+}
+
+priv fn executable_digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let hasher = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Fs.read_some(fd, mut buffer)? != 0 {
+        hasher.update(buffer.view_of())
+        buffer.clear()
+    }
+    let bytes = hasher.finish()
+    let hex = ""
+    std.enc.push_hex(mut hex, bytes, 32)
+    move hex
+}
+
+priv fn version(text: str) -> Option<Vec<u64>> {
+    let parts = text.split("+")[0].split(".")
+    if parts.len() != 3 { return .None }
+    let parsed: Vec<u64> = []
+    for part in parts {
+        let n = try { std.num.parse_u64(part)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        parsed.push(n)
+    }
+    .Some(move parsed)
+}
+
+priv fn compatible(actual: str, minimum: str) -> bool {
+    let .Some(found) = version(actual) else { return false }
+    let .Some(required) = version(minimum) else { return false }
+    for i in 0..3 {
+        if found[i] != required[i] { return found[i] > required[i] }
+    }
+    true
+}
+
+priv fn cache_store(root: str, chosen: str) -> str needs { std.sys.Fs, std.sys.Env }
+    fails { Refused, std.sys.IoError } {
+    let requested = if chosen.is_empty() {
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail Refused { message: "Specify --cache-dir." } }
+        std.path.join(home, ".cache/smithers-blood")
+    } else { chosen.clone() }
+    let base = std.sys.Fs.resolve(requested)?
+    if !outside(root, base) || (std.sys.Fs.exists(requested)? && !(std.sys.Fs.lstat(requested)?.kind is .Dir)) {
+        fail Refused { message: "Use a trusted cache directory outside the checkout." }
+    }
+    std.sys.Fs.make_dir_all(base)?
+    let store = std.path.join(base, "bun-v1-${digest(root)}")
+    if !std.sys.Fs.exists(store)? { std.sys.Fs.create_dir_mode(store, 0o700)? }
+    let stat = std.sys.Fs.lstat(store)?
+    if !(stat.kind is .Dir) || std.sys.Fs.resolve(store)? != store || stat.mode & 0o077u16 != 0 {
+        fail Refused { message: "Expected a private cache directory at $store" }
+    }
+    move store
+}
+
+/// An empty cache path selects the host default, None disables all cache I/O.
+pub fn open(workspace: targets.bun.Workspace, cache: Option<str>) -> Session
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let temp = std.sys.Fs.resolve(std.sys.temp_dir())?
+    if !outside(root, temp) { fail Refused { message: "TMPDIR must be outside the checkout." } }
+    let program = tool("bun", root)?
+    let cmd = std.sys.command(program)
+    cmd.args = ["--revision"]
+    cmd.env = .Some(workspace.environment.clone())
+    cmd.cwd = temp.clone()
+    cmd.timeout_ns = 5000000000
+    let output = std.sys.Process.run_status(cmd)?
+    let revision = output.stdout.trim()
+    if !(output.status is .Code(0)) || output.timed_out || !compatible(revision, workspace.minimum_bun) {
+        fail Refused { message: "Bun ${workspace.minimum_bun} or newer is required." }
+    }
+    let arch = match std.os.host_arch() {
+        .Some(.Aarch64) => "aarch64", .Some(.X86_64) => "x86_64",
+        .None => fail Refused { message: "Unknown host architecture." },
+    }
+    let binary_stat = std.sys.Fs.stat(program)?
+    let runtime = Runtime {
+        program: program.clone(), revision, digest: executable_digest(program)?, platform: "${std.os.target()}/$arch",
+    }
+    Session { root: move root, workspace: workspace.clone(), runtime: move runtime, temp: move temp, cache: cache.clone(), binary_stat }
+}
+
+/// Use the exact bytes hashed for this key, with no repository hooks,
+/// configuration, preloads, dependencies or environment files in the workdir.
+/// This is input staging, not an OS sandbox. Only run trusted test code.
+priv fn execute(session: Session, row: Snapshot) -> u8
+    needs { std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, Refused } {
+    let stage = std.path.join(session.temp, "smithers-bun-${std.Uuid.v4()?.text()}")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    defer std.sys.Fs.remove_tree(stage)?
+    for i in 0..row.files.len() {
+        let path = std.path.join(stage, row.target.data[i])
+        let parent = try { std.path.parent(path)? } catch { _ => fail Refused { message: "Invalid staging path" } }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(path, std.bytes.of_str(row.files[i]))?
+    }
+    let environment = session.workspace.environment.clone()
+    environment.push("HOME=$stage")
+    environment.push("TMPDIR=$stage")
+    platform_node.stream(session.runtime.program, stage, row.target.argv(), [], environment)?
+}
+
+priv struct Revision { id: str, dirty: bool, runtime: std.sys.Stat }
+
+priv fn git(program: str, root: str, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["LANG=C", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.args = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 5000000000
+    let output = std.sys.Process.run_status(cmd)?
+    if !(output.status is .Code(0)) || output.timed_out { fail Refused { message: "Cannot read Git revision." } }
+    move output.stdout
+}
+
+// Dirty means a declared input differs from the exact commit in the receipt.
+// No working-tree filter or repository-supplied diff command is evaluated.
+priv fn identify(session: Session, rows: Vec<Snapshot>) -> Revision
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let runtime = std.sys.Fs.stat(session.runtime.program)?
+    if !std.sys.Fs.exists(std.path.join(session.root, ".git"))? {
+        let keys: Vec<str> = []
+        for row in rows { keys.push(row.key.clone()) }
+        return Revision { id: "snapshot-${digest(std.json.encode(keys))}", dirty: true, runtime }
+    }
+    let program = tool("git", session.root)?
+    let id = git(program, session.root, ["rev-parse", "--verify", "HEAD^{commit}"])?.trim()
+    let args: Vec<str> = ["ls-tree", "-z", "-r", id.clone(), "--"]
+    for row in rows { for path in row.target.data { args.push(path.clone()) } }
+    let entries = git(program, session.root, args)?.split("\0")
+    let dirty = false
+    for row in rows {
+        for i in 0..row.target.data.len() {
+            let source = row.files[i]
+            let frame = "blob ${source.len()}\0$source"
+            let object = ""
+            if id.len() == 64 { object = digest(frame) }
+            else { std.enc.push_hex(mut object, std.crypto.sha1(std.bytes.of_str(frame)), 20) }
+            let suffix = " blob $object\t${row.target.data[i]}"
+            if !(entries.any { entry => entry.ends_with(suffix) }) { dirty = true }
+        }
+    }
+    Revision { id: move id, dirty, runtime }
+}

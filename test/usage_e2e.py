@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as home:
         assert invoke(*args) == usage
 
     public = set("""
-        agent-session artifacts attempts catalog code-mode control database deferred harness human-task
+        agent-session artifacts attempts catalog code-mode codemode control database deferred harness human-task
         integration jj journal keys ls model permission plan retry rounds runs step-cache time-travel
         workflow-child-submit workflow-drain workflow-example workflow-next-wake workflow-ready
         workflow-submit workflow-watch

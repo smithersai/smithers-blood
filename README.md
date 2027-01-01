@@ -28,6 +28,35 @@ Add `--audit` to the second command to also run the omitted files. A failure in 
 
 [OpenCode API and replay](docs/opencode.md) · [Package coverage](PORTING.md) · [Authored flows](packages/flow/src/flow_tests.blood) · [Proof checks](packages/targets/src/proof_tests.blood)
 
+## Query a plan in Code Mode
+
+[Anomaly Code Mode](packages/codemode) is the default provider for both CLIs. Install it once alongside the binary. Run from the Bloody Smithers checkout with the selector built above.
+
+```sh
+mkdir -p dist/codemode
+cp packages/codemode/provider/{provider.mjs,package.json,bun.lock} dist/codemode/
+(cd dist/codemode && bun install --frozen-lockfile --ignore-scripts)
+python3 packages/codemode/check-provider.py dist/smithers-ci dist/codemode
+```
+
+From the OpenCode checkout, inspect the selected paths with a read-only query.
+
+```sh
+"$BLOODY_CI" opencode --base HEAD^1 > ../plan.json
+"$BLOODY_CI" codemode --report ../plan.json --code 'return (await tools.ci.selected({})).map(x => x.file)'
+```
+
+Applications can provide a different [Blood Runtime layer](packages/codemode/src/runtime_tests.blood). Provider failure is explicit. The existing hyphenated `code-mode` command runs the separate Blood and gVisor protocol.
+
+## Replay the deterministic build
+
+The [eight-target OpenCode utility example](packages/build-cli) uses typed Blood workspace and package configuration. It can reuse previously successful executions of the exact declared inputs. A prediction never creates a cache entry.
+
+```sh
+blood build build_cli.main -o dist/smithers-build
+python3 packages/build-cli/test/cache_e2e.py dist/smithers-build
+```
+
 ## Durable workflow runtime
 
 The original runtime targeted [Smithers 22e35152](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6) and Effect 4.1.1. Its command-line examples follow. Existing SQLite databases keep their schema. Back up state before upgrades and keep the previous executable available until the new one passes your replay tests.

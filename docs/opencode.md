@@ -14,10 +14,23 @@ The reference is the [Smithers file command at 6f2a69c](https://github.com/smith
 | `fileChange`, `selectFileTests`, `isMandatoryTarget`, `matchesPattern` | [ci.select_file_tests](../packages/ci/src/selection.blood), [targets](../packages/targets/src/analysis.blood) | One decision per eligible file. Precedence is edited, mandatory, threshold, predicted skip |
 | `sealVerifiedModel`, `HistoryIndex.fromSummary/extract`, `structuralPrior`, `predictVector`, `sigmoid` | [model and inference](../packages/ci/src/scoring.blood), [history](../packages/ci/src/scoring_history.blood) | Verify the pinned file digest, decode model v2, extract 51 features and blend boosted trees with structural odds. No runtime training |
 | `runBatches`, `Promise.allSettled` | [flows.run](../packages/flows/src/bun.blood) and [flows.execute](../packages/flows/src/flows.blood) | At most three concurrent packages, serial argument batches per package, independent audit, JSON stdout and test logs on stderr |
-| `S.Workspace`, `S.Cache`, `S.Runtime.Bun`, `S.PackageManager.BunPackages`, `S.Npm.NodeModules`, `S.Host`, `S.Sandboxes`, `S.Sandbox.None` | Separate deterministic build experiment | Identify the workspace, host tooling, dependency inputs, local cache, execution isolation and runtime |
-| `S.Package`, `S.Bun.Test`, `S.file` | Separate deterministic build experiment | Eight explicit source and test file pairs, `--only-failures` and a distinct result key for each pair |
+| `S.Workspace`, `S.Cache`, `S.Runtime.Bun`, `S.PackageManager.BunPackages`, `S.Npm.NodeModules`, `S.Host`, `S.Sandboxes`, `S.Sandbox.None` | [smithers.build.open](../packages/build/src/host.blood) and [workspace config](../packages/build-cli/src/WORKSPACE.config.blood) | Identify the workspace, host tooling, dependency inputs, local cache, execution isolation and runtime |
+| `S.Package`, `S.Bun.Test`, `S.file` | [targets.bun.Test](../packages/targets/src/bun.blood), [package config](../packages/build-cli/src/PACKAGE.config.blood) and [Session.plan/run](../packages/build/src/build.blood) | Eight explicit source and test file pairs, `--only-failures` and a distinct result key for each pair |
 
 The original portable wrapper never imported `@smthrs/flows` directly. The Blood runner uses the [flows](../packages/flows) package for the two execution phases. Jest, offline model training, web artifact restoration and the historical job simulator are separate from this Bun command.
+
+## Independent cache experiment
+
+The [deterministic utility build](../packages/build-cli) runs one isolated Bun process per uncached pair. The four original source snapshots produced these receipts. A failed execution never populated the cache.
+
+| Snapshot | Executed | Reused | Full Bun cross-check |
+| --- | ---: | ---: | --- |
+| Initial | 8 | 0 | 61 passed |
+| One changed pair | 1 | 7 | 63 passed |
+| Deliberate regression | 1 | 7 | 61 passed, 2 failed |
+| Restored | 0 | 8 | 63 passed |
+
+The [Code Mode adapter](../packages/codemode) lets callers inspect CI selection reports through Anomaly’s provider or an injected Blood service. Its projection exposes the summary and selected files only.
 
 ## Reproduce the five files
 

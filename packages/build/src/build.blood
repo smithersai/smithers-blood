@@ -1,0 +1,213 @@
+namespace smithers.build;
+
+pub struct Refused { pub message: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlannedTarget {
+    pub label: str,
+    pub rule: str = "Bun.Test",
+    pub key: str,
+    pub cacheable: bool,
+    pub dependencies: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Plan {
+    pub verb: str = "check",
+    pub pattern: str = "//...",
+    pub roots: Vec<str>,
+    pub targets: Vec<PlannedTarget>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TargetResult {
+    pub label: str,
+    pub status: str,
+    pub key: str,
+    pub verdict: str,
+    pub duration_ms: f64,
+}
+
+@derive(Copy, std.Json)
+pub struct Counts {
+    pub hit: u64 = 0,
+    pub ran: u64 = 0,
+    pub failed: u64 = 0,
+    pub skipped: u64 = 0,
+    pub cancelled: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Receipt {
+    pub schema: u64 = 1,
+    pub kind: str = "check",
+    pub revision: str,
+    pub elapsed_ms: f64 = 0.0,
+    pub dirty: bool,
+    pub cache_enabled: bool,
+    pub ok: bool = false,
+    pub stale: bool = false,
+    @std.Json(omit_empty) pub first_failure_ms: Option<f64> = .None,
+    pub counts: Counts = Counts {},
+    pub results: Vec<TargetResult> = [],
+}
+
+@derive(std.Json)
+priv struct Runtime {
+    pub program: str,
+    pub revision: str,
+    pub digest: str,
+    pub platform: str,
+}
+
+pub struct Session {
+    priv root: str,
+    priv workspace: targets.bun.Workspace,
+    priv runtime: Runtime,
+    priv temp: str,
+    priv cache: Option<str>,
+    priv binary_stat: std.sys.Stat,
+}
+
+priv struct Snapshot {
+    target: targets.bun.Test,
+    files: Vec<str>,
+    key: str,
+}
+
+@derive(std.Json)
+priv struct Material {
+    pub schema: str = "smithers-blood/bun-test/v1",
+    pub workspace: targets.bun.Workspace,
+    pub runtime: Runtime,
+    pub target: targets.bun.Test,
+    pub digests: Vec<str>,
+}
+
+priv fn digest(text: str) -> str {
+    let bytes = std.crypto.sha256(std.bytes.of_str(text))
+    let result = ""
+    std.enc.push_hex(mut result, bytes, 32)
+    move result
+}
+
+priv fn key_for(workspace: targets.bun.Workspace, runtime: Runtime, target: targets.bun.Test, files: Vec<str>) -> str {
+    let digests: Vec<str> = []
+    for file in files { digests.push(digest(file)) }
+    digest(std.json.encode(Material {
+        workspace: workspace.clone(), runtime: runtime.clone(), target: target.clone(), digests: move digests,
+    }))
+}
+
+priv fn snapshot(session: Session, tests: Vec<targets.bun.Test>) -> Vec<Snapshot>
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
+    if tests.is_empty() { fail Refused { message: "Specify at least one target." } }
+    let snapshots: Vec<Snapshot> = []
+    let labels: Vec<str> = []
+    for target in tests {
+        if !target.valid() || labels.contains(target.label) { fail Refused { message: "Invalid or duplicate target ${target.label}" } }
+        labels.push(target.label.clone())
+        let files: Vec<str> = []
+        for name in target.data {
+            let path = std.path.join(session.root, name)
+            if std.sys.Fs.resolve(path)? != path { fail Refused { message: "Refusing symlinked input $name" } }
+            files.push(std.sys.Fs.read_regular_bounded_nofollow(path, 4 * 1024 * 1024)?.into_str()?)
+        }
+        let key = key_for(session.workspace, session.runtime, target, files)
+        snapshots.push(Snapshot { target: target.clone(), files: move files, key: move key })
+    }
+    move snapshots
+}
+
+/// A plan is descriptive only. run() always reads its own inputs.
+pub fn Session.plan(session: Session, tests: Vec<targets.bun.Test>) -> Plan
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
+    let rows = snapshot(session, tests)?
+    let plan = Plan { roots: [], targets: [] }
+    for row in rows {
+        plan.roots.push(row.target.label.clone())
+        plan.targets.push(PlannedTarget { label: row.target.label.clone(), key: row.key.clone(), cacheable: session.cache.is_some() })
+    }
+    move plan
+}
+
+priv fn elapsed(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1000000.0
+}
+
+/// The cache has one canonical success record. No aggregate receipt, plan,
+/// incomplete run, failed result or predictive decision is a cache entry.
+@derive(std.Json)
+priv struct Passed {
+    pub schema: str = "smithers-blood/executed-bun-pass/v1",
+    pub label: str,
+    pub key: str,
+    pub exit: u8 = 0,
+}
+
+priv fn success(row: Snapshot) -> str {
+    std.json.encode(Passed { label: row.target.label.clone(), key: row.key.clone() })
+}
+
+priv fn cache_path(dir: str, row: Snapshot) -> str { std.path.join(dir, "${row.key}.json") }
+
+priv fn hit(dir: str, row: Snapshot) -> bool needs { std.sys.Fs } {
+    let file = cache_path(dir, row)
+    let recorded: Option<str> = try { std.sys.Fs.read_regular_bounded_nofollow(file, 4096)?.into_str()? }
+    recorded == .Some(success(row))
+}
+
+pub fn Session.run(session: Session, tests: Vec<targets.bun.Test>) -> Receipt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { Refused, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let start = std.sys.Clock.now()
+    let rows = snapshot(session, tests)?
+    let revision = identify(session, rows)?
+    if revision.runtime != session.binary_stat { fail Refused { message: "Bun changed after opening the build session." } }
+    let cache: Option<str> = if session.cache is .Some(path) { .Some(cache_store(session.root, path)?) } else { .None }
+    let receipt = Receipt {
+        revision: revision.id.clone(), dirty: revision.dirty, cache_enabled: session.cache.is_some(),
+    }
+    for row in rows {
+        let began = std.sys.Clock.now()
+        let status = if cache is .Some(dir) && hit(dir, row) {
+            receipt.counts.hit += 1
+            "hit"
+        } else if execute(session, row)? == 0 {
+            receipt.counts.ran += 1
+            "ran"
+        } else {
+            if receipt.first_failure_ms.is_none() { receipt.first_failure_ms = .Some(elapsed(start)) }
+            receipt.counts.failed += 1
+            "failed"
+        }
+        receipt.results.push(TargetResult {
+            label: row.target.label.clone(), status: status.clone(), key: row.key.clone(), duration_ms: elapsed(began),
+            verdict: if status == "failed" { "fail" } else { "pass" },
+        })
+    }
+    // Publish only after observing the same entire input set on both sides
+    // of execution. A stale snapshot cannot supply new cache entries.
+    let current = snapshot(session, tests)?
+    let after = identify(session, current)?
+    receipt.stale = revision.id != after.id || revision.dirty != after.dirty ||
+        after.runtime != revision.runtime
+    for i in 0..rows.len() {
+        if rows[i].key != current[i].key { receipt.stale = true }
+    }
+    if !receipt.stale && cache is .Some(dir) {
+        for i in 0..rows.len() {
+            if receipt.results[i].status != "ran" { continue }
+            let file = cache_path(dir, rows[i])
+            let evidence = success(rows[i])
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(evidence))?
+        }
+    }
+    receipt.ok = !receipt.stale && receipt.counts.failed == 0 &&
+        receipt.counts.ran + receipt.counts.hit == tests.len()
+    receipt.elapsed_ms = elapsed(start)
+    move receipt
+}
