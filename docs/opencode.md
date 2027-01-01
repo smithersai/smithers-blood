@@ -52,6 +52,39 @@ smithers-ci opencode blood render --pr 77922 < run-77922.json > tests.html
 node test/opencode_browser.mjs files.html tests.html
 ```
 
+## Audit coverage across runs
+
+One selection can have several audits. Keep each command's stdout in its own file **outside the checkout**. The example replays the recorded scoring time on [#77775](https://github.com/anomalyco/opencode/pull/77775). Use a trusted, clean checkout with the dependencies installed. Each `--run` executes repository tests.
+
+```sh
+smithers-ci opencode --base HEAD^1 --at-ms 1798784243054 --run > ../selected.json 2> ../selected.log
+smithers-ci opencode --base HEAD^1 --at-ms 1798784243054 --targets packages/schema --run --audit > ../schema.json 2> ../schema.log
+cat ../selected.json ../schema.json > ../reports.jsonl
+smithers-ci opencode coverage < ../reports.jsonl > ../coverage.json
+smithers-ci opencode coverage render --pr 77775 < ../reports.jsonl > ../audit.html
+```
+
+The first run defines the scope. An initial run restricted to one package can only measure that package. Each additional line must contain a complete `--run --audit` result for one or more packages in the first run. Omit `--targets` to audit the full plan. The reader checks the commit, base, changed paths, classifier, cutoff, scoring time, kill switch, file decisions and batch membership. It rejects dirty checkouts, previews and partial packages. Supply one compact JSON object per line, up to 128 reports, 16 MiB per report and 32 MiB overall.
+
+Both commands use the same exit codes. A partial example like the one above exits **3**. In a script using `set -e`, handle the exit code before continuing. Preserve a failed run's JSON and stderr before rerunning.
+
+| Exit | Meaning | Output |
+| --- | --- | --- |
+| 0 | Every file in scope was dispatched and every recorded batch passed | Report |
+| 1 | At least one selected or audited batch failed, even if a later rerun passed | Report |
+| 2 | Invalid input, options or I/O error | Diagnostic on stderr |
+| 3 | All observed batches passed and some omissions still need an audit | Report |
+
+**Review packages** opens the packages with failed batches first. Filter the explorer by phase, outcome or path. Open a file for every recorded attempt and a command to repeat its package audit. **Export view** includes every matching file across pages. A file counts once even after several runs. A file in a failed batch may have passed or never started. Use the Bun logs for individual assertions.
+
+In `smithers.opencode.coverage.v1`, `falseGreen` is true when selected batches passed and an audit failed. It is false after a fully passing audit and null when the selection failed or passing results are incomplete. Compare failures with a first-parent replay before attributing them to a change. The report measures the supplied plan, cannot authenticate an input, and always leaves `safeHead` null.
+
+For a browser regression, append the local #77775 audit page to the two reference files from the [selection example](#review-a-bun-selection).
+
+```sh
+node test/opencode_browser.mjs files.html tests.html ../audit.html
+```
+
 ## Check the pure ai package
 
 Run from an OpenCode Git root with Blood 0.0.30 on PATH. Choose a trusted checkout. Native tests execute code. This command creates a private working directory and limits the compiler environment. It supplies no OS sandbox.

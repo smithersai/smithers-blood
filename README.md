@@ -2,7 +2,7 @@
 
 **Run the Bun tests most likely to matter for an OpenCode change.** Inspect every file decision, run the selection, then audit the omissions independently. The selector and workflow engine compile to native code with [Blood](https://github.com/anomalyco/blood).
 
-On [OpenCode #77775](https://github.com/anomalyco/opencode/pull/77775), the Blood selector agreed with the original Smithers plan on all 1,320 files. Bun ran five files, including four unedited tests. **210 passed, 7 skipped, 0 failed.** These results cover the selection. Keep the project's required full checks.
+On [OpenCode #77775](https://github.com/anomalyco/opencode/pull/77775), the Blood selector agreed with the original Smithers plan on all 1,320 files. Bun ran five files, including four unedited tests. **210 passed, 7 skipped, 0 failed.** The [audit of the other 1,315 files](docs/opencode.md#audit-coverage-across-runs) returned six failed package batches on an isolated Mac. Replaying the 437 omitted core files on its first parent reproduced all 20 failing test names. Keep the project's required full checks.
 
 For Blood projects, [rank tests with compiler and VM evidence](packages/blood/README.md). The plugin uses the native classifier and can send the same evidence to TypeScript Smithers CI.
 
@@ -16,6 +16,7 @@ mkdir -p dist
 blood build ci.main -o dist/smithers-ci
 cp packages/ci/models/opencode-model.json dist/
 python3 test/opencode_e2e.py dist/smithers-ci
+python3 test/opencode_coverage_e2e.py dist/smithers-ci
 export BLOODY_CI="$PWD/dist/smithers-ci"
 ```
 

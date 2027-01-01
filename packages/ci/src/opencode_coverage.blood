@@ -1,0 +1,247 @@
+namespace ci.native_report;
+
+// One row per original file and one record per observed process. A batch
+// status alone cannot tell which assertion, or even which file, failed.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BatchRecord {
+    report: u64,
+    phase: str,
+    @std.Json(flatten) batch: flows.Batch,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProjectCoverage {
+    project: str,
+    total: u64 = 0,
+    selected: u64 = 0,
+    audited: u64 = 0,
+    remaining: u64 = 0,
+    audit_runs: u64 = 0,
+    failed_batches: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Coverage {
+    schema: str = "smithers.opencode.coverage.v1",
+    commit: str,
+    base: str,
+    changed: Vec<str>,
+    classifier: str,
+    threshold: f64,
+    scored_at_ms: u64,
+    disabled: bool,
+    reports: u64 = 0,
+    total: u64,
+    selected: u64,
+    audited: u64 = 0,
+    remaining: u64 = 0,
+    selection_failed: bool = false,
+    audit_failed: bool = false,
+    failed_batches: u64 = 0,
+    false_green: Option<bool> = .None,
+    safe_head: Option<str> = .None,
+    exit_code: u8 = 3,
+    projects: Vec<ProjectCoverage> = [],
+    decisions: Vec<ci.Decision>,
+    batches: Vec<BatchRecord> = [],
+}
+
+priv struct Ledger {
+    coverage: Coverage,
+    by_project: Map<str, u64>,
+    by_file: Map<str, u64>,
+}
+
+priv struct InvalidCoverage { report: u64, reason: str }
+
+priv fn read_run(text: str, number: u64) -> VerifiedBun fails { InvalidCoverage } {
+    let .Ok(input) = try checked_bun(text) else {
+        fail InvalidCoverage { report: number, reason: "expected a valid OpenCode Bun report" }
+    }
+    if input.dirty {
+        fail InvalidCoverage { report: number, reason: "a dirty checkout has no stable commit identity" }
+    }
+    if input.at.is_none() || (input.at ?? 0) > 9007199254740991 {
+        fail InvalidCoverage { report: number, reason: "expected a scoring timestamp in milliseconds" }
+    }
+    if input.bun.result.is_none() {
+        fail InvalidCoverage { report: number, reason: "a preview contains no process results" }
+    }
+    move input
+}
+
+priv fn record_phase(mut ledger: Ledger, phase: flows.Phase, audit: bool) fails { InvalidCoverage } {
+    let name = if audit { "audit" } else { "selected" }
+    let number = ledger.coverage.reports
+    for batch in phase.batches {
+        let .Some(i) = ledger.by_project.get_cloned_str(batch.project) else {
+            fail InvalidCoverage { report: number, reason: "unknown batch project" }
+        }
+        if batch.exit_code != 0 {
+            ledger.coverage.projects[i].failed_batches += 1
+            ledger.coverage.failed_batches += 1
+            if audit { ledger.coverage.audit_failed = true } else { ledger.coverage.selection_failed = true }
+        }
+        ledger.coverage.batches.push(BatchRecord { report: number, phase: name.clone(), batch: batch.clone() })
+    }
+}
+
+priv fn record_run(mut ledger: Ledger, input: Bun, indices: Vec<u64>) fails { InvalidCoverage } {
+    ledger.coverage.reports += 1
+    if input.result is .Some(result) { record_phase(mut ledger, result, false)? }
+    if input.audit is .Some(audit) {
+        // checked_bun requires a complete partition of every omitted file.
+        // A repeated audit contributes evidence but cannot increase coverage.
+        for i in indices {
+            ledger.coverage.projects[i].audit_runs += 1
+            ledger.coverage.projects[i].audited = ledger.coverage.projects[i].total - ledger.coverage.projects[i].selected
+        }
+        record_phase(mut ledger, audit, true)?
+    }
+}
+
+priv fn begin_coverage(input: VerifiedBun) -> Ledger fails { InvalidCoverage } {
+    let run = input.bun
+    let state = Ledger {
+        by_project: Map.new(), by_file: Map.new(),
+        coverage: Coverage { commit: input.commit.clone(), base: run.base.clone(), changed: run.changed.clone(),
+            classifier: run.classifier.clone(), threshold: run.threshold, scored_at_ms: input.at ?? 0,
+            disabled: run.disabled, total: run.decisions.len(), selected: run.selected, decisions: run.decisions.clone() },
+    }
+    let indices: Vec<u64> = []
+    for i in 0..run.decisions.len() {
+        let row = run.decisions[i]
+        let project = state.by_project.get_cloned_str(row.project) ?? state.coverage.projects.len()
+        if project == state.coverage.projects.len() {
+            state.by_project.insert(row.project.clone(), project)
+            state.coverage.projects.push(ProjectCoverage { project: row.project.clone() })
+            indices.push(project)
+        }
+        state.coverage.projects[project].total += 1
+        if row.run { state.coverage.projects[project].selected += 1 }
+        state.by_file.insert(row.file.clone(), i)
+    }
+    record_run(mut state, run, indices)?
+    move state
+}
+
+priv fn same_slice(original: Coverage, incoming: VerifiedBun) -> bool {
+    let run = incoming.bun
+    incoming.commit == original.commit && run.base == original.base && run.changed == original.changed &&
+        run.classifier == original.classifier && run.threshold == original.threshold &&
+        incoming.at == .Some(original.scored_at_ms) && run.disabled == original.disabled
+}
+
+priv fn add_audit(mut state: Ledger, incoming: VerifiedBun) fails { InvalidCoverage } {
+    let number = state.coverage.reports + 1
+    if incoming.bun.audit.is_none() {
+        fail InvalidCoverage { report: number, reason: "additional reports require --run --audit" }
+    }
+    if !same_slice(state.coverage, incoming) {
+        fail InvalidCoverage { report: number, reason: "revision, changed files, classifier, cutoff or scoring time differs" }
+    }
+    let indices: Vec<u64> = []
+    let seen = Set.new<str>()
+    let expected = 0u64
+    for row in incoming.bun.decisions {
+        let .Some(index) = state.by_file.get_cloned_str(row.file) else {
+            fail InvalidCoverage { report: number, reason: "file outside the original plan" }
+        }
+        let original = state.coverage.decisions[index]
+        if row.project != original.project || row.run != original.run || row.score != original.score ||
+            row.reason != original.reason || row.distance != original.distance {
+            fail InvalidCoverage { report: number, reason: "file decision differs from the original plan" }
+        }
+        if seen.insert(row.project.clone()) {
+            let .Some(i) = state.by_project.get_cloned_str(row.project) else {
+                fail InvalidCoverage { report: number, reason: "project outside the original plan" }
+            }
+            expected += state.coverage.projects[i].total
+            indices.push(i)
+        }
+    }
+    // Duplicates were rejected during projection. A subset of the union of
+    // complete projects with the same cardinality must be that exact union.
+    if incoming.bun.decisions.len() != expected {
+        fail InvalidCoverage { report: number, reason: "incomplete project in the audit" }
+    }
+    record_run(mut state, incoming.bun, indices)?
+}
+
+priv fn summarize(move ledger: Ledger) -> Coverage {
+    let view = move ledger.coverage
+    for i in 0..view.projects.len() {
+        let remaining = view.projects[i].total - view.projects[i].selected - view.projects[i].audited
+        view.projects[i].remaining = remaining
+        view.remaining += remaining
+        view.audited += view.projects[i].audited
+    }
+    if !view.selection_failed && (view.audit_failed || view.remaining == 0) {
+        view.false_green = .Some(view.audit_failed)
+    }
+    view.exit_code = if view.failed_batches != 0 { 1 } else if view.remaining == 0 { 0 } else { 3 }
+    move view
+}
+
+priv const coverage_limit: u64 = 33554432
+
+priv fn coverage(data: str) -> Coverage fails { InvalidCoverage } {
+    if data.len() > coverage_limit { fail InvalidCoverage { report: 0, reason: "input exceeds 32 MiB" } }
+    let lines: Vec<str> = []
+    for part in std.text.split_views(data, "\n") {
+        if part.trim().is_empty() { continue }
+        if lines.len() == 128 { fail InvalidCoverage { report: 129, reason: "at most 128 reports" } }
+        lines.push(part.to_owned())
+    }
+    if lines.is_empty() { fail InvalidCoverage { report: 0, reason: "expected one Bun run per line" } }
+    let state = begin_coverage(read_run(lines[0], 1)?)?
+    for i in 1..lines.len() {
+        let run = read_run(lines[i], i + 1)?
+        add_audit(mut state, run)?
+    }
+    summarize(move state)
+}
+
+@derive(std.Json)
+priv struct CoverageView { labels: Labels, coverage: Coverage }
+
+priv const coverage_help: str = "Usage: smithers-ci opencode coverage [render [--pr N] [--title TEXT]] < reports.jsonl\nSupply the clean --run report first, then matching --run --audit reports, one per line.\nExit 0 means all files were dispatched in passing batches, 1 a batch failed, 2 invalid input, 3 incomplete.\n"
+
+pub fn coverage_command(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 1 && (args[0] is "-h" | "--help") {
+        return try { std.sys.Stdio.write_out(coverage_help)?; 0 } catch { std.sys.IoError { .. } => 2 }
+    }
+    let render = !args.is_empty() && args[0] == "render"
+    if !args.is_empty() && !render { std.sys.Stdio.eprintln(coverage_help); return 2 }
+    let labels = if render {
+        let .Ok(input) = try labels_for(args.slice(1, args.len())) else { std.sys.Stdio.eprintln(coverage_help); return 2 }
+        move input
+    } else { Labels {} }
+    try {
+        let data = std.sys.Stdio.read_all_bytes(coverage_limit + 1)?.into_str()?
+        let outcome = coverage(data)?
+        let code = outcome.exit_code
+        if render {
+            let payload = std.json.encode(CoverageView { labels: move labels, coverage: move outcome })
+            let page = ci.report.document(ci.report.Page {
+                profile: .Coverage, markup: markup.clone(), style: "$style\n$coverage_style",
+                behavior: "$common\n$coverage_behavior\n$behavior", data: move payload,
+            })
+            std.sys.Stdio.write_out(page)?
+        } else {
+            std.sys.Stdio.write_out(std.json.encode(outcome))?
+            std.sys.Stdio.write_out("\n")?
+        }
+        code
+    } catch {
+        InvalidCoverage { report, reason } => {
+            let source = if report == 0 { "Input" } else { "Report $report" }
+            std.sys.Stdio.eprintln("$source: $reason.")
+            2
+        },
+        _ => { std.sys.Stdio.eprintln("Cannot read UTF-8 reports or write coverage. Input limit is 32 MiB."); 2 },
+    }
+}

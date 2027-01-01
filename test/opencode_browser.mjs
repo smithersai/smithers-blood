@@ -8,10 +8,11 @@ import { pathToFileURL } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const { chromium } = require('playwright')
-const [bun, blood] = process.argv.slice(2)
+const [bun, blood, ...audits] = process.argv.slice(2)
 if (!bun || !blood) throw new Error('Expected rendered #77775 and #77922 HTML files')
 const browser = await chromium.launch({
   headless: true,
+  executablePath: process.env.CHROME_BIN || undefined,
   args: ['--disable-background-networking', '--disable-sync', '--disable-component-update', '--no-first-run'],
 })
 try {
@@ -22,7 +23,7 @@ try {
   page.on('request', r => { if (!/^(file|data|blob):/.test(r.url())) errors.push(r.url()) })
   page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()) })
   page.setDefaultTimeout(5000)
-  const widths = [1440, 1280, 1024, 1001, 961, 800, 781, 768, 700, 681, 680, 512, 481, 480, 430, 400, 390, 386, 375, 360, 320]
+  const widths = [1440, 1280, 1024, 1001, 961, 800, 781, 768, 700, 681, 680, 512, 481, 480, 430, 421, 420, 400, 390, 386, 375, 360, 320]
   const text = selector => page.locator(selector).textContent()
   const click = selector => page.locator(selector).click()
   async function exportView() {
@@ -41,7 +42,7 @@ try {
       await page.keyboard.press('Enter')
       assert.match(await text('#title'), heading)
       const spill = await page.evaluate(() => [document.documentElement, ...document.querySelectorAll(
-        '.panel,.hero,.verdict,.impact,#legend,.top,.controls,#tabs,.row,.filters,.table,.search,#count,.test,.numbers,.intro,dialog,article,dl'
+        '.panel,.hero,.verdict,.impact,#legend,.top,.controls,#tabs,.row,.filters,.table,.search,#count,.test,.numbers,.intro,dialog,article,dl,.group,.group button,.filterToken'
       )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.id || node.className || node.tagName))
       assert.deepEqual(spill, [], 'Overflow at ' + width + 'px in ' + spill.join(', '))
       await page.keyboard.press('Escape')
@@ -89,8 +90,64 @@ try {
   assert.ok(await page.locator('#clear').isVisible())
   await click('#clear')
   assert.equal(await text('#page-count'), '1–12 of 465 tests')
+  for (const file of audits) {
+    await checkLayout(file, /31 packages/)
+    const { coverage: c } = JSON.parse(await text('#data'))
+    assert.equal(c.total, 1320)
+    assert.equal(c.selected, 5)
+    assert.equal(c.selected + c.audited + c.remaining, c.total)
+    const covered = (c.total - c.remaining).toLocaleString('en-US')
+    assert.equal(await text('#count'), covered + ' / 1,320')
+    assert.equal(await page.locator('#matrix .audited').count(), c.audited)
+    assert.equal(await page.locator('#matrix .pending').count(), c.remaining)
+    await click('#details')
+    assert.equal(await page.locator('#body .attempt').count(), c.failedBatches)
+    assert.match(await text('article'), /Safe headNone/)
+    await page.keyboard.press('Escape')
+    await click('#tabs [data-key="audited"]')
+    assert.equal(await page.locator('#matrix :not(.muted)').count(), c.audited)
+    if (c.auditFailed) {
+      await page.locator('#scope').selectOption('failed')
+      const failed = await exportView()
+      const names = new Set(c.batches.filter(b => b.exitCode && b.phase === 'audit')
+        .flatMap(b => b.files.map(f => b.project + '/' + f.slice(2))))
+      assert.equal(failed.count, names.size)
+      assert.deepEqual(new Set(failed.files.map(f => f.file)), names)
+      for (const f of failed.files) {
+        assert.equal(f.status, 'failed')
+        const attempts = c.batches.filter(b => b.project === f.project && b.files.includes('./' + f.file.slice(f.project.length + 1)))
+        assert.deepEqual(f.attempts, attempts.map(({ files, ...batch }) => ({ ...batch, batchSize: files.length })))
+      }
+      await page.locator('.row').first().click()
+      assert.equal(await page.locator('#body .attempt').count(), failed.files[0].attempts.filter(a => a.exitCode).length)
+      const command = await page.locator('textarea').inputValue()
+      assert.ok(command.includes('--base ' + c.base + ' --at-ms ' + c.scoredAtMs))
+      assert.ok(command.endsWith('--targets ' + failed.files[0].project + ' --run --audit'))
+      await page.keyboard.press('Escape')
+    }
+    await click('#related')
+    const project = await page.locator('.group code').first().textContent()
+    await page.locator('.group button').first().click()
+    assert.equal(await text('#package-filter code'), project)
+    const pkg = await exportView()
+    assert.ok(pkg.files.every(f => f.project === project))
+    assert.equal(pkg.count, c.projects.find(p => p.project === project).total)
+    await click('#package-filter button')
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'q')
+    await page.locator('#guide').focus()
+    await page.keyboard.press('/')
+    await page.keyboard.type('packages/client/')
+    assert.equal(await page.locator('#q').inputValue(), 'packages/client/')
+    assert.ok(await page.locator('#export').isEnabled())
+    const client = await exportView()
+    assert.equal(client.count, c.projects.find(p => p.project === 'packages/client').total)
+    assert.ok(client.files.every(f => f.project === 'packages/client'))
+    await click('#guide')
+    assert.match(await text('#title'), /counts/)
+    await page.keyboard.press('Escape')
+  }
   assert.deepEqual(errors, [])
-  console.log('Both OpenCode reports passed at', widths.length, 'widths with no external requests')
+  console.log(2 + audits.length, 'OpenCode reports passed at', widths.length, 'widths with no external requests')
 } finally {
   await browser.close()
 }
