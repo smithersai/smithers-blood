@@ -78,3 +78,9 @@ For both cache sources a new distinct commit replaces an outstanding recurrence 
 A successful correction appends its case, target and fix to the line in acceptance order. The configured toolset stays stable. [`tools_of`](src/derive_v4_triage.blood) combines the base and every accepted fix for the next analysis key, request and proof subject. Only proposed fixes with structural, perturbed-input and cold-parity checks plus a positive measured reuse gain qualify.
 
 For a cache investigation use `toolset_scope_of(state, target)`. It includes the target and all its strict dependencies, even when an assumption omits an edge from the execution plan. A change to a shared library reopens investigations of its consumers. It leaves a disconnected project's silence valid. A target absent from the graph still includes its own fixes. [Reference cases](src/derive_v4_toolset_tests.blood) exercise cyclic edges and acceptance order.
+
+## Resume held arrivals
+
+A durable host calls [`reconcile.next_held(state)`](src/derive_v4_reconcile.blood) to peek at the oldest arrival. An incident or a head lock pauses this queue. Derive the returned commit against the same state. Successful derivation removes that OID in the checkpoint containing its decision. Persist the entire transition before reading the next arrival.
+
+For a definitive refusal, record the reason with `reconcile.dispose_held(state, oid)` against the original digest. Leave transient failures queued. Repeating a disposition leaves the other arrivals in order. Reserve `drain` for an in-memory caller that takes the whole batch atomically. [Decision cases](src/derive_v4_held_tests.blood) compare the queue and state identities with the TypeScript implementation.

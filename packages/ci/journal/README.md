@@ -44,3 +44,7 @@ The outbox retains counterfactual plans in their original apply and revert order
 New lines start with an empty `cache.fixes` array. Earlier journals omitted the field and incorporated accepted fixes into the toolset itself. The reader preserves their exact bytes and treats that earlier toolset as an opaque base. It cannot reconstruct which targets earlier corrections touched. After the first new correction the ordered list records only new fixes.
 
 The journal rejects empty or duplicate correction identities and contradictions with retained case validation. A correction survives retirement of its original investigation. [Restart cases](src/cache_fixes_tests.blood) verify the original digest and a subsequent write on the same line.
+
+## Resume an interrupted drain
+
+Persist each held arrival's disposition in its own step. Include the decision on acceptance or the refusal in the step facts. A restart loads the remaining queue from the line checkpoint. [The restart test](src/held_tests.blood) replays a disposition, rejects a stale update, and reopens the database to verify the pending suffix.
