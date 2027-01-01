@@ -1,0 +1,171 @@
+namespace smithers.harness_detect;
+
+priv fn sample_row(id: HarnessId, status: smithers.harness.HarnessStatus) -> smithers.harness.HarnessRow {
+    smithers.harness.HarnessRow {
+        id: id.name(), display_name: "private-label", status, binary: .Some("/inert/tool"), version: .None,
+        account: .Some(smithers.harness.HarnessAccount { email: .Some("synthetic@example.test") }),
+        launch: smithers.harness.HarnessLaunch { argv: ["unused"] },
+    }
+}
+
+priv fn observed() -> HarnessEvidence {
+    HarnessEvidence {
+        account: .Some(.Active), billing: .Some(.Subscription), scope: .Some(.Granted),
+        reachable: .Some(true), quota: .Some(.Available),
+    }
+}
+
+priv fn request(ids: Vec<HarnessId>) -> HarnessSelectionRequest {
+    HarnessSelectionRequest { trigger: .Some(.Workflow), candidates: ids.clone(), personal: true, allow_metered: true }
+}
+
+test "request decoding fails closed on unknown bindings and opt-in flags" {
+    let decoded = HarnessSelectionRequest.parse(r#"{"trigger":"workflow","bound":"opencode-kimi"}"#)?
+    assert decoded.bound is .Some(.OpencodeKimi) && !decoded.personal && !decoded.allow_metered
+    assert HarnessSelectionRequest.parse(r#"{"trigger":"workflow","candidates":["codex"]}"#)?.bound.is_none()
+    for invalid in [
+        r#"{"trigger":"workflow","bound":"invented","candidates":["codex"]}"#,
+        r#"{"trigger":"launch","allowMetered":true}"#,
+        r#"{"trigger":"workflow","allowMetered":"true"}"#,
+        r#"{"trigger":"workflow","personal":false,"personal":true}"#,
+        r#"{"trigger":"workflow","bound":"../claude"}"#,
+        r#"{"trigger":"workflow","bound":null,"candidates":["codex"],"allowMetered":true}"#,
+    ] {
+        assert (try HarnessSelectionRequest.parse(invalid)) is .Err(_)
+    }
+}
+
+test "candidate order survives deduplication and the four readiness ranks" {
+    let choices: Vec<smithers.harness.HarnessRow> = [
+        sample_row(.Claude, .SignedIn), sample_row(.Codex, .SignedIn),
+        sample_row(.Amp, .ApiKey), sample_row(.Gemini, .ApiKey),
+    ]
+    let evidence = Map.new<str, HarnessEvidence>()
+    let ids: Vec<HarnessId> = [.Amp, .Gemini, .Claude, .Codex, .Gemini, .Claude]
+    let unknown = select_harness(request(ids), choices, evidence)
+    assert unknown is .Selected { harness: .Claude, verified: false, credential: .Subscription, readiness, .. } &&
+        readiness.len() == 4 && readiness[0].harness == .Amp && readiness[3].harness == .Codex
+    evidence.insert("gemini", observed())
+    assert select_harness(request(ids), choices, evidence) is .Selected { harness: .Claude, verified: false, .. }
+    assert select_harness(request([.Amp, .Gemini]), choices, evidence) is .Selected {
+        harness: .Gemini, credential: .Metered, verified: true, withhold_env, ..
+    } && withhold_env.is_empty()
+    evidence.insert("codex", observed())
+    let answer = select_harness(request(ids), choices, evidence)
+    assert answer is .Selected { harness: .Codex, verified: true, withhold_env, .. } &&
+        withhold_env.len() == 1 && withhold_env[0] == "OPENAI_API_KEY"
+    evidence.insert("claude", observed())
+    assert select_harness(request([.Codex, .Claude]), choices, evidence) is .Selected { harness: .Codex, .. }
+    assert select_harness(request([.Claude, .Codex]), choices, evidence) is .Selected { harness: .Claude, .. }
+    let encoded = std.json.encode(answer)
+    for private_text in ["private-label", "/inert", "synthetic@", "unused"] { assert !encoded.contains(private_text) }
+    assert std.json.encode(std.json.decode<HarnessSelection>(encoded)?) == encoded
+}
+
+test "only an owner can use a subscription and metered is always explicit" {
+    let evidence = Map.new<str, HarnessEvidence>()
+    for id in harness_ids() {
+        let rows: Vec<smithers.harness.HarnessRow> = [sample_row(id, .SignedIn)]
+        let name = id.name()
+        evidence.insert(name.clone(), observed())
+        let selection = HarnessSelectionRequest { trigger: .Some(.Onboarding), bound: .Some(id) }
+        assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+            readiness.len() == 1 && readiness[0].blockers.len() == 1
+        selection.personal = true
+        if id == .Claude || id == .Codex {
+            assert select_harness(selection, rows, evidence) is .Selected { credential: .Subscription, verified: true, .. }
+        } else {
+            assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+                readiness[0].blockers[0] == .MeteredNotAuthorized
+        }
+        let metered = observed()
+        metered.billing = .Some(.Metered)
+        evidence.insert(name.clone(), metered)
+        assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+            readiness[0].blockers[0] == .MeteredNotAuthorized
+        selection.allow_metered = true
+        assert select_harness(selection, rows, evidence) is .Selected {
+            credential: .Metered, verified: true, withhold_env, ..
+        } && withhold_env.is_empty()
+    }
+}
+
+test "a binding never falls back and hard stops take precedence over ordinary unknowns" {
+    let evidence = Map.new<str, HarnessEvidence>()
+    evidence.insert("codex", observed())
+    let selection = request([.Codex])
+    selection.bound = .Some(.Claude)
+    let rows: Vec<smithers.harness.HarnessRow> = [sample_row(.Codex, .SignedIn)]
+    assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+        readiness.len() == 1 && readiness[0].blockers[0] == .Unsupported
+    rows.push(sample_row(.Claude, .Unavailable))
+    rows.push(sample_row(.Claude, .SignedIn))
+    let facts = observed()
+    facts.account = .Some(.SignedOut)
+    evidence.insert("claude", facts)
+    assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+        readiness[0].blockers[0] == .NotInstalled && readiness[0].unknowns.is_empty()
+    facts.supported = .Some(false)
+    evidence.insert("claude", facts)
+    assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+        readiness[0].blockers[0] == .Unsupported && readiness[0].credential == .None
+    facts.supported = .Some(true)
+    evidence.insert("claude", facts)
+    rows[1].status = .SignedIn
+    assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+        readiness[0].blockers[0] == .SignedOut
+    evidence.insert("claude", observed())
+    rows[1].status = .BinaryOnly
+    assert select_harness(selection, rows, evidence) is .NeedsInput { readiness } &&
+        readiness[0].blockers[0] == .SignedOut
+}
+
+test "wire codes preserve all independent blockers and ordered unknowns" {
+    let evidence = evidence_table(std.json.Value.parse(r#"{"claude":{"account":"expired","scope":"missing","quota":"exhausted","reachable":false},"amp":{"quota":"rate-limited"}}"#)?)
+    let rows: Vec<smithers.harness.HarnessRow> = [sample_row(.Claude, .SignedIn), sample_row(.Amp, .SignedIn)]
+    let selection = HarnessSelectionRequest { trigger: .Some(.Workflow), candidates: [.Claude, .Amp, .Claude] }
+    let answer = select_harness(selection, rows, evidence)
+    assert std.json.encode(answer) == r#"{"kind":"needs-input","readiness":[{"harness":"claude","credential":"subscription","state":"blocked","blockers":["expired","scope-missing","unreachable","quota-exhausted","subscription-personal-only"],"unknowns":["billing-unknown"]},{"harness":"amp","credential":"metered","state":"blocked","blockers":["rate-limited","metered-not-authorized"],"unknowns":["signal-only","scope-unknown","reachability-unknown"]}]}"#
+}
+
+test "bad observations stay unknown without masking a sibling quota refusal" {
+    let value = std.json.Value.parse(r#"{"claude":{"supported":"false","account":"maybe","billing":"free","scope":true,"reachable":"yes","quota":"plenty"},"codex":{"scope":[],"quota":"rate-limited"}}"#)?
+    let evidence = evidence_table(value)
+    let answer = select_harness(request([.Claude, .Codex]), [sample_row(.Claude, .SignedIn), sample_row(.Codex, .SignedIn)], evidence)
+    assert answer is .Selected { harness: .Claude, verified: false, readiness, .. } &&
+        readiness[0].unknowns.len() == 5 && readiness[0].blockers.is_empty() &&
+        readiness[1].blockers[0] == .RateLimited && readiness[1].unknowns.len() == 4
+}
+
+test "a proposed selection can only spend within the requested permissions" (seed: u64, mut tape: std.Tape) {
+    let ids = harness_ids()
+    let rows: Vec<smithers.harness.HarnessRow> = []
+    let evidence = Map.new<str, HarnessEvidence>()
+    let selection = HarnessSelectionRequest {
+        trigger: .Some(.Workflow), allow_metered: tape.pick(2) == 0, personal: tape.pick(2) == 0,
+    }
+    for id in ids {
+        selection.candidates.push(ids[tape.pick(ids.len())])
+        let statuses = [smithers.harness.HarnessStatus.SignedIn, .ApiKey, .BinaryOnly, .Unavailable]
+        rows.push(sample_row(id, statuses[tape.pick(4)]))
+        if tape.pick(2) == 0 { evidence.insert(id.name(), observed()) }
+    }
+    if tape.pick(2) == 0 { selection.bound = .Some(ids[tape.pick(ids.len())]) }
+    let answer = select_harness(selection, rows, evidence)
+    assert !(answer is .NotRequested)
+    if answer is .NeedsInput { readiness } {
+        assert !readiness.is_empty() && !(readiness.any { entry => entry.blockers.is_empty() })
+    }
+    if answer is .Selected { harness, credential, readiness, withhold_env, verified } {
+        if selection.bound is .Some(id) { assert harness == id && readiness.len() == 1 }
+        else { assert selection.candidates.contains(harness) }
+        if credential == .Subscription {
+            assert selection.personal && (harness == .Claude || harness == .Codex)
+            assert withhold_env.len() == 1 && status_of(rows, harness) is .Some(.SignedIn)
+        } else {
+            assert selection.allow_metered && withhold_env.is_empty()
+        }
+        assert (readiness.any { entry => entry.harness == harness && entry.blockers.is_empty() &&
+            entry.unknowns.is_empty() == verified })
+    }
+}

@@ -1,0 +1,154 @@
+namespace smithers.harness_detect;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Trigger { Onboarding, Workflow }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct HarnessSelectionRequest {
+    @std.Json(omit_empty) pub trigger: Option<Trigger> = .None,
+    @std.Json(omit_empty) pub bound: Option<HarnessId> = .None,
+    pub candidates: Vec<HarnessId> = [],
+    pub personal: bool = false,
+    pub allow_metered: bool = false,
+}
+
+@derive(Copy)
+pub struct InvalidRequest {}
+
+/// Use at a JSON boundary. In particular, an explicitly null binding is an
+/// invalid target, never permission to fall back to the candidate list.
+pub fn HarnessSelectionRequest.parse(raw: str) -> HarnessSelectionRequest fails { InvalidRequest } {
+    try {
+        let request = std.json.decode<HarnessSelectionRequest>(raw)?
+        if request.bound.is_none() && std.json.Value.parse(raw)?.get_view("bound").is_some() {
+            fail InvalidRequest {}
+        }
+        move request
+    } catch { std.json.Bad { .. } => fail InvalidRequest {}, _ => ? }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum ReadinessBlocker {
+    Unsupported, NotInstalled, SignedOut, Expired, ScopeMissing, Unreachable,
+    QuotaExhausted, RateLimited, SubscriptionPersonalOnly, MeteredNotAuthorized,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum ReadinessUnknown { SignalOnly, BillingUnknown, ScopeUnknown, ReachabilityUnknown, QuotaUnknown }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Credential { Subscription, Metered, None }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum State { Ready, Unverified, Blocked }
+
+@derive(std.Json)
+pub struct HarnessReadiness {
+    pub harness: HarnessId,
+    pub credential: Credential,
+    pub state: State,
+    pub blockers: Vec<ReadinessBlocker>,
+    pub unknowns: Vec<ReadinessUnknown>,
+}
+
+/// Only contract IDs, codes and variable names cross this boundary.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "kebab-case", rename_all_fields: "camelCase")
+pub enum HarnessSelection {
+    NotRequested,
+    NeedsInput { readiness: Vec<HarnessReadiness> },
+    Selected {
+        harness: HarnessId, credential: Billing, verified: bool,
+        withhold_env: Vec<str>, readiness: Vec<HarnessReadiness>,
+    },
+}
+
+priv fn requested(request: HarnessSelectionRequest) -> Vec<HarnessId> {
+    if request.bound is .Some(only) { return [only] }
+    let ids: Vec<HarnessId> = []
+    for id in request.candidates {
+        if !ids.contains(id) { ids.push(id) }
+    }
+    move ids
+}
+
+priv fn blocked(id: HarnessId, reason: ReadinessBlocker) -> HarnessReadiness {
+    HarnessReadiness { harness: id, credential: .None, state: .Blocked, blockers: [reason], unknowns: [] }
+}
+
+priv fn status_of(rows: Vec<smithers.harness.HarnessRow>, id: HarnessId) -> Option<smithers.harness.HarnessStatus> {
+    for row in rows { if row.id == id.name() { return .Some(row.status) } }
+    .None
+}
+
+priv fn assess(id: HarnessId, request: HarnessSelectionRequest, rows: Vec<smithers.harness.HarnessRow>,
+    facts: HarnessEvidence) -> HarnessReadiness {
+    let .Some(status) = status_of(rows, id) else { return blocked(id, .Unsupported) }
+    if facts.supported is .Some(false) { return blocked(id, .Unsupported) }
+    if status is .Unavailable { return blocked(id, .NotInstalled) }
+    if status is .BinaryOnly || facts.account is .Some(.SignedOut) { return blocked(id, .SignedOut) }
+
+    let subscription = status is .SignedIn && !subscription_keys(id).is_empty() && !(facts.billing is .Some(.Metered))
+    let blockers: Vec<ReadinessBlocker> = []
+    if facts.account is .Some(.Expired) { blockers.push(.Expired) }
+    if facts.scope is .Some(.Missing) { blockers.push(.ScopeMissing) }
+    if facts.reachable is .Some(false) { blockers.push(.Unreachable) }
+    if facts.quota is .Some(.Exhausted) { blockers.push(.QuotaExhausted) }
+    if facts.quota is .Some(.RateLimited) { blockers.push(.RateLimited) }
+    if subscription && !request.personal { blockers.push(.SubscriptionPersonalOnly) }
+    if !subscription && !request.allow_metered { blockers.push(.MeteredNotAuthorized) }
+
+    let unknowns: Vec<ReadinessUnknown> = []
+    if facts.account.is_none() { unknowns.push(.SignalOnly) }
+    if subscription && facts.billing.is_none() { unknowns.push(.BillingUnknown) }
+    if facts.scope.is_none() { unknowns.push(.ScopeUnknown) }
+    if facts.reachable.is_none() { unknowns.push(.ReachabilityUnknown) }
+    if facts.quota.is_none() { unknowns.push(.QuotaUnknown) }
+
+    let state: State = if !blockers.is_empty() { .Blocked } else if !unknowns.is_empty() { .Unverified } else { .Ready }
+    HarnessReadiness {
+        harness: id, credential: if subscription { .Subscription } else { .Metered },
+        state, blockers: move blockers, unknowns: move unknowns,
+    }
+}
+
+priv fn rank(row: HarnessReadiness) -> u64 {
+    if row.state is .Blocked { return 4 }
+    let base = if row.credential is .Subscription { 0u64 } else { 2u64 }
+    if row.state is .Ready { base } else { base + 1 }
+}
+
+/// Ties retain workflow order. An unverified subscription still precedes
+/// a verified metered credential, and an explicit binding never falls back.
+pub fn select_harness(request: HarnessSelectionRequest, rows: Vec<smithers.harness.HarnessRow>,
+    evidence: Map<str, HarnessEvidence> = Map.new()) -> HarnessSelection {
+    if request.trigger.is_none() { return .NotRequested }
+    let readiness: Vec<HarnessReadiness> = []
+    let best = 4u64
+    let choice: Option<u64> = .None
+    for id in requested(request) {
+        let facts = evidence.get(id.name()) ?? HarnessEvidence {}
+        let row = assess(id, request, rows, facts)
+        let priority = rank(row)
+        if priority < best {
+            choice = .Some(readiness.len())
+            best = priority
+        }
+        readiness.push(move row)
+    }
+    let .Some(index) = choice else { return .NeedsInput { readiness: move readiness } }
+    let id = readiness[index].harness
+    let verified = readiness[index].state is .Ready
+    let subscription = readiness[index].credential is .Subscription
+    .Selected {
+        harness: id, credential: if subscription { .Subscription } else { .Metered }, verified,
+        withhold_env: if subscription { subscription_keys(id) } else { [] },
+        readiness: move readiness,
+    }
+}

@@ -1,0 +1,201 @@
+namespace smithers.harness_detect;
+
+// Observe requests, including reads that would return nothing. Comparing
+// result rows alone would miss a detector that eagerly scanned the host.
+priv service Calls {
+    fn add(message: str);
+    fn take() -> Vec<str>;
+}
+
+priv layer Recording: Calls {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn add(message: str) { log.with { mut rows => rows.push(message.clone()) } }
+    fn take() -> Vec<str> { log.with { mut rows => let copy = rows.clone(); rows.clear(); move copy } }
+}
+
+priv layer Inspect: smithers.harness.HarnessHost needs { Calls } {
+    fn variable(key: str) -> Option<str> {
+        Calls.add("variable $key")
+        match key {
+            "PATH" => .Some("relative:.:/tools"),
+            "ANTHROPIC_API_KEY" => .Some("synthetic-marker"),
+            _ => .None,
+        }
+    }
+    fn entries(path: str) -> Vec<str> { Calls.add("entries $path"); [] }
+    fn regular(path: str) -> bool { Calls.add("file $path"); path.starts_with("/tools/") }
+    fn read(path: str) -> Option<str> {
+        Calls.add("read $path")
+        if path == "/fixture/.claude.json" {
+            return .Some(r#"{"oauthAccount":{"emailAddress":"unpublished@example.test"}}"#)
+        }
+        .None
+    }
+    fn versions(paths: Vec<str>, environment: Vec<str>) -> Vec<Option<str>> {
+        Calls.add("batch")
+        for path in paths { Calls.add("version $path") }
+        for pair in environment { Calls.add("allowed $pair") }
+        // Null probe result, successful probe, then an absent result slot.
+        [.None, .Some("\x1b[34m release v5.1.2\x1b[0m")]
+    }
+    fn model_list(_path: str, _args: Vec<str>, _environment: Vec<str>) -> Option<str> {
+        Calls.add("unexpected listing")
+        .None
+    }
+}
+
+priv fn fixture_config() -> smithers.harness.HostConfig {
+    smithers.harness.HostConfig { home: "/fixture", platform: "linux" }
+}
+
+priv fn pair(name: str, value: str) -> smithers.harness.NameValue {
+    smithers.harness.NameValue { name: name.clone(), value: value.clone() }
+}
+
+test "no host calls without a trigger, without candidates, or with an invalid file name" {
+    provide { Recording, Inspect } {
+        let config = fixture_config()
+        let choice = HarnessSelectionRequest { bound: .Some(.Claude), personal: true }
+        assert std.json.encode(select_harness_with(config, choice)) == r#"{"kind":"not-requested"}"#
+        assert select_harness(choice, []) is .NotRequested
+        assert select_harness_with(config, request([])) is .NeedsInput { readiness } && readiness.is_empty()
+        assert detect_harnesses_with(config, .Some([])).is_empty()
+        assert smithers.harness.detect_harnesses_only(config, ["invented"]).is_empty()
+        for name in ["", ".", "..", "/", "../cmd", "cmd\\file", "outer/cmd", "a\0b"] {
+            assert find_binary(name, config).is_none()
+        }
+        let windows = smithers.harness.HostConfig.portable("C:/home", "win32")
+        assert find_binary("D:relative", windows).is_none()
+        assert Calls.take().is_empty()
+    }
+}
+
+test "a binding limits binary search, probes and identity reads as well as the answer" {
+    provide { Recording, Inspect } {
+        let selection = request([.Codex, .Opencode, .Pi])
+        selection.bound = .Some(.Claude)
+        let evidence = Map.new<str, HarnessEvidence>()
+        evidence.insert("claude", observed())
+        let choice = select_harness_with(fixture_config(), selection, evidence)
+        assert std.json.encode(choice) == r#"{"kind":"selected","harness":"claude","credential":"subscription","verified":true,"withholdEnv":["ANTHROPIC_API_KEY"],"readiness":[{"harness":"claude","credential":"subscription","state":"ready","blockers":[],"unknowns":[]}]}"#
+        let calls = Calls.take()
+        assert calls.contains("read /fixture/.claude.json") && calls.contains("version /tools/claude")
+        assert calls.contains("allowed NO_COLOR=1") && calls.contains("allowed PATH=/tools")
+        for call in calls {
+            if call.starts_with("variable ") {
+                assert !call.contains("API_KEY") && !call.contains("CODEX") && !call.contains("KIMI")
+            } else if call.starts_with("allowed ") {
+                assert call == "allowed NO_COLOR=1" || call == "allowed PATH=/tools"
+            } else {
+                assert call == "batch" || call.contains("claude") || call == "entries /fixture/.nvm/versions/node"
+            }
+        }
+    }
+}
+
+test "one batch for distinct binaries with failures confined to their slots and stable table order" {
+    provide { Recording, Inspect } {
+        let rows = detect_harnesses_with(fixture_config(), .Some([
+            .Pi, .OpencodeCerebras, .Opencode, .Claude, .OpencodeKimi, .Opencode,
+        ]))
+        assert rows.len() == 5 && rows[0].id == "claude" && rows[0].version.is_none()
+        assert rows[0].status is .SignedIn && rows[4].id == "pi" && rows[4].version.is_none()
+        assert rows[1].id == "opencode" && rows[2].id == "opencode-kimi" && rows[3].id == "opencode-cerebras"
+        for index in 1..4 { assert rows[index].version == .Some("5.1.2") }
+        let probes: Vec<str> = []
+        for call in Calls.take() {
+            if call == "batch" || call.starts_with("version ") { probes.push(call.clone()) }
+            assert call != "unexpected listing"
+        }
+        let expected: Vec<str> = ["batch", "version /tools/claude", "version /tools/opencode", "version /tools/pi"]
+        assert probes == expected
+    }
+}
+
+test "relative home prevents identity reads while an absolute PATH can still supply installed rows" {
+    provide { Recording, Inspect } {
+        let rows = detect_harnesses_with(smithers.harness.HostConfig { home: "relative", platform: "linux" })
+        assert rows.len() == 12 && rows[0].status is .ApiKey
+        for call in Calls.take() {
+            assert !call.starts_with("entries ") && !call.starts_with("read ")
+            if call.starts_with("file ") {
+                assert !call.contains("relative") && !call.contains(".json") && !call.contains(".yaml")
+            }
+        }
+    }
+}
+
+test "the full legacy detector and the filtered table agree on all 12 inert rows" {
+    let fixture = smithers.harness.HarnessFixture {
+        home: "/fixture",
+        env: [pair("PATH", "/tools")],
+        files: ["/tools/amp", "/tools/opencode", "/tools/hermes", "/tools/claude"],
+        contents: [
+            pair("/fixture/.config/amp/secrets.json", r#"["fixture-marker"]"#),
+            pair("/fixture/.local/share/opencode/auth.json", r#"{"cerebras":[{"marker":"present"}],"kimi-for-coding":[]}"#),
+            pair("/fixture/.hermes/config.yaml", ""),
+        ],
+    }
+    provide { smithers.harness.HarnessHost.Fixture(move fixture) } {
+        let config = fixture_config()
+        let rows = detect_harnesses_with(config, .Some(harness_ids()))
+        assert std.json.encode(rows) == std.json.encode(smithers.harness.detect_harnesses(config))
+        assert rows.len() == 12
+        assert rows[0].status is .BinaryOnly && rows[1].status is .Unavailable
+        assert rows[4].status is .SignedIn && rows[5].status is .BinaryOnly && rows[6].status is .SignedIn
+        assert rows[8].account is .Some(account) && account.label == .Some("~/.config/amp/secrets.json")
+        assert rows[10].account is .Some(account) && account.label == .Some("~/.hermes/config.yaml")
+        assert !std.json.encode(rows).contains("fixture-marker")
+    }
+}
+
+test "an absent binary has no account or version even with local evidence" {
+    let fixture = smithers.harness.HarnessFixture {
+        env: [pair("ANTHROPIC_API_KEY", "synthetic-marker")],
+        files: ["/fixture/.claude/.credentials.json"],
+    }
+    provide { smithers.harness.HarnessHost.Fixture(move fixture) } {
+        let rows = detect_harnesses_with(fixture_config(), .Some([.Claude]))
+        assert rows.len() == 1 && rows[0].status is .Unavailable && rows[0].account.is_none() && rows[0].version.is_none()
+        let evidence = Map.new<str, HarnessEvidence>()
+        evidence.insert("claude", observed())
+        assert select_harness_with(fixture_config(), request([.Claude]), evidence) is .NeedsInput { readiness } &&
+            readiness[0].blockers[0] == .NotInstalled
+    }
+}
+
+test "qualified normalized homes and search paths match portable TS lookup and label rules" {
+    for windows in [false, true] {
+        let home = if windows { "C:/home/stale/../fixture/" } else { "/fixture/stale/.." }
+        let config = smithers.harness.HostConfig {
+            home, platform: if windows { "win32" } else { "linux" },
+        }
+        let directory = if windows { "C:\\home\\fixture\\.local\\bin" } else { "/fixture/.local/bin" }
+        let binary = if windows { "C:\\home\\fixture\\.local\\bin\\hermes.exe" } else { "/fixture/.local/bin/hermes" }
+        let marker = if windows { "C:\\home\\fixture\\.hermes\\config.yaml" } else { "/fixture/.hermes/config.yaml" }
+        let label = if windows { "~\\.hermes\\config.yaml" } else { "~/.hermes/config.yaml" }
+        let path = if windows { "D:/menu/missing/../tools" } else { "/menu/missing/../tools" }
+        let from_path = if windows { "D:\\menu\\tools\\gemini.exe" } else { "/menu/tools/gemini" }
+        let fixture = smithers.harness.HarnessFixture {
+            platform: config.platform.clone(), home: config.home.clone(), env: [pair("PATH", path)],
+            files: [binary.clone(), marker, from_path.clone()],
+        }
+        let simulated = fixture.config()
+        provide { smithers.harness.HarnessHost.Fixture(move fixture) } {
+            assert harness_candidate_dirs(simulated)[0] == directory
+            assert find_binary("gemini", simulated) == .Some(from_path.clone())
+            let rows = detect_harnesses_with(simulated, .Some([.Hermes]))
+            assert rows[0].binary == .Some(binary.clone()) && rows[0].status is .SignedIn
+            assert rows[0].account is .Some(account) && account.label == .Some(label.clone())
+        }
+    }
+}
+
+test "a final home separator never leaks the absolute prefix into a short label" {
+    let fixture = smithers.harness.HarnessFixture { home: "/fixture/", files: ["/fixture/.local/bin/hermes", "/fixture/.hermes/config.yaml"] }
+    let config = fixture.config()
+    provide { smithers.harness.HarnessHost.Fixture(move fixture) } {
+        let rows = detect_harnesses_with(config, .Some([.Hermes]))
+        assert rows[0].account is .Some(account) && account.label == .Some("~/.hermes/config.yaml")
+    }
+}

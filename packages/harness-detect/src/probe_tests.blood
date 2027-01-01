@@ -1,0 +1,117 @@
+namespace smithers.harness_detect;
+
+test "detector table matches contract IDs, model flags, launch argv and subscription keys" {
+    let ids = harness_ids()
+    let entries = detectors()
+    assert std.json.encode(ids) == r#"["claude","codex","gemini","kimi","opencode","opencode-kimi","opencode-cerebras","crush","amp","cursor-agent","hermes","pi"]"#
+    assert entries.len() == ids.len() && subscription_harness_ids().len() == 2
+    for index in 0..ids.len() {
+        let id = ids[index]
+        let entry = entries[index]
+        assert entry.id == id && harness_id(id.name()) == .Some(id)
+        assert entry.launch[0] == entry.binary
+        assert entry.subscription_keys.is_some() == subscription_harness_ids().contains(id)
+        assert std.json.encode(harness_models(id.name())) == std.json.encode(entry.models)
+        let spec = harness_model_spec(id.name())
+        if id == .Crush || id == .Amp || id == .Pi {
+            assert spec.is_none() && entry.models.is_none()
+        } else {
+            let flag = if id == .Codex { "-m" } else { "--model" }
+            assert spec is .Some(details) && details.binary == entry.binary && details.flag[0] == flag
+        }
+    }
+    assert entries[5].launch.len() == 3 && entries[5].launch[2] == opencode_kimi_model
+    assert entries[6].launch.len() == 3 && entries[6].launch[2] == opencode_cerebras_model
+    assert harness_id("OPENCODE").is_none() && harness_model_spec("other").is_none() && harness_models("other").is_none()
+}
+
+test "only verified listing commands add approved variable names" {
+    let source: Vec<smithers.harness.NameValue> = [
+        pair("PATH", ".:relative:/usr/bin"), pair("HOME", "/virtual"), pair("NO_COLOR", "0"),
+        pair("OTHER", "omitted"), pair("TMPDIR", ""), pair("TZ", "bad\0data"),
+    ]
+    for key in ["OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+        "GOOGLE_API_KEY", "KIMI_API_KEY", "CEREBRAS_API_KEY", "OPENROUTER_API_KEY", "AMP_API_KEY"] {
+        source.push(pair(key, "inert-$key"))
+    }
+    let minimal = probe_env(source)
+    assert probe_env_keys().len() == 13 && version_timeout_ms == 3000
+    assert minimal.len() == 3 && variable(minimal, "PATH") == .Some("/usr/bin")
+    assert variable(minimal, "NO_COLOR") == .Some("1") && variable(minimal, "HOME") == .Some("/virtual")
+    for id in harness_ids() {
+        let call = model_probe_env(id.name(), source)
+        if id == .Opencode {
+            assert call.len() == 11 && variable(call, "AMP_API_KEY").is_none()
+            assert variable(call, "OPENROUTER_API_KEY") == .Some("inert-OPENROUTER_API_KEY")
+        } else if id == .OpencodeKimi || id == .OpencodeCerebras {
+            assert call.len() == 4 && call[3].name == if id == .OpencodeKimi { "KIMI_API_KEY" } else { "CEREBRAS_API_KEY" }
+        } else {
+            assert std.json.encode(call) == std.json.encode(minimal)
+        }
+        assert variable(call, "OTHER").is_none()
+        assert variable(call, "TZ").is_none() && variable(call, "TMPDIR").is_none()
+    }
+}
+
+test "Windows casing respects explicit platform, exact names, OS inference and relative-entry removal" {
+    let source: Vec<smithers.harness.NameValue> = [pair("pAtH", "D:\\bin;\\tools;.;C:part;\\\\host\\share")]
+    assert variable(probe_env(source), "PATH").is_none()
+    let path = "D:\\bin;\\\\host\\share"
+    assert variable(probe_env(source, .Some("win32")), "PATH") == .Some(path.clone())
+    source.push(pair("OS", "Windows_NT"))
+    assert variable(model_probe_env("none", source), "PATH") == .Some(path.clone())
+    assert variable(probe_env(source, .Some("linux")), "PATH").is_none()
+    source.push(pair("PATH", ".;C:/known"))
+    assert variable(probe_env(source), "PATH") == .Some("C:/known")
+    source[2].value = ""
+    assert variable(probe_env(source), "PATH").is_none()
+}
+
+test "CSI, terminated and partial OSC, other controls and bidi are stripped before UTF-16 clipping" {
+    assert sanitize_display_text("\x1b[31m Hé\u{061c}\x07\r\n\x1b[0m\x1b]title\x1b\\! \u{202e}") == "Hé!"
+    assert sanitize_display_text("first\x1b]unterminated") == "first"
+    assert sanitize_display_text("a\x1b[?25lb\x1b[2Jc\u{009b}\u{200f}\u{2069}") == "abc"
+    assert parse_version_line("\0\x07\x1b[0m\n \nrelease v00.12-rc.1+test 6.9") == .Some("00.12-rc.1+test")
+    assert parse_version_line("\u{009b}\x1b[32m\u{200f}\n\u{202e}").is_none()
+    let before = std.text.repeat("雪", version_max_length - 1)
+    let exact = std.text.repeat("雪", version_max_length - 2)
+    assert parse_version_line("\n$before🐈tail") == .Some(before.clone())
+    assert parse_version_line("\n$exact🐈tail") == .Some("$exact🐈")
+}
+
+test "display fields never split an astral character or expose terminal control-only labels" {
+    let prefix = std.text.repeat("é", account_max_length - 1)
+    let exact = std.text.repeat("雪", account_max_length - 2)
+    for (input, expected) in [
+        ("$prefix🐈tail", prefix.clone()),
+        ("$exact🐈tail", "$exact🐈"),
+        ("$prefix tail", prefix.clone()),
+        ("\x1b]text\x07\u{202e}\u{061c}", ""),
+    ] {
+        let encoded = std.json.encode(input)
+        let state = "{\"oauthAccount\":{\"emailAddress\":$encoded,\"organizationName\":$encoded}}"
+        let fixture = smithers.harness.HarnessFixture {
+            home: "/fixture", files: ["/fixture/.local/bin/claude"], contents: [pair("/fixture/.claude.json", state)],
+        }
+        provide { smithers.harness.HarnessHost.Fixture(move fixture) } {
+            let rows = detect_harnesses_with(fixture_config(), .Some([.Claude]))
+            assert rows[0].status is .SignedIn
+            let value: Option<str> = if expected.is_empty() { .None } else { .Some(expected.clone()) }
+            assert rows[0].account is .Some(account) && account.label == value && account.email == value
+        }
+    }
+}
+
+test "generated local text preserves the display bound and arbitrary extra variables stay excluded" (seed: u64, mut tape: std.Tape) {
+    let controls = ["\u{061c}", "\u{202e}", "\x1b[2J", "\x1b]private\x07", "\u{009f}", "\u{2066}", "\u{200e}"]
+    let noise = controls[tape.pick(controls.len())]
+    let n = tape.pick(96)
+    let raw = std.text.repeat("🧭", n)
+    let expected = std.text.repeat("🧭", std.num.min(n, 32u64))
+    let version = parse_version_line("$noise$raw$noise")
+    if n == 0 { assert version.is_none() } else { assert version == .Some(expected.clone()) }
+    let input: Vec<smithers.harness.NameValue> = [pair("EXTRA_$n", "never-present"), pair("LC_ALL", "C")]
+    let id = harness_ids()[tape.pick(12)]
+    assert model_probe_env(id.name(), input).len() == 2
+    assert !std.json.encode(probe_env(input)).contains("never-present")
+}
