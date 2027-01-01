@@ -1,0 +1,124 @@
+namespace smithers.journal;
+
+test "plan identity ignores only compiler location and digest-covered layout" {
+    let first = std.json.Value.parse("""
+        {"flow":"Build","pages":2,"graph":{"nodes":[{"id":"a","declaredAt":{"line":9},"action":{"declaredAt":"input"}}],"sourceRevision":"a"}}
+        """)?
+    let moved = std.json.Value.parse("""
+        {"graph":{"nodes":[{"action":{"declaredAt":"input"},"id":"a"}]},"pages":2,"flow":"Build"}
+        """)?
+    assert same_plan(first, moved)?
+    assert !same_plan(first, std.json.Value.parse("""
+        {"flow":"Build","pages":2,"graph":{"nodes":[{"id":"a","action":{"declaredAt":"different"}}]}}
+        """)?)?
+    assert !same_plan(first, std.json.Value.parse("""
+        {"flow":"Build","pages":1,"graph":{"nodes":[{"id":"a","action":{"declaredAt":"input"}}]}}
+        """)?)?
+    let pinned = std.json.Value.parse("{\"digest\":\"aaa\",\"flow\":\"Build\",\"pages\":3,\"graph\":{\"nodes\":[]}}")?
+    assert same_plan(pinned, std.json.Value.parse("{\"flow\":\"Build\",\"digest\":\"aaa\",\"pages\":1}")?)?
+    assert !same_plan(pinned, std.json.Value.parse("{\"flow\":\"Build\",\"digest\":\"bbb\"}")?)?
+    assert !same_plan(pinned, std.json.Value.parse("{\"flow\":\"Other\",\"digest\":\"aaa\"}")?)?
+    assert !same_plan(pinned, std.json.Value.parse("{\"flow\":\"Build\",\"digest\":null}")?)?
+    assert (try plan_identity(.Null)) is .Err(.InvalidEvent)
+}
+
+priv fn slot_entry(seq: u64, source: str, payload: str, source_seq: u64 = 0) -> Entry {
+    Entry { run_id: "child", seq, event_id: "event-$seq", source_id: source.clone(), source_seq, emitted_at_ms: 1,
+        event_type: recorded_plan_kind.clone(), payload: payload.clone(),
+        meta: std.json.encode(plan_envelope(plan_lineage("parent"))) }
+}
+
+priv layer RecordedPages(include_own: bool): Journal {
+    fn entries(options: EntriesOptions) -> EntriesPage fails { JournalError } {
+        assert options.run_id == "child" && options.limit == 256
+        assert options.event_types.len() == 1 && options.event_types[0] == recorded_plan_kind
+        let payload = "{\"graph\":{\"nodes\":[],\"sourceRevision\":\"origin\"}}"
+        if options.after.is_none() {
+            return EntriesPage { entries: [
+                slot_entry(1, "observer/replay-only/flow/0", payload),
+                slot_entry(2, "scheduler/flow/0", "{\"planId\":null}"),
+                slot_entry(3, "other/flow/0", payload, 1),
+                slot_entry(4, "first/flow/0", payload),
+            ], has_more: true }
+        }
+        assert options.after == .Some(4)
+        EntriesPage { entries: [
+            slot_entry(5, if include_own { "mine/flow/0" } else { "later/flow/0" }, payload),
+        ], has_more: false }
+    }
+    fn latest_checkpoint(run_id: str, companion: Option<str>) -> Option<Checkpoint> fails { JournalError } {
+        fail JournalError.InvalidEvent
+    }
+}
+
+test "plan slots prefer an exact late producer then the first valid writer and verify fork lineage" {
+    let child = PlanRun { run_id: "child", producer: "mine", origins: ["parent"] }
+    provide { RecordedPages(true) } {
+        let .Some(row) = find_plan(child, "flow/0")? else { assert false; return }
+        assert row.producer == "mine"
+        assert row.origin is .Some(original) && original.lineage == plan_lineage("parent") && original.revision == .Some("origin")
+    }
+    provide { RecordedPages(false) } {
+        let .Some(row) = find_plan(child, "flow/0")? else { assert false; return }
+        assert row.producer == "first" && row.origin.is_some()
+        let stranger = PlanRun { run_id: "child", producer: "mine" }
+        let .Some(refused) = find_plan(stranger, "flow/0")? else { assert false; return }
+        assert refused.producer == "first" && refused.origin.is_none()
+    }
+}
+
+test "plan resume keeps the writer across hosts and preserves earlier build pages in SQLite" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Test, smithers.keys.Digest.Native, smithers.run_store.Consensus.Sqlite, Redaction.Durable } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "plan-resume", |dir| {
+            let path = "$dir/engine.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, """
+                INSERT INTO flows_consensus_leases(run_id,owner_host_id,owner_pid,owner_nonce,granted_at_ms,heartbeat_at_ms)
+                VALUES ('build','worker',42,'fence',1,1)
+                """)?
+            let owner = smithers.run_store.Owner { host_id: "worker", pid: 42, nonce: "fence" }
+            let original = PlanRun { run_id: "build", producer: "mac", revision: .Some("r1") }
+            let fresh = PlanRun { run_id: "build", producer: "linux", revision: .Some("r2") }
+            let first = std.json.Value.parse("""
+                {"flow":"Build","digest":"same","page":0,"pages":2,"graph":{"nodes":[{"declaredAt":{"line":1},"id":"a"}]}}
+                """)?
+            let next = std.json.Value.parse("{\"flow\":\"Build\",\"page\":1,\"pages\":2,\"graph\":{\"nodes\":[{\"id\":\"b\"}]}}")?
+            provide { Journal.Sqlite(path.clone(), .Live), Appender.Sqlite(path.clone()) } {
+                let recorded = record_plan(original, owner, "walk", first)?
+                assert recorded.writer() == "mac" && !recorded.preserved()
+                let resumed = record_plan(fresh, owner, "walk", first)?
+                assert resumed.writer() == "mac" && !resumed.preserved()
+                assert resumed.append(1, next)? is .Some(added) && added.tag == "Accepted"
+                assert resumed.append(1, next)? is .Some(repeated) && repeated.tag == "Duplicate"
+                let moved = std.json.Value.parse("""
+                    {"flow":"Build","digest":"same","page":0,"pages":1,"graph":{"nodes":[{"id":"a"},{"id":"b"}]}}
+                    """)?
+                let rebuilt = record_plan(fresh, owner, "walk", moved)?
+                assert rebuilt.writer() == "mac" && rebuilt.preserved()
+                assert rebuilt.append(2, next)?.is_none()
+                let changed = std.json.Value.parse("{\"flow\":\"Build\",\"digest\":\"different\",\"graph\":{\"nodes\":[]}}")?
+                let refused = try { let _ = record_plan(fresh, owner, "walk", changed)?; false } catch {
+                    PlanError.PlanChanged => true, _ => ?,
+                }
+                assert refused
+                let view = Journal.entries(EntriesOptions { run_id: "build" })?
+                assert view.entries.len() == 2
+                assert view.entries[0].source_id == "mac/walk/0" && view.entries[0].payload.contains("r1")
+                assert view.entries[1].source_id == "mac/walk/1" && view.entries[1].payload.contains("r2")
+                let bad = smithers.run_store.Owner { host_id: "worker", pid: 42, nonce: "stale" }
+                let fenced = try { let _ = record_plan(fresh, bad, "other", first)?; false } catch {
+                    JournalError.FenceLost => true, _ => ?,
+                }
+                assert fenced
+                let observing = fresh.clone()
+                observing.replay_only = true
+                let _ = record_plan(observing, owner, "walk", changed)?
+                let only = Journal.entries(EntriesOptions { run_id: "build", after: .Some(view.entries[1].seq) })?
+                assert only.entries.len() == 1 && only.entries[0].source_id == "linux/replay-only/walk/0"
+            }
+        })?
+    }
+}

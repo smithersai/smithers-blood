@@ -1,8 +1,10 @@
 # Bloody Smithers package coverage
 
-The [package reference](examples/package-guide/README.md) compares a local build with the [Smithers workspace at ab9230be5](https://github.com/smithersai/smithers/tree/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/smithers). All 29 workflow and 17 agent workspaces have Blood counterparts. Use the reference to inspect actual public signatures, dependencies, tests and upstream export paths. The table below lists verified behavior and remaining gaps.
+The [package reference](examples/package-guide/README.md) compares a local build with the [Smithers workspace at ab9230be5](https://github.com/smithersai/smithers/tree/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/smithers). All 29 workflow and 17 agent workspaces have Blood counterparts. Use the reference to inspect actual public signatures, dependencies, tests and upstream export paths. The table groups related packages by the behavior you can exercise. The workspace includes local services, in-memory projections and injected host contracts. Each row identifies the remaining work before switching a production workload.
 
-## Current additions
+The [original migration inventory](https://github.com/smithersai/smithers-blood/blob/99fef3027c30750f41715b1e9d0acdaef3c818bd/PORTING.md#prior-inventory) documents the pre-split baseline at [Smithers 22e35152](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6). SQLite fixtures that specify that revision still exercise its schema. For current behavior and limits, use the entries below.
+
+## Current package coverage
 
 The [CI host guide](packages/ci/README.md) follows one revision from the API to private Git and SQLite. The two-layer factory comparisons use [Smithers ab9230be](https://github.com/smithersai/smithers/tree/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/ci).
 
@@ -21,8 +23,26 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 | [CI execution evidence](packages/ci/adapters/README.md) | Reconcile individual attempts, cache use and process outcomes. Isolate cold runs and read versioned receipts | Stage 7. The host must supply the engine and authenticate the measurements |
 | [CI evaluation profiles](packages/ci/chain/EVALUATION.md) | Check Stage 7 snapshot bindings, simulation policy, all 14 floors, TAP and Vitest verdicts | Offline evaluation only. External execution evidence and verified provenance are still required for release |
 | [CI proof admission](packages/ci/chain/SIGNING.md) | Sign, verify and replay v4 proofs against an explicitly supplied issuer policy. Recompute content IDs before admission | Stage 7 compatibility with stricter handling of unconfigured signers. Provisioning, transport and release authorization remain external |
+| [artifacts](packages/artifacts) | Local binary content-addressed storage and verification, shared filesystem layout and publication fencing, and effect preflight | Remote tiers, transfer and retention, crash cleanup, and artifact-backed workflow outcomes |
+| [canonical](packages/canonical) | Canonical JSON and persisted key vectors, including numeric, surrogate, and duplicate-key cases | Schema adapters and JavaScript-only payload codecs used by flow declarations |
+| [database](packages/database) | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
+| [engine](packages/engine) | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
+| [jj](packages/jj) | Injected workspace root, status, operation-pinned snapshots, and restore under shared Smithers workspace and store locks | Wire the service into workflow checkpoints and capability dispatch, and complete diff, workspace mutation, revert, operation restore, and browser host parity |
+| [keys](packages/keys) | Canonical action and invocation keys and child identity | Remaining compiler and declaration key forms and version migration |
+| [plan](packages/plan) | Scheduling and round projections, Unicode plan keys, structured effect analysis, keyed diffs, and executable import of effect-free graphs with attested actions | General authored graph construction and schema-aware flow-call binding |
+| [plan-store](packages/plan-store) | Verified reads, first-writer admission, and atomic appends for verified plans in the pinned SQLite store, plus native initialization | Broader host conformance |
+| [step-cache](packages/step-cache) | Sealed SQLite cache writes and verified reads across runtimes | Full cache lifetime, workload policy, and remote storage |
+| [time-travel](packages/time-travel) | Journal-projected lineage snapshot anchors, archive schema upgrades and queries, attempt and state history, rewind receipts, owner-fenced archive persistence, terminal recovery, atomic idle native rewinds, journal-backed Jujutsu forks with publication fencing and carried children, lineage traversal, checkpoints, crossing inspection, and compensation preflight | Coordinate full rewinds, automatically capture and restore workspaces, and execute compensations with interruption recovery |
+| [agent](packages/agent) | Claim authorization preview, durable Anthropic and sandbox receipts, budgeted session execution with bounded conversation replay and compile-error correction, and operator wakes | General model routing, semantic context compaction, Control-driven wake routing, and typed workflow adapter |
+| [harness](packages/harness) | Authored Blood cell extraction, compiler-only validation and execution in gVisor, replayable read-only calls, completion or parking proposals, and a native session driver | Durable steering and semantic prompt compaction, configurable model routing, and full flow/tool catalog in the sandbox broker |
+| [integrations](packages/integrations) | Canonical signal and external-event admission, typed provider error classification, and durable failure projection into the native retry policy | GitHub and Telegram adapters, authenticated delivery, reconciliation, and integrated workflow dispatch |
+| [model](packages/model) | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding, finite JSON tool arguments, and a direct Anthropic Messages route with credential injection and streaming HTTP | Other provider protocols and credential stores, route selection, bounded retries, and quota scheduling |
+| [cli](README.md) | Local catalog, compiled workflows, waits, control queries, and storage tools | Normal Smithers project and command surfaces, Remote Control, installation and release compatibility |
+| [control](packages/control) | Local catalog, run summaries, health, and cancellation | Remote Control, flow registration, authentication, and live projections |
+| [errors](packages/errors) | Closed integration error code catalog, documented message construction, and compatible JSON | Use the shared integration error through provider ingress and transport boundaries |
+| [blood](packages/blood) | Native file and package impact, test selection, evidence and offline replay | Dependent package execution and hosted scheduling require additional integration |
 | [flow](packages/flow), [patterns](packages/patterns) | Nested calls, branches, timers, approvals, race, quorum, compensating sagas, discovered check suites, escalation and [two-round delegation](packages/patterns/README.md) | Full schema parity, arbitrary nested actions in delegation and durable compensation for irreversible actions |
-| [flows](packages/flows) | Typed declarations, plan preflight, opt-in local and durable retry policies, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe, resume, [same-host crash recovery](packages/flows/README.md#recover-a-worker-that-exited-mid-action) and five typed human question kinds | Local execution defaults to one attempt. Local retries keep no state across restarts. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
+| [flows](packages/flows) | Typed declarations, plan preflight, opt-in local and durable retry policies, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe, poll, interrupt, resume, [same-host crash recovery](packages/flows/README.md#recover-a-worker-that-exited-mid-action) and five typed human question kinds | Local execution defaults to one attempt. Local retries keep no state across restarts. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
 | [core](packages/core) | Skill and Markdown lowering, permission ceilings, model gates, [durable SQLite dispatch](packages/core/sqlite) and restart | General discovery, provider adapters and remote enforcement |
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped grants in memory or via [kernel-sqlite](packages/kernel-sqlite), request handling and typed journal replay | Asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
@@ -35,7 +55,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 | [ci.local](packages/ci/local) | Transactional SQLite line snapshots, replayable events, revision views, [injected local measurement](packages/ci/local/CHECK.md), crash recovery and idempotent settlement | Production execution, reconciliation of uncertain attempts and hosted synchronization |
 | [ci.api](packages/ci/api) | MCP, closed schemas, [20 typed client methods and watch](packages/ci/api/CLIENT.md), [HTTP and SSE routing](packages/ci/api/HTTP.md), memory and SQLite hosts | Network service, authentication and production delivery |
 | [ci.factory](packages/ci/factory) | Principal-scoped retries, line-scoped IDs, event projection, settings, calibration, queue, budget, cold audits and settlement policy | Authenticated production evidence and hosted queue dispatch |
-| [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Public store and journal services with shared SQLite implementation | Remote backends and distributed conformance |
+| [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Shared SQLite services, durable leases, retries and [cross-host plan identity](packages/engine-store/PLANS.md) | Remote backends and distributed conformance |
 | [merge-queue](packages/merge-queue), [sync](packages/sync) | Queue reducer, replay, scheduling, interval validation, UTF-16 edits | Live JJ, RPC and hosted adapters |
 | [platform-bun](packages/platform-bun), [platform-node](packages/platform-node/README.md) | Host processes, liveness policies and injected signal checks, file updates, timers, environment | Complete JavaScript host interoperation |
 | [platform-browser](packages/platform-browser), [platform-cloudflare](packages/platform-cloudflare), [sandbox](packages/sandbox) | In-memory storage and injected interpreter, worker and container contracts | Vendor integration and live deployment |
@@ -77,91 +97,6 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 | [smithers-ci](packages/ci), [targets](packages/targets) | [OpenCode selector](docs/opencode.md), cache triage and deterministic proof validation | End-to-end authenticated evidence, training, hosted execution and settlement |
 | [build](packages/build), [build-cli](packages/build-cli) | Explicit Bun targets, isolated inputs, content-addressed local cache, regression replay | General rule graph, remote workers and remote cache |
 | [codemode](packages/codemode) | Read-only Bun file explanations and ranked Blood test outcomes through the Anomaly runtime or an injected Blood provider | No guest access to mutation tools |
-
-## Prior inventory
-
-The following inventory describes the baseline before the package split. Use the current additions above for changes to those entries.
-
-The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect `4.1.1`. This inventory follows its declared workspace package paths. Blood's [README](README.md#verify) identifies executable fixtures, replay seeds, and the limits of each verified model. A native slice can pass those checks while the rest of its package still needs a port. [Pinned Smithers workspace](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6)
-
-## Core workflow packages
-
-| Package | Native behavior exercised | Work needed for switching |
-| --- | --- | --- |
-| `@smthrs/artifacts` | Local binary content-addressed storage and verification, shared filesystem layout and publication fencing, and effect preflight | Remote tiers, transfer and retention, crash cleanup, and artifact-backed workflow outcomes |
-| `@smthrs/canonical` | Canonical JSON and persisted key vectors, including numeric, surrogate, and duplicate-key cases | Schema adapters and JavaScript-only payload codecs used by flow declarations |
-| `@smthrs/capability` | Claim parsing, normalization, bounded glob matching, permission and authorization previews | Apply grants and ceilings at every production dispatch boundary |
-| `@smthrs/core` | Bounded Markdown discovery, skill and Markdown metadata, call planning and a replayable host | Callable declaration discovery and durable provider execution |
-| `@smthrs/crypto` | Injected native digest and compatible key format | Full digest service contract and platform conformance |
-| `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
-| `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |
-| `@smthrs/engine-store` | Attempts, durable waits, timers, approvals, and crossing evidence | Full engine-store boundary validation and compatibility across versions and backends |
-| `@smthrs/flow` | Compiled actions, nested payload projections, branches, child workflows, filtered recovery, races, and versioned action import | General authored graph compilation, schema operations, and full flow result semantics |
-| `@smthrs/flows` | Native compiled host services | Stable host and authoring APIs, exported together with platform conformance |
-| `@smthrs/jj` | Injected workspace root, status, operation-pinned snapshots, and restore under shared Smithers workspace and store locks | Wire the service into workflow checkpoints and capability dispatch, and complete diff, workspace mutation, revert, operation restore, and browser host parity |
-| `@smthrs/journal` | Fenced writes, retry receipts, compaction, and live NDJSON following | Complete event and redaction parity, in-process subscriptions, and all built-in projections |
-| `@smthrs/kernel` | Effect tiers, authorization previews, scoped run and policy grants with durable journal replay | Shared permission decorators at every host dispatch boundary |
-| `@smthrs/keys` | Canonical action and invocation keys and child identity | Remaining compiler and declaration key forms and version migration |
-| `@smthrs/merge-queue` | | Approval-bound queue, required checks, bisection, fixes, and safety proof integration |
-| `@smthrs/observability` | Typed CLI errors and journal evidence | Service-level tracing, metrics, redaction, and OTLP export |
-| `@smthrs/patterns` | | Higher-order flow combinators and rollback orchestration over the native interpreter |
-| `@smthrs/plan` | Scheduling and round projections, Unicode plan keys, structured effect analysis, keyed diffs, and executable import of effect-free graphs with attested actions | General authored graph construction and schema-aware flow-call binding |
-| `@smthrs/plan-store` | Verified reads, first-writer admission, and atomic appends for verified plans in the pinned SQLite store, plus native initialization | Broader host conformance |
-| `@smthrs/platform-browser` | | Browser-host compatibility for headless workflow operations and host conformance |
-| `@smthrs/platform-bun` | Pinned Bun engine interoperability fixtures | Native host replacement and all Bun-backed host behaviors exercised |
-| `@smthrs/platform-cloudflare` | | Worker host, Postgres, durable object alarms, and deployment tests |
-| `@smthrs/platform-node` | Native local I/O, filesystem, clock, entropy, processes, and SQLite | Complete local host service and filesystem, process, HTTP, and transport conformance |
-| `@smthrs/run-store` | Durable run state, lease fences, recovery, attempts, lineages, and revision-aware summaries | Full store conformance with multi-host recovery and retention under live use |
-| `@smthrs/sandbox` | Blood Code Mode with real Linux gVisor verification | Provisioned remote runtimes, sandbox inventory, lifecycle conformance, and authenticated operations |
-| `@smthrs/secrets` | Structured masking and journal redaction | Secret binding, egress replacement, cross-chunk scrubbing, and rotation |
-| `@smthrs/step-cache` | Sealed SQLite cache writes and verified reads across runtimes | Full cache lifetime, workload policy, and remote storage |
-| `@smthrs/sync` | | Read-path workspace sync protocol, independent server and client, and recovery |
-| `@smthrs/time-travel` | Journal-projected lineage snapshot anchors, archive schema upgrades and queries, attempt and state history, rewind receipts, owner-fenced archive persistence, terminal recovery, atomic idle native rewinds, journal-backed Jujutsu forks with publication fencing and carried children, lineage traversal, checkpoints, crossing inspection, and compensation preflight | Coordinate full rewinds, automatically capture and restore workspaces, and execute compensations with interruption recovery |
-
-## Agent packages
-
-| Package | Native behavior exercised | Work needed for switching |
-| --- | --- | --- |
-| `@smthrs/agent` | Claim authorization preview, durable Anthropic and sandbox receipts, budgeted session execution with bounded conversation replay and compile-error correction, and operator wakes | General model routing, semantic context compaction, Control-driven wake routing, and typed workflow adapter |
-| `@smthrs/chain` | Linked Code Mode replies, stable slots, and replay across budgeted agent session frames | General chain schedule, model attempt recovery, and compaction |
-| `@smthrs/evals` | | Fixed-suite evaluation, baseline comparisons, and score gates |
-| `@smthrs/fs` | Bounded directory access for discovery | Metadata routing, filesystem tool permissions, and schema-checked projections |
-| `@smthrs/harness` | Authored Blood cell extraction, compiler-only validation and execution in gVisor, replayable read-only calls, completion or parking proposals, and a native session driver | Durable steering and semantic prompt compaction, configurable model routing, and full flow/tool catalog in the sandbox broker |
-| `@smthrs/harness-detect` | Installed harness discovery, parallel version probes, sanitized account signals, model launch flags, and bounded OpenCode model listings | Native Windows host verification and local RPC integration |
-| `@smthrs/integrations` | Canonical signal and external-event admission, typed provider error classification, and durable failure projection into the native retry policy | GitHub and Telegram adapters, authenticated delivery, reconciliation, and integrated workflow dispatch |
-| `@smthrs/memory` | | Durable facts, notes, history, recall, and maintenance |
-| `@smthrs/model` | Bounded SSE and NDJSON framing, typed model events, durable assistant-message and usage folding, finite JSON tool arguments, and a direct Anthropic Messages route with credential injection and streaming HTTP | Other provider protocols and credential stores, route selection, bounded retries, and quota scheduling |
-| `@smthrs/model-host` | | Provider-neutral execution, durable chat, streaming and cancellation |
-| `@smthrs/plugin` | | Native plugin resolution, injected hooks, and configuration execution |
-| `@smthrs/registry` | Local descriptor discovery preview | Module descriptors, schema publishing, and registry resolution |
-| `@smthrs/eval-agent` | | Offline agent regression and character evaluation |
-| `@smthrs/eval-swebench` | | Native harness integration and the published benchmark scoring workflow |
-| `@smthrs/scorers` | | Durable observations and typed workflow scorers |
-| `@smthrs/std` | Injected read-only echo, line count, and run status tools plus explicit time and entropy | Standard tool catalog, host permissions, and end-to-end tool execution |
-| `@smthrs/triggers` | Workflow timers and due-wake projection | Durable cron registration, channel dispatch, and restart behavior |
-
-## Product, build, and shared packages
-
-| Package | Native behavior exercised | Work needed for switching |
-| --- | --- | --- |
-| `@smthrs/app-core` | | Principal-bound core, generation of client contracts, and authenticated endpoints |
-| `@smthrs/app-state` | | Port the shared plan, chat, and shard state machine with proof and client interoperability |
-| `@smthrs/build`, `@smthrs/build-cli`, `@smthrs/targets` | Workflow graph scheduling | Build-specific declarations, hashing, sandboxed targets, cache, CLI, and action tests |
-| `@smthrs/build-infra` | | Hosted cache and remote deployment compatibility |
-| `@smthrs/cli` | Local catalog, compiled workflows, waits, control queries, and storage tools | Normal Smithers project and command surfaces, Remote Control, installation and release compatibility |
-| `@smthrs/control` | Local catalog, run summaries, health, and cancellation | Remote Control, flow registration, authentication, and live projections |
-| `@smthrs/gateway` | | Workspace gateway, supervision, authentication, and compiled clients |
-| `@smthrs/mcp` | | Client transport, catalog projection, capability checks, and integration tests |
-| `@smthrs/migrate` | Native SQLite initialization and pinned engine upgrades with JS interoperability | Reversible project migration, remaining packages, and an auditable rehearsal |
-| `@smthrs/notifications` | | Durable queue, admission, channel integration, and journal projection |
-| `@smthrs/effect-code-storage` | | Code Storage service and established-authentication integration |
-| `@smthrs/effect-electric`, `@smthrs/effect-tanstack-db` | | Headless synchronization, shape validation, and mutation and query interoperability |
-| `@smthrs/errors` | Closed integration error code catalog, documented message construction, and compatible JSON | Use the shared integration error through provider ingress and transport boundaries |
-| `@smthrs/fuzz` | Blood seeded fuzzing and comparison against independent oracles | Port equivalent feedback-guided and deterministic concurrency test facilities |
-| `@smthrs/repo-targets`, `smithers-ci` | Continuous Linux, Lean, sanitizer, and gVisor gates | Repository build and review contracts, incrementality, and CI release targets |
-| `@smthrs/rpc` | Local JSON command interfaces | Exact RPC schemas, routes, authentication, and streaming clients |
-| `@smthrs/testing` | Independent native, differential, and model fixtures | Reusable cross-platform host and service conformance |
-| `smthrs` (`packages/smthrs-deprecation`) | | Published CLI installation and documented upgrade behavior |
 
 ## Workspace applications and release projects
 

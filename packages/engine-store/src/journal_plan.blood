@@ -1,0 +1,230 @@
+namespace smithers.journal;
+
+// Plan identity follows NodeJournal.planIdentity. The compiler may relocate a
+// declaration without changing a plan. Do not strip same-named fields deeper
+// inside an action or effect, where they are part of the user's input.
+priv fn node_structure(node: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = node else { return node.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != "declaredAt" { out.push(keys[i], values[i]) }
+    }
+    out.finish()
+}
+
+priv fn graph_structure(graph: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = graph else { return graph.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "sourceRevision" { continue }
+        if key == "nodes" && values[i] is .List { items } {
+            let nodes = std.buf.new<std.json.Value>()
+            for node in std.buf.view_of(items) { std.buf.push(mut nodes, node_structure(node)) }
+            out.push(key, std.json.Value.List { items: move nodes })
+        } else { out.push(key, values[i]) }
+    }
+    out.finish()
+}
+
+/// Structural comparison only. A supplied digest must already identify the
+/// entire compiled graph. The producer, not this projection, computes it.
+pub fn plan_identity(payload: std.json.Value) -> std.json.Value fails { JournalError } {
+    let .Object { keys, values } = payload else { fail JournalError.InvalidEvent }
+    let digest = payload.get_view("digest") is .Some(.Str { .. })
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if digest && (key == "pages" || key == "graph") { continue }
+        if key == "graph" { out.push(key, graph_structure(values[i])) }
+        else { out.push(key, values[i]) }
+    }
+    out.finish()
+}
+
+pub fn same_plan(recorded: std.json.Value, rebuilt: std.json.Value) -> bool fails { JournalError } {
+    let a = plan_identity(recorded)?
+    let b = plan_identity(rebuilt)?
+    try {
+        smithers.canonical.encode(a)? == smithers.canonical.encode(b)?
+    } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail JournalError.EntryLimit,
+        _ => fail JournalError.InvalidEvent,
+    }
+}
+
+priv const recorded_plan_kind: str = "flows.engine.plan-recorded"
+priv const subgraph_kind: str = "flows.engine.subgraph-appended"
+
+/// The host supplies the current execution's actual fork origins. A verifier
+/// uses replay_only to keep its own immutable observations separate.
+pub struct PlanRun {
+    pub run_id: str,
+    pub producer: str,
+    pub origins: Vec<str> = [],
+    pub revision: Option<str> = .None,
+    pub replay_only: bool = false,
+}
+
+priv fn plan_lineage(run: str) -> str {
+    let tuple: Vec<str> = [run.clone()]
+    "smithers-journal-lineage/v1:${std.json.encode(tuple)}"
+}
+
+priv fn inheritable(run: PlanRun, id: str) -> bool {
+    if id == plan_lineage(run.run_id) { return true }
+    for origin in run.origins {
+        if id == plan_lineage(origin) { return true }
+    }
+    false
+}
+
+priv struct PlanOrigin {
+    lineage: str,
+    revision: Option<str>,
+}
+
+priv struct HeldPlan {
+    producer: str,
+    origin: Option<PlanOrigin>,
+    payload: std.json.Value,
+}
+
+priv fn plan_origin(run: PlanRun, meta: str, payload: std.json.Value) -> Option<PlanOrigin> {
+    let .Ok(envelope) = try std.json.Value.parse(meta) else { return .None }
+    let .Some(.Str { value: id }) = envelope.get_view("lineageId") else { return .None }
+    if !inheritable(run, id) { return .None }
+    let .Some(graph) = payload.get_view("graph") else { return .None }
+    if !(graph is .Object { .. }) { return .None }
+    let revision: Option<str> = match graph.get_view("sourceRevision") {
+        .None => .None,
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => return .None,
+    }
+    .Some(PlanOrigin { lineage: id.clone(), revision: move revision })
+}
+
+// Search to exhaustion even after finding a candidate. An exact producer
+// match on a later page takes precedence over the earliest foreign writer.
+priv fn find_plan(run: PlanRun, slot: str) -> Option<HeldPlan> needs { Journal } fails { JournalError } {
+    let suffix = "/$slot"
+    let exact = "${run.producer}$suffix"
+    let observer = "/replay-only$suffix"
+    let after: Option<u64> = .None
+    let found: Option<HeldPlan> = .None
+    loop {
+        let page = Journal.entries(EntriesOptions {
+            run_id: run.run_id.clone(), event_types: [recorded_plan_kind.clone()], limit: 256, after,
+        })?
+        for entry in page.entries {
+            if entry.run_id != run.run_id || entry.event_type != recorded_plan_kind ||
+                (after is .Some(cursor) && cursor >= entry.seq) { fail JournalError.InvalidEvent }
+            after = .Some(entry.seq)
+            let source = entry.source_id
+            if entry.source_seq != 0 || !source.ends_with(suffix) { continue }
+            let own = source == exact
+            if !own && (found.is_some() || source.ends_with(observer)) { continue }
+            let .Ok(payload) = try std.json.Value.parse(entry.payload) else { fail JournalError.DecodeFailed }
+            if !own && payload.get_view("planId").is_some() { continue }
+            let held = HeldPlan {
+                producer: source[0..source.len() - suffix.len()].clone(),
+                origin: plan_origin(run, entry.meta, payload), payload: move payload,
+            }
+            if own { return .Some(move held) }
+            found = .Some(move held)
+        }
+        if !page.has_more { return move found }
+        if page.entries.is_empty() { fail JournalError.InvalidEvent }
+    }
+}
+
+/// A binding lives for one walk. A rebuild that merely moved declaration
+/// sites retains every page from the earlier build, including its boundaries.
+pub struct PlanBinding {
+    priv run: PlanRun,
+    priv owner: smithers.run_store.Owner,
+    priv prefix: str,
+    priv producer: str,
+    priv earlier_build: bool,
+}
+
+pub fn PlanBinding.writer(binding: PlanBinding) -> str { binding.producer.clone() }
+pub fn PlanBinding.preserved(binding: PlanBinding) -> bool { binding.earlier_build }
+
+@derive(Copy)
+pub enum PlanError { PlanChanged }
+
+priv fn plan_envelope(lineage: str) -> std.json.Value {
+    let meta = std.json.object()
+    meta.push("lineageId", std.json.Value.Str { value: lineage.clone() })
+    meta.finish()
+}
+
+priv fn stamp_page(body: std.json.Value, revision: Option<str>) -> std.json.Value fails { JournalError } {
+    let .Object { keys, values } = body else { fail JournalError.InvalidEvent }
+    let .Some(.Object { keys: names, values: members }) = body.get_view("graph") else {
+        fail JournalError.InvalidEvent
+    }
+    let graph = std.json.object()
+    for i in 0..names.len() {
+        if names[i] != "sourceRevision" { graph.push(names[i], members[i]) }
+    }
+    if revision is .Some(id) { graph.push("sourceRevision", std.json.Value.Str { value: id.clone() }) }
+    let stamped = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] == "planId" { fail JournalError.InvalidEvent }
+        if keys[i] != "graph" { stamped.push(keys[i], values[i]) }
+    }
+    stamped.push("graph", graph.finish())
+    stamped.finish()
+}
+
+/// Record the initial page under a compiler-supplied plan prefix. A new
+/// execution must hold the normal journal fence. A changed plan is never
+/// retried as a fresh write under another producer.
+pub fn record_plan(run: PlanRun, owner: smithers.run_store.Owner, prefix: str, payload: std.json.Value)
+    -> PlanBinding needs { Journal, Appender } fails { JournalError, PlanError } {
+    if !smithers.run_store.durable_identifier(run.producer) || !smithers.run_store.durable_identifier(prefix) ||
+        !smithers.run_store.durable_identifier(run.run_id) { fail JournalError.InvalidEvent }
+    let address = if run.replay_only { "replay-only/$prefix" } else { prefix.clone() }
+    let slot = "$address/0"
+    let previous = find_plan(run, slot)?
+    let producer = if previous is .Some(held) { held.producer.clone() } else { run.producer.clone() }
+    let origin = if previous is .Some(held) && held.origin is .Some(first) {
+        first.clone()
+    } else { PlanOrigin { lineage: plan_lineage(run.run_id), revision: run.revision.clone() } }
+    let rebuilt = stamp_page(payload, origin.revision)?
+    let event = EventInput {
+        source_id: "$producer/$slot", source_seq: .Some(0), event_type: recorded_plan_kind.clone(),
+        payload: rebuilt.clone(), meta: plan_envelope(origin.lineage),
+    }
+    let earlier = try {
+        let _ = Appender.emit_durable(run.run_id, owner, event)?
+        false
+    } catch {
+        JournalError.IdempotencyConflict => {
+            let .Some(held) = previous else { fail PlanError.PlanChanged }
+            if held.origin.is_none() || !same_plan(held.payload, rebuilt)? { fail PlanError.PlanChanged }
+            true
+        },
+        _ => ?,
+    }
+    PlanBinding {
+        run: run.clone(), owner: owner.clone(), prefix: move address, producer: move producer,
+        earlier_build: earlier,
+    }
+}
+
+/// Subsequent pages retain the producer of page zero and describe this walk's
+/// own source tree. A previous build's pages stand as a unit.
+pub fn PlanBinding.append(binding: PlanBinding, page: u64, payload: std.json.Value) -> Option<DurableReceipt>
+    needs { Appender } fails { JournalError } {
+    if page == 0 || page >= max_seq { fail JournalError.InvalidEvent }
+    if binding.earlier_build { return .None }
+    let event = EventInput {
+        source_id: "${binding.producer}/${binding.prefix}/$page", source_seq: .Some(0),
+        event_type: subgraph_kind.clone(), payload: stamp_page(payload, binding.run.revision)?,
+        meta: plan_envelope(plan_lineage(binding.run.run_id)), dedupe: "identity",
+    }
+    .Some(Appender.emit_durable(binding.run.run_id, binding.owner, event)?)
+}
