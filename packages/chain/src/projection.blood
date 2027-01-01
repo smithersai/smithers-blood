@@ -1,0 +1,218 @@
+namespace smithers.chain;
+
+priv const refused_harness: str = "harness author payload exceeds the JSON boundary; cannot recover by authoring";
+
+priv fn reserved(scope: str) -> bool {
+    let dot = false
+    for i in 0..scope.len() {
+        let byte = scope.byte(i)
+        if byte == '.' && i != 0 && i + 1 != scope.len() && !dot { dot = true }
+        else if byte < '0' || byte > '9' { return false }
+    }
+    dot
+}
+
+priv fn in_tree(scope: str, root: str) -> bool {
+    if scope == root { return true }
+    if !root.is_empty() { return scope.starts_with("$root/") }
+    for i in 0..scope.len() { if scope.byte(i) == '/' { return reserved(scope[..i]) } }
+    reserved(scope)
+}
+
+priv fn charged(note: Observation) -> bool {
+    note.kind != .ScriptFailed && (note.kind != .Fuel || note.message == refused_harness)
+}
+
+priv enum Slot {
+    Settled { name: str, key: CallKey, payload: std.json.Value, result: std.json.Value },
+    Rejected { note: Observation, marked: bool = false },
+}
+
+priv struct Frame {
+    pub source: Option<Script> = .None,
+    pub staged: Option<Script> = .None,
+    pub slots: Vec<Slot> = [],
+    pub notes: Vec<Observation> = [],
+    pub first_rejection: Option<u64> = .None,
+    pub steering: Vec<str> = [],
+    pub draining: bool = false,
+}
+
+pub struct Projection {
+    priv scope: str,
+    priv goal: Option<str> = .None,
+    priv envelope: str = "",
+    priv link: u64 = 0,
+    priv spent: u64 = 0,
+    priv current: Frame = Frame {},
+    priv terminal: Option<RunResult> = .None,
+}
+
+pub fn Projection.link_count(viewpoint: Projection) -> u64 { viewpoint.link }
+pub fn Projection.spent_calls(viewpoint: Projection) -> u64 { viewpoint.spent }
+pub fn Projection.terminal(viewpoint: Projection) -> Option<RunResult> { viewpoint.terminal.clone() }
+pub fn Projection.observations(viewpoint: Projection) -> Vec<Observation> { viewpoint.current.notes.clone() }
+
+priv fn origin_digest(frame: Frame, ordinal: u64) -> str {
+    if frame.first_rejection is .Some(at) && ordinal > at { return harness_digest }
+    if frame.source is .Some(current) { return current.digest.clone() }
+    harness_digest
+}
+
+priv fn shape_marker(frame: Frame, ordinal: u64, value: std.json.Value) -> bool {
+    if ordinal + 1 != frame.slots.len() { return false }
+    if !(frame.slots[ordinal] is .Rejected { note, marked: false } && note.kind == .Shape) { return false }
+    let .Some(rejected) = value.get_view("rejected") else { return false }
+    let .Some(raw) = value.get_view("raw") else { return false }
+    rejected.as_bool() == .Some(true) && raw.as_str().is_some()
+}
+
+priv fn settle(mut state: Projection, key: CallKey, name: str, payload: std.json.Value, result: std.json.Value) fails { Error } {
+    let ordinal = key.ordinal
+    if key.link != state.link || ordinal > max_safe || ordinal > state.current.slots.len() {
+        fail invalid("A settlement does not identify the next call slot")
+    }
+    let digest = origin_digest(state.current, ordinal)
+    if key.script_digest != digest || (digest.is_empty() && name != author_name) {
+        fail divergent("The call key disagrees with its issuing link or script")
+    }
+    if key.entry_digest.is_empty() { fail invalid("The call has no entry digest") }
+    if name == author_name && key.entry_digest != author_digest() {
+        fail divergent("The recorded author declaration has changed")
+    }
+    if state.current.draining && name != author_name { fail invalid("Steering must precede an author call") }
+    let request = copy_json(payload)?
+    let reply = copy_json(result)?
+    if ordinal < state.current.slots.len() {
+        // This is the sole legal double record. A crash can also leave the
+        // shape rejection alone. In either case rejection wins on replay.
+        if name != author_name || state.current.draining || !shape_marker(state.current, ordinal, reply) {
+            fail invalid("Duplicate settlement")
+        }
+        let .Rejected { note, .. } = state.current.slots[ordinal] else { fail invalid("Missing rejection") }
+        let marked = Slot.Rejected { note: note.clone(), marked: true }
+        state.current.slots[ordinal] = move marked
+        return
+    }
+    if name == author_name { let _ = read_script(reply)? }
+    state.current.draining = false
+    state.current.slots.push(.Settled { name: name.clone(), key: key.clone(), payload: move request, result: move reply })
+    state.spent += 1
+}
+
+priv fn recovering(frame: Frame) -> bool {
+    frame.source.is_none() || frame.first_rejection.is_some()
+}
+
+priv fn end_link(mut state: Projection, outcome: Outcome) fails { Error } {
+    match outcome {
+        .To { script: next } => {
+            check_script(next)?
+            let .Some(staged) = state.current.staged else { fail invalid("A successor must be authored before LinkEnded") }
+            if staged.text != next.text { fail divergent("LinkEnded disagrees with its authored successor") }
+            state.current = Frame { source: .Some(next.clone()) }
+        },
+        .Done { value } => {
+            if state.current.staged.is_some() || recovering(state.current) || state.current.draining {
+                fail invalid("Done cannot complete an unauthored or unfinished link")
+            }
+            state.terminal = .Some(.Done { value: copy_json(value)? })
+        },
+        .Park { reason } => {
+            if state.current.staged.is_some() { fail invalid("Park cannot discard an authored successor") }
+            if reason.code != .Quota && (recovering(state.current) || state.current.draining) {
+                fail invalid("Only an active script can choose a non-quota park")
+            }
+            state.terminal = .Some(.Park { reason: reason.clone() })
+        },
+    }
+    state.link += 1
+}
+
+// Replay validates event order independently of the decoders. No host is
+// consulted while reducing a previously committed journal.
+priv fn absorb(mut state: Projection, event: Event) fails { Error } {
+    if state.terminal.is_some() { fail invalid("Event follows a terminal link") }
+    if event is .ChainStarted { goal, envelope, .. } {
+        if state.goal.is_some() { fail invalid("Duplicate ChainStarted") }
+        state.goal = .Some(goal.clone())
+        state.envelope = canonical(envelope)?
+        return
+    }
+    if state.goal.is_none() { fail invalid("ChainStarted must precede link events") }
+    if event is .LinkEnded { link, outcome, .. } {
+        if link != state.link { fail invalid("LinkEnded is out of order") }
+        end_link(mut state, outcome)?
+        return
+    }
+    if state.current.staged.is_some() { fail invalid("A staged successor must be followed by LinkEnded") }
+    let ordinal = state.current.slots.len()
+    if ordinal != 0 {
+        let previous = state.current.slots[ordinal - 1]
+        if previous is .Rejected { note, .. } && note.kind == .Fuel {
+            fail invalid("Fuel exhaustion must end the link")
+        }
+        if previous is .Settled { key, .. } && key.script_digest.is_empty() && !(event is .LinkAuthored) {
+            fail invalid("A successful harness call must stage its successor")
+        }
+    }
+    match event {
+        .LinkAuthored { link, script: next, .. } => {
+            if link != state.link + 1 || state.current.draining { fail invalid("LinkAuthored is out of order") }
+            check_script(next)?
+            if recovering(state.current) {
+                if ordinal == 0 { fail invalid("The harness has no settled author") }
+                let .Settled { result, name, .. } = state.current.slots[ordinal - 1] else {
+                    fail invalid("The harness successor requires a settled author")
+                }
+                if name != author_name || read_script(result)?.text != next.text {
+                    fail divergent("Staged script disagrees with the author settlement")
+                }
+            }
+            state.current.staged = .Some(next.clone())
+        },
+        .CallSettled { link, key, name, payload, result, .. } => {
+            if link != state.link { fail invalid("Settlement belongs to another link") }
+            settle(mut state, key, name, payload, result)?
+        },
+        .GateRejected { link, ordinal: at, observation: note, .. } => {
+            if link != state.link || at != ordinal { fail invalid("Rejection is out of order") }
+            if recovering(state.current) && note.kind != .Shape && note.kind != .Fuel {
+                fail invalid("Unexpected rejection during author recovery")
+            }
+            if state.current.draining && note.kind != .Shape && note.kind != .Fuel { fail invalid("Unexpected rejection after steering") }
+            if state.current.first_rejection.is_none() { state.current.first_rejection = .Some(at) }
+            state.current.draining = false
+            state.current.notes.push(note.clone())
+            state.current.slots.push(.Rejected { note: note.clone() })
+            if charged(note) { state.spent += 1 }
+        },
+        .SteeringDrained { link, ordinal: at, messages, .. } => {
+            if link != state.link || at != ordinal || state.current.draining || messages.is_empty() {
+                fail invalid("Steering is out of order")
+            }
+            for message in messages { state.current.steering.push(message.clone()) }
+            state.current.draining = true
+        },
+        _ => fail invalid("Unexpected journal event"),
+    }
+}
+
+pub fn project(events: Vec<Event>, chain: str = "") -> Projection fails { Error } {
+    let state = Projection { scope: chain.clone() }
+    let children = Set.new<str>()
+    for event in events {
+        let scope = event.scope()
+        if scope == chain { absorb(mut state, event)?; continue }
+        if !in_tree(scope, chain) { continue }
+        match event {
+            .CallSettled { link, key, .. } => { let _ = children.insert("$link/${key.ordinal}/$scope") },
+            .GateRejected { link, ordinal, observation: note, .. } => {
+                if charged(note) { let _ = children.insert("$link/$ordinal/$scope") }
+            },
+            _ => {},
+        }
+    }
+    state.spent += children.len()
+    move state
+}

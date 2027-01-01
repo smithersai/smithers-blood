@@ -1,0 +1,96 @@
+namespace smithers.chain;
+
+priv struct Engine {
+    pub state: Projection,
+    pub history: Vec<Event>,
+    pub total: u64,
+    pub root: str,
+    pub depth: u64,
+}
+
+priv fn budget(options: Options) -> u64 fails { Error } {
+    if options.chain.contains("/") || reserved(options.chain) {
+        fail invalid("root chain id ${std.json.encode(options.chain)} uses the reserved child scope grammar")
+    }
+    if options.max_links > max_safe || options.max_calls_per_link > max_safe || (options.max_total_calls ?? 0) > max_safe {
+        fail invalid("Chain budgets must be non-negative safe integers")
+    }
+    if options.max_total_calls is .Some(limit) { return limit }
+    if options.max_links != 0 && options.max_calls_per_link > max_safe / options.max_links { return max_safe }
+    options.max_links * options.max_calls_per_link
+}
+
+priv fn race(scope: str) -> Error {
+    problem(.JournalConflict, "Another writer advanced chain ${std.json.encode(scope)} or changed the journal prefix")
+}
+
+// Retry only a strict extension by unrelated scopes. An ambiguous durable
+// failure propagates so the next run must read the journal from storage.
+priv fn append(mut engine: Engine, move event: Event) needs { Journal } fails { Error } {
+    if event.scope() != engine.state.scope { fail invalid("Event was addressed to another chain") }
+    if std.json.encode(event).len() > max_event_bytes { fail invalid("Event exceeds the size limit") }
+    absorb(mut engine.state, event)?
+    loop {
+        let at = engine.history.len()
+        let result: Result<(), Error> = try Journal.append(event, at)
+        if result is .Ok { break }
+        let .Err(failure) = result else { fail race(engine.state.scope) }
+        if failure.code != .JournalConflict { fail failure.clone() }
+        let current = Journal.read()?
+        if current.len() <= at { fail failure.clone() }
+        for i in 0..at {
+            if std.json.encode(current[i]) != std.json.encode(engine.history[i]) { fail race(engine.state.scope) }
+        }
+        for i in at..current.len() {
+            if in_tree(current[i].scope(), engine.root) { fail race(engine.state.scope) }
+        }
+        engine.history = move current
+    }
+    engine.history.push(move event)
+}
+
+priv fn start(options: Options, move history: Vec<Event>, total: u64, root: str,
+    depth: u64, inherited: Option<u64>) -> Engine needs { Journal } fails { Error } {
+    let state = project(history, options.chain)?
+    // A child shares its root's total, inclusive of in-flight parent calls.
+    if inherited is .Some(admitted) { state.spent = admitted }
+    let engine = Engine { state: move state, history: move history, total, root: root.clone(), depth }
+    let envelope = copy_json(options.envelope)?
+    if engine.state.goal is .Some(goal) {
+        if goal != options.goal || engine.state.envelope != canonical(envelope)? {
+            fail divergent("chain ${std.json.encode(options.chain)} was started with a different goal or envelope")
+        }
+    } else {
+        append(mut engine, .ChainStarted { chain: options.chain.clone(), goal: options.goal.clone(), envelope: move envelope })?
+    }
+    move engine
+}
+
+priv fn end(mut engine: Engine, move outcome: Outcome) needs { Journal } fails { Error } {
+    let chain = engine.state.scope.clone()
+    let link = engine.state.link
+    if outcome is .To { script: next } {
+        let value = script(next.text)
+        if engine.state.current.staged is .Some(staged) {
+            if staged.text != value.text { fail divergent("The successor changed during replay") }
+        } else {
+            append(mut engine, .LinkAuthored { chain: chain.clone(), link: link + 1, script: value.clone() })?
+        }
+        append(mut engine, .LinkEnded { chain: move chain, link, outcome: .To { script: move value } })?
+        return
+    }
+    append(mut engine, .LinkEnded { chain: move chain, link, outcome: move outcome })?
+}
+
+priv fn reject(mut engine: Engine, ordinal: u64, note: Observation) needs { Journal } fails { Error } {
+    let chain = engine.state.scope.clone()
+    let link = engine.state.link
+    append(mut engine, .GateRejected { chain: move chain, link, ordinal, observation: note.clone() })?
+}
+
+priv fn commit_call(mut engine: Engine, name: str, key: CallKey, payload: std.json.Value, result: std.json.Value)
+    needs { Journal } fails { Error } {
+    let chain = engine.state.scope.clone()
+    append(mut engine, .CallSettled { chain: move chain, link: key.link, key: key.clone(), name: name.clone(),
+        payload: payload.clone(), result: result.clone() })?
+}

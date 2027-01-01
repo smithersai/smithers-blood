@@ -1,0 +1,145 @@
+namespace smithers.chain;
+
+priv const marker: str = "[truncated]";
+
+priv fn units(text: str) -> u64 {
+    if std.text.is_ascii(text) { return text.len() }
+    let total = 0u64
+    for point in text.chars() { total += if point > 0xffff { 2 } else { 1 } }
+    total
+}
+
+priv fn prefix(text: str, limit: u64) -> str {
+    let remaining = limit
+    let out = ""
+    for point in text.chars() {
+        let size = if point > 0xffff { 2u64 } else { 1u64 }
+        if remaining < size { break }
+        remaining -= size
+        std.text.push_scalar(mut out, point)
+    }
+    move out
+}
+
+priv fn bounded(text: str, limit: u64) -> str {
+    if units(text) <= limit { return text.clone() }
+    let out = prefix(text, limit - marker.len())
+    out.push(marker)
+    move out
+}
+
+pub fn observation(kind: Kind, message: str) -> Observation {
+    Observation { kind, message: bounded(message, 8192) }
+}
+
+pub fn Observation.render(value: Observation) -> str {
+    let code = std.json.encode(value.kind)
+    let line = "[${code[1..(code.len() - 1)]}] "
+    let previous = false
+    let text = bounded(value.message, 8192)
+    for point in text.chars() {
+        let newline = (point >= 10 && point <= 13) || point == 0x85 || point == 0x2028 || point == 0x2029
+        if !newline || !previous { std.text.push_scalar(mut line, if newline { 32 } else { point }) }
+        previous = newline
+    }
+    move line
+}
+
+priv fn recovery_context(notes: Vec<Observation>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let budget = 32768u64 - marker.len()
+    for note in notes {
+        let line = note.render()
+        let size = units(line)
+        if size >= budget {
+            let clipped = prefix(line, if budget > 0 { budget - 1 } else { 0 })
+            clipped.push(marker)
+            lines.push(move clipped)
+            break
+        }
+        lines.push(move line)
+        budget -= size + 1
+    }
+    move lines
+}
+
+pub fn script(text: str) -> Script {
+    Script { text: text.clone(), digest: smithers.crypto.digest_sync(text) }
+}
+
+pub enum Extraction { Extracted { script: Script }, Rejected { reason: str } }
+
+priv fn ticks(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && text.byte(i) == 96 { i += 1 }
+    i - start
+}
+
+@derive(Copy)
+priv struct Closer { at: u64, width: u64 }
+
+// For each suffix retain only closing lines wider than every later one.
+// A malformed stream of opening fences can then skip impossible matches
+// without rescanning the entire remainder of the message for each opener.
+priv fn suffix_maxima(text: str) -> Vec<Closer> {
+    let result: Vec<Closer> = []
+    let widest = 2u64
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) != '\n' { continue }
+        let width = ticks(text, i + 1)
+        if width <= widest { continue }
+        let tail = i + 1 + width
+        while tail < text.len() && (text.byte(tail) == 32 || text.byte(tail) == 9) { tail += 1 }
+        if tail == text.len() || text.byte(tail) == '\n' {
+            result.push(Closer { at: i, width })
+            widest = width
+        }
+    }
+    move result
+}
+
+// Match a run of at least three backticks followed by flow and LF. A
+// closing line must be at least as long, with only optional space or tab.
+priv fn closing(text: str, start: u64, width: u64) -> Option<u64> {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            let count = ticks(text, i + 1)
+            if count >= width {
+                let tail = i + 1 + count
+                while tail < text.len() && (text.byte(tail) == 32 || text.byte(tail) == 9) { tail += 1 }
+                if tail == text.len() || text.byte(tail) == '\n' { return .Some(i) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn extract(raw: str) -> Extraction {
+    let text = raw.replace("\r\n", "\n")
+    let closers = suffix_maxima(text)
+    let remaining = closers.len()
+    let blocks = 0u64
+    let first = ""
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) != 96 { i += 1; continue }
+        let width = ticks(text, i)
+        i += width
+        if width < 3 || !text[i..].starts_with("flow\n") { continue }
+        let start = i + 5
+        while remaining > 0 && closers[remaining - 1].at < start { remaining -= 1 }
+        if remaining == 0 { break }
+        if width > closers[remaining - 1].width { continue }
+        let .Some(end) = closing(text, start, width) else { continue }
+        if blocks == 0 { first = text[start..end].clone() }
+        blocks += 1
+        i = end + 1 + ticks(text, end + 1)
+    }
+    if blocks == 0 { return .Rejected { reason: "the author output contains no ```flow block" } }
+    if blocks != 1 { return .Rejected { reason: "the author output contains $blocks ```flow blocks, expected exactly one" } }
+    .Extracted { script: script(first) }
+}

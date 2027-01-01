@@ -1,0 +1,101 @@
+namespace smithers.chain;
+
+priv fn child_plan() -> str fails { Error } {
+    let payload = decode<std.json.Value>(r#"{"goal":"find","context":["inside"]}"#)?
+    flow(Program { calls: [Request { name: agent_name, payload: move payload }], finish: .Reply { index: 0 } })
+}
+
+priv fn descendants(outputs: Vec<str>, opts: Options = Options { goal: "g" }, mode: str = "",
+    seed: Vec<Event> = [], config: SubChains = SubChains {}) -> Golden fails { Error } {
+    drive(outputs, mode, opts, seed, [], .Some(config.clone()))?
+}
+
+test "two generations of child scopes and a named root match pinned SubChains.run" {
+    assert contract_digest(SubChains {}) == "12f6ce3f7a304b4a89d16bd5592e91ae5446b158484edf80722662465cddd7fb"
+    let cfg = Options { goal: "g", chain: "team" }
+    let first = flow(first_plan())
+    let child = descendants([child_plan()?, first.clone()], cfg)?
+    assert fingerprint(child)? == "0786ad899c5b25df5310bf8dcdf37248d6801c2a2fabff726d506364c4e1d4e2"
+    assert child.events[4].scope() == "team/1.0" && child.events[10].scope() == "team"
+    assert project(child.events, "team")?.spent_calls() == 4
+    let deep = descendants([child_plan()?, child_plan()?, first.clone()])?
+    assert fingerprint(deep)? == "b920806a8f8c45d4bed6af784c6468be1ab203b235fab7bdd0f4d21de6fee5ac"
+    assert deep.events[8].scope() == "1.0/1.0" && project(deep.events)?.spent_calls() == 6
+}
+
+test "a child's approval wait bubbles through the open parent and the same slot resumes under a grant" {
+    let paused = descendants([child_plan()?, flow(first_plan())], options(), "ask")?
+    assert fingerprint(paused)? == "35ba70a6e3d69b6ae383b5baced4fd054890210e2de37bf8afb43720470f6cb8"
+    assert paused.outcome is .ApprovalWait { .. } && paused.invokes == 0
+    let granted = descendants([], options(), "", paused.events)?
+    assert fingerprint(granted)? == "6e1d06915e39317fc5892ec27e692460b30a01d79ddcd127e899b7717b127f37"
+    assert granted.invokes == 1 && granted.prompts.is_empty()
+    let cut_child = cut(granted.events, 10)
+    let retry = descendants([], options(), "", cut_child)?
+    assert retry.invokes == 0 && std.json.encode(retry.events) == std.json.encode(granted.events)
+}
+
+test "in-flight spawns charge their descendants and a child's explicit park settles as data" {
+    let quota = descendants([child_plan()?], Options { goal: "g", max_total_calls: .Some(2) })?
+    assert fingerprint(quota)? == "da2212eab9903132caf1cd94dc7bfe6eed93506077205ed1fcacdfa9d386d0ea"
+    assert quota.prompts.len() == 1 && project(quota.events)?.spent_calls() == 2
+    let manual = flow(Program { finish: .Park { reason: ParkReason { code: .Approval, message: "manual" } } })
+    let parked = descendants([child_plan()?, move manual])?
+    assert fingerprint(parked)? == "d7810381b4e84acb243cf9a1fda88e435ff50f82e7cf6d6be995a09bd075710a"
+    assert parked.outcome is .Done { .. }
+}
+
+test "child depth, per-child settings and contract override match the reference" {
+    let refused = descendants([child_plan()?, recovered()], options(), "", [], SubChains { max_depth: 0 })?
+    assert fingerprint(refused)? == "2b78bc6a62d3dd8136403755799d920673e23dd3d479b9b287708e9b382c5051"
+    let config = SubChains { max_links: .Some(0), max_calls_per_link: .Some(3), prefix: .Some("x") }
+    let configured = descendants([child_plan()?], options(), "", [], config)?
+    assert fingerprint(configured)? == "461e7d9856956f2d2f153f599ace33cc9bf25b467ac46fa7f3ff353329a8353c"
+    let retry = cut(configured.events, configured.events.len() - 1)
+    assert (try descendants([], options(), "", retry)) is .Err(detail) && detail.code == .ReplayDivergence
+}
+
+test "only a root may drain steering and host-supplied roots cannot alias descendant scopes" {
+    let names: Vec<str> = ["agent", "author", "sys/now", "sys/random"]
+    for name in names { assert (try subchains([Entry { name: name.clone(), description: "" }])) is .Err }
+    assert (try subchains([], SubChains { max_depth: max_child_depth + 1 })) is .Err
+    let scopes: Vec<str> = ["1.0", "root/1.0", "1.2/1.0"]
+    for scope in scopes {
+        let opts = Options { goal: "g", chain: scope.clone() }
+        assert (try descendants([], opts)) is .Err(detail) && detail.code == .InvalidJournal
+    }
+    let paused = descendants([child_plan()?, flow(first_plan())], options(), "ask")?
+    provide { Journal.Memory(cut(paused.events, 5)), Steering.Memory(["for the root"]),
+        Author.Mock([flow(first_plan())]), Echo, Authorize.AllowAll, ScriptRunner.Json } {
+        assert run(options(), subchains([reader()])?)? is .Done { .. }
+        assert Steering.drain("root")? == ["for the root"]
+    }
+}
+
+test "every parent and child cut reconstructs the same transcript under the exact remaining tree budget" {
+    let requested = child_plan()?
+    let first = flow(first_plan())
+    let opts = Options { goal: "g", max_total_calls: .Some(4) }
+    let full = descendants([requested.clone(), first.clone()], opts)?
+    assert full.events.len() == 12
+    for n in 0..13 {
+        let outputs: Vec<str> = []
+        if n < 2 { outputs.push(requested.clone()) }
+        if n < 6 { outputs.push(first.clone()) }
+        let result = descendants(outputs, opts, "", cut(full.events, n))?
+        assert std.json.encode(result.events) == std.json.encode(full.events)
+        assert result.invokes == (if n < 9 { 1u64 } else { 0u64 })
+    }
+}
+
+test "deepest permitted child tree returns through the same cursor and bills each slot once" {
+    let outputs: Vec<str> = []
+    for _ in 0..max_child_depth { outputs.push(child_plan()?) }
+    outputs.push(flow(first_plan()))
+    let total = 2 * (max_child_depth + 1)
+    let opts = Options { goal: "g", max_total_calls: .Some(total) }
+    let result = descendants(outputs, opts, "", [], SubChains { max_depth: max_child_depth })?
+    assert result.outcome is .Done { .. } && result.invokes == 1
+    assert project(result.events)?.spent_calls() == total
+    assert result.prompts.len() == max_child_depth + 1
+}

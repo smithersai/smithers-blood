@@ -1,0 +1,106 @@
+namespace smithers.chain;
+
+priv enum Link { End { outcome: Outcome }, Wait { message: str } }
+
+priv fn script_error(mut engine: Engine, ordinal: u64, code: ScriptFailure, message: str) needs { Journal } fails { Error } {
+    if ordinal < engine.state.current.slots.len() {
+        if engine.state.current.slots[ordinal] is .Rejected { note, .. } && note.kind == .ScriptFailed { return }
+        fail divergent("Script failed before replaying call $ordinal, which the journal holds")
+    }
+    if engine.state.current.staged.is_some() || engine.state.current.draining {
+        fail divergent("Script failed before replaying the recorded continuation")
+    }
+    let label = std.json.encode(code)
+    let kind = label[1..(label.len() - 1)]
+    reject(mut engine, ordinal, observation(.ScriptFailed, "$kind: $message"))?
+}
+
+priv fn finish(frame: Frame, ordinal: u64, move outcome: Outcome) -> Link fails { Error } {
+    if ordinal != frame.slots.len() || frame.draining {
+        fail divergent("Script returned before replaying the recorded call prefix")
+    }
+    if frame.staged.is_some() && !(outcome is .To) {
+        fail divergent("Script discarded a staged successor")
+    }
+    .End { outcome: move outcome }
+}
+
+priv fn normalize(step: Step) -> Step {
+    if step is .Return { outcome: .Done { value } } {
+        let normalized: Option<std.json.Value> = try copy_json(value)
+        let .Some(data) = normalized else { return script_failure("the script returned a value that is not JSON-serializable") }
+        return .Return { outcome: done(data) }
+    }
+    if step is .Return { outcome: .To { script: candidate } } {
+        if candidate.text.len() > max_script_bytes { return script_failure("the successor script exceeds the size limit") }
+        return .Return { outcome: successor(candidate.text) }
+    }
+    step.clone()
+}
+
+priv fn execute(mut engine: Engine, table: Catalog, options: Options) -> Link
+    needs { Author, Authorize, Handler, Journal, ScriptRunner, Steering } fails { Error } {
+    let source = engine.state.current.source.clone()
+    let replies: Vec<std.json.Value> = []
+    let ordinal = 0u64
+    let recovery = source.is_none()
+    loop {
+        let action: Step = if !recovery && source is .Some(active) {
+            normalize(ScriptRunner.step(active, replies)?)
+        } else {
+            .Call { name: author_name, payload: harness_context(options, engine.state.current)? }
+        }
+        match action {
+            .Return { outcome } => return finish(engine.state.current, ordinal, outcome.clone())?,
+            .Failed { code, message } => {
+                script_error(mut engine, ordinal, code, message)?
+                ordinal += 1
+                recovery = true
+            },
+            .Call { name, payload } => {
+                let digest = if !recovery && source is .Some(active) { active.digest.clone() } else { harness_digest }
+                let result = call(mut engine, table, options, ordinal, digest, name, payload)?
+                ordinal += 1
+                match result {
+                    .Wait { message } => return .Wait { message: message.clone() },
+                    .Reply { value } => {
+                        if recovery {
+                            let next = read_script(value)?
+                            return finish(engine.state.current, ordinal, .To { script: move next })?
+                        }
+                        replies.push(value.clone())
+                    },
+                    .Aborted { note } => {
+                        if note.kind == .Fuel { return finish(engine.state.current, ordinal, park(.Quota, note.message))? }
+                        recovery = true
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Resume from the sole authoritative journal. ApprovalWait leaves the
+/// current link open. A recorded Park is terminal, including Park(approval).
+pub fn run(options: Options, table: Catalog) -> RunResult
+    needs { Author, Authorize, Handler, Journal, ScriptRunner, Steering } fails { Error } {
+    let total = budget(options)?
+    let engine = start(options, Journal.read()?, total, options.chain, 0, .None)?
+    resume(mut engine, options, table)?
+}
+
+priv fn resume(mut engine: Engine, options: Options, table: Catalog) -> RunResult
+    needs { Author, Authorize, Handler, Journal, ScriptRunner, Steering } fails { Error } {
+    loop {
+        if engine.state.terminal is .Some(result) { return result.clone() }
+        let limit = options.max_links
+        if engine.state.link >= limit {
+            end(mut engine, park(.Quota, "the chain reached its budget of $limit links"))?
+            continue
+        }
+        match execute(mut engine, table, options)? {
+            .Wait { message } => return .ApprovalWait { reason: ParkReason { code: .Approval, message: message.clone() } },
+            .End { outcome } => end(mut engine, outcome.clone())?,
+        }
+    }
+}

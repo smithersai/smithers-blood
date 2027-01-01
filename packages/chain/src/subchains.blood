@@ -1,0 +1,85 @@
+namespace smithers.chain;
+
+pub const agent_name: str = "agent";
+pub const agent_description: str = "Run a sub-agent chain to completion and return its terminal outcome as data";
+pub const agent_capability: str = "proc:spawn:agent";
+pub const default_max_depth: u64 = 4;
+pub const max_child_depth: u64 = 16;
+
+pub struct SubChains {
+    pub max_depth: u64 = default_max_depth,
+    pub max_links: Option<u64> = .None,
+    pub max_calls_per_link: Option<u64> = .None,
+    pub prefix: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Contract {
+    pub description: str = agent_description,
+    pub max_calls_per_link: Option<u64>,
+    pub max_depth: u64,
+    pub max_links: Option<u64>,
+    pub name: str = agent_name,
+    pub prefix: Option<str>,
+}
+
+pub fn contract_digest(children: SubChains) -> str {
+    let contract = Contract { max_calls_per_link: children.max_calls_per_link, max_depth: children.max_depth,
+        max_links: children.max_links, prefix: children.prefix.clone() }
+    smithers.crypto.digest_sync(std.json.encode(contract))
+}
+
+/// Opt into scoped children. The agent entry is a local continuation
+/// through the same ports and receives no process capability from Blood.
+pub fn subchains(entries: Vec<Entry>, children: SubChains = SubChains {}) -> Catalog fails { Error } {
+    if children.max_depth > max_child_depth || (children.max_links ?? 0) > max_safe ||
+        (children.max_calls_per_link ?? 0) > max_safe { fail invalid("Invalid child chain budget") }
+    for entry in entries {
+        let name = entry.name
+        if name == author_name || name == agent_name || name == "sys/now" || name == "sys/random" {
+            fail invalid("Reserved catalog entry: $name")
+        }
+    }
+    let extended = entries.clone()
+    extended.push(Entry { name: agent_name, description: agent_description, capabilities: .Some([agent_capability]),
+        digest: contract_digest(children) })
+    let table = with_system(extended)
+    table.children = .Some(children.clone())
+    move table
+}
+
+@derive(std.Json)
+priv struct AgentInput { pub goal: str, pub context: Vec<str> = [] }
+
+priv fn child_run(mut engine: Engine, table: Catalog, config: SubChains, slot: CallSlot, payload: std.json.Value)
+    -> Invocation needs { Author, Authorize, Handler, Journal, ScriptRunner, Steering } fails { Error } {
+    let input: Option<AgentInput> = try decode<AgentInput>(std.json.encode(payload))
+    let .Some(request) = input else {
+        return Invocation { response: .Failed { message: "\"agent\" takes { goal, context? }" } }
+    }
+    let depth = engine.depth + 1
+    let maximum = config.max_depth
+    if depth > maximum {
+        return Invocation { response: .Failed { message: "\"agent\" refused: nesting deeper than $maximum chains" } }
+    }
+    let segment = "${slot.link}.${slot.ordinal}"
+    let chain = if slot.chain.is_empty() { segment.clone() } else { "${slot.chain}/$segment" }
+    let opts = Options { chain: move chain, goal: request.goal.clone(), context: request.context.clone(),
+        max_links: config.max_links ?? default_max_links,
+        max_calls_per_link: config.max_calls_per_link ?? default_max_calls_per_link,
+        prefix: config.prefix.clone() ?? "" }
+
+    // Transfer the sole append cursor. The parent cannot commit while the
+    // child is active. On any typed failure the next run reads storage anew.
+    let history = std.mem.replace(mut engine.history, [])
+    let child = start(opts, move history, engine.total, engine.root, depth, .Some(engine.state.spent + 1))?
+    let result = resume(mut child, opts, table)?
+    engine.history = move child.history
+    // The admission becomes a committed charge only when the caller settles.
+    engine.state.spent = child.state.spent - 1
+    if result is .ApprovalWait { reason } {
+        return Invocation { response: .ApprovalRequired { message: reason.message.clone() } }
+    }
+    returned(json(result)?)
+}

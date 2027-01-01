@@ -1,0 +1,137 @@
+namespace smithers.chain.sqlite;
+
+priv const first: str = r#"{"_tag":"ChainStarted","goal":"g","envelope":null}"#;
+
+priv fn prepare(dir: str) -> str needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.chain.Error } {
+    let path = "$dir/chain.db"
+    std.sys.Fs.write(path, b"")?
+    initialize(path)?
+    move path
+}
+
+priv fn alter(path: str, sql: str) needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, sql)?
+}
+
+test "same-position retries are idempotent, stale writes conflict and a duplicate cannot take a new position" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "chain-retry", |dir| {
+            let path = prepare(dir)?
+            assert put_once(path, 0, first)? == .Appended
+            assert put_once(path, 0, first)? == .AlreadyStored
+            let other = first.replace("\"g\"", "\"changed\"")
+            assert (try put_once(path, 0, other)) is .Err(detail) && detail.code == .JournalConflict
+            assert (try put_once(path, 2, other)) is .Err(detail) && detail.code == .JournalConflict
+            assert (try put_once(path, 1, first)) is .Err(detail) && detail.code == .InvalidJournal
+            assert read(path)?.len() == 1
+            let separate = r#"{"_tag":"ChainStarted","chain":"b","goal":"g","envelope":null}"#
+            assert put_once(path, 1, separate)? == .Appended
+            initialize(path)?
+            assert put_once(path, 0, first)? == .AlreadyStored
+            assert (try put_once(path, 0, other)) is .Err(detail) && detail.code == .JournalConflict
+            assert read(path)? == [first, separate]
+            provide { Store(path.clone()), smithers.chain.Journal.Stored } {
+                let row = smithers.chain.decode_event(first)?
+                assert (try smithers.chain.Journal.append(row, 0)) is .Err(detail) && detail.code == .JournalConflict
+            }
+        })?
+    }
+}
+
+test "SQLite commits a terminal chain once and reconstructs it after reopening without runner or author access" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "chain-restart", |dir| {
+            let path = prepare(dir)?
+            let options = smithers.chain.Options { goal: "g", chain: "a" }
+            let plan = smithers.chain.Program { finish: .Done { value: .Str { value: "π" } } }
+            let reply = provide { Store(path.clone()), smithers.chain.Journal.Stored,
+                smithers.chain.Author.Mock([smithers.chain.flow(plan)]), smithers.chain.ScriptRunner.Json,
+                smithers.chain.Handler.Unavailable, smithers.chain.Steering.Memory([]), smithers.chain.Authorize.AllowAll } {
+                smithers.chain.run(options, smithers.chain.catalog())?
+            }
+            assert reply is .Done { value } && value.as_str() == .Some("π")
+            let original = read(path)?
+            assert original.len() == 5
+            initialize(path)?
+            provide { Store(path.clone()), smithers.chain.Journal.Stored, smithers.chain.Author.Unavailable,
+                smithers.chain.ScriptRunner.Unavailable, smithers.chain.Handler.Unavailable,
+                smithers.chain.Steering.Memory([]), smithers.chain.Authorize.Unavailable } {
+                assert std.json.encode(smithers.chain.run(options, smithers.chain.catalog())?) == std.json.encode(reply)
+            }
+            assert read(path)? == original
+        })?
+    }
+}
+
+test "a head update failure rolls back its event and startup refuses a torn tail or a rewritten record" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "chain-integrity", |dir| {
+            let path = prepare(dir)?
+            alter(path, "CREATE TRIGGER refuse BEFORE UPDATE ON chain_v1_head BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+            assert (try put_once(path, 0, first)) is .Err
+            assert read(path)?.is_empty()
+            alter(path, "DROP TRIGGER refuse")?
+            assert put_once(path, 0, first)? == .Appended
+            alter(path, "UPDATE chain_v1_events SET record='{}' WHERE position=0")?
+            assert (try read(path)) is .Err(detail) && detail.code == .InvalidJournal
+            alter(path, "DELETE FROM chain_v1_events")?
+            assert (try initialize(path)) is .Err(detail) && detail.code == .InvalidJournal
+            alter(path, "DROP TABLE chain_v1_head")?
+            assert (try initialize(path)) is .Err(detail) && detail.code == .InvalidJournal
+        })?
+    }
+}
+
+test "a suppressed event insert cannot acknowledge success or advance the head" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "chain-write", |dir| {
+            let path = prepare(dir)?
+            alter(path, "CREATE TRIGGER suppress BEFORE INSERT ON chain_v1_events BEGIN SELECT RAISE(IGNORE); END")?
+            assert (try put_once(path, 0, first)) is .Err
+            assert read(path)?.is_empty()
+            alter(path, "DROP TRIGGER suppress")?
+            assert put_once(path, 0, first)? == .Appended
+        })?
+    }
+}
+
+test "a child awaiting approval survives reopening and settles in its original scope" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "chain-child", |dir| {
+            let path = prepare(dir)?
+            let cfg = smithers.chain.Options { goal: "g", chain: "team" }
+            let catalog = smithers.chain.subchains([])?
+            let request = smithers.chain.Request { name: "agent", payload: std.json.Value.parse(r#"{"goal":"child"}"#)? }
+            let plan = smithers.chain.Program { calls: [move request], finish: .Reply { index: 0 } }
+            provide { Store(path.clone()), smithers.chain.Journal.Stored, smithers.chain.Handler.Unavailable,
+                smithers.chain.ScriptRunner.Json, smithers.chain.Steering.Memory([]),
+                smithers.chain.Author.Mock([smithers.chain.flow(plan)]), PauseChild } {
+                assert smithers.chain.run(cfg, catalog)? is .ApprovalWait { .. }
+                let current = smithers.chain.Journal.read()?
+                assert current.len() == 5 && current[4].scope() == "team/1.0"
+            }
+            initialize(path)?
+            let nested = smithers.chain.Program { finish: .Done { value: .Bool { value: true } } }
+            provide { Store(path.clone()), smithers.chain.Journal.Stored, smithers.chain.Handler.Unavailable,
+                smithers.chain.ScriptRunner.Json, smithers.chain.Steering.Memory([]),
+                smithers.chain.Author.Mock([smithers.chain.flow(nested)]), smithers.chain.Authorize.AllowAll } {
+                let result = smithers.chain.run(cfg, catalog)?
+                assert result is .Done { value } && value.get_view("value") is .Some(.Bool { value: true })
+                let events = smithers.chain.Journal.read()?
+                assert events.len() == 11 && events[8].scope() == "team/1.0" && events[9].scope() == "team"
+                assert smithers.chain.project(events, "team")?.spent_calls() == 3
+            }
+        })?
+    }
+}
+
+priv layer PauseChild: smithers.chain.Authorize {
+    fn authorize(_name: str, _claims: Vec<str>, slot: smithers.chain.CallSlot) -> smithers.chain.Decision
+        fails { smithers.chain.Error } {
+        if slot.chain == "team" { .Allow } else { .Ask { message: "child confirmation" } }
+    }
+}

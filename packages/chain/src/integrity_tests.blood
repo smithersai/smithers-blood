@@ -1,0 +1,108 @@
+namespace smithers.chain;
+
+priv fn rejected(events: Vec<Event>) -> bool {
+    let result: Result<Projection, Error> = try project(events)
+    result is .Err(detail) && (detail.code == .InvalidJournal || detail.code == .ReplayDivergence)
+}
+
+test "impossible terminal success after fuel exhaustion cannot be replayed" {
+    let cfg = Options { goal: "g", max_total_calls: .Some(1) }
+    let limited = drive([flow(first_plan())], "", cfg)?
+    let events = cut(limited.events, 5)
+    assert events[4] is .GateRejected { observation: note, .. } && note.kind == .Fuel
+    events.push(.LinkEnded { link: 1, outcome: done() })
+    assert rejected(events)
+}
+
+test "a successful harness call cannot be followed by another bootstrap settlement" {
+    let prefix = cut(drive([flow(first_plan())])?.events, 2)
+    let .CallSettled { key, link, name, payload, result, .. } = prefix[1] else { fail invalid("Expected settlement") }
+    let second = key.clone()
+    second.ordinal += 1
+    let repeated = prefix.clone()
+    repeated.push(.CallSettled { key: move second, link, name: name.clone(), payload: payload.clone(), result: result.clone() })
+    assert rejected(repeated)
+}
+
+test "a pending approval is never reconstructed from a fabricated terminal park during bootstrap" {
+    let events = cut(drive([flow(first_plan())])?.events, 1)
+    events.push(.LinkEnded { link: 0, outcome: park(.Approval) })
+    assert rejected(events)
+}
+
+test "journal continuity rejects damaged author identities, missing staging and post-terminal events" {
+    let initial = drive([flow(first_plan())])?.events
+    let .CallSettled { key, link, name, payload, result, .. } = initial[1] else { fail invalid("Missing first call") }
+    let wrong = key.clone()
+    wrong.entry_digest = "stale"
+    let damaged = cut(initial, 1)
+    damaged.push(.CallSettled { key: move wrong, link, name: name.clone(), payload: payload.clone(), result: result.clone() })
+    assert rejected(damaged)
+    let skipped = cut(initial, 2)
+    skipped.push(initial[3].clone())
+    assert rejected(skipped)
+    let replaced = cut(initial, 3)
+    replaced.push(.LinkEnded { link: 0, outcome: successor("changed") })
+    assert rejected(replaced)
+    let duplicate = initial.clone()
+    duplicate.push(initial[5].clone())
+    assert rejected(duplicate)
+}
+
+test "partial journal must replay exact catalog declaration and caller context" {
+    let initial = drive([flow(first_plan())])?.events
+    let changed = reader()
+    changed.description = "new semantics"
+    provide { Journal.Memory(cut(initial, 5)), Author.Unavailable, Handler.Unavailable, Authorize.Unavailable,
+        Steering.Memory([]), ScriptRunner.Json } {
+        assert (try run(options(), catalog([changed.clone()]))) is .Err(e) && e.code == .ReplayDivergence
+        assert (try run(options(), catalog())) is .Err(e) && e.code == .ReplayDivergence
+        assert run(options(), commands())? is .Done { .. }
+    }
+    let cfg = options()
+    cfg.context = [std.text.repeat("🧭", 4000)]
+    provide { Journal.Memory(cut(initial, 2)) } {
+        assert (try replay_terminal(cfg)) is .Err(e) && e.code == .ReplayDivergence &&
+            e.message.contains("Options.context") && e.message.len() < 1500
+        assert Journal.read()?.len() == 2
+    }
+    provide { Journal.Memory(initial.clone()) } {
+        cfg.goal = "changed"
+        assert (try replay_terminal(cfg)) is .Err(e) && e.code == .ReplayDivergence
+        cfg = options()
+        cfg.envelope = .Bool { value: true }
+        assert (try replay_terminal(cfg)) is .Err(e) && e.code == .ReplayDivergence
+    }
+}
+
+priv layer Changed(move step_result: Step): ScriptRunner {
+    fn step(_source: Script, _replies: Vec<std.json.Value>) -> Step fails { Error } { step_result.clone() }
+}
+
+test "no alternate script port can skip or reinterpret a settled live prefix" {
+    let all = drive([flow(first_plan())])?.events
+    let changes: Vec<Step> = [
+        .Call { name: "repo/read", payload: .Str { value: "src/other" } },
+        .Call { name: "unknown", payload: .Str { value: "src/a" } },
+        .Return { outcome: done() },
+        .Failed { code: .Runtime, message: "offline" },
+    ]
+    for change in changes {
+        provide { Journal.Memory(cut(all, 5)), Author.Unavailable, Handler.Unavailable, Authorize.Unavailable,
+            Steering.Memory([]), Changed(change.clone()) } {
+            assert (try run(options(), commands())) is .Err(e) && e.code == .ReplayDivergence
+            assert Journal.read()?.len() == 5
+        }
+    }
+}
+
+test "a call settlement with a missing declaration identity is never a valid terminal prefix" {
+    let original = drive([flow(first_plan())])?.events
+    let .CallSettled { key, link, name, payload, result, .. } = original[4] else { fail invalid("Missing call") }
+    let empty = key.clone()
+    empty.entry_digest = ""
+    let records = cut(original, 4)
+    records.push(.CallSettled { key: move empty, link, name: name.clone(), payload: payload.clone(), result: result.clone() })
+    records.push(original[5].clone())
+    assert rejected(records)
+}

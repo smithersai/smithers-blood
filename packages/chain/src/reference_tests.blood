@@ -1,0 +1,152 @@
+namespace smithers.chain;
+
+// The hashes cover the complete event sequence, outcome, author contexts
+// and handler count. Regenerate against the pinned source in test/reference.py.
+priv struct Counts {
+    pub invokes: u64 = 0,
+    pub prompts: Vec<Vec<str>> = [],
+}
+
+priv service Trace {
+    fn invoke();
+    fn prompt(context: Vec<str>) -> u64;
+    fn snapshot() -> Counts;
+}
+
+priv layer Recorder: Trace {
+    let stats: std.sync.Mutex<Counts> = std.sync.Mutex.new(Counts {})
+    fn invoke() { stats.with { mut v => v.invokes += 1 } }
+    fn prompt(context: Vec<str>) -> u64 {
+        stats.with { mut v => let index = v.prompts.len(); v.prompts.push(context.clone()); index }
+    }
+    fn snapshot() -> Counts { stats.with { mut v => v.clone() } }
+}
+
+priv layer RecordingAuthor(move outputs: Vec<str>): Author needs { Trace } {
+    fn author(input: Input) -> str fails { Error } {
+        let index = Trace.prompt(input.context)
+        if index >= outputs.len() { fail problem(.Exhausted, "Fixture exhausted") }
+        outputs[index].clone()
+    }
+}
+
+priv layer RecordingHandler(move mode: str): Handler needs { Trace } {
+    fn invoke(_entry: Entry, payload: std.json.Value, _slot: CallSlot, _key: CallKey) -> Invocation fails { Error } {
+        Trace.invoke()
+        if mode == "error" { return Invocation { response: .Failed { message: "offline" } } }
+        returned(payload)
+    }
+}
+
+priv layer FixturePolicy(move mode: str): Authorize {
+    fn authorize(name: str, _capabilities: Vec<str>, _slot: CallSlot) -> Decision fails { Error } {
+        if name == "repo/read" {
+            if mode == "deny" { return .Deny { message: "policy" } }
+            if mode == "ask" { return .Ask { message: "policy" } }
+        }
+        .Allow
+    }
+}
+
+@derive(std.Json)
+priv struct Golden {
+    pub outcome: RunResult,
+    pub events: Vec<Event>,
+    pub invokes: u64,
+    pub prompts: Vec<Vec<str>>,
+}
+
+priv fn drive(outputs: Vec<str>, mode: str = "", opts: Options = Options { goal: "g" },
+    seed: Vec<Event> = [], messages: Vec<str> = [], tree: Option<SubChains> = .None) -> Golden fails { Error } {
+    provide { Recorder, Journal.Memory(seed.clone()), Steering.Memory(messages.clone()), ScriptRunner.Json,
+        RecordingAuthor(outputs.clone()), RecordingHandler(mode.clone()), FixturePolicy(mode.clone()) } {
+        let table = if tree is .Some(config) { subchains([reader()], config)? } else { commands() }
+        let outcome = run(opts, table)?
+        let stats = Trace.snapshot()
+        Golden { outcome: move outcome, events: Journal.read()?, invokes: stats.invokes, prompts: stats.prompts.clone() }
+    }
+}
+
+priv fn fingerprint(result: Golden) -> str fails { Error } {
+    smithers.crypto.digest_sync(canonical(json(result)?)?)
+}
+
+priv fn recovered() -> str {
+    flow(Program { finish: .Done { value: .Str { value: "recovered" } } })
+}
+
+priv fn nested_plan() -> str fails { Error } {
+    let plan = first_plan()
+    plan.calls.push(Request { name: author_name, payload: json(Context { context: ["nested"] })? })
+    plan.finish = .Authored { index: 1 }
+    flow(plan)
+}
+
+priv fn cut(events: Vec<Event>, end_index: u64) -> Vec<Event> {
+    let seed: Vec<Event> = []
+    for i in 0..end_index { seed.push(events[i].clone()) }
+    move seed
+}
+
+test "offline chain success and recovery agree with pinned Chain.run" {
+    let first = flow(first_plan())
+    let unknown = flow(Program { calls: [Request { name: "missing", payload: .Null }], finish: .Results })
+    assert fingerprint(drive([first.clone()])?)? == "f92726f5326e942b03b495d2a73846eb177faf79f47a5e02ef14d601b504a4df"
+    assert fingerprint(drive(["bad", first.clone()])?)? == "493d62319cc7a1fec4c3d7bf04fa9fd32d4b444b6b32fe94e214db6558900b9c"
+    assert fingerprint(drive([move unknown, recovered()])?)? == "6282b9bdef381f5bb6536edc6d4b039ec03d9bb0bf8c6dd7ccfe09de9d69cf2c"
+    assert fingerprint(drive([first.clone(), recovered()], "deny")?)? == "1538dc2bf08474049762fa69adbfbf90483a52371115ebd7c9766d215786f65a"
+    assert fingerprint(drive([first.clone(), recovered()], "error")?)? == "e70abd943d4cddb4d1c4d0f4b3bea4ac0fc1bdc1669a9fcb8e97fc8eaa6ecbf9"
+}
+
+test "approval waits are resumable and script-authored approval parks are terminal" {
+    let first = flow(first_plan())
+    let wait = drive([first.clone()], "ask")?
+    assert fingerprint(wait)? == "3ad08389ff2b3a219a121a74a6f1dcdee2bff47c2655f33724a4cc0bfe0ab7c4"
+    assert wait.outcome is .ApprovalWait { .. } && wait.invokes == 0 && wait.events.len() == 4
+    let resumed = drive([], "", options(), wait.events)?
+    assert resumed.outcome is .Done { .. } && resumed.invokes == 1 && resumed.prompts.is_empty()
+    let manual = flow(Program { finish: .Park { reason: ParkReason { code: .Approval, message: "manual" } } })
+    let result = drive([move manual])?
+    assert fingerprint(result)? == "28f7dd18bc63b2aa22adef52473592db8d40153808047aebfbabe69038c76b03"
+    provide { Journal.Memory(result.events.clone()) } {
+        assert replay_terminal(options())? is .Park { reason } && reason.code == .Approval
+    }
+}
+
+test "all eleven event prefixes replay with the same remaining external work as Chain.run" {
+    let child = nested_plan()?
+    let first = flow(first_plan())
+    let complete = drive([child.clone(), first.clone()])?
+    assert fingerprint(complete)? == "c904eb0f1df3faea8ae14da3b3fcdeb81bd6e05701a2bae774f6812a7041ebc9"
+    assert complete.events.len() == 10
+    for n in 0..11 {
+        let outputs: Vec<str> = []
+        if n < 2 { outputs.push(child.clone()) }
+        if n < 6 { outputs.push(first.clone()) }
+        let result = drive(outputs, "", options(), cut(complete.events, n))?
+        assert std.json.encode(result.events) == std.json.encode(complete.events)
+        assert result.prompts.len() == outputs.len()
+        assert result.invokes == (if n < 5 { 2u64 } else if n < 9 { 1u64 } else { 0u64 })
+    }
+}
+
+test "steering, scoped envelope and rejection recovery match Chain.run" {
+    let cfg = Options { chain: "team", goal: "g", context: ["extra"], envelope: decode<std.json.Value>(r#"{"x":"🧭"}"#)? }
+    let result = drive(["bad", flow(first_plan())], "", cfg, [], ["watch"])?
+    assert fingerprint(result)? == "dce8f9c90423eb6539afee3f3c437ff010c0682696ffd7f3061c85a56436795c"
+}
+
+test "independent link, per-link call and tree fuel limits match Chain.run" {
+    let cfg = options()
+    cfg.max_links = 0
+    assert fingerprint(drive([], "", cfg)?)? == "ae3974122fb8fd4299bc25f7a8f4d5b19a17d6b5e1de50331dd96067aff26f90"
+    cfg = options()
+    cfg.max_calls_per_link = 0
+    assert fingerprint(drive([], "", cfg)?)? == "22b913f588d4c20e521a2fbf3bd20ce6caf6927ab5cdeba21afe51bfdff4c839"
+    cfg = options()
+    cfg.max_total_calls = .Some(1)
+    assert fingerprint(drive([flow(first_plan())], "", cfg)?)? == "e37d1f7321b9dba91ae94ff9dd92e3debe05f6e42373243f4d84ab8fd7aa7238"
+    cfg = options()
+    cfg.max_links = 1
+    assert fingerprint(drive([flow(first_plan())], "", cfg)?)? == "03fe94e6b2e5591b5dee6450a032946ff7ef1065175ffd91803ca809ef6cff0f"
+}

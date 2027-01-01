@@ -1,0 +1,78 @@
+namespace smithers.chain.ci;
+
+priv const sample: str = r#"{"commit":"new","base":"old","total":2,"selected":1,"hidden":"private",
+"decisions":[{"file":"a.ts","project":".","distance":0,"score":1,"reason":"edited","run":true},
+{"file":"b.ts","project":".","distance":-1,"score":0,"reason":"predicted-skip","run":false}]}"#;
+
+priv layer Fixture: codemode.Runtime {
+    fn execute(request: codemode.Request) -> str fails { codemode.Error } {
+        let visible = std.json.encode(request.report)
+        if visible.contains("private") || visible.contains("b.ts") { fail codemode.Error.InvalidReport }
+        if request.code == "return await tools.ci.summary({})" {
+            return r#"{"ok":true,"value":{"commit":"new","base":"old","total":2,"selected":1},"toolCalls":[{"name":"ci.summary"}]}"#
+        }
+        if request.code == "return await tools.ci.explain({\"file\":\"b.ts\"})" {
+            return r#"{"ok":true,"value":null,"toolCalls":[{"name":"ci.explain"}]}"#
+        }
+        fail codemode.Error.InvalidProgram
+    }
+}
+
+priv layer Offline: codemode.Runtime {
+    fn execute(_request: codemode.Request) -> str fails { codemode.Error } { fail codemode.Error.ProviderUnavailable }
+}
+
+test "CI replay binds report bytes and typed query order and hides exclusions before provider dispatch" {
+    let options = smithers.chain.Options { goal: "summarize" }
+    let queries: Vec<Query> = [.Summary, .Explain { file: "b.ts" }]
+    provide { smithers.chain.Journal.Memory([]), smithers.chain.Authorize.AllowAll } {
+        let result = provide { Fixture } { run(sample, queries, options)? }
+        assert result is .Done { value: .List { items } } && items.len() == 2 && items[1].is_null()
+        let records = smithers.chain.Journal.read()?
+        assert records.len() == 7 && !std.json.encode(records).contains("private")
+        provide { Offline } {
+            assert std.json.encode(run(sample, queries, options)?) == std.json.encode(result)
+            let wrong_report = try { let _ = run(sample.replace("private", "changed"), queries, options)?; false }
+                catch { smithers.chain.Error { code, .. } => code == .ReplayDivergence }
+            let wrong_plan = try { let _ = run(sample, [.Explain { file: "b.ts" }, .Summary], options)?; false }
+                catch { smithers.chain.Error { code, .. } => code == .ReplayDivergence }
+            assert wrong_report && wrong_plan && smithers.chain.Journal.read()?.len() == 7
+        }
+    }
+}
+
+priv layer Invalid(move reply: str): codemode.Runtime {
+    fn execute(_request: codemode.Request) -> str fails { codemode.Error } { reply.clone() }
+}
+
+test "wrong tool, extra tool, forged value, truncation and ambiguous records cannot settle" {
+    let replies: Vec<str> = [
+        r#"{"ok":true,"value":null,"toolCalls":[]}"#,
+        r#"{"ok":true,"value":null,"toolCalls":[{"name":"ci.summary"}]}"#,
+        r#"{"ok":true,"value":null,"toolCalls":[{"name":"ci.explain"},{"name":"ci.summary"}]}"#,
+        r#"{"ok":true,"value":{"file":"b.ts","run":false},"toolCalls":[{"name":"ci.explain"}]}"#,
+        r#"{"ok":true,"truncated":true,"value":null,"toolCalls":[{"name":"ci.explain"}]}"#,
+        r#"{"ok":true,"value":true,"\u0076alue":null,"toolCalls":[{"name":"ci.explain"}]}"#,
+    ]
+    for text in replies {
+        provide { Invalid(text.clone()), smithers.chain.Journal.Memory([]), smithers.chain.Authorize.AllowAll } {
+            let opts = smithers.chain.Options { goal: "lookup" }
+            let rejected = try { let _ = run(sample, [.Explain { file: "b.ts" }], opts)?; false }
+                catch { smithers.chain.Error { code, .. } => code == .HandlerUnavailable }
+            assert rejected && smithers.chain.Journal.read()?.len() == 4
+        }
+    }
+}
+
+test "payloads cannot supply programs, select hidden tools or bypass page bounds" {
+    let injected = std.json.Value.parse(r#"{"code":"ignored"}"#)?
+    let bad: Option<Query> = try decode_query("ci.summary", injected)
+    let hidden: Option<Query> = try decode_query("ci.excluded", injected)
+    assert bad.is_none() && hidden.is_none()
+    provide { Offline } {
+        assert (try query(sample, .Selected { limit: 101 })) is .Err(.InvalidProgram)
+        assert (try query(sample, .Tests {})) is .Err(.InvalidProgram)
+        assert (try query("{}", .Summary)) is .Err(.InvalidReport)
+        assert (try query(sample, .Summary)) is .Err(.ProviderUnavailable)
+    }
+}

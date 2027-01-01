@@ -1,0 +1,128 @@
+namespace smithers.chain;
+
+priv enum CallResult {
+    Reply { value: std.json.Value },
+    Aborted { note: Observation },
+    Wait { message: str },
+}
+
+priv fn abort_call(mut engine: Engine, ordinal: u64, kind: Kind, message: str) -> CallResult
+    needs { Journal } fails { Error } {
+    let note = observation(kind, message)
+    reject(mut engine, ordinal, note)?
+    .Aborted { note: move note }
+}
+
+priv fn difference(old: str, live: str, harness: bool) -> str {
+    let i = 0u64
+    while i < old.len() && i < live.len() && old.byte(i) == live.byte(i) { i += 1 }
+    while i > 0 && i < old.len() && (old.byte(i) & 192) == 128 { i -= 1 }
+    let at = units(old[..i])
+    let start = if i > 64 { i - 64 } else { 0 }
+    while start < i && (old.byte(start) & 192) == 128 { start += 1 }
+    let a = std.json.encode(prefix(old[start..], 320))
+    let b = std.json.encode(prefix(live[start..], 320))
+    let suffix = if harness { "; check Options.context for this harness author payload" } else { "" }
+    "at JSON offset $at: journaled $a; live $b$suffix"
+}
+
+priv fn replay(frame: Frame, table: Catalog, key: CallSlot, name: str, digest: str, payload: std.json.Value)
+    -> CallResult fails { Error } {
+    let prior = frame.slots[key.ordinal]
+    let label = "link ${key.link} call ${key.ordinal}"
+    match prior {
+        .Rejected { note, .. } => .Aborted { note: note.clone() },
+        .Settled { name: previous, key: identity, payload: original, result } => {
+            if identity.link != key.link || identity.script_digest != digest {
+                fail divergent("$label settled under a different link or script than the current call")
+            }
+            if previous != name { fail divergent("$label requested \"$name\" but the journal settled \"$previous\"") }
+            let old = canonical(original)?
+            let live = try { canonical(payload)? } catch { _ => fail divergent("$label received invalid JSON on replay") }
+            if old != live {
+                let detail = difference(old, live, digest.is_empty())
+                fail divergent("$label (\"$name\") received a different payload than the journaled call; $detail")
+            }
+            let current = if name == author_name { author_digest() }
+                else if table.lookup(name) is .Some(entry) { entry_digest(entry) }
+                else { fail divergent("$label requested an entry missing from the current catalog") }
+            if current != identity.entry_digest {
+                fail divergent("$label (\"$name\") settled under a different declaration than the catalog now carries")
+            }
+            .Reply { value: result.clone() }
+        },
+    }
+}
+
+priv fn cancelled() -> Error { problem(.Interrupted, "The chain was interrupted") }
+
+priv fn settle_response(mut engine: Engine, entry: Entry, payload: std.json.Value, key: CallKey, response: Invocation)
+    -> CallResult needs { Journal } fails { Error } {
+    if response.interrupted && !entry.settle_on_interrupt { fail cancelled() }
+    let name = entry.name
+    let reply: CallResult = match response.response {
+        .ApprovalRequired { message } => .Wait { message: message.clone() },
+        .Failed { message } => abort_call(mut engine, key.ordinal, .CallFailed, "\"$name\" failed: $message")?,
+        .Value { value } => {
+            let valid: Option<std.json.Value> = try copy_json(value)
+            if valid is .Some(result) {
+                commit_call(mut engine, name, key, payload, result)?
+                .Reply { value: result.clone() }
+            } else {
+                abort_call(mut engine, key.ordinal, .CallFailed, "\"$name\" produced a result that is not JSON-serializable")?
+            }
+        },
+    }
+    if response.interrupted { fail cancelled() }
+    move reply
+}
+
+priv fn call(mut engine: Engine, table: Catalog, options: Options, ordinal: u64,
+    digest: str, name: str, payload: std.json.Value) -> CallResult
+    needs { Handler, Journal, Author, Steering, Authorize, ScriptRunner } fails { Error } {
+    let link = engine.state.link
+    let slot = CallSlot { chain: options.chain.clone(), link, ordinal }
+    if ordinal < engine.state.current.slots.len() {
+        return replay(engine.state.current, table, slot, name, digest, payload)?
+    }
+    if engine.state.current.staged.is_some() { fail divergent("Script attempted a new call after staging a successor") }
+    if engine.state.current.draining && name != author_name { fail divergent("Expected a pending author call") }
+    let maximum = options.max_calls_per_link
+    if ordinal >= maximum {
+        return abort_call(mut engine, ordinal, .Fuel, "link $link exceeded its budget of $maximum calls")?
+    }
+    let total = engine.total
+    if engine.state.spent >= total {
+        return abort_call(mut engine, ordinal, .Fuel, "the chain tree exhausted its budget of $total calls")?
+    }
+    let checked: Option<std.json.Value> = try copy_json(payload)
+    let .Some(request) = checked else {
+        if digest.is_empty() { return abort_call(mut engine, ordinal, .Fuel, refused_harness)? }
+        return abort_call(mut engine, ordinal, .CallFailed, "\"$name\" received input that is not JSON-serializable")?
+    }
+    if name == author_name {
+        match Authorize.authorize(name, [author_capability], slot)? {
+            .Deny { message } => fail problem(.Denied, message),
+            .Ask { message } => return .Wait { message: message.clone() },
+            .Allow => {},
+        }
+        let key = CallKey { link, script_digest: digest.clone(), ordinal, entry_digest: author_digest() }
+        return author_call(mut engine, options.prefix, key, request)?
+    }
+    let .Some(entry) = table.lookup(name) else {
+        return abort_call(mut engine, ordinal, .Catalog, "\"$name\" is not a catalog entry")?
+    }
+    let claims: Vec<str> = if entry.capabilities is .Some(defined) { defined.clone() } else { ["*"] }
+    if !claims.is_empty() {
+        match Authorize.authorize(name, claims, slot)? {
+            .Deny { message } => return abort_call(mut engine, ordinal, .Denied, message)?,
+            .Ask { message } => return .Wait { message: message.clone() },
+            .Allow => {},
+        }
+    }
+    let key = CallKey { link, script_digest: digest.clone(), ordinal, entry_digest: entry_digest(entry) }
+    let response = if name == agent_name && table.children is .Some(config) {
+        child_run(mut engine, table, config, slot, request)?
+    } else { Handler.invoke(entry, request, slot, key)? }
+    settle_response(mut engine, entry, request, key, response)?
+}
