@@ -131,6 +131,8 @@ For a shallow checkout, omit `--base` to treat the complete package as changed. 
 | `evidence.change` | Commit, scoring time, package-relative paths and compiler reachability. A missing path to a test is recorded as distance −1. |
 | `decisions` | Ranking by the structural prior. Every test retains the `run` decision, including tests outside the changed code's call graph. |
 | `opencode.native` | Null for a preview. A complete run lists the executed, passed and failed counts and the qualified names of any failures. |
+| `opencode.packageLockSha256` | SHA-256 of the committed lock for the HTTP profile. Omitted on the zero-dependency profile. |
+| `opencode.providerCatalog` | Optional identity of the separately staged test catalog. Missing means unrecorded. |
 | `opencode.safeHead` | Always null. Successful package tests cannot satisfy the repository's other checks. |
 
 A preview or complete pass exits **0**. An observed test failure exits **1** and keeps the JSON report. Invalid input, a compiler refusal or mismatched evidence exits **2** without a partial plan. The [validator](../packages/blood/src/suite.blood) matches every uncached result to the listed test ID, source path, name, snapshot, target and compiler. It rejects skipped tests, duplicates, incomplete observations, timeouts and contradictory totals.
@@ -160,6 +162,10 @@ The JSON includes `opencode.packageLockSha256`. A lock change forces conservativ
 
 The [codec revision](https://github.com/anomalyco/opencode/tree/46f7fb1a706ba86e903ca3c10aed586a84cacb59/packages/ai-blood) adds a native test for the 33 JSON files in the [shared provider catalog](https://github.com/anomalyco/opencode/tree/46f7fb1a706ba86e903ca3c10aed586a84cacb59/packages/ai/src/providers/catalog). For this manifest the profile reads the committed catalog from the same HEAD, verifies its Git tree ID, file count, byte length and SHA-256 content digest, then stages the files in its private directory. It supplies `BLOOD_AI_CATALOG_DIR` and `BLOOD_AI_CATALOG_COUNT` to the test. A missing or different catalog stops planning. The JSON source count and changed paths still refer to the Blood library. The catalog is a fixed test input. The older profiles run without it. At this revision the library contained 69 source files. With the shared catalogs, all 511 native tests passed. The initial run without the catalogs failed the shared provider catalog test.
 
+New catalog previews and runs record `opencode.providerCatalog` only after the host checks and stages the input. The object contains the repository-relative `root`, Git `tree` ID, `files` count, total `bytes` and `sha256`. For each file in Git order, append the filename, a NUL byte, the lowercase SHA-256 hex digest of the file and another NUL byte. The catalog digest is SHA-256 over that sequence. This identifies staged inputs, without claiming every file was read by a test.
+
+Older records can have the same HEAD and lock with different test inputs. Leave the original JSON unchanged. When no catalog identity was recorded, the HTTP report shows **Not recorded**. Make a fresh run to capture one.
+
 Run the [installed CLI test](../test/opencode_http_e2e.py) from the Bloody Smithers root. The temporary repository checks a lock-only change, an offline preview, a full guarded run, both renders and refusal of unreviewed edits. With the #78044 checkout, pass the shared catalog to also verify the codec profile, including an ignored local edit and refusal of a changed committed file.
 
 ```sh
@@ -188,7 +194,15 @@ exit "$status"
 
 Open `report.html` locally. Each square represents one test in ranking order. For suites over 1,200 tests the chart shows proportions. Click a legend entry to filter by impact, press `/` to search by name or source path, and open a test to see its exact ID, graph distance, ranking score and a [Code Mode query](../packages/codemode/README.md#inspect-an-opencode-blood-run). A preview shows unrun tests and leaves execution counts blank. A red run links directly to the failures.
 
-**Export view** writes all matching tests across pages as a JSON extract. Keep the original result for Code Mode and future renders. The offline page embeds every test name, the input paths, and commit IDs, including rows hidden by filters. Review that information before sharing.
+Open **Run details** or **Plan details** for the package scope and recorded input digests. A **Conservative** test is mandatory even without a known graph path. A change to the package manifest or lock can cause this, as can an incomplete import graph. **Retained** tests have no known path and still run under the whole-package policy.
+
+**Export view** writes all matching tests across pages as a JSON extract, including any recorded lock and catalog identities. Keep the original result for Code Mode and future renders. The offline page embeds every test name, the input paths, and commit IDs, including rows hidden by filters. Review that information before sharing.
+
+To check more profiles, pass `--profiles` followed by rendered pages to the [browser check](../test/opencode_browser.mjs). Each `.html` file needs the original `.json` beside it with the same stem. For example, add `--save-profiles profiles` to the installed CLI test above to write synthetic HTTP and catalog fixtures into a new directory. After rendering `files.html` and `tests.html` as above, run the following command.
+
+```sh
+node test/opencode_browser.mjs files.html tests.html --profiles profiles/*.html
+```
 
 The renderer reads up to 16 MiB from standard input and needs no checkout, provider, compiler or network. It checks the same fields as Code Mode, drops raw diagnostics and trace data, and exits 2 on a malformed plan. It cannot authenticate a report. Optional `--pr N` and `--title TEXT` set display labels only.
 

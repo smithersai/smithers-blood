@@ -106,11 +106,13 @@ smithers-ci codemode --runtime "$runtime" --report ai.json --code '
 | `ci.tests({offset, limit})` | A ranked page of tests. Offset starts at zero. The default limit is 50, with a maximum of 100. |
 | `ci.test({target})` | One exact `path#qualified-name` match or null. Slashes inside the test name are significant. |
 
-A test status is `unrun`, `passed` or `failed`. The reason is `full-package` when the command had no base. For a comparison, `edited` marks a direct input, `reachable` marks a compiler dependency, `conservative` marks an unresolved change and `retained` marks other tests kept in scope. All tests stay scheduled. The host rejects `--include-excluded` on Blood results.
+A test status is `unrun`, `passed` or `failed`. The reason is `full-package` when the command had no base. For a comparison, `edited` marks a direct input, `reachable` marks a compiler dependency, `conservative` marks a required test with uncertain impact and `retained` marks other tests kept in scope. A manifest or lock change can force conservative coverage even when every import resolves. All tests stay scheduled. The host rejects `--include-excluded` on Blood results.
 
 The host matches candidates to decisions, checks their order, checks failure identities against the same list and verifies the counts. It exposes no compiler outline, trace history or test output to the guest. Consistency checks cannot authenticate an external report. Treat scores as rankings and keep the original run evidence.
 
-Use `codemode.project_plan(json)` for the validated projection without executing any guest code. The [offline report](../../docs/opencode.md#explore-the-tests-offline) uses this same function and provides a ready-to-copy `tools.ci.test` query for each test. Run it against the original JSON.
+Use `codemode.project_plan(json)` for the validated projection without executing any guest code. For Blood reports, its `suite` retains the optional package lock digest and [recorded catalog identity](../../docs/opencode.md#check-the-httpclient-library). Omission means unrecorded. These fields go to the chosen runtime provider. The bundled guest summary continues to expose only the fields listed above.
+
+The [offline report](../../docs/opencode.md#explore-the-tests-offline) uses this same function and provides a ready-to-copy `tools.ci.test` query for each test. Run it against the original JSON.
 
 For an alternate provider, check `request.report.suite` first. Use its optional `base` and native counts, `codemode.tests(report, offset, limit)` and `codemode.test_for(report, target)`. The file-only `selected` helper returns `WrongReport` for these inputs.
 

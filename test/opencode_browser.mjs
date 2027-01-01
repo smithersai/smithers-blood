@@ -1,4 +1,4 @@
-// Optional regression for the two recorded OpenCode merges. It opens only
+// Optional regression for recorded OpenCode reports. It opens only
 // the locally rendered pages and requires a preinstalled Playwright browser.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
@@ -9,6 +9,9 @@ import { pathToFileURL } from 'node:url'
 const require = createRequire(import.meta.url)
 const { chromium } = require('playwright')
 const [bun, blood, ...audits] = process.argv.slice(2)
+const start = audits.indexOf('--profiles')
+const profiles = start < 0 ? [] : audits.splice(start).slice(1)
+if (start >= 0 && !profiles.length) throw new Error('Expected HTML profiles with matching JSON files')
 if (!bun || !blood) throw new Error('Expected rendered #77775 and #77922 HTML files')
 const browser = await chromium.launch({
   headless: true,
@@ -33,12 +36,15 @@ try {
     ])
     return JSON.parse(await readFile(await download.path(), 'utf8'))
   }
-  async function checkLayout(file, heading) {
+  async function checkLayout(file, heading, action = 'related') {
     await page.goto(pathToFileURL(resolve(file)).href)
     await page.evaluate(() => document.fonts.ready)
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('use')]
+      .map(use => use.getAttribute('href')).filter(href => !href?.startsWith('#') ||
+        !document.getElementById(href.slice(1)))), [], 'Missing local icon in ' + file)
     for (const width of widths) {
       await page.setViewportSize({ width, height: 900 })
-      await page.locator('#related').focus()
+      await page.locator('#' + action).focus()
       await page.keyboard.press('Enter')
       assert.match(await text('#title'), heading)
       const spill = await page.evaluate(() => [document.documentElement, ...document.querySelectorAll(
@@ -46,7 +52,7 @@ try {
       )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.id || node.className || node.tagName))
       assert.deepEqual(spill, [], 'Overflow at ' + width + 'px in ' + spill.join(', '))
       await page.keyboard.press('Escape')
-      assert.equal(await page.evaluate(() => document.activeElement.id), 'related')
+      assert.equal(await page.evaluate(() => document.activeElement.id), action)
     }
     await page.setViewportSize({ width: 1280, height: 900 })
   }
@@ -148,8 +154,55 @@ try {
     assert.match(await text('#title'), /counts/)
     await page.keyboard.press('Escape')
   }
+  // Compare each scoped page against its original plan, independently of
+  // the renderer projection. Legacy same-head reports must stay unrecorded.
+  for (const file of profiles) {
+    assert.ok(file.endsWith('.html'))
+    const raw = JSON.parse(await readFile(file.slice(0, -5) + '.json', 'utf8'))
+    const { packageLockSha256: lock, providerCatalog: catalog, native, base } = raw.opencode
+    const { files, candidates } = raw.evidence.change
+    await checkLayout(file, native ? /^Run details$/ : /^Plan details$/, 'details')
+    const { suite } = JSON.parse(await text('#data'))
+    assert.equal(suite.packageLockSha256, lock)
+    assert.deepEqual(suite.providerCatalog, catalog)
+    const byId = new Map(candidates.map(c => [c.target, c]))
+    const expected = raw.decisions.map(({target}) => {
+      const {graphDistance: d, mandatory} = byId.get(target)
+      const reason = !base ? 'full-package' : !d ? 'edited' : d > 0 ? 'reachable' : mandatory ? 'conservative' : 'retained'
+      return {target, reason}
+    })
+    assert.deepEqual(suite.tests.map(({target, reason}) => ({target, reason})), expected)
+    for (const trigger of ['#details', '#files']) {
+      await click(trigger)
+      const rows = await page.locator('article dt').evaluateAll(values =>
+        Object.fromEntries(values.map(dt => [dt.textContent, dt.nextElementSibling.textContent])))
+      assert.equal(rows.Profile, lock ? 'AI library with http.Client' : 'AI library')
+      assert.equal(rows['Lock SHA-256'], lock)
+      assert.equal(rows.Catalog, catalog?.root ?? (lock ? 'Not recorded' : undefined))
+      assert.equal(rows['Catalog SHA-256'], catalog?.sha256)
+      assert.equal(rows['Git tree'], catalog?.tree)
+      if (trigger === '#files') assert.deepEqual(await page.locator('article li').allTextContents(), files)
+      assert.doesNotMatch(await text('article'), /leaves out .*HTTP tests/)
+      await page.keyboard.press('Escape')
+    }
+    const required = expected.filter(t => t.reason === 'conservative')
+    if (required.length) {
+      assert.equal(await text('#legend [data-key="conservative"]'), 'Conservative' + required.length)
+      await click('#legend [data-key="conservative"]')
+      await page.locator('.row').first().click()
+      assert.match(await text('article'), /MandatoryYes/)
+      if (files.some(s => ['package.blood', 'package.lock'].includes(s))) {
+        assert.match(await text('article'), /Package metadata changed/)
+      }
+      await page.keyboard.press('Escape')
+    }
+    const extract = await exportView()
+    assert.equal(extract.packageLockSha256, lock)
+    assert.deepEqual(extract.providerCatalog, catalog)
+    assert.deepEqual(extract.tests.map(t => t.target), (required.length ? required : expected).map(t => t.target))
+  }
   assert.deepEqual(errors, [])
-  console.log(2 + audits.length, 'OpenCode reports passed at', widths.length, 'widths with no external requests')
+  console.log(2 + audits.length + profiles.length, 'OpenCode reports passed at', widths.length, 'widths with no external requests')
 } finally {
   await browser.close()
 }

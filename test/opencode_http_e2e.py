@@ -25,7 +25,7 @@ def pinned(path, *expected):
     return data
 
 
-def exercise(binary, package, cache, root, catalog):
+def exercise(binary, package, cache, root, catalog, profiles=None):
     manifest = pinned(package / "package.blood", MANIFEST, CODEC_MANIFEST)
     # The reviewed manifests differ only in the opening documentation line.
     # Test both profiles regardless of which checkout supplied the metadata.
@@ -67,6 +67,15 @@ def exercise(binary, package, cache, root, catalog):
         assert proc.stdout and not proc.stderr
         return proc.stdout
 
+    def projected(raw, name=None):
+        page = invoke("render", data=raw)
+        assert page.startswith(b"<!doctype html>")
+        data = page.split(b'<script id="data" type="application/json">', 1)[1].split(b"</script>", 1)[0]
+        if profiles and name:
+            (profiles / (name + ".json")).write_bytes(raw)
+            (profiles / (name + ".html")).write_bytes(page)
+        return json.loads(data)["suite"]
+
     git("init", "-q", "--template=", "--initial-branch=main")
     meta = ai / "package.blood"
     pin = ai / "package.lock"
@@ -101,7 +110,9 @@ def exercise(binary, package, cache, root, catalog):
             assert project["native"] == dict(executed=1, passed=1, failed=0, failures=[])
         else:
             assert project["native"] is None
-        assert invoke("render", data=raw).startswith(b"<!doctype html>")
+        assert "providerCatalog" not in project
+        scope = projected(raw, "lock" if flags else "full")
+        assert scope["packageLockSha256"] == LOCK and "providerCatalog" not in scope
         project.pop("packageLockSha256")
         invoke("render", data=json.dumps(report).encode(), expected=2)
     assert git("status", "--porcelain") == before and pin.read_text() == "dirty sentinel"
@@ -135,7 +146,17 @@ def exercise(binary, package, cache, root, catalog):
             '    }\n'
             '}\n')
         commit("Shared provider catalog")
-        assert git("rev-parse", "HEAD:packages/ai/src/providers/catalog") == "594732136c2a7a89596a5ce18931db15b20454be"
+        path = "packages/ai/src/providers/catalog"
+        tree = git("rev-parse", "HEAD:" + path)
+        assert tree == "594732136c2a7a89596a5ce18931db15b20454be"
+        # Reconstruct the ordered commitment from fixture contents, independently of the host.
+        digest = hashlib.sha256()
+        size = 0
+        for file in files:
+            body = file.read_bytes()
+            digest.update(file.name.encode() + b"\0" + hashlib.sha256(body).hexdigest().encode() + b"\0")
+            size += len(body)
+        expected = dict(root=path, tree=tree, sha256=digest.hexdigest(), files=len(files), bytes=size)
         meta.write_bytes(codec)
         commit("Use codec manifest")
         sample = shared / "alibaba.json"
@@ -148,7 +169,12 @@ def exercise(binary, package, cache, root, catalog):
             assert view["packageLockSha256"] == LOCK and view["sourceFiles"] == 1
             assert view["safeHead"] is None and report["decisions"][0]["mandatory"]
             assert view["native"] == (dict(executed=1, passed=1, failed=0, failures=[]) if flags else None)
-            assert invoke("render", data=raw).startswith(b"<!doctype html>")
+            assert view["providerCatalog"] == expected
+            scope = projected(raw, "catalog" if flags else "catalog-plan")
+            assert scope["providerCatalog"] == expected and scope["packageLockSha256"] == LOCK
+            # Older documents at the exact same commit carry no catalog record.
+            del view["providerCatalog"]
+            assert "providerCatalog" not in projected(json.dumps(report).encode())
             assert sample.read_text() == "dirty sentinel"
         sample.write_bytes((catalog / sample.name).read_bytes() + b"\n")
         commit("Different bytes at the same count")
@@ -182,6 +208,9 @@ if __name__ == "__main__":
     for name in ("binary", "package", "cache"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--catalog", type=Path, help="OpenCode #78044 packages/ai/src/providers/catalog")
+    parser.add_argument("--save-profiles", type=Path, help="New directory for synthetic report and HTML pairs")
     args = parser.parse_args()
+    if args.save_profiles:
+        args.save_profiles.mkdir(mode=0o700)
     with TemporaryDirectory(prefix="http-fixture-") as tmp:
-        exercise(args.binary.resolve(strict=True), args.package, args.cache.resolve(strict=True), Path(tmp), args.catalog)
+        exercise(args.binary.resolve(strict=True), args.package, args.cache.resolve(strict=True), Path(tmp), args.catalog, args.save_profiles)
