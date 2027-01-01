@@ -38,10 +38,10 @@ Run these commands in a trusted Git checkout. The local factory records the comm
 "$BLOODY_CI" attach --history 1
 "$BLOODY_CI" status
 "$BLOODY_CI" inspect HEAD --limit 20
-"$BLOODY_CI" check --unsafe
+"$BLOODY_CI" sync
 ```
 
-The head stays speculative until an authenticated runner supplies a complete proof. Local verification reports a blocked operation while that runner is unavailable. The standalone selector can run tests separately. See the [local CLI guide](packages/ci/local/CLI.md) for JSON, settings, event replay and read-only MCP.
+Use `check --unsafe` to see the speculative decision after sync. An inspection without test execution exits 3. The head stays speculative until an authenticated runner supplies a complete proof. Local verification reports a blocked operation while that runner is unavailable. The standalone selector can run tests separately. See the [local CLI guide](packages/ci/local/CLI.md) for JSON, settings, event replay and read-only MCP.
 
 ## Write a workflow in Blood
 

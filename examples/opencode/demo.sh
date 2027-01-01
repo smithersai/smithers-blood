@@ -44,8 +44,16 @@ run attach --history 1 --key start
 run inspect
 printf '%s\n' 'import { expect, test } from "bun:test"' 'import { sum } from "./sum"' 'test("sum", () => expect(sum(1, 2)).toBe(3))' >sum.test.js
 record 'Cover addition'
-step '2 / 3    Check a new commit'
-run check --unsafe
+step '2 / 3    Inspect a new commit'
+# The local host has no execution receipt. Only the expected incomplete
+# check may continue the tour. Never swallow another command failure.
+code=0
+run check --unsafe >"$tmp/check" || code=$?
+cat "$tmp/check"
+if [ "$code" -ne 3 ] || ! grep -Fq 'No speculative tests ran' "$tmp/check"; then
+  printf 'Expected an inspection without execution (exit 3), got exit %s.\n' "$code" >&2
+  exit 1
+fi
 run status
 step '3 / 3    Replay committed events after restarting the CLI'
 run watch --after 0 --once

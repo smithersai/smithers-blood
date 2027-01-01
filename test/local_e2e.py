@@ -72,7 +72,10 @@ with tempfile.TemporaryDirectory(prefix="bloody-smithers-") as temp:
     assert not (repo / 'test-ran').exists()
     new = commit('follow up')
     assert cli('inspect')['oid'] == tip
-    check = cli('check', '--unsafe')
+    check = cli('check', '--unsafe', code=3)
+    assert check['revision']['verification'] == 'not_requested' and check['revision']['proof'] is None
+    assert check['revision']['checks']['items'][0]['attempts'] == []
+    assert not (repo / 'test-ran').exists()
     assert check['revision']['oid'] == check['status']['unsafeHead'] == new
     assert cli('inspect', tip)['oid'] == tip
     git('checkout', '-q', '--detach', base)
@@ -80,7 +83,8 @@ with tempfile.TemporaryDirectory(prefix="bloody-smithers-") as temp:
     assert rollback['state'] == 'blocked' and rollback['issue']['code'] == 'history_rewritten'
     assert cli('status', '--line', 'main')['unsafeHead'] == new
     git('checkout', '-q', 'main')
-    assert b'unsafe head' in cli('check', machine=False).stdout
+    text = cli('check', machine=False, code=3).stdout
+    assert b'unsafe head' in text and b'No speculative tests ran' in text
     assert cli('settings', 'set', '--cold-hours', '12', '--rev', '0')['state'] == 'done'
     assert cli('settings', 'set', '--cold-hours', '4', '--rev', '0', code=4)['code'] == 'stale'
     assert cli('settings')['coldHours'] == 12
@@ -172,6 +176,8 @@ jobs:
     revised = cli('inspect', '--limit', '2')
     assert revised['counts']['required'] == revised['counts']['incomplete'] == 4
     assert revised['verification'] == 'not_requested' and revised['proof'] is None
+    blocked = cli('check', '--unsafe', code=3)
+    assert blocked['status']['safeHead'] is None and blocked['revision']['counts']['incomplete'] == 4
     assert len(revised['blockers']) == 4 and revised['checks']['next'] == 'o2'
     more = cli('inspect', '--after', revised['checks']['next'])
     items = revised['checks']['items'] + more['checks']['items']

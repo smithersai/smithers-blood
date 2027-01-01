@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory(prefix="Bloody Smithers demo ") as scratch:
     first = re.search(r"Attached .*? · ([0-9a-f]{8})", trace)
     next_head = re.search(r"Speculative check · unsafe head ([0-9a-f]{8})", trace)
     assert first and next_head and first[1] != next_head[1], trace
+    assert trace.count('No speculative tests ran') == 1, trace
     assert re.search(r"Safe head\s+none\s+not verified", trace), trace
     events = re.findall(r"^(\d+)\s+\S+\s+(\w+\.\w+)\s*$", trace, re.M)
     assert [int(seq) for seq, _ in events] == list(range(1, len(events) + 1)), trace
