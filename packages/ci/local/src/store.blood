@@ -1,0 +1,142 @@
+namespace ci.local;
+
+// A trusted host owns the private directory and opens l2.sqlite in Writer
+// mode. The store borrows the connection and never serializes a whole record
+// for display. The hint column contains private user guidance.
+@derive(Copy, Eq)
+pub enum Error { Invalid, Conflict, NotWal }
+
+pub struct RequestRow {
+    pub principal: str,
+    pub key: str,
+    pub body: str,
+    pub operation: std.json.Value,
+    pub at: i64,
+}
+
+pub struct LineRecord {
+    pub preferences: ci.factory.Preferences,
+    pub rev: u64,
+    pub hint: Option<str>,
+    pub attached_at: Option<i64>,
+    pub detached_at: Option<i64>,
+    pub requests: Vec<RequestRow>,
+    pub log: ci.factory.events.EventLog,
+    pub facts: std.json.Value,
+}
+
+/// Returning None for record leaves a read-only answer, including for a
+/// previously unattached line. A failed callback aborts its transaction.
+pub struct Change<T> { pub record: Option<LineRecord>, pub result: T }
+
+pub const idempotency_ttl_ms: i64 = 30 * 86400000
+priv const max_safe: u64 = 9007199254740991
+priv const text_limit: u64 = 16 * 1024 * 1024
+
+priv const local_ddl: str = "CREATE TABLE IF NOT EXISTS l2_factory_local (
+  repo TEXT NOT NULL,
+  line TEXT NOT NULL,
+  facts TEXT NOT NULL,
+  PRIMARY KEY (repo, line)
+)"
+
+// The first schema derives log.seq and floor from the rows that remain.
+// Keep the high-water mark separately so pruning the final row is durable.
+priv const cursor_ddl: str = "CREATE TABLE IF NOT EXISTS l2_factory_local_cursor (
+  repo TEXT NOT NULL,
+  line TEXT NOT NULL,
+  seq BIGINT NOT NULL,
+  floor BIGINT NOT NULL,
+  PRIMARY KEY (repo, line),
+  FOREIGN KEY (repo, line) REFERENCES l2_factory_line (repo, line)
+)"
+
+priv fn configure(db: smithers.sqlite.Connection, sql: str, wal: bool)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail Error.Invalid }
+    if wal && smithers.sqlite.text(stmt, 0, 16)? != .Some("wal") { fail Error.NotWal }
+    if smithers.sqlite.next(stmt)? { fail Error.Invalid }
+}
+
+pub fn initialize(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    configure(db, "PRAGMA busy_timeout = 10000", false)?
+    configure(db, "PRAGMA journal_mode = WAL", true)?
+    smithers.sqlite.execute(db, "PRAGMA foreign_keys = ON")?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    for ddl in ci.factory.schema.l2_ddl { smithers.sqlite.execute(db, ddl)? }
+    smithers.sqlite.execute(db, local_ddl)?
+    smithers.sqlite.execute(db, cursor_ddl)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+priv fn safe_time(at: i64) -> bool { at >= 0 && at.to_u64() <= max_safe }
+
+priv fn decode<T: std.Json>(json: str) -> T fails { Error } {
+    try { std.json.decode<T>(json)? } catch { std.json.Bad { .. } => fail Error.Invalid }
+}
+
+pub fn empty_facts(at: i64) -> std.json.Value fails { Error } {
+    if !safe_time(at) { fail Error.Invalid }
+    decode<std.json.Value>("{\"sync\":{\"done\":0,\"total\":null,\"boundary\":null,\"gap\":0},\"blockers\":[],\"decided\":[],\"updatedAt\":$at}")?
+}
+
+priv fn bind_scope(stmt: smithers.sqlite.Statement, repo: str, line: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(repo.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(line.clone()))?
+}
+
+priv fn text(stmt: smithers.sqlite.Statement, col: i32) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let .Some(value) = smithers.sqlite.text(stmt, col, text_limit)? else { fail Error.Invalid }
+    move value
+}
+
+priv fn natural(stmt: smithers.sqlite.Statement, col: i32) -> u64
+    needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, Error } {
+    let .Some(value) = smithers.sqlite.natural(stmt, col)? else { fail Error.Invalid }
+    value
+}
+
+priv fn operation_id(request: RequestRow) -> str fails { Error } {
+    let .Some(id) = request.operation.get_view("id") else { fail Error.Invalid }
+    let .Some(value) = id.as_str() else { fail Error.Invalid }
+    if value.is_empty() || value.contains("\0") { fail Error.Invalid }
+    if request.operation.get_view("key") is .Some(key) && key.as_str() != .Some(request.key.clone()) {
+        fail Error.Invalid
+    }
+    move value
+}
+
+/// All line reads share one SQLite snapshot.
+pub fn read(db: smithers.sqlite.Connection, repo: str, line: str, now: i64) -> LineRecord
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    smithers.sqlite.execute(db, "BEGIN")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let result = snapshot(db, repo, line, now)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move result
+}
+
+/// Acquire the writer lock before reading, including before the callback's
+/// revision and idempotency checks. Never publish its result before commit.
+pub fn update<T>(db: smithers.sqlite.Connection, repo: str, line: str, now: i64, change: LineRecord -> Change<T> fails E)
+    -> T needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error, E } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let before = snapshot(db, repo, line, now)?
+    let Change { record, result } = change(before)?
+    if record is .Some(after) { save(db, repo, line, now, before, after)? }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move result
+}

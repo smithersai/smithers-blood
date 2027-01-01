@@ -1,0 +1,177 @@
+namespace ci.factory.commands;
+
+priv fn read_unknown(request: str) -> ErrorBody {
+    failure("unknown", "The line could not be shown.", request)
+}
+
+priv fn read_missing(request: str) -> ErrorBody {
+    failure("missing", "Not found.", request)
+}
+
+priv fn read_wire<T: std.Json>(value: T, request: str) -> std.json.Value fails { ErrorBody } {
+    try { std.json.Value.parse(std.json.encode(value))? } catch { _ => fail read_unknown(request) }
+}
+
+priv fn read_text(input: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = input.get_view(key) else { return .None }
+    field.as_str()
+}
+
+// JSON Schema integers can also be written as 1.0 or 1e0. The ingress
+// decoder has already checked bounds and integrality for each argument.
+priv fn read_count(input: std.json.Value, key: str) -> Option<u64> {
+    let .Some(field) = input.get_view(key) else { return .None }
+    let .Some(number) = field.as_f64() else { return .None }
+    if number < 0.0 || number > 9007199254740991.0 { return .None }
+    if number.to_u64().to_f64() != number { return .None }
+    .Some(number.to_u64())
+}
+
+/// Object spread without mutating the snapshot. Replace existing members
+/// in place and append the new keys in wire order.
+priv fn read_overlay(base: std.json.Value, change: std.json.Value, request: str)
+    -> std.json.Value fails { ErrorBody } {
+    let .Object { keys, values } = base else { fail read_unknown(request) }
+    let .Object { keys: names, values: updates } = change else { fail read_unknown(request) }
+    let out = std.json.object()
+    for i in 0u64..keys.len() {
+        if change.get_view(keys[i]) is .Some(value) { out.push(keys[i], value) }
+        else { out.push(keys[i], values[i]) }
+    }
+    for i in 0u64..names.len() {
+        if base.get_view(names[i]).is_none() { out.push(names[i], updates[i]) }
+    }
+    out.finish()
+}
+
+// Offset cursors and event sequence numbers are separate wire protocols.
+// Accept exactly the ASCII letter o and one through nine decimal digits.
+priv fn read_offset(cursor: Option<str>) -> Option<u64> {
+    let .Some(text) = cursor else { return .Some(0) }
+    if text.len() < 2 || text.len() > 10 || !text.starts_with("o") { return .None }
+    let offset = 0u64
+    for i in 1u64..text.len() {
+        let digit = text.byte(i)
+        if !std.text.is_ascii_digit(digit) { return .None }
+        offset = offset * 10 + (digit - 48).to_u64()
+    }
+    .Some(offset)
+}
+
+priv fn paged(items: [std.json.Value], cursor: Option<str>, limit: Option<u64>, as_of: u64, request: str)
+    -> std.json.Value fails { ErrorBody } {
+    let .Some(offset) = read_offset(cursor) else { fail failure("invalid", "The cursor is not valid.", request) }
+    let start = std.num.min(offset, items.len())
+    let end = start + std.num.min(limit ?? 100, items.len() - start)
+    let page = std.buf.new<std.json.Value>()
+    for i in start..end { std.buf.push(mut page, items[i].clone()) }
+    let out = std.json.object()
+    out.push("items", .List { items: move page })
+    out.push("next", if end < items.len() { std.json.Value.Str { value: "o$end" } } else { std.json.Value.Null })
+    out.push("asOf", std.json.Value.from_u64(as_of))
+    out.finish()
+}
+
+priv fn read_nested(record: std.json.Value, key: str, cursor: Option<str>, limit: Option<u64>, as_of: u64, request: str)
+    -> std.json.Value fails { ErrorBody } {
+    let .Some(page) = record.get_view(key) else { fail read_unknown(request) }
+    let .Some(.List { items }) = page.get_view("items") else { fail read_unknown(request) }
+    paged(std.buf.view_of(items), cursor, limit, as_of, request)?
+}
+
+priv fn read_operation(store: LineStore, principal: Principal, input: std.json.Value, request: str)
+    -> std.json.Value fails { ErrorBody } {
+    let id = if read_text(input, "id") is .Some(value) {
+        value.clone()
+    } else {
+        let .Some(key) = read_text(input, "key") else { fail read_missing(request) }
+        for record in store.requests {
+            if record.principal == principal.id && record.key == key { break record.operation.clone() }
+        } else { fail read_missing(request) }
+    }
+    for operation in store.operations {
+        if operation.id == id { return read_wire(operation, request)? }
+    }
+    fail read_missing(request)
+}
+
+priv fn read_events(log: ci.factory.events.EventLog, input: std.json.Value, request: str)
+    -> std.json.Value fails { ErrorBody } {
+    let cursor = read_count(input, "after") ?? 0
+    let result = ci.factory.events.after(log, cursor.to_i64(), read_count(input, "limit") ?? 100)
+    if !result.ok {
+        fail failure("expired", "Events up to ${log.floor} are no longer kept.", request)
+    }
+    let out = std.json.object()
+    out.push("items", read_wire(result.items, request)?)
+    out.push("next", read_wire(result.next, request)?)
+    out.push("more", read_wire(result.more, request)?)
+    out.finish()
+}
+
+/// Read a validated method from one authenticated line snapshot. The command
+/// dispatcher owns input validation, grant checks and output validation.
+pub fn read(store: LineStore, principal: Principal, name: str, input: std.json.Value, request: str)
+    -> std.json.Value fails { ErrorBody } {
+    let view = store.view
+    let as_of = store.log.seq
+    let cursor = read_text(input, "after")
+    let limit = read_count(input, "limit")
+    match name {
+        "status" => {
+            let changes = std.json.object()
+            changes.push("scopes", read_wire(principal.scopes, request)?)
+            changes.push("rev", std.json.Value.from_u64(store.settings.rev))
+            changes.push("seq", std.json.Value.from_u64(as_of))
+            read_overlay(view.status, changes.finish(), request)?
+        },
+        "settings" => read_wire(ci.factory.public_settings(store.settings), request)?,
+        "inspect" => {
+            let oid = read_text(input, "oid")
+            let epoch = read_count(input, "epoch")
+            for revision in view.revisions {
+                if read_text(revision, "oid") != oid { continue }
+                if epoch.is_some() && read_count(revision, "epoch") != epoch { continue }
+                let changes = std.json.object()
+                changes.push("checks", read_nested(revision, "checks", cursor, limit, as_of, request)?)
+                return read_overlay(revision, changes.finish(), request)?
+            }
+            fail read_missing(request)
+        },
+        "queue" => paged(view.queue.view_of(), cursor, limit, as_of, request)?,
+        "repairs" => paged(view.repairs.view_of(), cursor, limit, as_of, request)?,
+        "repair" => {
+            let id = read_text(input, "id")
+            for repair in view.repairs {
+                if read_text(repair, "id") != id { continue }
+                let changes = std.json.object()
+                changes.push("probes", read_nested(repair, "probes", read_text(input, "probesAfter"), limit, as_of, request)?)
+                changes.push("moves", read_nested(repair, "moves", read_text(input, "movesAfter"), limit, as_of, request)?)
+                return read_overlay(repair, changes.finish(), request)?
+            }
+            fail read_missing(request)
+        },
+        "cacheSignals" => {
+            let source = read_text(input, "source")
+            let severity = read_text(input, "severity")
+            let chosen: Vec<std.json.Value> = []
+            for signal in view.signals {
+                if source.is_some() && read_text(signal, "source") != source { continue }
+                if severity.is_some() && read_text(signal, "severity") != severity { continue }
+                chosen.push(signal.clone())
+            }
+            paged(chosen.view_of(), cursor, limit, as_of, request)?
+        },
+        "cacheSilences" => {
+            let active = input.get_view("activeOnly") is .Some(value) && value.as_bool() == .Some(true)
+            let chosen: Vec<std.json.Value> = []
+            for silence in view.silences {
+                if !active || read_text(silence, "status") == .Some("active") { chosen.push(silence.clone()) }
+            }
+            paged(chosen.view_of(), cursor, limit, as_of, request)?
+        },
+        "operation" => read_operation(store, principal, input, request)?,
+        "events" => read_events(store.log, input, request)?,
+        _ => fail failure("invalid", "The request is not valid.", request),
+    }
+}

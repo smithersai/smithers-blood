@@ -1,0 +1,149 @@
+namespace ci.local;
+
+priv fn bind_text(stmt: smithers.sqlite.Statement, index: i32, value: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if value.len() > text_limit { fail Error.Invalid }
+    smithers.sqlite.bind_text(stmt, index, .Some(value.clone()))?
+}
+
+priv fn complete(stmt: smithers.sqlite.Statement) needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, Error } {
+    if smithers.sqlite.next(stmt)? { fail Error.Invalid }
+}
+
+priv fn save_line(db: smithers.sqlite.Connection, repo: str, line: str, now: i64, row: LineRecord)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let attached = if row.attached_at is .Some(at) { at } else { now }
+    if !safe_time(attached) || row.rev > max_safe { fail Error.Invalid }
+    if row.hint is .Some(hint) && hint.len() > text_limit { fail Error.Invalid }
+    let settings = std.json.encode(row.preferences)
+    let _ = preferences(settings)?
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.l2_factory_line
+        (repo,line,rev,settings,hint,attached_at,detached_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
+        ON CONFLICT (repo,line) DO UPDATE SET rev=excluded.rev,settings=excluded.settings,
+        hint=excluded.hint,attached_at=excluded.attached_at,detached_at=excluded.detached_at")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    smithers.sqlite.bind_natural(stmt, 3, .Some(row.rev))?
+    bind_text(stmt, 4, settings)?
+    smithers.sqlite.bind_text(stmt, 5, row.hint)?
+    smithers.sqlite.bind_integer(stmt, 6, attached)?
+    if row.detached_at is .Some(at) {
+        if !safe_time(at) { fail Error.Invalid }
+        smithers.sqlite.bind_integer(stmt, 7, at)?
+    } else { smithers.sqlite.bind_natural(stmt, 7, .None)? }
+    complete(stmt)?
+}
+
+priv fn expire(db: smithers.sqlite.Connection, repo: str, line: str, cutoff: i64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "DELETE FROM main.l2_factory_request
+        WHERE repo=?1 AND line=?2 AND created_at<=?3")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    smithers.sqlite.bind_integer(stmt, 3, cutoff)?
+    complete(stmt)?
+}
+
+// operation_id is globally unique in the shared migration. A conflict can
+// update only the exact principal, line, key, body and original timestamp.
+// Never allow an ID collision to change a different line's operation.
+priv fn save_requests(db: smithers.sqlite.Connection, repo: str, line: str, now: i64,
+    before: Vec<RequestRow>, after: Vec<RequestRow>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let cutoff = now - idempotency_ttl_ms
+    if cutoff >= 0 { expire(db, repo, line, cutoff)? }
+    if after.is_empty() { return }
+    let known = Map.new<str, u64>()
+    for i in 0..before.len() { known.insert(operation_id(before[i])?, i) }
+    let seen = Set.new<str>()
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.l2_factory_request
+        (repo,line,principal,idempotency_key,body_digest,operation_id,operation,created_at)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+        ON CONFLICT (principal,repo,line,idempotency_key) DO UPDATE SET operation=excluded.operation
+        WHERE operation_id=excluded.operation_id AND body_digest=excluded.body_digest
+          AND created_at=excluded.created_at RETURNING 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    for entry in after {
+        if !safe_time(entry.at) { fail Error.Invalid }
+        if entry.at <= cutoff { continue }
+        let id = operation_id(entry)?
+        if !seen.insert(id.clone()) { fail Error.Conflict }
+        let operation = std.json.encode(entry.operation)
+        if known.get_cloned_str(id) is .Some(i) {
+            let old = before[i]
+            if old.principal != entry.principal || old.key != entry.key ||
+                old.body != entry.body || old.at != entry.at { fail Error.Conflict }
+            if std.json.encode(old.operation) == operation { continue }
+        }
+        bind_text(stmt, 3, entry.principal)?
+        bind_text(stmt, 4, entry.key)?
+        bind_text(stmt, 5, entry.body)?
+        bind_text(stmt, 6, id)?
+        bind_text(stmt, 7, operation)?
+        smithers.sqlite.bind_integer(stmt, 8, entry.at)?
+        let saved = try { smithers.sqlite.next(stmt)? } catch {
+            smithers.sqlite.Error { code: 2067, .. } => fail Error.Conflict,
+            _ => ?,
+        }
+        if !saved { fail Error.Conflict }
+        complete(stmt)?
+        smithers.sqlite.reset(stmt)?
+    }
+}
+
+priv fn save_events(db: smithers.sqlite.Connection, repo: str, line: str,
+    before: ci.factory.events.EventLog, after: ci.factory.events.EventLog)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if after.seq > max_safe || after.seq < before.seq || after.floor < before.floor ||
+        after.floor > after.seq || after.events.len() != after.seq - after.floor { fail Error.Invalid }
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.l2_factory_event (repo,line,seq,type,body,at)
+        VALUES (?1,?2,?3,?4,?5,?6)")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    for i in 0..after.events.len() {
+        let entry = after.events[i]
+        let event = entry.event
+        if event.seq != after.floor + i + 1 || event.repo != repo || event.line != line ||
+            !event.data.is_object() || !safe_time(entry.at_ms) { fail Error.Invalid }
+        if event.seq <= before.seq {
+            let old = before.events[event.seq - before.floor - 1]
+            if std.json.encode(old) != std.json.encode(entry) { fail Error.Conflict }
+            continue
+        }
+        smithers.sqlite.bind_natural(stmt, 3, .Some(event.seq))?
+        bind_text(stmt, 4, event.event_type)?
+        bind_text(stmt, 5, std.json.encode(event))?
+        smithers.sqlite.bind_integer(stmt, 6, entry.at_ms)?
+        complete(stmt)?
+        smithers.sqlite.reset(stmt)?
+    }
+    if after.floor > before.floor {
+        let prune = smithers.sqlite.prepare(db, "DELETE FROM main.l2_factory_event WHERE repo=?1 AND line=?2 AND seq<=?3")?
+        defer smithers.sqlite.finalize(move prune)?
+        bind_scope(prune, repo, line)?
+        smithers.sqlite.bind_natural(prune, 3, .Some(after.floor))?
+        complete(prune)?
+    }
+    let mark = smithers.sqlite.prepare(db, "INSERT INTO main.l2_factory_local_cursor (repo,line,seq,floor)
+        VALUES (?1,?2,?3,?4) ON CONFLICT (repo,line) DO UPDATE SET seq=excluded.seq,floor=excluded.floor")?
+    defer smithers.sqlite.finalize(move mark)?
+    bind_scope(mark, repo, line)?
+    smithers.sqlite.bind_natural(mark, 3, .Some(after.seq))?
+    smithers.sqlite.bind_natural(mark, 4, .Some(after.floor))?
+    complete(mark)?
+}
+
+priv fn save(db: smithers.sqlite.Connection, repo: str, line: str, now: i64, before: LineRecord, after: LineRecord)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if !after.facts.is_object() { fail Error.Invalid }
+    save_line(db, repo, line, now, after)?
+    save_requests(db, repo, line, now, before.requests, after.requests)?
+    save_events(db, repo, line, before.log, after.log)?
+    let stmt = smithers.sqlite.prepare(db, "INSERT INTO main.l2_factory_local (repo,line,facts)
+        VALUES (?1,?2,?3) ON CONFLICT (repo,line) DO UPDATE SET facts=excluded.facts")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    bind_text(stmt, 3, std.json.encode(after.facts))?
+    complete(stmt)?
+}

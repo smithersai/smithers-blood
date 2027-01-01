@@ -1,0 +1,125 @@
+namespace ci.factory.commands;
+
+priv fn read_actor() -> Principal { Principal { id: "me", scopes: ["read", "manage"] } }
+
+priv fn read_fixture() -> LineStore fails { std.json.Bad } {
+    let view = std.json.decode<View>(r#"{
+        "status":{"repo":"工厂/🩸","scopes":["run"],"epoch":2,"rev":100,"seq":0},
+        "queue":[{"pr":41},{"pr":43},{"pr":44}],
+        "revisions":[
+            {"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":1,"checks":{"items":[{"id":"old"}]}},
+            {"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":2,"checks":{"items":[1,2,3],"next":"old","asOf":1},"phase":"live"}
+        ],
+        "repairs":[{"id":"r7","probes":{"items":["p1","p2","p3"]},"moves":{"items":["m1","m2"]},"held":3}],
+        "signals":[
+            {"source":"classifier","severity":"non_catastrophic","id":"a"},
+            {"source":"strict_bazel","severity":"catastrophic","id":"b"},
+            {"source":"classifier","severity":"catastrophic","id":"c"},
+            {"source":"classifier","severity":"catastrophic","id":"d"}
+        ],
+        "silences":[{"status":"active","id":"x"},{"status":"expired","id":"y"},{"status":"active","id":"z"}]
+    }"#)?
+    let store = open_store(ci.factory.initial_settings(), view)
+    store.log.seq = 12
+    store.settings.rev = 4
+    move store
+}
+
+priv fn read_json(store: LineStore, name: str, input: str) -> str fails { std.json.Bad, ErrorBody } {
+    read(store, read_actor(), name, std.json.Value.parse(input)?, "request-1")?.encode()
+}
+
+test "caller grants and ledger revisions replace snapshot fields without exposing private hints" {
+    let store = read_fixture()?
+    store.settings = ci.factory.set_hint(store.settings, .Some("sensitive"), 4)?
+    let before = std.json.encode(store.view)
+    assert read_json(store, "status", "{}")? == r#"{"repo":"工厂/🩸","scopes":["read","manage"],"epoch":2,"rev":5,"seq":12}"#
+    let settings = read_json(store, "settings", "{}")?
+    assert !settings.contains("sensitive") && settings.contains(r#""hasHint":true"#)
+    assert settings.contains(r#""rev":5"#)
+    assert std.json.encode(store.view) == before
+}
+
+test "offset cursors are strict decimal tokens and every page carries the current event sequence" {
+    let store = read_fixture()?
+    assert read_json(store, "queue", r#"{"after":"o000000001","limit":1e0}"#)? ==
+        r#"{"items":[{"pr":43}],"next":"o2","asOf":12}"#
+    assert read_json(store, "queue", r#"{"after":"o2","limit":1}"#)? ==
+        r#"{"items":[{"pr":44}],"next":null,"asOf":12}"#
+    assert read_json(store, "queue", r#"{"after":"o999999999"}"#)? == r#"{"items":[],"next":null,"asOf":12}"#
+    for cursor in ["O1", "o", "x1", "o-1", "o1_", "o0000000000", "o９", "o1\n"] {
+        let args = std.json.object()
+        args.push("after", .Str { value: cursor.clone() })
+        let reply = try read(store, read_actor(), "queue", args.finish(), "request-1")
+        assert reply is .Err(err) && err == failure("invalid", "The cursor is not valid.", "request-1")
+    }
+    store.view.queue = []
+    for i in 0u64..101 { store.view.queue.push(std.json.Value.from_u64(i)) }
+    let first = read(store, read_actor(), "queue", std.json.Value.parse("{}")?, "request-1")?
+    assert first.get("items")?.len() == 100 && first.get("next")?.as_str() == .Some("o100")
+    assert read_json(store, "queue", r#"{"after":"o100"}"#)? == r#"{"items":[100],"next":null,"asOf":12}"#
+}
+
+test "inspection selects the first matching OID unless epoch is pinned and missing wins over bad cursor" {
+    let store = read_fixture()?
+    let first = read_json(store, "inspect", r#"{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#)?
+    assert first.contains(r#""epoch":1"#) && first.contains(r#""items":[{"id":"old"}]"#)
+    let request = r#"{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":2.0,"after":"o1","limit":1}"#
+    assert read_json(store, "inspect", request)? ==
+        r#"{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":2,"checks":{"items":[2],"next":"o2","asOf":12},"phase":"live"}"#
+    let absent = r#"{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":3,"after":"bad"}"#
+    assert (try read(store, read_actor(), "inspect", std.json.Value.parse(absent)?, "q")) is .Err(ErrorBody { code, .. }) && code == "missing"
+}
+
+test "repair pages advance probes and moves independently and reject either malformed cursor" {
+    let store = read_fixture()?
+    let args = r#"{"id":"r7","probesAfter":"o1","movesAfter":"o0","limit":1}"#
+    assert read_json(store, "repair", args)? ==
+        r#"{"id":"r7","probes":{"items":["p2"],"next":"o2","asOf":12},"moves":{"items":["m1"],"next":"o1","asOf":12},"held":3}"#
+    assert read_json(store, "repairs", r#"{"after":"o1"}"#)? == r#"{"items":[],"next":null,"asOf":12}"#
+    for bad in [r#"{"id":"r7","probesAfter":"bad"}"#, r#"{"id":"r7","movesAfter":"bad"}"#] {
+        assert (try read(store, read_actor(), "repair", std.json.Value.parse(bad)?, "q")) is .Err(ErrorBody { code, .. }) && code == "invalid"
+    }
+    assert (try read(store, read_actor(), "repair", std.json.Value.parse(r#"{"id":"gone"}"#)?, "q")) is .Err(ErrorBody { code, .. }) && code == "missing"
+}
+
+test "cache filters run before pagination and leave the stored order intact" {
+    let store = read_fixture()?
+    let query = r#"{"source":"classifier","severity":"catastrophic","after":"o1","limit":1}"#
+    assert read_json(store, "cacheSignals", query)? ==
+        r#"{"items":[{"source":"classifier","severity":"catastrophic","id":"d"}],"next":null,"asOf":12}"#
+    assert read_json(store, "cacheSilences", r#"{"activeOnly":true,"after":"o1"}"#)? ==
+        r#"{"items":[{"status":"active","id":"z"}],"next":null,"asOf":12}"#
+    assert read_json(store, "cacheSilences", r#"{"limit":1,"activeOnly":false,"after":"o1"}"#)? ==
+        r#"{"items":[{"status":"expired","id":"y"}],"next":"o2","asOf":12}"#
+}
+
+test "operation keys are scoped by principal and explicit IDs address the line operation" {
+    let store = read_fixture()?
+    store.requests = [
+        RequestRecord { principal: "other", key: "shared", body: "first", operation: "op_A", at: 0 },
+        RequestRecord { principal: "me", key: "shared", body: "next", operation: "op_B", at: 0 },
+    ]
+    store.operations = [
+        Operation { id: "op_A", key: "shared", rev: 1, seq: 4, state: "done" },
+        Operation { id: "op_B", key: "shared", rev: 1, seq: 5, state: "running" },
+    ]
+    assert read_json(store, "operation", r#"{"key":"shared"}"#)? == std.json.encode(store.operations[1])
+    assert read_json(store, "operation", r#"{"id":"op_A"}"#)? == std.json.encode(store.operations[0])
+    let stranger = Principal { id: "third", scopes: ["read"] }
+    let query = std.json.Value.parse(r#"{"key":"shared"}"#)?
+    assert (try read(store, stranger, "operation", query, "q")) is .Err(err) && err == failure("missing", "Not found.", "q")
+}
+
+test "events honor the retention floor and expose only the event page" {
+    let store = read_fixture()?
+    store.log.floor = 12
+    let source = ci.factory.events.EventSource { repo: "repo", line: "main", rev: 4, epoch: 2 }
+    let data = std.json.Value.parse(r#"{"done":1,"total":2,"gap":0}"#)?
+    store.log = ci.factory.events.append(store.log, source, "sync.progress", data, 0)?.log
+    let reply = try read(store, read_actor(), "events", std.json.Value.parse("{}")?, "q")
+    assert reply is .Err(err) && err == failure("expired", "Events up to 12 are no longer kept.", "q")
+    let page = read_json(store, "events", r#"{"after":12,"limit":1}"#)?
+    assert page.contains(r#""id":"ev_13""#) && !page.contains("\"ok\"") && !page.contains("\"atMs\"")
+    assert read_json(store, "events", r#"{"after":13}"#)? == r#"{"items":[],"next":13,"more":false}"#
+}

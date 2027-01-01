@@ -1,0 +1,99 @@
+namespace ci.local;
+
+priv fn preferences(json: str) -> ci.factory.Preferences fails { Error } {
+    // A persisted settings record is complete. Do not default a truncated
+    // object into a valid-looking configuration.
+    let value = decode<std.json.Value>(json)?
+    if !value.is_object() || value.len() != 7 { fail Error.Invalid }
+    try { ci.factory.validate_patch(ci.factory.Preferences {}, json)? } catch { _ => fail Error.Invalid }
+}
+
+priv fn read_line(db: smithers.sqlite.Connection, repo: str, line: str, now: i64) -> LineRecord
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let row = LineRecord {
+        preferences: ci.factory.Preferences {}, rev: 0, hint: .None, attached_at: .None, detached_at: .None,
+        requests: [], log: ci.factory.events.empty_log(), facts: empty_facts(now)?,
+    }
+    let stmt = smithers.sqlite.prepare(db, "SELECT rev,settings,hint,attached_at,detached_at FROM main.l2_factory_line
+        WHERE repo=?1 AND line=?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    if !smithers.sqlite.next(stmt)? { return move row }
+    row.rev = natural(stmt, 0)?
+    row.preferences = preferences(text(stmt, 1)?)?
+    row.hint = smithers.sqlite.text(stmt, 2, text_limit)?
+    row.attached_at = .Some(natural(stmt, 3)?.to_i64())
+    if smithers.sqlite.natural(stmt, 4)? is .Some(at) { row.detached_at = .Some(at.to_i64()) }
+    move row
+}
+
+priv fn read_requests(db: smithers.sqlite.Connection, repo: str, line: str) -> Vec<RequestRow>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT principal,idempotency_key,body_digest,operation_id,operation,created_at
+        FROM main.l2_factory_request WHERE repo=?1 AND line=?2 ORDER BY created_at,operation_id")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    let requests: Vec<RequestRow> = []
+    while smithers.sqlite.next(stmt)? {
+        let entry = RequestRow {
+            principal: text(stmt, 0)?, key: text(stmt, 1)?, body: text(stmt, 2)?,
+            operation: decode<std.json.Value>(text(stmt, 4)?)?, at: natural(stmt, 5)?.to_i64(),
+        }
+        if operation_id(entry)? != text(stmt, 3)? { fail Error.Invalid }
+        requests.push(move entry)
+    }
+    move requests
+}
+
+priv fn cursor(db: smithers.sqlite.Connection, repo: str, line: str) -> (u64, u64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT seq,floor FROM main.l2_factory_local_cursor WHERE repo=?1 AND line=?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    if !smithers.sqlite.next(stmt)? { return (0, 0) }
+    let seq = natural(stmt, 0)?
+    let floor = natural(stmt, 1)?
+    if floor > seq { fail Error.Invalid }
+    (seq, floor)
+}
+
+priv fn read_log(db: smithers.sqlite.Connection, repo: str, line: str) -> ci.factory.events.EventLog
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let (high, floor) = cursor(db, repo, line)?
+    let stmt = smithers.sqlite.prepare(db, "SELECT seq,type,body,at FROM main.l2_factory_event
+        WHERE repo=?1 AND line=?2 ORDER BY seq")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    let log = ci.factory.events.empty_log()
+    while smithers.sqlite.next(stmt)? {
+        let seq = natural(stmt, 0)?
+        let event = decode<ci.factory.events.Event>(text(stmt, 2)?)?
+        if seq <= floor || event.seq != seq || event.event_type != text(stmt, 1)? ||
+            event.repo != repo || event.line != line || !event.data.is_object() { fail Error.Invalid }
+        // A TypeScript-only line has no cursor row. Its first retained event
+        // identifies the last expired sequence, also after a partial prune.
+        if log.events.is_empty() { log.floor = seq - 1 }
+        else if seq != log.seq + 1 { fail Error.Invalid }
+        log.seq = seq
+        log.events.push(ci.factory.events.Entry { event: move event, at_ms: natural(stmt, 3)?.to_i64() })
+    }
+    if log.events.is_empty() { log.floor = high; log.seq = high }
+    if log.seq < high { fail Error.Invalid }
+    move log
+}
+
+priv fn snapshot(db: smithers.sqlite.Connection, repo: str, line: str, now: i64) -> LineRecord
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if repo.is_empty() || line.is_empty() || repo.len() > text_limit || line.len() > text_limit { fail Error.Invalid }
+    let row = read_line(db, repo, line, now)?
+    row.requests = read_requests(db, repo, line)?
+    row.log = read_log(db, repo, line)?
+    let stmt = smithers.sqlite.prepare(db, "SELECT facts FROM main.l2_factory_local WHERE repo=?1 AND line=?2")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    if smithers.sqlite.next(stmt)? {
+        row.facts = decode<std.json.Value>(text(stmt, 0)?)?
+        if !row.facts.is_object() { fail Error.Invalid }
+    }
+    move row
+}

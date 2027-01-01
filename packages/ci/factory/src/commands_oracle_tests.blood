@@ -1,0 +1,109 @@
+namespace ci.factory.commands;
+
+// Derived from api/fixtures.ts. Writes only need these fields from the view.
+priv const sample_time: i64 = 1798639361000
+
+priv fn owner() -> Principal { Principal { id: "owner", scopes: ["read", "manage", "run", "attach", "repair", "queue"] } }
+
+priv fn sample_store() -> LineStore fails { std.json.Bad } {
+    let status = std.json.Value.parse(r#"{"repo":"orchard-press","line":"main","epoch":2}"#)?
+    let silence = std.json.Value.parse(r#"{"id":"sil-019","status":"active"}"#)?
+    open_store(ci.factory.initial_settings(), View { status: move status, silences: [move silence] })
+}
+
+priv fn digest_of(json: str) -> str fails { std.json.Bad, ci.chain.EncodingError } {
+    ci.chain.canonical_digest(std.json.Value.parse(json)?)?
+}
+
+test "factory commands reproduce all ten TypeScript writes and subsequent settlement" {
+    let oid = std.text.repeat("f", 40)
+    let methods = ["attach", "sync", "verify", "enqueue", "withdraw", "retryRepair", "configure", "hint",
+        "unsilenceCache", "detach", "hint", "configure", "configure", "sync", "unsilenceCache"]
+    let inputs = [
+        r#"{"key":"a","rev":0,"history":"all"}"#,
+        r#"{"key":"s","rev":0}"#,
+        r#"{"key":"v","rev":0,"oid":"OID","cold":true}"#.replace("OID", oid),
+        r#"{"key":"e","rev":0,"pr":10,"source":"OID"}"#.replace("OID", oid),
+        r#"{"key":"w","rev":0,"pr":10,"source":"OID"}"#.replace("OID", oid),
+        r#"{"key":"r","rev":0,"id":"r7"}"#,
+        r#"{"key":"c","rev":0,"patch":{"coldHours":6,"confidenceBps":9500}}"#,
+        r#"{"key":"h","rev":1,"text":"private note ⚡"}"#,
+        r#"{"key":"u","rev":2,"silenceId":"sil-019","reason":"look"}"#,
+        r#"{"key":"d","rev":2}"#,
+        r#"{"key":"z","rev":2,"text":null}"#,
+        r#"{"rev":0,"key":"c","patch":{"confidenceBps":9500,"coldHours":6}}"#,
+        r#"{"key":"c","rev":0,"patch":{"confidenceBps":9600}}"#,
+        r#"{"key":"x","rev":0}"#,
+        r#"{"key":"u2","rev":3,"silenceId":"sil-019","reason":"again"}"#,
+    ]
+    let store = sample_store()?
+    let trace: Vec<str> = []
+    for i in 0..methods.len() {
+        let result = execute(store, owner(), methods[i], inputs[i], sample_time + i.to_i64(), "req$i")
+        let outcome = std.json.encode(result.outcome)
+        let dispatch = std.json.encode(result.dispatch)
+        assert !outcome.contains("private note") && !dispatch.contains("private note")
+        if i < 12 { assert result.outcome.ok }
+        if i == 7 { assert ci.factory.public_settings(result.store.settings).has_hint }
+        if i == 11 { assert result.outcome.replayed == .Some(true) && result.dispatch.is_none() }
+        trace.push(digest_of("[$outcome,$dispatch]")?)
+        store = move result.store
+    }
+    assert !ci.factory.public_settings(store.settings).has_hint && store.settings.rev == 3
+    assert !std.json.encode(store.log).contains("private note") && !std.json.encode(store.requests).contains("private note")
+    assert store.requests[6].body == "faaa670bcd6331b9bdab78e21f62316c8bfef42f1f63d7ba5c12c13c6e2bc5a2"
+    assert ci.chain.canonical_digest(trace)? == "efeb7dc920236f428a1f8fc69ec4512f61aa4d22cc48aa0794d4ae15d565d6d0"
+    assert ci.chain.canonical_digest(store.requests)? == "82fea989f074f4bd75a4506ac2cb5f0bbf2f6b678ffe4eeb21358174067b2ebe"
+    assert ci.chain.canonical_digest(store.operations)? == "f073d426229f837d69315e26f43482c5af11b83e00f44e9e12b657301c08e58f"
+    assert ci.chain.canonical_digest(store.log)? == "9672de70eeefed17c9dac9b1f0ebe25dcbc0e8379c2f284024d61b0d3fcb0071"
+
+    let started = OperationUpdate { state: .Some("running"), oid: .Some(.Some(oid.clone())) }
+    let .Some(running) = settle_operation(store, "op_2", started, sample_time + 100) else { fail recording_failure("run") }
+    let finished = OperationUpdate { state: .Some("done"), oid: .Some(.None) }
+    let .Some(done) = settle_operation(running, "op_2", finished, sample_time + 101) else { fail recording_failure("end") }
+    assert ci.chain.canonical_digest(done.operations)? == "da79ed0f8cd0f643b4d330de73ef4f04ed341e7e41aa6191f151bc8f62967f9d"
+    assert ci.chain.canonical_digest(done.log)? == "512d68378d5c9296d0a928437df0815d501b7a3c12be7d1e1381bf625ac97c88"
+    let replay = execute(done, owner(), "sync", inputs[1], sample_time + 102, "req")
+    assert std.json.encode(replay.outcome) ==
+        r#"{"ok":true,"value":{"id":"op_2","key":"s","rev":0,"seq":17,"oid":null,"state":"done","issue":null,"proof":null,"repair":null},"replayed":true}"#
+    assert replay.dispatch.is_none() && replay.store.log.seq == 17
+}
+
+test "factory commands agree with 96 TypeScript calls across grant and key expiry boundaries" {
+    let store = sample_store()?
+    let trace: Vec<str> = []
+    let accepted = 0u64
+    let replays = 0u64
+    let stale = 0u64
+    let conflicts = 0u64
+    let denied = 0u64
+    for i in 0..96 {
+        let principal = owner()
+        principal.id = "p${i % 3}"
+        if i % 17 == 0 { principal.scopes = ["read"] }
+        let name = if i % 8 == 0 { "configure" } else if i % 7 == 0 { "detach" } else { "sync" }
+        let rev = if i % 13 == 0 { 40u64 } else { store.settings.rev }
+        let patch = if name == "configure" { ",\"patch\":{\"coldHours\":${1 + i % 48}}" } else { "" }
+        let raw = "{\"key\":\"k${i % 5}\",\"rev\":$rev$patch}"
+        let at = sample_time + (i / 32).to_i64() * idempotency_ttl_ms + i.to_i64()
+        let result = execute(store, principal, name, raw, at, "req$i")
+        if result.outcome.ok {
+            if result.outcome.replayed == .Some(true) { replays += 1 } else { accepted += 1 }
+        } else if result.outcome.error is .Some(error) {
+            match error.code {
+                "stale" => stale += 1,
+                "conflict" => conflicts += 1,
+                "denied" => denied += 1,
+                _ => { fail error.clone() },
+            }
+        }
+        let outcome = std.json.encode(result.outcome)
+        let dispatch = std.json.encode(result.dispatch)
+        store = move result.store
+        trace.push(digest_of("[$outcome,$dispatch,${store.log.seq},${store.log.floor}]")?)
+    }
+    assert accepted == 45 && replays == 7 && stale == 4 && conflicts == 34 && denied == 6
+    assert ci.chain.canonical_digest(trace)? == "250888e4dccfd0295516b46589214fe1fb6a9627494ee071867a7996bdbe5a2f"
+    assert ci.chain.canonical_digest(store.log)? == "0735886f6b9e4b130d96b2df1a5b95b639736cde3c6cb37cd7e982273bf81b61"
+    assert ci.chain.canonical_digest(store.requests)? == "5736c1da0ebe40a703281ecbfeffd1e29c948ab45395d9bdb33a5b064cad31dc"
+}

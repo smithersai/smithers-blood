@@ -1,0 +1,107 @@
+namespace ci.local;
+
+/// Origin and authorization come from the adapter, never from the request
+/// body. The request ID is per attempt. The operation ID is per accepted write.
+pub struct Call {
+    pub principal: ci.factory.commands.Principal,
+    pub method: str,
+    pub input: str,
+    pub request: str,
+    pub operation_id: Option<str> = .None,
+}
+
+pub struct Response {
+    pub outcome: ci.factory.commands.Outcome,
+    pub dispatch: Option<ci.factory.commands.Dispatch> = .None,
+}
+
+pub fn settings_of(row: LineRecord) -> ci.factory.SettingsRecord fails { Error } {
+    try { ci.factory.restore_settings(row.preferences, row.rev, row.hint)? }
+        catch { _ => fail Error.Invalid }
+}
+
+pub fn to_store(row: LineRecord, current: ci.factory.commands.View) -> ci.factory.commands.LineStore fails { Error } {
+    let store = ci.factory.commands.open_store(settings_of(row)?, current)
+    store.log = row.log.clone()
+    for item in row.requests {
+        let data = item.operation.encode()
+        if !ci.api.validate_body("Operation", data).is_empty() { fail Error.Invalid }
+        let operation = decode<ci.factory.commands.Operation>(data)?
+        if operation.key != item.key || operation.seq > row.log.seq || operation.rev > row.rev { fail Error.Invalid }
+        store.requests.push(ci.factory.commands.RequestRecord {
+            principal: item.principal.clone(), key: item.key.clone(), body: item.body.clone(),
+            operation: operation.id.clone(), at: item.at,
+        })
+        store.operations.push(move operation)
+    }
+    move store
+}
+
+priv fn updated_record(before: LineRecord, store: ci.factory.commands.LineStore) -> LineRecord fails { Error } {
+    let row = before.clone()
+    row.preferences = store.settings.preferences.clone()
+    row.rev = store.settings.rev
+    row.log = store.log.clone()
+    let ids = Map.new<str, u64>()
+    for i in 0..store.operations.len() {
+        let id = store.operations[i].id
+        if ids.contains_str(id) { fail Error.Conflict }
+        ids.insert(id.clone(), i)
+    }
+    row.requests = []
+    for item in store.requests {
+        let .Some(i) = ids.get_cloned_str(item.operation) else { fail Error.Invalid }
+        let op = store.operations[i]
+        if op.key != item.key { fail Error.Invalid }
+        row.requests.push(RequestRow { principal: item.principal.clone(), key: item.key.clone(), body: item.body.clone(),
+            operation: decode<std.json.Value>(std.json.encode(op))?, at: item.at })
+    }
+    move row
+}
+
+priv fn unavailable(message: str, request: str) -> Change<Response> {
+    let error = ci.factory.commands.failure("missing", message, request)
+    error.remedy = "Run smithers-ci attach."
+    let result = Response { outcome: ci.factory.commands.Outcome { ok: false, error: .Some(move error) } }
+    Change { record: .None, result: move result }
+}
+
+/// Evaluate a call against the line read under the transaction. Return the
+/// optional dispatch only after the host commits the same line and event log.
+pub fn exchange(before: LineRecord, current: ci.factory.commands.View, call: Call, at: i64)
+    -> Change<Response> fails { Error } {
+    let read_only = ci.api.method_scope(call.method) == .Some("read")
+    if call.method != "attach" {
+        if before.attached_at.is_none() { return unavailable("This repository is not attached.", call.request) }
+        if before.detached_at.is_some() && !read_only { return unavailable("This repository is detached.", call.request) }
+    }
+    let prior = to_store(before, current)?
+    let answer = ci.factory.commands.execute(prior, call.principal, call.method, call.input,
+        at, call.request, call.operation_id)
+    let response = Response { outcome: answer.outcome.clone(), dispatch: answer.dispatch.clone() }
+    if !answer.outcome.ok || read_only || answer.outcome.replayed == .Some(true) {
+        return Change { record: .None, result: move response }
+    }
+    let row = updated_record(before, answer.store)?
+    if call.method == "attach" {
+        if row.attached_at.is_none() { row.attached_at = .Some(at) }
+        row.detached_at = .None
+    }
+    if call.method == "hint" {
+        // Only a newly accepted hint can write or clear this private column.
+        let input = decode<std.json.Value>(call.input)?
+        let .Some(value) = input.get_view("text") else { fail Error.Invalid }
+        row.hint = value.as_str()
+        if settings_of(row)? != answer.store.settings { fail Error.Invalid }
+    }
+    Change { record: .Some(move row), result: move response }
+}
+
+/// Apply the worker's observation and the corresponding operation event in
+/// one transaction. No operation may be invented during recovery.
+pub fn settle(before: LineRecord, current: ci.factory.commands.View, operation: str,
+    patch: ci.factory.commands.OperationUpdate, at: i64) -> LineRecord fails { Error } {
+    let store = to_store(before, current)?
+    let .Some(next) = ci.factory.commands.settle_operation(store, operation, patch, at) else { fail Error.Invalid }
+    updated_record(before, next)?
+}

@@ -27,7 +27,7 @@ A valid request prints `[]` and exits 0. Validation issues exit 1. Usage errors 
 | repair | retryRepair |
 | manage | configure, hint, unsilenceCache, detach |
 
-`ci.api.tools(grants)` returns only the matching tools. A host still has to check the caller's grant for every operation. Use `input`, `output` or `body` for a single draft 2020-12 schema including only the referenced definitions. The six fixed resources and four templates use the `smithers-ci://current/` prefix.
+`ci.api.tools(grants)` returns only the matching tools. A host still has to check the caller's grant for every operation. Use `input`, `output` or `body` for a single draft 2020-12 schema including only the referenced definitions. Definition order follows first discovery in a depth-first traversal to keep serialized tool pages byte-compatible. The six fixed resources and four templates use the `smithers-ci://current/` prefix.
 
 ## Trust boundary
 

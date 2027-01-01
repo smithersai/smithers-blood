@@ -1,0 +1,105 @@
+namespace ci.factory.commands;
+
+priv const max_safe: u64 = 9007199254740991
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ViewChange {
+    @std.Json(omit_empty) pub status: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub revisions: Option<Vec<std.json.Value>> = .None,
+    @std.Json(omit_empty) pub queue: Option<Vec<std.json.Value>> = .None,
+    @std.Json(omit_empty) pub repairs: Option<Vec<std.json.Value>> = .None,
+    @std.Json(omit_empty) pub signals: Option<Vec<std.json.Value>> = .None,
+    @std.Json(omit_empty) pub silences: Option<Vec<std.json.Value>> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ChangeEvent {
+    @std.Json(rename: "type") pub event_type: str,
+    pub data: std.json.Value,
+}
+
+pub struct Projected { pub store: LineStore, pub events: Vec<ci.factory.events.Event> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ProjectionError { @std.Json(rename: "type") pub event_type: str }
+
+priv fn source_of(store: LineStore) -> Option<ci.factory.events.EventSource> {
+    let status = store.view.status
+    let .Some(repo) = read_text(status, "repo") else { return .None }
+    let .Some(line) = read_text(status, "line") else { return .None }
+    let .Some(epoch) = read_count(status, "epoch") else { return .None }
+    .Some(ci.factory.events.EventSource { repo: move repo, line: move line, rev: store.settings.rev, epoch })
+}
+
+/// The private candidate is published only after every event passes its
+/// wire schema. An invalid payload never advances the caller's sequence.
+priv fn publish(move candidate: LineStore, changes: Vec<ChangeEvent>, at: i64) -> Projected fails { ProjectionError } {
+    candidate.log = ci.factory.events.prune(candidate.log, at)
+    let appended: Vec<ci.factory.events.Event> = []
+    if !changes.is_empty() {
+        let .Some(source) = source_of(candidate) else { fail ProjectionError { event_type: changes[0].event_type.clone() } }
+        for change in changes {
+            let result: Option<ci.factory.events.Appended> =
+                try ci.factory.events.append(candidate.log, source, change.event_type, change.data, at)
+            let .Some(next) = result else { fail ProjectionError { event_type: change.event_type.clone() } }
+            if !ci.api.validate_body("Event", std.json.encode(next.event)).is_empty() {
+                fail ProjectionError { event_type: change.event_type.clone() }
+            }
+            candidate.log = move next.log
+            appended.push(move next.event)
+        }
+    }
+    Projected { store: move candidate, events: move appended }
+}
+
+pub fn project(store: LineStore, change: ViewChange, events: Vec<ChangeEvent>, at: i64)
+    -> Projected fails { ProjectionError } {
+    let candidate = store.clone()
+    if change.status is .Some(status) { candidate.view.status = status.clone() }
+    if change.revisions is .Some(revisions) { candidate.view.revisions = revisions.clone() }
+    if change.queue is .Some(queue) { candidate.view.queue = queue.clone() }
+    if change.repairs is .Some(repairs) { candidate.view.repairs = repairs.clone() }
+    if change.signals is .Some(signals) { candidate.view.signals = signals.clone() }
+    if change.silences is .Some(silences) { candidate.view.silences = silences.clone() }
+    publish(move candidate, events, at)?
+}
+
+/// For nullable fields the outer option distinguishes an omitted field from
+/// an explicit clear. For example, .Some(.None) clears a previous issue.
+pub struct OperationUpdate {
+    pub state: Option<str> = .None,
+    pub oid: Option<Option<str>> = .None,
+    pub issue: Option<Option<std.json.Value>> = .None,
+    pub proof: Option<Option<std.json.Value>> = .None,
+    pub repair: Option<Option<str>> = .None,
+}
+
+priv fn operation_change(operation: Operation) -> Option<ChangeEvent> {
+    let data: Option<std.json.Value> = try std.json.Value.parse(std.json.encode(operation))
+    let .Some(value) = data else { return .None }
+    .Some(ChangeEvent { event_type: "operation.changed", data: move value })
+}
+
+pub fn settle_operation(store: LineStore, id: str, update: OperationUpdate, at: i64) -> Option<LineStore> {
+    if store.log.seq >= max_safe { return .None }
+    for i in 0..store.operations.len() {
+        if store.operations[i].id != id { continue }
+        let operation = store.operations[i].clone()
+        if update.state is .Some(state) { operation.state = state.clone() }
+        if update.oid is .Some(oid) { operation.oid = oid.clone() }
+        if update.issue is .Some(issue) { operation.issue = issue.clone() }
+        if update.proof is .Some(proof) { operation.proof = proof.clone() }
+        if update.repair is .Some(repair) { operation.repair = repair.clone() }
+        operation.seq = store.log.seq + 1
+        let .Some(event) = operation_change(operation) else { return .None }
+        let candidate = store.clone()
+        candidate.operations[i] = move operation
+        let projected: Option<Projected> = try publish(move candidate, [move event], at)
+        if projected is .Some(next) { return .Some(move next.store) }
+        return .None
+    }
+    .None
+}

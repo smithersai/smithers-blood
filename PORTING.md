@@ -12,8 +12,9 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped in-memory grants, request handling, tagged events | Durable grants, asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
 | [ci.chain](packages/ci/chain) | Obligations, dependency closure, v4 ranking and learning, resumable analysis, proof-gated heads and rollback | Durable serialization, authenticated recorder, remote refs and reorg execution |
+| [ci.local](packages/ci/local) | Transactional SQLite line snapshots, event retention, idempotent writes and operation recovery | Private directory, authenticated execution and hosted synchronization |
 | [ci.api](packages/ci/api) | Exported schemas, tool grants, resource templates, input, output and semantic validation | Transport, authenticating principals and executing methods |
-| [ci.factory](packages/ci/factory) | Settings, confidence calibration, queue and budget decisions, cold audits and settlement policy | Authenticated evidence, durable line operations and ref writes |
+| [ci.factory](packages/ci/factory) | Command dispatch, event projection, settings, confidence calibration, queue and budget decisions, cold audits and settlement policy | Authenticated evidence, durable line operations and ref writes |
 | [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Public store and journal services with shared SQLite implementation | Remote backends and distributed conformance |
 | [merge-queue](packages/merge-queue), [sync](packages/sync) | Queue reducer, replay, scheduling, interval validation, UTF-16 edits | Live JJ, RPC and hosted adapters |
 | [platform-bun](packages/platform-bun), [platform-node](packages/platform-node) | Host processes, file updates, timers, environment | Complete JavaScript host interoperation |

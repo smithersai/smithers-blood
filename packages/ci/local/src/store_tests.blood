@@ -1,0 +1,262 @@
+namespace ci.local;
+
+priv const repo_name: str = "org/o'connor"
+priv const branch: str = "work/雪"
+
+priv fn request(id: str, at: i64) -> RequestRow fails { Error } {
+    let obj = std.json.Writer.new()
+    obj.begin_object()
+    obj.field_str("id", id)
+    obj.field_str("key", "k")
+    obj.field_str("state", "queued")
+    obj.field_u64("rev", 1)
+    obj.field_u64("seq", 1)
+    obj.field_null("oid")
+    obj.field_null("issue")
+    obj.field_null("proof")
+    obj.field_null("repair")
+    obj.end_object()
+    RequestRow { principal: "principal", key: "k", body: "digest", operation: decode<std.json.Value>(obj.finish())?, at }
+}
+
+priv fn first_change(before: LineRecord) -> Change<u64> fails { Error, ci.factory.events.Error } {
+    let row = before.clone()
+    row.rev = 1
+    row.preferences.cold_hours = 12
+    row.hint = .Some("private 🔒")
+    row.requests.push(request("op_1", 50)?)
+    let source = ci.factory.events.EventSource { repo: repo_name, line: branch, rev: 1, epoch: 0 }
+    let event = ci.factory.events.append(row.log, source, "operation.changed", row.requests[0].operation, 50)?
+    row.log = event.log.clone()
+    row.facts = decode<std.json.Value>(r#"{"updatedAt":50,"extra":{"marker":[true,null,"🐚"]}}"#)?
+    Change { record: .Some(move row), result: 1 }
+}
+
+priv fn seed(path: str)
+    needs { std.sys.Fs, std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error, ci.factory.events.Error } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    initialize(db)?
+    let fresh = read(db, repo_name, branch, 50)?
+    assert fresh.attached_at.is_none() && fresh.rev == 0 && fresh.hint.is_none()
+    assert std.json.encode(fresh.facts) == r#"{"sync":{"done":0,"total":null,"boundary":null,"gap":0},"blockers":[],"decided":[],"updatedAt":50}"#
+    assert update<u64>(db, repo_name, branch, 50) { record => first_change(record)? }? == 1
+}
+
+test "SQLite schema, bound private settings, facts, full operation and log survive reopen" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "ci-local", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            seed(path)?
+            let reopened = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move reopened)?
+            initialize(reopened)?
+            let row = read(reopened, repo_name, branch, 60)?
+            assert row.rev == 1 && row.preferences.cold_hours == 12 && row.hint == .Some("private 🔒")
+            assert row.attached_at == .Some(50) && row.detached_at.is_none()
+            assert row.requests.len() == 1 && operation_id(row.requests[0])? == "op_1"
+            assert row.log.seq == 1 && row.log.floor == 0 && row.log.events[0].at_ms == 50
+            assert std.json.encode(row.log.events[0].event.data) == std.json.encode(row.requests[0].operation)
+            assert std.json.encode(row.facts) == r#"{"updatedAt":50,"extra":{"marker":[true,null,"🐚"]}}"#
+        })?
+    }
+}
+
+@inline
+priv fn stored(body: smithers.sqlite.Connection -> () from { body } fails E)
+    needs { std.sys.Fs, std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error, ci.factory.events.Error, E } {
+    let base = std.sys.Fs.resolve(".")?
+    let dir = std.r#test.TempDir.new_in(base, "ci-local")?
+    defer dir.close()?
+    let path = dir.join("l2.sqlite")?
+    std.sys.Fs.write(path, [])?
+    seed(path)?
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    initialize(db)?
+    body(db)?
+}
+
+test "a globally duplicate operation ID aborts a second line without changing the owner" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        stored { db =>
+            let conflict = try {
+                let _ = update<bool>(db, repo_name, "other", 100) { before =>
+                    let candidate = before.clone()
+                    candidate.rev = 2
+                    candidate.requests.push(request("op_1", 100)?)
+                    Change { record: .Some(move candidate), result: true }
+                }?
+                false
+            } catch { Error.Conflict => true, _ => ? }
+            assert conflict
+            let other = read(db, repo_name, "other", 100)?
+            assert other.attached_at.is_none() && other.requests.is_empty() && other.rev == 0
+            let owner = read(db, repo_name, branch, 100)?
+            assert owner.requests.len() == 1 && owner.requests[0].at == 50 && owner.rev == 1
+            let _ = update<bool>(db, repo_name, "other", 100) { before =>
+                let candidate = before.clone()
+                candidate.requests.push(request("unique", 100)?)
+                Change { record: .Some(move candidate), result: true }
+            }?
+            let fresh = read(db, repo_name, "other", 100)?
+            assert fresh.requests.len() == 1 && operation_id(fresh.requests[0])? == "unique"
+        }?
+    }
+}
+
+test "only an expired idempotency key can receive a new operation" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        stored { db =>
+            let boundary = 50 + idempotency_ttl_ms
+            let rejected = try {
+                let _ = update<bool>(db, repo_name, branch, boundary - 1) { before =>
+                    let row = before.clone()
+                    row.requests = [request("op_2", boundary - 1)?]
+                    Change { record: .Some(move row), result: true }
+                }?
+                false
+            } catch { Error.Conflict => true, _ => ? }
+            assert rejected
+            let _ = update<bool>(db, repo_name, branch, boundary) { before =>
+                let row = before.clone()
+                row.requests.push(request("op_2", boundary)?)
+                Change { record: .Some(move row), result: true }
+            }?
+            let reloaded = read(db, repo_name, branch, boundary)?
+            assert reloaded.requests.len() == 1 && operation_id(reloaded.requests[0])? == "op_2"
+            let _ = update<bool>(db, repo_name, branch, boundary + 1) { before =>
+                let row = before.clone()
+                row.requests[0].operation = decode<std.json.Value>(r#"{"id":"op_2","key":"k","state":"done","extra":[1,2]}"#)?
+                Change { record: .Some(move row), result: true }
+            }?
+            let final_row = read(db, repo_name, branch, boundary + 2)?
+            assert final_row.requests.len() == 1 && final_row.requests[0].at == boundary
+            assert std.json.encode(final_row.requests[0].operation) == r#"{"id":"op_2","key":"k","state":"done","extra":[1,2]}"#
+        }?
+    }
+}
+
+test "a fully pruned log retains its expired cursor and cannot reuse sequence numbers" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        stored { db =>
+            // Simulate a database populated before the local cursor extension.
+            smithers.sqlite.execute(db, "DELETE FROM main.l2_factory_local_cursor")?
+            let now = 50 + ci.factory.events.retention_ms
+            let _ = update<bool>(db, repo_name, branch, now) { before =>
+                let row = before.clone()
+                row.log = ci.factory.events.prune(before.log, now)
+                Change { record: .Some(move row), result: true }
+            }?
+            let empty = read(db, repo_name, branch, now)?
+            assert empty.log.events.is_empty() && empty.log.seq == 1 && empty.log.floor == 1
+            assert !ci.factory.events.after(empty.log, 0, 10).ok
+            let seq = update<u64>(db, repo_name, branch, now + 1) { before =>
+                let row = before.clone()
+                let src = ci.factory.events.EventSource { repo: repo_name, line: branch, rev: 1, epoch: 0 }
+                let appended = ci.factory.events.append(before.log, src, "updated", before.facts, now + 1)?
+                row.log = appended.log.clone()
+                Change { record: .Some(move row), result: appended.event.seq }
+            }?
+            assert seq == 2
+            let restored = read(db, repo_name, branch, now + 1)?
+            assert restored.log.floor == 1 && restored.log.seq == 2 && restored.log.events.len() == 1
+            assert restored.log.events[0].event.id == "ev_2"
+        }?
+    }
+}
+
+@derive(Copy)
+priv struct Rejected {}
+
+test "callback failure, a late write failure and a read-only answer leave no partial changes or locks" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        stored { db =>
+            let rejected = try {
+                let _ = update<bool>(db, repo_name, branch, 51) { row =>
+                    if row.rev == 1 { fail Rejected {} }
+                    Change { record: .None, result: false }
+                }?
+                false
+            } catch { Rejected {} => true, _ => ? }
+            assert rejected
+            let failed = try {
+                let _ = update<bool>(db, repo_name, branch, 52) { before =>
+                    let row = before.clone()
+                    row.rev = 9
+                    row.hint = .None
+                    row.requests.clear()
+                    row.log.events[0].event.event_type = "different"
+                    Change { record: .Some(move row), result: true }
+                }?
+                false
+            } catch { Error.Conflict => true, _ => ? }
+            assert failed
+            let unchanged = read(db, repo_name, branch, 53)?
+            assert unchanged.rev == 1 && unchanged.hint.is_some() && unchanged.requests.len() == 1
+            assert unchanged.log.events[0].event.event_type == "operation.changed"
+            let seen = update<u64>(db, repo_name, "new", 54) { row => Change { record: .None, result: row.rev } }?
+            assert seen == 0 && read(db, repo_name, "new", 55)?.attached_at.is_none()
+        }?
+    }
+}
+
+test "damaged event identities and incomplete settings fail the whole snapshot" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        stored { db =>
+            smithers.sqlite.execute(db, "UPDATE main.l2_factory_event SET type='wrong'")?
+            let mismatch = try {
+                let _ = read(db, repo_name, branch, 51)?
+                false
+            } catch { Error.Invalid => true, _ => ? }
+            assert mismatch
+            smithers.sqlite.execute(db, "UPDATE main.l2_factory_event SET type='operation.changed'")?
+            smithers.sqlite.execute(db, "UPDATE main.l2_factory_line SET settings='{}'")?
+            let bad = try {
+                let _ = read(db, repo_name, branch, 52)?
+                false
+            } catch { Error.Invalid => true, _ => ? }
+            assert bad
+        }?
+    }
+}
+
+test "WAL readers see committed data and a second writer cannot run its callback against a stale revision" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let base = std.sys.Fs.resolve(".")?
+        let dir = std.r#test.TempDir.new_in(base, "ci-local")?
+        defer dir.close()?
+        let path = dir.join("l2.sqlite")?
+        std.sys.Fs.write(path, [])?
+        seed(path)?
+        let writer = smithers.sqlite.open(path, .Writer)?
+        defer smithers.sqlite.close(move writer)?
+        let peer = smithers.sqlite.open(path, .Writer)?
+        defer smithers.sqlite.close(move peer)?
+        initialize(peer)?
+        // Bound this test without waiting for the production 10-second timeout.
+        configure(peer, "PRAGMA busy_timeout = 1", false)?
+        smithers.sqlite.execute(writer, "BEGIN IMMEDIATE")?
+        smithers.sqlite.execute(writer, "UPDATE main.l2_factory_line SET rev=2")?
+        assert read(peer, repo_name, branch, 51)?.rev == 1
+        let busy = try {
+            let _ = update<bool>(peer, repo_name, branch, 51) { _ =>
+                assert false
+                Change { record: .None, result: false }
+            }?
+            false
+        } catch { smithers.sqlite.Error { code: 5, .. } => true, _ => ? }
+        assert busy
+        smithers.sqlite.execute(writer, "COMMIT")?
+        let observed = update<u64>(peer, repo_name, branch, 52) { before =>
+            let row = before.clone()
+            row.rev += 1
+            Change { record: .Some(move row), result: before.rev }
+        }?
+        assert observed == 2 && read(writer, repo_name, branch, 53)?.rev == 3
+    }
+}

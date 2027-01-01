@@ -27,6 +27,7 @@ assert.deepEqual(catalog, {
   resourcePrefix: schema.RESOURCE_PREFIX, fixedResources: schema.FIXED_RESOURCES,
   resourceTemplates: schema.RESOURCE_TEMPLATES,
 })
+assert.equal(JSON.stringify(catalog.tools), JSON.stringify(schema.tools(schema.SCOPES)), "MCP bytes")
 for (const name of Object.keys(schema.D)) assert.deepEqual(run(["schema", "body", name]), schema.body(name), name)
 for (const name of schema.METHODS) for (const side of ["input", "output"]) {
   assert.deepEqual(run(["schema", side, name]), schema[side](name), name)

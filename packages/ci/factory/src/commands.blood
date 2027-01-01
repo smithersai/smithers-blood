@@ -1,0 +1,118 @@
+namespace ci.factory.commands;
+
+priv fn success(move value: std.json.Value, replayed: bool) -> Outcome {
+    Outcome { ok: true, value: .Some(move value), replayed: .Some(replayed) }
+}
+
+priv fn live(at: i64, now: i64) -> bool {
+    now < std.i64.MIN + idempotency_ttl_ms || at > now - idempotency_ttl_ms
+}
+
+priv fn replay(store: LineStore, prior: RequestRecord, body: str, request: str) -> Execution fails { ErrorBody } {
+    if body != prior.body {
+        fail failure("conflict", "This key was used for a different request.", request)
+    }
+    for operation in store.operations {
+        if operation.id == prior.operation {
+            if operation.key != prior.key || !ci.api.validate_body("Operation", std.json.encode(operation)).is_empty() {
+                fail recording_failure(request)
+            }
+            let value = read_wire(operation, request)?
+            return Execution { store: store.clone(), outcome: success(move value, true) }
+        }
+    }
+    // An incomplete snapshot cannot authorize a second dispatch.
+    fail recording_failure(request)
+}
+
+priv fn operation_id_of(store: LineStore, supplied: Option<str>, request: str) -> str fails { ErrorBody } {
+    if supplied is .Some(id) {
+        for operation in store.operations {
+            if operation.id == id { fail failure("conflict", "This operation id was already used.", request) }
+        }
+        return id.clone()
+    }
+    // A host-selected id may already occupy the next numeric suffix.
+    let suffix = store.operations.len() + 1
+    let id = "op_$suffix"
+    for operation in store.operations {
+        if operation.id != id { continue }
+        let used = Set.new<str>()
+        for item in store.operations { let _ = used.insert(item.id.clone()) }
+        while used.contains(id) {
+            suffix += 1
+            id = "op_$suffix"
+        }
+        break
+    }
+    move id
+}
+
+priv fn command(store: LineStore, principal: Principal, name: str, raw_json: str, at: i64, request: str,
+    operation_id: Option<str>) -> Execution fails { ErrorBody } {
+    let .Some(grant) = ci.api.method_scope(name) else { fail failure("unsupported", "Unknown method.", request) }
+    let issues = ci.api.validate_input(name, raw_json)
+    if !issues.is_empty() { fail failure("invalid", "Invalid ${issues[0].path}", request) }
+    if !principal.scopes.contains(grant) { fail failure("denied", "This needs the $grant grant.", request) }
+    let decoded: Option<std.json.Value> = try std.json.Value.parse(raw_json)
+    let .Some(input) = decoded else { fail invalid_request(request) }
+    if grant == "read" {
+        let value = read(store, principal, name, input, request)?
+        if !ci.api.validate_output(name, value.encode()).is_empty() { fail read_unknown(request) }
+        return Execution { store: store.clone(), outcome: success(move value, false) }
+    }
+
+    let .Some(key) = read_text(input, "key") else { fail invalid_request(request) }
+    let .Some(rev) = read_count(input, "rev") else { fail invalid_request(request) }
+    let tuple: Vec<std.json.Value> = [.Str(name.clone()), input.clone()]
+    let digest: Option<str> = try ci.chain.canonical_digest(tuple)
+    let .Some(body) = digest else { fail invalid_request(request) }
+    // A retry after a lost response must work even if settings have changed.
+    // Do not prune or update the snapshot on a replay or rejection.
+    for prior in store.requests {
+        if prior.principal == principal.id && prior.key == key && live(prior.at, at) {
+            return replay(store, prior, body, request)?
+        }
+    }
+    if rev != store.settings.rev {
+        fail failure("stale", "The line advanced to revision ${store.settings.rev}.", request, .Some(store.settings.rev))
+    }
+
+    let id = operation_id_of(store, operation_id, request)?
+    let candidate = store.clone()
+    let written = write(mut candidate, name, input, request)?
+    let count = written.events.len() + 1
+    if store.log.seq > max_safe - count { fail recording_failure(request) }
+    let operation = Operation {
+        id: id.clone(), key: key.clone(), rev: candidate.settings.rev, seq: store.log.seq + count,
+        oid: read_text(input, "oid"), state: written.state.clone(),
+        repair: if name == "retryRepair" { read_text(input, "id") } else { .None },
+    }
+    let .Some(event) = operation_change(operation) else { fail recording_failure(request) }
+    if !ci.api.validate_output(name, event.data.encode()).is_empty() { fail recording_failure(request) }
+    let value = event.data.clone()
+    let changes = move written.events
+    changes.push(move event)
+
+    let retained: Vec<RequestRecord> = []
+    for prior in store.requests { if live(prior.at, at) { retained.push(prior.clone()) } }
+    retained.push(RequestRecord { principal: principal.id.clone(), key: move key, body: move body, operation: id.clone(), at })
+    candidate.requests = move retained
+    candidate.operations.push(move operation)
+    let result: Option<Projected> = try publish(move candidate, changes, at)
+    let .Some(projected) = result else { fail recording_failure(request) }
+    let dispatch: Option<Dispatch> = if written.dispatch {
+        .Some(Dispatch { operation: move id, method: name.clone(), input: move input })
+    } else { .None }
+    Execution { store: move projected.store, outcome: success(move value, false), dispatch: move dispatch }
+}
+
+/// Run a command against one line. The caller supplies the authenticated
+/// principal, time and optionally a durable operation id. Persist the returned
+/// store atomically before handing the optional dispatch to the host.
+pub fn execute(store: LineStore, principal: Principal, name: str, raw_json: str, at: i64, request: str,
+    operation_id: Option<str> = .None) -> Execution {
+    try { command(store, principal, name, raw_json, at, request, operation_id)? } catch {
+        error => Execution { store: store.clone(), outcome: Outcome { ok: false, error: .Some(move error) } },
+    }
+}

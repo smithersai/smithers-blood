@@ -1,0 +1,146 @@
+namespace ci.factory.commands;
+
+test "factory commands validate before grants and emit every domain remedy" {
+    let store = sample_store()?
+    let runner = Principal { id: "agent", scopes: ["read", "run"] }
+    let invalid = execute(store, runner, "inspect", r#"{"oid":"HEAD"}"#, sample_time, "req")
+    assert invalid.outcome.error is .Some(problem) && problem.code == "invalid" && problem.message == "Invalid /oid"
+    for code in ci.api.error_codes() {
+        let error = failure(code, "message", "req")
+        assert ci.api.validate_body("Error", std.json.encode(error)).is_empty()
+        assert error.retryable == (code is "limited" | "unavailable" | "unknown")
+    }
+    for bad in ["", "[]", "{}", r#"{"key":"k","rev":0,"rev":1}"#, r#"{"key":"k","rev":1.5}"#,
+        r#"{"key":"k","rev":9007199254740992}"#, r#"{"key":"k","rev":0,"extra":true}"#] {
+        let response = execute(store, runner, "detach", bad, sample_time, "req")
+        assert response.outcome.error is .Some(error) && error.code == "invalid"
+        assert response.store.operations.is_empty() && response.dispatch.is_none()
+    }
+    let names = ["attach", "enqueue", "withdraw", "configure", "hint", "unsilenceCache", "retryRepair", "detach"]
+    let source = std.text.repeat("a", 40)
+    let inputs = [
+        r#"{"key":"a","rev":0}"#,
+        r#"{"key":"e","rev":0,"pr":7,"source":"OID"}"#.replace("OID", source),
+        r#"{"key":"w","rev":0,"pr":7,"source":"OID"}"#.replace("OID", source),
+        r#"{"key":"c","rev":0,"patch":{"ultra":"off"}}"#,
+        r#"{"key":"h","rev":0,"text":"Only the owner sees this"}"#,
+        r#"{"key":"u","rev":0,"silenceId":"sil-019","reason":"look"}"#,
+        r#"{"key":"r","rev":0,"id":"r7"}"#,
+        r#"{"key":"d","rev":0}"#,
+    ]
+    for i in 0..names.len() {
+        let result = execute(store, runner, names[i], inputs[i], sample_time, "req")
+        assert result.outcome.error is .Some(error) && error.code == "denied" && !error.retryable
+        assert result.store.log.seq == 0 && result.store.requests.is_empty() && result.dispatch.is_none()
+        assert !std.json.encode(result.outcome).contains("Only the owner")
+    }
+}
+
+test "factory commands replay a canonical body before stale and expire exactly on day thirty" {
+    let start = sample_store()?
+    let input = r#"{"key":"k1","rev":0,"patch":{"confidenceBps":9500}}"#
+    let first = execute(start, owner(), "configure", input, sample_time, "r1")
+    assert first.outcome.ok && first.store.settings.rev == 1 && first.store.log.seq == 2
+    let later = sample_time + idempotency_ttl_ms
+    let retry = r#"{"patch":{"confidenceBps":95e2},"rev":0.0,"key":"k\u0031"}"#
+    let replay = execute(first.store, owner(), "configure", retry, later - 1, "r2", .Some("ignored"))
+    assert replay.outcome.replayed == .Some(true) && replay.dispatch.is_none()
+    assert replay.store.requests == first.store.requests && std.json.encode(replay.store.log) == std.json.encode(first.store.log)
+    let conflict = execute(first.store, owner(), "sync", r#"{"key":"k1","rev":0}"#, later - 1, "r3")
+    assert conflict.outcome.error is .Some(mismatch) && mismatch.code == "conflict"
+    let stale = execute(first.store, owner(), "configure", retry, later, "r4")
+    assert std.json.encode(stale.outcome) ==
+        r#"{"ok":false,"error":{"code":"stale","message":"The line advanced to revision 1.","remedy":"Refresh status and retry with a new key.","retryable":false,"request":"r4","currentRev":1}}"#
+    let fresh = execute(first.store, owner(), "configure", input.replace("\"rev\":0", "\"rev\":1"), later, "r5")
+    assert fresh.outcome.replayed == .Some(false) && fresh.store.log.floor == 2
+    assert fresh.store.requests.len() == 1 && fresh.store.operations.len() == 2
+    assert fresh.store.operations[1].id == "op_2" && fresh.store.operations[1].seq == 4
+    let events = execute(fresh.store, owner(), "events", r#"{"after":0}"#, later, "follow")
+    assert events.outcome.error is .Some(expired) && expired.code == "expired"
+    let page = execute(fresh.store, owner(), "events", r#"{"after":2,"limit":1}"#, later, "follow")
+    assert page.outcome.ok && page.outcome.value is .Some(value) && read_count(value, "next") == .Some(3)
+}
+
+test "factory commands keep key recovery private and prevent host id reuse" {
+    let start = sample_store()?
+    let body = r#"{"key":"sync","rev":0}"#
+    let first = execute(start, owner(), "sync", body, sample_time, "r", .Some("host_019"))
+    assert first.dispatch is .Some(work) && work.operation == "host_019" && work.method == "sync"
+    let replay = execute(first.store, owner(), "sync", body, sample_time, "again", .Some("unused"))
+    assert replay.outcome.replayed == .Some(true) && replay.dispatch.is_none() && replay.store.log.seq == 1
+    let by_key = execute(first.store, owner(), "operation", r#"{"key":"sync"}"#, sample_time, "r")
+    assert by_key.outcome.value is .Some(op) && read_text(op, "id") == .Some("host_019")
+    let other = Principal { id: "two", scopes: ["read", "run"] }
+    let missing = execute(first.store, other, "operation", r#"{"key":"sync"}"#, sample_time, "r")
+    assert missing.outcome.error is .Some(error) && error.code == "missing"
+    let duplicate = execute(first.store, other, "sync", body, sample_time, "r", .Some("host_019"))
+    assert duplicate.outcome.error is .Some(conflict) && conflict.code == "conflict"
+    assert duplicate.store.log.seq == 1 && duplicate.dispatch.is_none()
+    let malformed = execute(first.store, other, "sync", body, sample_time, "r", .Some("bad id"))
+    assert !malformed.outcome.ok && malformed.store.log.seq == 1 && malformed.dispatch.is_none()
+    let second = execute(first.store, other, "sync", body, sample_time, "r")
+    assert second.outcome.ok && second.store.operations[1].id == "op_2"
+}
+
+test "factory commands refuse invalid projections and settlements as a unit" {
+    let start = sample_store()?
+    let status = std.json.Value.parse(r#"{"repo":"new","line":"main","epoch":3}"#)?
+    let update = ViewChange { status: .Some(move status), silences: .Some([]) }
+    let progress = ChangeEvent { event_type: "sync.progress",
+        data: std.json.Value.parse(r#"{"done":10,"total":100,"gap":0}"#)? }
+    let broken = ChangeEvent { event_type: "commit.unrun", data: std.json.Value.parse(r#"{"oid":"x"}"#)? }
+    assert (try project(start, update, [progress.clone(), move broken], sample_time)) is .Err(error) &&
+        error.event_type == "commit.unrun"
+    assert start.view.silences.len() == 1 && start.log.seq == 0
+    let changed = project(start, update, [move progress], sample_time)?
+    assert changed.events.len() == 1 && changed.events[0].repo == "new" && changed.events[0].epoch == 3
+    assert changed.store.log.seq == 1 && changed.store.view.silences.is_empty()
+    let first = execute(start, owner(), "sync", r#"{"key":"a","rev":0}"#, sample_time, "r")
+    let issue = std.json.Value.parse(r#"{"code":"","message":"","remedy":""}"#)?
+    let bad = OperationUpdate { state: .Some("done"), issue: .Some(.Some(move issue)) }
+    assert settle_operation(first.store, "op_1", bad, sample_time).is_none()
+    assert settle_operation(first.store, "op_404", OperationUpdate {}, sample_time).is_none()
+    assert first.store.log.seq == 1 && first.store.operations[0].state == "accepted"
+    let invalid_view = execute(start, owner(), "status", "{}", sample_time, "r")
+    assert invalid_view.outcome.error is .Some(problem) && problem.code == "unknown" && problem.retryable
+}
+
+test "factory commands never disclose hints or retain rejected changes" {
+    let start = sample_store()?
+    let raw = r#"{"key":"h","rev":0,"text":"private context"}"#
+    let set = execute(start, owner(), "hint", raw, sample_time, "r")
+    assert set.outcome.ok && set.dispatch.is_none() && set.store.settings.rev == 1
+    let settings = execute(set.store, owner(), "settings", "{}", sample_time, "r")
+    let feed = execute(set.store, owner(), "events", "{}", sample_time, "r")
+    assert settings.outcome.ok && feed.outcome.ok && std.json.encode(settings.outcome).contains(r#""hasHint":true"#)
+    for out in [std.json.encode(set.outcome), std.json.encode(settings.outcome), std.json.encode(feed.outcome),
+        std.json.encode(set.store.requests), std.json.encode(set.store.operations)] {
+        assert !out.contains("private context")
+    }
+    let blank = execute(start, owner(), "hint", raw.replace("private context", "  "), sample_time, "r")
+    assert blank.outcome.error is .Some(error) && error.code == "invalid"
+    start.view.status = std.json.Value.parse(r#"{"repo":"","line":"main","epoch":2}"#)?
+    let invalid = execute(start, owner(), "hint", raw, sample_time, "r")
+    assert invalid.outcome.error is .Some(problem) && problem.code == "unknown"
+    assert !ci.factory.public_settings(invalid.store.settings).has_hint && invalid.store.settings.rev == 0
+    assert invalid.store.log.seq == 0 && invalid.store.requests.is_empty() && invalid.store.operations.is_empty()
+    start.log.seq = 9007199254740990
+    let overflow = execute(start, owner(), "hint", raw, sample_time, "r")
+    assert !overflow.outcome.ok && overflow.store.log.seq == 9007199254740990 && overflow.dispatch.is_none()
+}
+
+test "factory commands skip occupied generated ids and refuse incomplete replays" {
+    let start = sample_store()?
+    let first = execute(start, owner(), "sync", r#"{"key":"a","rev":0}"#, sample_time, "r", .Some("op_2"))
+    let second = execute(first.store, owner(), "sync", r#"{"key":"b","rev":0}"#, sample_time, "r")
+    assert second.outcome.ok && second.store.operations[1].id == "op_3"
+    let third = execute(second.store, owner(), "sync", r#"{"key":"c","rev":0}"#, sample_time, "r")
+    assert third.outcome.ok && third.store.operations[2].id == "op_4"
+    let invalid = first.store.clone()
+    invalid.operations[0].state = "damaged"
+    let bad = execute(invalid, owner(), "sync", r#"{"key":"a","rev":0}"#, sample_time, "r")
+    assert !bad.outcome.ok && bad.dispatch.is_none() && bad.store.log.seq == 1
+    invalid.operations = []
+    let missing = execute(invalid, owner(), "sync", r#"{"key":"a","rev":0}"#, sample_time, "r")
+    assert !missing.outcome.ok && missing.dispatch.is_none() && missing.store.log.seq == 1
+}

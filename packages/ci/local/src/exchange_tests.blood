@@ -1,0 +1,80 @@
+namespace ci.local;
+
+priv fn local_view() -> ci.factory.commands.View fails { Error } {
+    ci.factory.commands.View {
+        status: decode<std.json.Value>(r#"{"repo":"opencode","line":"main","epoch":1}"#)?,
+    }
+}
+
+priv fn local_request(method: str, input: str, op: str) -> Call {
+    let principal = ci.factory.commands.Principal { id: "owner", scopes: ["attach", "read", "manage"] }
+    Call { principal, method: method.clone(), input: input.clone(), request: "req", operation_id: .Some(op.clone()) }
+}
+
+priv fn send(db: smithers.sqlite.Connection, call: Call, now: i64) -> Response
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { Error, smithers.sqlite.Error } {
+    let answer = update<Response>(db, "opencode", "main", now) { row => exchange(row, local_view()?, call, now)? }?
+    answer.clone()
+}
+
+priv fn owner_actions(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { Error, smithers.sqlite.Error } {
+    let missing = send(db, local_request("settings", "{}", "read"), 1)?
+    assert !missing.outcome.ok && missing.outcome.error is .Some(problem) && problem.code == "missing"
+    assert read(db, "opencode", "main", 1)?.attached_at.is_none()
+    let attach = local_request("attach", r#"{"key":"attach","rev":0}"#, "attach1")
+    let accepted = send(db, attach, 10)?
+    assert accepted.outcome.ok && accepted.dispatch is .Some(work) && work.operation == "attach1"
+    let finished = update<bool>(db, "opencode", "main", 11) { row =>
+        let patch = ci.factory.commands.OperationUpdate { state: .Some("done") }
+        let next = settle(row, local_view()?, "attach1", patch, 11)?
+        Change { record: .Some(move next), result: true }
+    }?
+    assert finished
+    let hint = local_request("hint", r#"{"key":"hint","rev":0,"text":"private-guidance 🩸"}"#, "private1")
+    let result = send(db, hint, 12)?
+    assert result.outcome.ok && result.dispatch.is_none()
+    assert !std.json.encode(result.outcome).contains("private-guidance")
+    let retry = send(db, local_request("hint", r#"{"text":"private-guidance 🩸","rev":0,"key":"hint"}"#, "other"), 13)?
+    assert retry.outcome.replayed == .Some(true) && retry.dispatch.is_none()
+    let update_request = local_request("configure", r#"{"key":"cfg","rev":1,"patch":{"coldHours":4}}"#, "cfg1")
+    assert send(db, update_request, 14)?.outcome.ok
+    let stale = send(db, local_request("hint", r#"{"key":"clear","rev":0,"text":null}"#, "no"), 15)?
+    assert stale.outcome.error is .Some(error) && error.code == "stale" && error.current_rev == .Some(2)
+    let after = read(db, "opencode", "main", 16)?
+    assert after.rev == 2 && after.requests.len() == 3 && after.log.seq == 6 && after.preferences.cold_hours == 4
+    assert after.hint == .Some("private-guidance 🩸") && !std.json.encode(after.log).contains("private-guidance")
+}
+
+priv fn first_session(path: str)
+    needs { std.sys.Fs, std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { std.sys.IoError, Error, smithers.sqlite.Error } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    initialize(db)?
+    owner_actions(db)?
+}
+
+test "local settings and operations commit together and retries do not replay host work" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "ci-exchange", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            first_session(path)?
+            let reopened = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move reopened)?
+            initialize(reopened)?
+            let retried = send(reopened, local_request("attach", r#"{"key":"attach","rev":0}"#, "attach2"), 17)?
+            assert retried.outcome.replayed == .Some(true) && retried.dispatch.is_none()
+            assert std.json.encode(retried.outcome).contains("\"state\":\"done\"")
+            let public = send(reopened, local_request("settings", "{}", "read"), 18)?
+            assert public.outcome.ok && std.json.encode(public.outcome).contains("\"hasHint\":true")
+            assert !std.json.encode(public.outcome).contains("private-guidance")
+            let clear = send(reopened, local_request("hint", r#"{"key":"clear","rev":2,"text":null}"#, "clear1"), 19)?
+            assert clear.outcome.ok
+            let cleared = read(reopened, "opencode", "main", 20)?
+            assert cleared.rev == 3 && cleared.hint.is_none() && cleared.log.seq == 8
+        })?
+    }
+}

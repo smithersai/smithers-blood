@@ -53,3 +53,13 @@ The installed test uses an independent exhaustive threshold search. If you also 
 [Cache control](src/cache_control.blood) tracks active silence rules and their expiry. A manual action requires the managing grant. A catastrophic signal still reaches triage. The host supplies scope-filtered rules, passes revocation events to `apply_revocations` and persists the resulting ledger and metadata together. A revoked case starts over on the next distinct observation. An earlier ticket cannot close its replacement. Graph-wide invalidation and reconciliation of previously published results remain host responsibilities.
 
 [Projection cases](src/projection_tests.blood) and [cache histories](src/cache_control_tests.blood) cover event order, hit-rate arithmetic, revocation, audit times and the distinction between a decision and a proof.
+
+## Run a command
+
+`commands.execute` accepts a line snapshot, authenticated principal, method, raw request JSON, time and request identifier. A durable host also supplies a globally unique operation ID. The [method table](../api/README.md) determines the grant. A response never includes the private settings record.
+
+The command checks the body and grant before any read or write. A repeated key with the same canonical request returns the saved operation even after settings have changed. The same key with a different body conflicts. A new key must match the current revision. Settings and hint changes publish their public update and operation event together. A dispatch belongs only to the first successful call.
+
+When applying a command, persist its returned store before dispatching work. `commands.project` validates the complete event batch. One invalid payload prevents publication of every event and the view change. Use `commands.settle_operation` to publish progress or completion and [local storage](../local) for transactions.
+
+The stored [command comparisons](src/commands_oracle_tests.blood), [write tests](src/commands_tests.blood) and [read tests](src/commands_read_tests.blood) exercise grants, stale revisions, lost responses, paging, cursor expiry and retries.
