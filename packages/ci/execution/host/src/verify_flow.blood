@@ -36,23 +36,24 @@ priv struct Fold { transition: ci.chain.core.Transition, result: Verification }
 
 // Pure reduction permits an atomic publish of the answer, its labels,
 // the next tip or incident request, and the acknowledgement of this key.
-priv fn fold(state: ci.chain.core.State, reply: ci.chain.core.Answer, proof: ci.chain.proof.Proof)
+priv fn fold(state: ci.chain.core.State, reply: ci.chain.core.Answer, proof: ci.chain.proof.Proof,
+    signing: ci.chain.proof.ProofSigning)
     -> Fold fails { ci.chain.EncodingError } {
     let .Some(v) = state.verifying else { fail ci.chain.EncodingError.Invalid }
     let .Some(current) = ci.chain.heads.current_for(state, v.oid) else { fail ci.chain.EncodingError.Invalid }
     let mismatch = ci.chain.heads.request_mismatch(state, v, proof)?
-    let step = ci.chain.derive.reduce(state, .Observed { reply: reply.clone() })?
+    let step = ci.chain.derive.reduce(state, .Observed { reply: reply.clone() }, signing)?
     let outcome: Outcome = if mismatch.is_empty() { outcome_of(step.facts) } else { .Denied }
     let complete = false
     if mismatch.is_empty() && (outcome == .Verified || outcome == .Diverged) {
-        let denials = ci.chain.proof.denials(proof, current)?
+        let denials = ci.chain.proof.denials(proof, current, signing)?
         complete = denials.is_empty()
         if outcome == .Verified && !complete { fail ci.chain.EncodingError.Invalid }
         if attributable(proof, denials) {
             let index = ci.chain.commit.spine_index(state, v.oid)
             if index < 0 { fail ci.chain.EncodingError.Invalid }
             let record = record_of(state.spine[index.to_u64()], proof)
-            let learned = ci.chain.derive.reduce(step.state, .Verified { record: move record })?
+            let learned = ci.chain.derive.reduce(step.state, .Verified { record: move record }, signing)?
             step.state = move learned.state
             step.requests.append_cloned(learned.requests)
             step.facts.append_cloned(learned.facts)
@@ -97,7 +98,10 @@ priv fn measure(db: smithers.sqlite.Connection, state: ci.chain.core.State, requ
 
 /// Measure one requested revision. No transaction spans the runner.
 /// Recheck the join against the latest line even for a recorded result.
-pub fn verify_once(db: smithers.sqlite.Connection, directory: str, lineage: str) -> Verification
+/// A signature denial holds the settled answer for the trusted host to
+/// recheck. It cannot acknowledge work, teach, open repair or move a head.
+pub fn verify_once(db: smithers.sqlite.Connection, directory: str, lineage: str,
+    signing: ci.chain.proof.ProofSigning = ci.chain.proof.ProofSigning.legacy()) -> Verification
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner }
     fails { ci.execution.line.LineError } {
     let initial = ci.execution.line.load_line(db, directory, lineage)?
@@ -114,7 +118,13 @@ pub fn verify_once(db: smithers.sqlite.Connection, directory: str, lineage: str)
     let .Ok(proof) = try ci.chain.proof.decode_proof(body) else {
         return stop(v.oid, .Denied, "invalid_reply:measure")
     }
-    let applied = try { fold(latest, reply, proof)? }
+    let rejection = try { ci.chain.proof.verify(proof, signing)? }
+        catch { _ => fail ci.execution.line.port(lineage, "verifier:invalid_proof") }
+    if rejection is .Some(reason) {
+        let detail = reason.detail()
+        return stop(v.oid, .Denied, "denied:issuer_authenticated:$detail")
+    }
+    let applied = try { fold(latest, reply, proof, signing)? }
         catch { _ => fail ci.execution.line.port(lineage, "verifier:invalid_transition") }
     ci.execution.line.commit_ack(db, directory, latest, applied.transition, request.key)?
     move applied.result
@@ -122,12 +132,13 @@ pub fn verify_once(db: smithers.sqlite.Connection, directory: str, lineage: str)
 
 /// A promotion may schedule a new tip. Skip intermediate arrivals and
 /// return non-idle outcomes, stopping on the first failure or refusal.
-pub fn leapfrog(db: smithers.sqlite.Connection, directory: str, lineage: str, max_runs: u64) -> Vec<Verification>
+pub fn leapfrog(db: smithers.sqlite.Connection, directory: str, lineage: str, max_runs: u64,
+    signing: ci.chain.proof.ProofSigning = ci.chain.proof.ProofSigning.legacy()) -> Vec<Verification>
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner }
     fails { ci.execution.line.LineError } {
     let runs: Vec<Verification> = []
     while runs.len() < max_runs {
-        let run = verify_once(db, directory, lineage)?
+        let run = verify_once(db, directory, lineage, signing)?
         if run.outcome == .Idle { break }
         let more = run.outcome == .Verified
         runs.push(move run)

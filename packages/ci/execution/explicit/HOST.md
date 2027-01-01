@@ -2,6 +2,8 @@
 
 Use `ci.execution.explicit.run` for a factory measurement on a trusted private host. It binds the [native comparison engine](README.md) to the current local line and authenticates the proof against the original process receipt and SQLite journal. Importing the package gives a checkout no authority to run a command.
 
+For signed measurements, [install the same attestation and verification policy](../host/SIGNING.md) on the trusted host. The approval defaults to legacy unsigned operation. It never reads a signing key from a comparison request.
+
 ## Set up the host
 
 1. Compile the approval into trusted host code. Review the repository, line, full commit OID, tool, absolute executable path and lower-case SHA-256 hashes of the native binary and both raw input files independently. Never compute a grant from the checkout, a request, a plan or a tool response.

@@ -1,0 +1,85 @@
+namespace ci.execution.runner;
+
+priv fn signed_options() -> Options fails { ci.chain.proof.SigningError } {
+    let host = options()
+    host.attestation = ci.adapters.build.Attestation.required(host.issuer, "line-key-1",
+        std.Redacted.new(std.text.repeat("a", 64)))?
+    move host
+}
+
+test "Stage 7 an audit rechecks original evidence after restart and key rotation without a second run" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-audit", |dir| {
+            let (source, root, _, _) = revisions(dir)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let _ = bundle(dir)?
+            let state = plan(initial()?, repo, root)?
+            let call = Audit { lineage: state.lineage.clone(), oid: root.clone(), cold: true, run: 4 }
+            let journal = "$dir/journal"
+            let path = ci.journal.ready_database(journal)?
+            let first = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, journal, state, [])?
+                let mismatch = signed_options()?
+                mismatch.issuer = "another"
+                provide { Fixture(.Never) } {
+                    assert (try audit(db, journal, repo, mismatch, call)) is .Err(e) && e.detail == "runner:lost"
+                }
+                provide { Fixture(.Cold) } { audit(db, journal, repo, signed_options()?, call)? }
+            }
+            assert first.complete && !first.replayed && first.proof.issuer_key_id == .Some("line-key-1")
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, journal)?
+            provide { Fixture(.Never) } {
+                let legacy = audit(db, journal, repo, options(), call)?
+                assert legacy.replayed && !legacy.complete && legacy.proof == first.proof
+                assert legacy.denials == [ci.chain.proof.Denial { condition: .IssuerAuthenticated, detail: "unknown_key" }]
+                let host = options()
+                let old = ci.chain.proof.SigningKey.new(host.issuer, "line-key-1", std.Redacted.new(std.text.repeat("a", 64)))?
+                host.attestation = ci.adapters.build.Attestation.required(host.issuer, "other-key",
+                    std.Redacted.new(std.text.repeat("b", 64)), [move old])?
+                let replay = audit(db, journal, repo, host, call)?
+                assert replay.replayed && replay.complete && replay.key == first.key && replay.proof == first.proof
+            }
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert latest.safe_head.is_none() && latest.proofs.is_empty() && latest.cache.ledger.len() == 1
+            assert std.json.encode(latest.classifier) == std.json.encode(state.classifier)
+            let batch = recorded(db, journal)?
+            assert !std.json.encode(batch).contains("line-key-1")
+            let .Settled { result } = ci.execution.line.claim(db, state.lineage, first.key)? else { fail Failure.Lost }
+            assert result.contains("issuerKeyId") && !result.contains(std.text.repeat("a", 64))
+        })?
+    }
+}
+
+test "Stage 7 a checked detached checkout binds the signed answer before acknowledging the measurement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-checkout", |dir| {
+            let (source, root, _, _) = revisions(dir)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let _ = bundle(dir)?
+            let pending = ci.chain.heads.schedule(plan(initial()?, repo, root)?)?
+            let state = pending.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state, pending.requests)?
+            let host = signed_options()?
+            provide { Fixture(.Green), LookupSink.Journal(journal.clone()), BuildRunner(repo.clone(), host.clone()) } {
+                let applied = ci.execution.verify.verify_once(db, journal, state.lineage, host.attestation.policy())?
+                assert applied.complete && applied.outcome == .Verified
+            }
+            let .Settled { result } = ci.execution.line.claim(db, state.lineage, pending.requests[0].key)? else { fail Failure.Lost }
+            let answer = ci.chain.evidence.decode_answer(result)?
+            let proof = ci.chain.proof.decode_proof(std.json.encode(answer.payload))?
+            assert proof.issuer_key_id == .Some("line-key-1") && ci.chain.proof.verify(proof, host.attestation.policy())?.is_none()
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert latest.safe_head is .Some(anchor) && anchor.proof == proof.id
+            assert latest.cache.ledger.len() == 1 && ci.journal.strict_outbox(db, state.lineage)?.is_empty()
+        })?
+    }
+}

@@ -1,0 +1,115 @@
+namespace ci.execution.explicit;
+
+priv layer ReplayOnly: Host {
+    fn discover(token: Authority, job: ci.execution.runner.Job) -> ci.execution.runner.Discovery
+        fails { ci.execution.runner.Failure } {
+        fail ci.execution.runner.Failure.Unavailable
+    }
+    fn run_with_evidence(token: Authority, job: ci.execution.runner.Job, request: ci.adapters.build.SynthesizedRequest)
+        -> ci.execution.runner.Run fails { ci.execution.runner.Failure } {
+        fail ci.execution.runner.Failure.Unavailable
+    }
+}
+
+priv fn signing_host() -> ci.adapters.build.Attestation fails { ci.chain.proof.SigningError } {
+    ci.adapters.build.Attestation.required(ci.execution.issuer, "line-key-1", std.Redacted.new(std.text.repeat("a", 64)))?
+}
+
+test "Stage 7 exact signed receipt verification on reopen retains the original issuer key and signature" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-receipt", |dir| {
+            let (source, root, _) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let ask = Request { oid: root.clone(), cold: true, speculative: true, run: 22 }
+            let journal = "$dir/journal"
+            let path = ci.journal.ready_database(journal)?
+            let original = provide { Native } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, journal, state)?
+                let approved = allow(state, .Cmp, true)?
+                approved.attestation = signing_host()?
+                let first = run(db, journal, repo, receipts, state, approved, ask)?
+                assert first.complete && !first.promoted && !first.replayed
+                assert first.proof.issuer_key_id == .Some("line-key-1")
+                let batch = recorded(db, journal)?
+                let bound = prepare_host(repo, receipts, state, approved, batch.request, true)?
+                let workspace = serialize(bound.spec)?
+                let digest = first.proof.receipt.digest
+                let receipt = std.sys.Fs.read_regular_bounded_nofollow("$receipts/receipt-$digest.json", 8192)?.into_str()?
+                for bytes in [move workspace, move receipt, std.json.encode(batch)] {
+                    assert !bytes.contains("line-key-1") && !bytes.contains(std.text.repeat("a", 64))
+                }
+                move first
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, journal)?
+            provide { ReplayOnly } {
+                let replacement = allow(state, .Cmp, true)?
+                assert (try run(db, journal, repo, receipts, state, replacement, ask)) is .Err(e) &&
+                    e.detail == "comparison:proof"
+                replacement.attestation = ci.adapters.build.Attestation.required(ci.execution.issuer, "other-key",
+                    std.Redacted.new(std.text.repeat("b", 64)))?
+                assert (try run(db, journal, repo, receipts, state, replacement, ask)) is .Err(e) &&
+                    e.detail == "comparison:proof"
+                let old = ci.chain.proof.SigningKey.new(ci.execution.issuer, "line-key-1",
+                    std.Redacted.new(std.text.repeat("a", 64)))?
+                replacement.attestation = ci.adapters.build.Attestation.required(ci.execution.issuer, "other-key",
+                    std.Redacted.new(std.text.repeat("b", 64)), [move old])?
+                let replay = run(db, journal, repo, receipts, state, replacement, ask)?
+                assert replay.replayed && replay.complete && !replay.promoted
+                assert replay.proof == original.proof && replay.key == original.key
+            }
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert ci.chain.core.state_digest(latest)? == ci.chain.core.state_digest(state)?
+        })?
+    }
+}
+
+test "Stage 7 signed comparisons bind the verified anchor and preserve a failed successor as an incident" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-forward", |dir| {
+            let (source, root, tip) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let base = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, base)?
+            let approval = allow(base, .Cmp, true)?
+            approval.allow_promotion = true
+            let ask = Request { oid: root.clone(), cold: false, speculative: false, run: 11 }
+            approval.attestation = ci.adapters.build.Attestation.required("elsewhere", "line-key-1",
+                std.Redacted.new(std.text.repeat("a", 64)))?
+            assert (try run(db, journal, repo, receipts, base, approval, ask)) is .Err(e) &&
+                e.detail == "comparison:unapproved"
+            approval.attestation = signing_host()?
+            let pass = run(db, journal, repo, receipts, base, approval, ask)?
+            assert pass.complete && pass.promoted && pass.proof.issuer_key_id == .Some("line-key-1")
+            let safe = ci.execution.line.load_line(db, journal, base.lineage)?
+            assert safe.safe_head is .Some(anchor) && anchor.proof == pass.proof.id
+            let next = ci.execution.derive_commit(safe, repo, tip, 1)?.state
+            ci.execution.line.commit_step(db, journal, safe, ci.chain.core.Transition {
+                state: next.clone(), requests: [], facts: ["accepted"],
+            })?
+            let second = allow(next, .Cmp, false)?
+            second.allow_promotion = true
+            second.attestation = signing_host()?
+            ask.oid = tip.clone()
+            ask.run += 1
+            let red = run(db, journal, repo, receipts, next, second, ask)?
+            assert !red.complete && !red.promoted && red.proof.signature.is_some()
+            assert ci.chain.proof.verify(red.proof, second.attestation.policy())?.is_none()
+            let latest = ci.execution.line.load_line(db, journal, base.lineage)?
+            assert latest.safe_head == safe.safe_head && latest.incident.is_some()
+        })?
+    }
+}

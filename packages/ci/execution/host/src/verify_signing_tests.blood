@@ -1,0 +1,166 @@
+namespace ci.execution.verify;
+
+// Public synthetic fixtures from Stage 7 Proof.test.ts.
+priv fn fixture_key() -> ci.chain.proof.SigningKey fails { ci.chain.proof.SigningError } {
+    ci.chain.proof.SigningKey.new("host", "line-key-1", std.Redacted.new(std.text.repeat("a", 64)))?
+}
+
+priv fn required_policy() -> ci.chain.proof.ProofSigning fails { ci.chain.proof.SigningError } {
+    ci.chain.proof.ProofSigning.new(true, [fixture_key()?])?
+}
+
+priv fn issued(state: ci.chain.core.State, request: ci.chain.core.Requested, mode: Scenario)
+    -> ci.chain.core.Answer fails { ci.chain.EncodingError, ci.chain.proof.SigningError } {
+    let reply = response(state, request, mode)?
+    let plain = ci.chain.proof.decode_proof(std.json.encode(reply.payload))?
+    let signed = ci.chain.proof.sign(plain, fixture_key()?)?
+    let payload = ci.chain.decode_wire<std.json.Value>(std.json.encode(signed))?
+    ci.chain.evidence.answer(reply.key, reply.subject, reply.issuer, payload)?
+}
+
+priv layer Signed(mode: Scenario): Runner {
+    fn measure(state: ci.chain.core.State, request: ci.chain.core.Requested)
+        -> ci.chain.core.Answer fails { ci.execution.line.LineError } {
+        try { issued(state, request, mode)? }
+            catch { _ => fail ci.execution.line.port(state.lineage, "fixture:issuance") }
+    }
+}
+
+test "Stage 7 a settled proof survives an interrupted publish and holds for a matching verifier after reopen" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-restart", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let asked = ci.chain.heads.schedule(fixture_line(1)?)?
+            let lineage = asked.state.lineage
+            let key = asked.requests[0].key
+            let stored = provide { Signed(.Green) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, asked.state, asked.requests)?
+                smithers.sqlite.execute(db, "CREATE TEMP TRIGGER stop_projection BEFORE INSERT ON l1_proof
+                    BEGIN SELECT RAISE(ABORT, 'interrupted'); END")?
+                assert (try verify_once(db, dir, lineage, required_policy()?)) is .Err(e) && e.detail == "journal:database"
+                let .Settled { result } = ci.execution.line.claim(db, lineage, key)? else { fail ci.chain.EncodingError.Invalid }
+                result.clone()
+            }
+            assert !stored.contains(std.text.repeat("a", 64))
+            let answer = ci.chain.evidence.decode_answer(stored)?
+            let proof = ci.chain.proof.decode_proof(std.json.encode(answer.payload))?
+            assert proof.issuer_key_id == .Some("line-key-1")
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            provide { Fixture(.Never, dir.clone()) } {
+                let unconfigured = verify_once(db, dir, lineage)?
+                assert !unconfigured.complete && unconfigured.outcome == .Denied
+                assert unconfigured.facts == ["denied:issuer_authenticated:unknown_key"]
+                let other = ci.chain.proof.SigningKey.new("host", "line-key-1", std.Redacted.new(std.text.repeat("b", 64)))?
+                let policy = ci.chain.proof.ProofSigning.new(true, [move other])?
+                let mismatch = leapfrog(db, dir, lineage, 2, policy)?
+                assert mismatch.len() == 1 && mismatch[0].facts == ["denied:issuer_authenticated:invalid_signature"]
+                assert ci.journal.strict_outbox(db, lineage)? == asked.requests
+                let held = ci.execution.line.load_line(db, dir, lineage)?
+                assert ci.chain.core.state_digest(held)? == ci.chain.core.state_digest(asked.state)?
+                let fresh = required_policy()?
+                let result = verify_once(db, dir, lineage, fresh)?
+                assert result.complete && result.facts == ["promoted:c1", "learned:d1"]
+                assert verify_once(db, dir, lineage, fresh)? == idle()
+            }
+            let latest = ci.execution.line.load_line(db, dir, lineage)?
+            assert latest.safe_head is .Some(head) && head.proof == proof.id
+            assert latest.proofs.len() == 1 && latest.classifier.labels.len() == 1
+            assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+            assert ci.execution.line.claim(db, lineage, key)? is .Settled { result } && result == stored
+        })?
+    }
+}
+
+test "Stage 7 unsigned success and failure under a required policy cannot promote train or open repair" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        for mode in [Scenario.Green, Scenario.Red] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-only", |dir| {
+                let state = fixture_line(1)?
+                let policy = required_policy()?
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, state, [])?
+                let first = provide { Fixture(mode, dir.clone()) } {
+                    verify_once(db, dir, state.lineage, policy)?
+                }
+                assert first.outcome == .Denied && first.facts == ["denied:issuer_authenticated:missing_signature"]
+                provide { Fixture(.Never, dir.clone()) } {
+                    assert verify_once(db, dir, state.lineage, policy)? == first
+                }
+                let latest = ci.execution.line.load_line(db, dir, state.lineage)?
+                assert latest.safe_head.is_none() && latest.classifier.labels.is_empty() && latest.incident.is_none()
+                let pending = pending_request(db, latest)?
+                assert ci.execution.line.claim(db, state.lineage, pending.key)? is .Settled { .. }
+            })?
+        }
+    }
+}
+
+test "Stage 7 cold rechecks and signed red results retain their attribution after a policy hold" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        for mode in [Scenario.Cold, Scenario.Red] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "signed-recheck", |dir| {
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let policy = required_policy()?
+                let step = if mode == .Cold { cold_repair()? } else {
+                    let base = fixture_line(0)?
+                    let pending = ci.chain.heads.schedule(base)?
+                    let reply = issued(pending.state, pending.requests[0], .Green)?
+                    let accepted = ci.chain.derive.reduce(pending.state, .Observed { reply: move reply }, policy)?
+                    arrive(mut accepted.state, 1)
+                    move accepted
+                }
+                let lineage = step.state.lineage
+                seed(db, dir, step.state, step.requests)?
+                let held = provide { Signed(mode) } { verify_once(db, dir, lineage)? }
+                assert held.facts == ["denied:issuer_authenticated:unknown_key"]
+                let prior = ci.execution.line.load_line(db, dir, lineage)?
+                assert prior.safe_head == step.state.safe_head && prior.classifier.labels.is_empty()
+                assert prior.incident == step.state.incident && prior.verifying.is_some()
+                let owner = make_verifier()
+                defer close(move owner)
+                let results = provide { Fixture(.Never, dir.clone()) } { owner.kick(db, dir, lineage, policy)? }
+                let after = ci.execution.line.load_line(db, dir, lineage)?
+                assert results.len() == 1 && results[0].facts.contains("learned:d1")
+                if mode == .Cold {
+                    assert results[0].complete && results[0].facts.contains("repaired_same_oid:c1")
+                    assert after.safe_head is .Some(anchor) && anchor.oid == "c1" && anchor.epoch == 1
+                } else {
+                    assert results[0].outcome == .Diverged && !results[0].complete
+                    assert after.safe_head == prior.safe_head && after.incident is .Some(open) && open.trigger == .Failure
+                }
+            })?
+        }
+    }
+}
+
+test "Stage 7 summary only rounds reject configured policies before claim and on replay" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "summary", |dir| {
+            let state = fixture_line(0)?
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, state, [])?
+            let optional = ci.chain.proof.ProofSigning.new(false, [fixture_key()?])?
+            let required = ci.chain.proof.ProofSigning.new(true, [])?
+            assert ci.chain.proof.ProofSigning.legacy().allows_legacy_rounds()
+            assert !optional.allows_legacy_rounds() && !required.allows_legacy_rounds()
+            provide { Fixture(.Never, dir.clone()) } {
+                assert (try verify_round(db, dir, state.lineage, 1, required)) is .Err(e) &&
+                    e.detail == "verifier:proof_links_required"
+            }
+            provide { Fixture(.Green, dir.clone()) } {
+                assert verify_round(db, dir, state.lineage, 1)?[0].complete
+            }
+            provide { Fixture(.Never, dir.clone()) } {
+                assert (try verify_round(db, dir, state.lineage, 1, optional)) is .Err(e) &&
+                    e.detail == "verifier:proof_links_required"
+            }
+        })?
+    }
+}

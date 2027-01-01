@@ -1,0 +1,117 @@
+namespace ci;
+
+// Synthetic plan only. The command literal is observed as data.
+priv fn signing_line() -> ci.chain.core.State
+    fails { ci.chain.EncodingError, ci.execution.Error, ci.adapters.observation.Error } {
+    let state = ci.chain.core.initial_state(ci.execution.local_init("example", "main"))?
+    let files = Map.new<str, str>()
+    files.insert("package.json", r#"{"scripts":{"test":"fixture"}}"#)
+    let inspection = ci.adapters.observation.strict_inspection_of(files, "linux-x64")?
+    let commit = ci.chain.classifier.Commit { oid: "c1", tree: "t1", parents: [], order: 0, diff: .Some("diff") }
+    ci.execution.derive_observed(state, commit, inspection, [])?.state
+}
+
+priv fn signing_observation(state: ci.chain.core.State, passed: bool)
+    -> Observation fails { ci.chain.EncodingError } {
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail ci.chain.EncodingError.Invalid }
+    let required: Vec<str> = []
+    for item in ci.chain.obligations.required_of(current.obligations) { required.push(item.id.clone()) }
+    let rows: Vec<ci.chain.proof.Result> = []
+    for unit in current.units {
+        rows.push(ci.chain.proof.Result {
+            unit: unit.id.clone(), inputs: unit.inputs.clone(), key: ci.chain.digest(unit.id),
+            status: if passed { .PassedFresh } else { .Failed }, attempt: "observed",
+            tries: if passed { [.Pass] } else { [.Fail] }, exit: if passed { 0 } else { 1 },
+            outputs: ci.chain.digest(unit.outputs), witness: "w",
+            source_proof: ci.chain.graph.Nullable { value: .None }, failure: ci.chain.graph.Nullable { value: .None },
+        })
+    }
+    let proof = ci.chain.proof.Proof {
+        id: "", subject: current.subject.clone(), required: move required,
+        receipt: ci.chain.proof.Receipt { digest: "receipt", ok: passed, units: rows.len() },
+        coverage: ci.chain.proof.coverage_of(rows)?, rows: move rows, recorder: "fixture",
+        process_exit: if passed { 0 } else { 1 }, fresh: false, issuer: ci.execution.issuer, issued_seq: state.seq,
+    }
+    proof.id = ci.chain.proof.proof_id(proof)?
+    Observation { proof: move proof, complete: passed }
+}
+
+priv fn rejects_observation(state: ci.chain.core.State, goal: Goal, item: Observation,
+    signing: ci.chain.proof.ProofSigning) -> bool fails { Refusal, ci.chain.EncodingError } {
+    try { verify_result(state, state, goal, item, signing)?; false }
+        catch { Refusal.Uncertain => true, _ => ? }
+}
+
+test "Stage 7 factory requires the signed proof independently of a runner success or failure flag" {
+    let state = signing_line()?
+    let goal = Goal { repo: state.repo.clone(), line: state.line.clone(), oid: "c1", cold: false, speculative: true, run: 2 }
+    let key = ci.chain.proof.SigningKey.new(ci.execution.issuer, "line-key-1", std.Redacted.new(std.text.repeat("a", 64)))?
+    let signing = ci.chain.proof.ProofSigning.new(true, [key.clone()])?
+    let legacy = ci.chain.proof.ProofSigning.legacy()
+    for passed in [false, true] {
+        let item = signing_observation(state, passed)?
+        verify_result(state, state, goal, item, legacy)?
+        assert rejects_observation(state, goal, item, signing)?
+        item.proof = ci.chain.proof.sign(item.proof, key)?
+        verify_result(state, state, goal, item, signing)?
+        assert rejects_observation(state, goal, item, legacy)?
+        item.complete = !passed
+        assert rejects_observation(state, goal, item, signing)?
+        item.complete = passed
+        item.proof.issued_seq += 1
+        item.proof.id = ci.chain.proof.proof_id(item.proof)?
+        assert rejects_observation(state, goal, item, signing)?
+    }
+    let item = signing_observation(state, true)?
+    item.proof = ci.chain.proof.sign(item.proof, key)?
+    goal.speculative = false
+    assert rejects_observation(state, goal, item, signing)?
+    let accepted = ci.chain.heads.promote(state, item.proof, signing)?
+    assert accepted.refused.is_empty()
+    verify_result(state, accepted.state, goal, item, signing)?
+}
+
+test "Stage 7 terminal factory replay is read only and cannot approve a summary under a signing policy" {
+    let row = ci.local.LineRecord {
+        preferences: ci.factory.Preferences {}, rev: 0, hint: .None, attached_at: .Some(0), detached_at: .None,
+        requests: [], log: ci.factory.events.empty_log(), facts: ci.local.empty_facts(1)?,
+    }
+    let view = ci.factory.commands.View { status: std.json.Value.parse(r#"{"repo":"example","line":"main","epoch":1}"#)? }
+    let call = ci.local.Call {
+        principal: ci.factory.commands.Principal { id: "owner", scopes: ["run", "read"] },
+        input: r#"{"key":"issued","rev":0,"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","speculative":true}"#,
+        method: "verify", request: "req_verify", operation_id: .Some("op_test"),
+    }
+    let started = ci.local.exchange(row, view, call, 1)?
+    let .Some(accepted) = started.record else { fail ci.local.Error.Invalid }
+    assert started.result.dispatch is .Some(work) && work.operation == "op_test"
+    let summary = std.json.Value.parse(r#"{
+        "id":"receipt","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch":1,
+        "plan":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "cold":false,"verifiedAt":"2026-01-01T00:00:00.000Z",
+        "counts":{"required":1,"passedFresh":1,"reused":0,"failed":0,"incomplete":0}
+    }"#)?
+    let finished = ci.local.settle(accepted, view, "op_test", ci.factory.commands.OperationUpdate {
+        state: .Some("done"), proof: .Some(.Some(move summary)),
+    }, 2)?
+    let signing = ci.chain.proof.ProofSigning.new(true, [])?
+    for at in 3..5 {
+        let replay = ci.local.exchange(finished, view, call, at.to_i64())?
+        assert replay.record.is_none() && replay.result.dispatch.is_none() && replay.result.pending.is_none()
+        assert replay.result.outcome.replayed == .Some(true)
+        check_terminal_replay(replay.result, ci.chain.proof.ProofSigning.legacy())?
+        let held = try { check_terminal_replay(replay.result, signing)?; false } catch {
+            ci.factory.commands.ErrorBody { code, message, remedy, retryable, .. } =>
+                code == "incomplete" && !retryable && message.contains("signed proof") &&
+                remedy.contains("smithers-ci op ID") && ci.factory_args.error_exit(code) == 3,
+            _ => ?,
+        }
+        assert held
+    }
+    let history = ci.local.exchange(finished, view, ci.local.Call {
+        principal: call.principal.clone(), method: "operation", input: r#"{"id":"op_test"}"#, request: "op",
+    }, 6)?
+    assert history.record.is_none() && history.result.dispatch.is_none()
+    let original = value_of(history.result.outcome)?
+    assert original.get("state")?.as_str() == .Some("done") && original.get("proof")?.get("id")?.as_str() == .Some("receipt")
+}

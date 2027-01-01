@@ -48,7 +48,9 @@ Signature failures appear under `issuer_authenticated` after the issuer capabili
 
 ## Host integration and replay
 
-Existing local hosts use the legacy policy. To enroll a signed line, the host must do all of the following.
+Local hosts default to the legacy policy. The [signed host guide](../execution/host/SIGNING.md) shows how to supply the active issuer, retain older verification keys and replay a signed measurement. A terminal summary has no proof. Use `op` to read its historical status. A repeat cannot admit a summary as fresh signed evidence.
+
+When enrolling a signed line, complete these steps.
 
 1. Pin the trusted policy for that line and epoch, authenticate the sender and authorize the issuer. Supply the same policy after restart and for historical replay. A journal stores public proofs, events and projected records. It cannot recover verifier configuration.
 2. At [measurement issuance](../adapters/src/build_replies.blood), sign the checked proof **before** constructing the evidence answer. Saved replies and replays must retain that exact identity. At [explicit receipt reconstruction](../execution/explicit/src/host_evidence.blood), compare against the signed expected proof under the original issuer key.
