@@ -26,7 +26,7 @@ The runner reconstructs the requested revision's graph from its own tree, frozen
 * `run_with_evidence(job, request)` executes the synthesized request in the host's isolated environment and returns an authenticated `Run` bound to the request key and graph digest. The host verifies the bundle bytes and owns engine identity, confinement, environment, cache fences and recovery by request key. Use the job's trust partition for reads and publication and return the generation used, or null when no quarantine backend is configured. Cold runs disable cache reuse. The runner checks evidence consistency before accepting it.
 * `ColdEngine(partition)` supplies `ci.adapters.build.ProbeEngine` for `run_probe_on`. The probe adapter owns the private index and ordered counterfactual plan. A missing or invalid cold result produces an infrastructure outcome. The caller owns probe worktree cleanup.
 
-This package ships no execution provider, bundle compiler, environment forwarding, repair scheduler or automatic build command. A matching digest alone cannot authenticate an engine.
+The [optional comparison engine](../explicit/README.md) runs one approved native file comparison on a trusted host. Other engines must provide their own bundle compiler, execution policy and isolation. A matching digest alone cannot authenticate an engine.
 
 ## Recording and recovery
 

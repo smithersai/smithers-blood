@@ -1,0 +1,148 @@
+namespace ci.execution.explicit;
+
+priv fn serialize<T: std.Json>(value: T) -> str fails { ci.execution.runner.Failure } {
+    try { ci.chain.canonical_json(value)? } catch { _ => fail ci.execution.runner.Failure.Evidence }
+}
+
+priv fn verify_file(path: str, text: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, ci.execution.runner.Failure } {
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.nlink != 1 || info.mode & 0o222u16 != 0 || std.sys.Fs.resolve(path)? != path {
+        fail ci.execution.runner.Failure.Declarations
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 2097152)?
+    if bytes.view_of() != std.bytes.of_str(text) { fail ci.execution.runner.Failure.Declarations }
+}
+
+// Exclusive creation also fences an interrupted or duplicated dispatch.
+// The verifier owns settlement. Never adopt an old run from this directory.
+priv fn publish(directory: str, path: str, text: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, ci.execution.runner.Failure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o400u32)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory))?
+    verify_file(path, text)?
+}
+
+priv fn discover_at(repo: ci.adapters.git.Repository, directory: str, permit: Permit, job: ci.execution.runner.Job)
+    -> ci.execution.runner.Discovery needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.adapters.observation.Error, ci.execution.runner.Failure } {
+    let spec = workspace(permit, job)?
+    let _ = pin(repo, directory, job, spec)?
+    let text = serialize(spec)?
+    let path = "$directory/workspace-${ci.chain.digest(text)}.json"
+    publish(directory, path, text)?
+    ci.execution.runner.Discovery {
+        graph_digest: spec.graph.clone(), workspace_file: move path,
+        ignore_repo_declarations: .Some(true), package_files: [],
+    }
+}
+
+priv fn command(spec: Workspace, checkout: str) -> std.sys.Command {
+    let cmd = std.sys.command(spec.comparison.executable)
+    cmd.args = spec.args.clone()
+    cmd.cwd = checkout.clone()
+    cmd.env = .Some(spec.env.clone())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = spec.timeout_ms * 1000000
+    move cmd
+}
+
+// For both approved tools, 1 means a real difference. Trouble, signals,
+// truncation or any disagreement with the pinned bytes cannot teach CI.
+priv fn verdict(result: std.sys.BytesOutput, equal: bool) -> bool fails { ci.execution.runner.Failure } {
+    if result.spawn.is_some() || result.timed_out || result.truncated || !result.stderr.is_empty() {
+        fail ci.execution.runner.Failure.Unavailable
+    }
+    let ok = match result.status {
+        .Code(0) => true, .Code(1) => false, _ => fail ci.execution.runner.Failure.Unavailable,
+    }
+    if ok != equal { fail ci.execution.runner.Failure.Evidence }
+    ok
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Receipt {
+    version: u64, request: str, session: str, action: str, exit: u64,
+    stdout_sha256: str, stderr_sha256: str, elapsed_ms: u64,
+}
+
+priv fn record(directory: str, spec: Workspace, request: str, action: str, result: std.sys.BytesOutput)
+    -> ci.execution.runner.Run needs { std.sys.Fs }
+    fails { std.sys.IoError, ci.execution.runner.Failure } {
+    let ok = verdict(result, spec.comparison.expected.sha256 == spec.comparison.actual.sha256)?
+    let session = ci.chain.digest("explicit-v1:$request")
+    let receipt = Receipt {
+        version: 1, request: request.clone(), session: session.clone(), action: action.clone(),
+        exit: if ok { 0 } else { 1 }, stdout_sha256: hash(result.stdout.view_of()),
+        stderr_sha256: hash(result.stderr.view_of()), elapsed_ms: result.elapsed_ms,
+    }
+    let text = serialize(receipt)?
+    let digest = ci.chain.digest(text)
+    publish(directory, "$directory/receipt-$digest.json", text)?
+    let target = ci.adapters.build.TargetExecutionEvidence {
+        label: spec.target.clone(), rule: "coarse", run_status: if ok { .Ran } else { .Failed },
+        status: if ok { .PassedFresh } else { .Failed }, fresh: ok,
+        key: action.clone(), planned_key: action.clone(), inputs: spec.inputs.clone(),
+        dependencies: [], duration_ms: result.elapsed_ms.to_f64(),
+        outputs: ci.chain.graph.Nullable { value: .None }, witness: ci.chain.graph.Nullable { value: .None },
+    }
+    let evidence = ci.adapters.build.ExecutionEvidence {
+        version: 1, session: move session, request: request.clone(), verb: "test",
+        patterns: [spec.target.clone()], cold: true, cache_reads: .Some(0),
+        ok, receipt: move digest, targets: [move target], lookups: [],
+    }
+    ci.execution.runner.Run {
+        key: spec.key.clone(), graph_digest: spec.graph.clone(), evidence: move evidence, generation: .None,
+    }
+}
+
+priv fn execute(repo: ci.adapters.git.Repository, directory: str, permit: Permit,
+    job: ci.execution.runner.Job, request: ci.adapters.build.SynthesizedRequest)
+    -> ci.execution.runner.Run needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.adapters.observation.Error, ci.execution.runner.Failure } {
+    let spec = workspace(permit, job)?
+    let text = serialize(spec)?
+    let digest = ci.chain.digest(text)
+    let file = "$directory/workspace-$digest.json"
+    if request.workspace_file != file || !request.ignore_repo_declarations ||
+        request.targets != job.targets || request.cache != job.cache {
+        fail ci.execution.runner.Failure.Declarations
+    }
+    let before = pin(repo, directory, job, spec)?
+    verify_file(file, text)?
+    // Stable across retries, equivalent commits and changes in cache mode.
+    let action = ci.chain.digest(serialize(("explicit-v1", spec.platform.clone(),
+        job.graph.units[0].clone(), spec.comparison.clone()))?)
+    publish(directory, "$directory/claimed-${ci.chain.digest(job.key)}", digest)?
+    let result = std.sys.run_bytes(command(spec, job.checkout), 65536)?
+    if pin(repo, directory, job, spec)? != before { fail ci.execution.runner.Failure.Lost }
+    verify_file(file, text)?
+    record(directory, spec, digest, action, result)?
+}
+
+/// Opt in for one approved request on an isolated trusted machine.
+/// The caller holds an exclusive lease on the private scratch parent.
+pub layer Installed(move repo: ci.adapters.git.Repository, move directory: str, move permit: Permit):
+    ci.execution.runner.Engine needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    fn discover(job: ci.execution.runner.Job) -> ci.execution.runner.Discovery fails { ci.execution.runner.Failure } {
+        try { discover_at(repo, directory, permit, job)? } catch {
+            std.sys.IoError { .. } => fail ci.execution.runner.Failure.Unavailable,
+            ci.adapters.git.Error { .. } | ci.adapters.observation.Error { .. } => fail ci.execution.runner.Failure.Lost,
+            _ => ?,
+        }
+    }
+
+    fn run_with_evidence(job: ci.execution.runner.Job, request: ci.adapters.build.SynthesizedRequest)
+        -> ci.execution.runner.Run fails { ci.execution.runner.Failure } {
+        try { execute(repo, directory, permit, job, request)? } catch {
+            std.sys.IoError { .. } => fail ci.execution.runner.Failure.Unavailable,
+            ci.adapters.git.Error { .. } | ci.adapters.observation.Error { .. } => fail ci.execution.runner.Failure.Lost,
+            _ => ?,
+        }
+    }
+}

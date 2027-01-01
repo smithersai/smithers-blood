@@ -1,0 +1,101 @@
+namespace ci.execution.explicit;
+
+// Only these synthetic commits are written. Never interpret declaration
+// text or repository data as Git arguments, options or shell commands.
+priv fn git(source: str, arguments: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, ci.execution.runner.Failure } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = source.clone()
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "HOME=/dev/null", "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=",
+    ])
+    cmd.args = [
+        "--no-pager", "--git-dir=$source/.git", "--work-tree=$source",
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@ci.invalid",
+        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false",
+    ]
+    cmd.args.append_cloned(arguments)
+    cmd.timeout_ns = 30000000000u64
+    let result = std.sys.run_bytes(cmd, 8192)?
+    if result.truncated || result.timed_out || !(result.status is .Code(0)) { fail ci.execution.runner.Failure.Unavailable }
+    try { std.text.from_utf8_slice(result.stdout.view_of())?.trim() } catch { _ => fail ci.execution.runner.Failure.Unavailable }
+}
+
+priv fn save(source: str, name: str) -> str needs { std.sys.Process } fails { std.sys.IoError, ci.execution.runner.Failure } {
+    let _ = git(source, ["add", "--", "."])?
+    let _ = git(source, ["commit", "--quiet", "-m", name.clone()])?
+    git(source, ["rev-parse", "HEAD"])?
+}
+
+priv fn recorded(db: smithers.sqlite.Connection, dir: str) -> ci.execution.runner.Batch
+    needs { std.sys.Fs, std.Unsafe, std.mem.Arena, smithers.sqlite.Native }
+    fails { smithers.sqlite.Error, std.sys.IoError, ci.journal.Error, ci.chain.EncodingError, ci.execution.runner.Failure } {
+    let query = smithers.sqlite.prepare(db, "SELECT facts FROM l1_step WHERE facts LIKE '%measurement:%' ORDER BY seq DESC LIMIT 1")?
+    defer smithers.sqlite.finalize(move query)?
+    if !smithers.sqlite.next(query)? { fail ci.execution.runner.Failure.Lost }
+    let .Some(raw) = smithers.sqlite.text(query, 0, 8192)? else { fail ci.execution.runner.Failure.Lost }
+    let facts = ci.chain.decode_wire<Vec<str>>(raw)?
+    if facts.is_empty() || !facts[0].starts_with("measurement:") { fail ci.execution.runner.Failure.Lost }
+    let .Some(data) = ci.journal.get_blob(dir, facts[0][12..])? else { fail ci.execution.runner.Failure.Lost }
+    let value = try { data.into_str()? } catch { _ => fail ci.execution.runner.Failure.Evidence }
+    ci.chain.decode_wire<ci.execution.runner.Batch>(value)?
+}
+
+priv fn revisions(dir: str, tool: Tool, missing: bool = false) -> (str, str, str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.execution.runner.Failure } {
+    let source = "$dir/test source"
+    std.sys.Fs.create_dir_mode(source, 0o700)?
+    let _ = git(source, ["init", "--quiet", "--template=", "--initial-branch=main"])?
+    let manifest = match tool {
+        .Cmp => r#"{"scripts":{"test":"/usr/bin/cmp -s expected.txt actual.txt"}}"#,
+        .Diff => r#"{"scripts":{"test":"/usr/bin/diff -q expected.txt actual.txt"}}"#,
+    }
+    if missing {
+        manifest = r#"{"scripts":{"test":"/usr/bin/ci-fixture-missing/cmp -s expected.txt actual.txt"}}"#
+    }
+    std.sys.Fs.write("$source/package.json", std.bytes.of_str(manifest))?
+    std.sys.Fs.write("$source/expected.txt", b"expected\n")?
+    std.sys.Fs.write("$source/actual.txt", b"expected\n")?
+    let green = save(source, "equal")?
+    std.sys.Fs.write("$source/actual.txt", b"different\n")?
+    let red = save(source, "different")?
+    (move source, move green, move red)
+}
+
+priv fn initial() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    ci.chain.core.initial_state(ci.execution.local_init("comparison", "main"))?
+}
+
+// The fixture owns both the committed literals and the host policy.
+// Only observe a platform-dependent binary hash here for portable tests.
+priv fn approved(state: ci.chain.core.State, tool: Tool, equal: bool) -> Permit
+    needs { std.sys.Fs, std.sys.Env } fails { ci.execution.Error, ci.chain.EncodingError, std.sys.IoError } {
+    let pending = ci.chain.heads.schedule(state)?
+    let entry = state.spine[state.spine.len() - 1]
+    assert entry.units.len() == 1 && pending.requests.len() == 1
+    let path = match tool { .Cmp => "/usr/bin/cmp", .Diff => "/usr/bin/diff" }
+    let executable = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+    let comparison = Comparison {
+        tool, executable: move path, sha256: hash(executable.view_of()),
+        expected: Operand { name: "expected.txt", sha256: ci.chain.digest("expected\n") },
+        actual: Operand { name: "actual.txt", sha256: ci.chain.digest(if equal { "expected\n" } else { "different\n" }) },
+    }
+    Permit {
+        isolation: .TrustedPrivateHost, key: pending.requests[0].key.clone(), oid: entry.oid.clone(), tree: entry.tree.clone(),
+        graph: entry.subject.graph.clone(), inputs: entry.units[0].inputs.clone(), platform: ci.execution.platform()?,
+        target: "//:coarse_package_json_test", partition: ci.chain.cache_triage.trust_scope_of(state)?,
+        comparison: move comparison, cache: true,
+    }
+}
+
+priv fn seed(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State)
+    needs { std.sys.Fs, std.Unsafe, std.mem.Arena, smithers.sqlite.Native }
+    fails { std.sys.IoError, smithers.sqlite.Error, ci.journal.Error } {
+    ci.journal.initialize(db, directory)?
+    ci.journal.commit(db, directory, ci.journal.Committed { before: "initial", state: state.clone(), requests: [] })?
+}
+
+priv fn options(permit: Permit) -> ci.execution.runner.Options {
+    ci.execution.runner.Options { issuer: ci.execution.issuer, platform: permit.platform.clone() }
+}

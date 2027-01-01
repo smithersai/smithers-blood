@@ -1,0 +1,83 @@
+namespace ci.execution.explicit;
+
+priv fn check_record(batch: ci.execution.runner.Batch, directory: str, permit: Permit, equal: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ci.chain.EncodingError } {
+    assert batch.request.key == permit.key && batch.generation.is_none() && batch.records.is_empty()
+    let run = batch.evidence
+    assert run.ok == equal && ci.adapters.build.valid_evidence(run)
+    assert run.cold && run.cache_reads == .Some(0) && run.lookups.is_empty() && run.targets.len() == 1
+    let target = run.targets[0]
+    assert target.label == permit.target && target.inputs == permit.inputs && target.fresh == equal
+    assert target.outputs.value.is_none() && target.witness.value.is_none()
+    if equal { assert target.status == .PassedFresh && target.run_status == .Ran }
+    else { assert target.status == .Failed && target.run_status == .Failed }
+    let file = "$directory/receipt-${run.receipt}.json"
+    let text = std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?.into_str()?
+    assert ci.chain.digest(text) == run.receipt
+    let receipt = ci.chain.decode_wire<Receipt>(text)?
+    assert receipt.action == target.key && receipt.request == run.request && receipt.session == run.session
+    assert receipt.exit == (if equal { 0 } else { 1 }) && receipt.elapsed_ms.to_f64() == target.duration_ms
+    assert receipt.stderr_sha256 == ci.chain.digest("")
+    if !equal && permit.comparison.tool == .Diff { assert receipt.stdout_sha256 != ci.chain.digest("") }
+    let workspace_file = "$directory/workspace-${run.request}.json"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(workspace_file, 8192)?.into_str()?
+    assert ci.chain.digest(raw) == run.request
+    let spec = ci.chain.decode_wire<Workspace>(raw)?
+    assert spec.graph == permit.graph && spec.oid == permit.oid && spec.key == permit.key
+    assert spec.env == ["LANG=C", "LC_ALL=C", "HOME=/dev/null"]
+    assert spec.comparison.sha256 == permit.comparison.sha256
+    let flag = if permit.comparison.tool == .Cmp { "-s" } else { "-q" }
+    assert spec.args == [move flag, "expected.txt", "actual.txt"]
+    let claim = "$directory/claimed-${ci.chain.digest(permit.key)}"
+    assert std.sys.Fs.read_regular_bounded_nofollow(claim, 64)?.into_str()? == run.request
+}
+
+test "installed native comparisons promote equal files and open an incident on a real mismatch" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        for tool in [Tool.Cmp, Tool.Diff] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare", |dir| {
+                let (source, root, tip) = revisions(dir, tool)?
+                let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+                let repo = snapshot.repo
+                defer ci.adapters.git.cleanup(repo)?
+                let directory = "$dir/receipts"
+                std.sys.Fs.create_dir_mode(directory, 0o700)?
+                let base = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+                let lineage = base.lineage
+                let journal = "$dir/journal"
+                let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, journal, base)?
+                let first = approved(base, tool, true)?
+                let passed = provide {
+                    Installed(repo.clone(), directory.clone(), first.clone()),
+                    ci.execution.runner.LookupSink.Journal(journal.clone()),
+                    ci.execution.runner.BuildRunner(repo.clone(), options(first)),
+                } {
+                    ci.execution.verify.verify_once(db, journal, lineage)?
+                }
+                assert passed.outcome == .Verified && passed.complete && passed.oid.value == .Some(root.clone())
+                let anchor = ci.execution.line.load_line(db, journal, lineage)?
+                assert anchor.safe_head is .Some(safe) && safe.oid == root
+                check_record(recorded(db, journal)?, directory, first, true)?
+                let next = ci.execution.derive_commit(anchor, repo, tip, 1)?.state
+                ci.execution.line.commit_step(db, journal, anchor, ci.chain.core.Transition {
+                    state: next.clone(), requests: [], facts: ["accepted"],
+                })?
+                let second = approved(next, tool, false)?
+                let failed = provide {
+                    Installed(repo.clone(), directory.clone(), second.clone()),
+                    ci.execution.runner.LookupSink.Journal(journal.clone()),
+                    ci.execution.runner.BuildRunner(repo.clone(), options(second)),
+                } {
+                    ci.execution.verify.verify_once(db, journal, lineage)?
+                }
+                assert failed.outcome == .Diverged && !failed.complete && failed.oid.value == .Some(tip.clone())
+                let latest = ci.execution.line.load_line(db, journal, lineage)?
+                assert latest.safe_head == anchor.safe_head && latest.incident.is_some()
+                assert ci.execution.line.claim(db, lineage, second.key)? is .Settled { .. }
+                check_record(recorded(db, journal)?, directory, second, false)?
+            })?
+        }
+    }
+}

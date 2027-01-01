@@ -1,0 +1,88 @@
+namespace ci.execution.explicit;
+
+// Supplied by a trusted host in code. Never decode a permit from a repo,
+// an Engine job, an untrusted build declaration or an incoming RPC.
+@derive(Copy, Eq)
+pub enum Isolation { Disabled, TrustedPrivateHost }
+
+@derive(Copy, Eq, std.Json)
+pub enum Tool { Cmp, Diff }
+
+@derive(std.Json)
+pub struct Operand { pub name: str, pub sha256: str }
+
+@derive(std.Json)
+pub struct Comparison {
+    pub tool: Tool, pub executable: str, pub sha256: str,
+    pub expected: Operand, pub actual: Operand,
+}
+
+pub struct Permit {
+    pub isolation: Isolation = .Disabled,
+    pub key: str, pub oid: str, pub tree: str, pub graph: str, pub partition: str,
+    pub platform: str, pub target: str, pub inputs: str, pub cache: bool,
+    pub comparison: Comparison,
+}
+
+// A one-unit workspace. It records effective arguments and environment,
+// never any shell text or repository package declarations.
+@derive(std.Json)
+priv struct Workspace {
+    version: u64, key: str, oid: str, tree: str, graph: str, partition: str,
+    platform: str, target: str, inputs: str, cache_requested: bool,
+    comparison: Comparison, args: Vec<str>, env: Vec<str>, timeout_ms: u64,
+}
+
+priv fn component(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for byte in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' && byte != '.' { return false }
+    }
+    true
+}
+
+priv fn executable_path(check: Comparison) -> bool {
+    let path = check.executable
+    let expected = match check.tool { .Cmp => "/cmp", .Diff => "/diff" }
+    if !path.starts_with("/") || !path.ends_with(expected) || path.len() > 4096 { return false }
+    path[1..].clone().split("/").all { name => component(name) }
+}
+
+priv fn arguments(check: Comparison) -> Vec<str> fails { ci.execution.runner.Failure } {
+    let left = check.expected.name
+    let right = check.actual.name
+    if !component(left) || !component(right) || left.lower() == right.lower() || !executable_path(check) {
+        fail ci.execution.runner.Failure.Declarations
+    }
+    let flag = match check.tool { .Cmp => "-s", .Diff => "-q" }
+    [move flag, left.clone(), right.clone()]
+}
+
+priv fn workspace(permit: Permit, job: ci.execution.runner.Job) -> Workspace
+    needs { std.sys.Env } fails { ci.execution.runner.Failure } {
+    if permit.isolation != .TrustedPrivateHost || job.key.is_empty() || job.key != permit.key ||
+        job.partition.is_empty() || job.partition != permit.partition || job.tree != permit.tree ||
+        job.platform != permit.platform || job.cache != permit.cache || job.targets.len() != 1 ||
+        job.targets[0] != permit.target || job.graph.units.len() != 1 || job.graph.declarations.len() != 1 {
+        fail ci.execution.runner.Failure.Lost
+    }
+    let platform = try { ci.execution.platform()? } catch { _ => fail ci.execution.runner.Failure.Unavailable }
+    let digest = try { ci.chain.graph.graph_digest(job.graph)? } catch { _ => fail ci.execution.runner.Failure.Lost }
+    let unit = job.graph.units[0]
+    if platform != permit.platform || permit.graph != digest || permit.target != "//:${unit.id}" ||
+        permit.inputs != unit.inputs || !unit.deps.is_empty() || unit.rule != "coarse" ||
+        !ci.chain.obligations.needs_of(job.graph.required).is_empty() {
+        fail ci.execution.runner.Failure.Lost
+    }
+    let args = arguments(permit.comparison)?
+    let declaration = "(cd '.' && ${permit.comparison.executable} ${std.text.join(args, " ")})"
+    let row = job.graph.declarations[0]
+    if row.0 != unit.id || row.1 != declaration { fail ci.execution.runner.Failure.Declarations }
+    Workspace {
+        version: 1, key: permit.key.clone(), oid: permit.oid.clone(), tree: permit.tree.clone(),
+        graph: move digest, partition: permit.partition.clone(), platform: move platform,
+        target: permit.target.clone(), inputs: permit.inputs.clone(), cache_requested: job.cache,
+        comparison: permit.comparison.clone(), args: move args,
+        env: ["LANG=C", "LC_ALL=C", "HOME=/dev/null"], timeout_ms: 10000,
+    }
+}

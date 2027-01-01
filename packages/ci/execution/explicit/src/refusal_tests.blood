@@ -1,0 +1,200 @@
+namespace ci.execution.explicit;
+
+test "an authorized but missing tool leaves the actual verifier claim pending without proof" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "missing", |dir| {
+            let (source, root, _) = revisions(dir, .Cmp, true)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let directory = "$dir/private"
+            std.sys.Fs.create_dir_mode(directory, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state)?
+            let permit = approved(state, .Cmp, true)?
+            permit.comparison.executable = "/usr/bin/ci-fixture-missing/cmp"
+            provide {
+                Installed(repo.clone(), directory.clone(), permit.clone()),
+                ci.execution.runner.LookupSink.Journal(journal.clone()),
+                ci.execution.runner.BuildRunner(repo.clone(), options(permit)),
+            } {
+                assert (try ci.execution.verify.verify_once(db, journal, state.lineage)) is .Err(e) &&
+                    e.detail == "runner:unavailable"
+                assert (try ci.execution.verify.verify_once(db, journal, state.lineage)) is .Err(e) &&
+                    e.detail == "runner:unknown"
+            }
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert latest.safe_head.is_none() && latest.proofs.is_empty() && latest.cache.ledger.is_empty()
+            assert ci.execution.verify.pending_request(db, latest)?.key == permit.key
+            assert ci.execution.line.claim(db, state.lineage, permit.key)? == .Unknown
+            let sql = "SELECT 1 FROM l1_step WHERE facts LIKE '%measurement:%'"
+            let query = smithers.sqlite.prepare(db, sql)?
+            defer smithers.sqlite.finalize(move query)?
+            assert !smithers.sqlite.next(query)?
+        })?
+    }
+}
+
+priv fn job_of(state: ci.chain.core.State, permit: Permit, checkout: str)
+    -> ci.execution.runner.Job fails { ci.execution.runner.Failure } {
+    let .Some(graph) = state.graph else { fail ci.execution.runner.Failure.Lost }
+    ci.execution.runner.Job {
+        checkout: checkout.clone(), key: permit.key.clone(), tree: permit.tree.clone(),
+        platform: permit.platform.clone(), partition: permit.partition.clone(),
+        graph: graph.clone(), targets: [permit.target.clone()], cache: permit.cache,
+    }
+}
+
+test "a permit cannot follow a different graph, executable, input, partition or request" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "frozen", |dir| {
+            let (source, root, tip) = revisions(dir, .Cmp)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let directory = "$dir/private"
+            std.sys.Fs.create_dir_mode(directory, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let permit = approved(state, .Cmp, true)?
+            let checkout = "$dir/pristine"
+            ci.adapters.git.materialize(repo, root, checkout)?
+            let job = job_of(state, permit, checkout)?
+            let spec = workspace(permit, job)?
+            let _ = pin(repo, directory, job, spec)?
+            let cmd = command(spec, checkout)
+            assert cmd.env == .Some(["LANG=C", "LC_ALL=C", "HOME=/dev/null"])
+            assert cmd.program == "/usr/bin/cmp" && cmd.args == ["-s", "expected.txt", "actual.txt"]
+            assert cmd.cwd == checkout && cmd.timeout_ns == 10000000000u64
+            for i in 0..15 {
+                let changed = permit.clone()
+                match i {
+                    0 => changed.isolation = .Disabled,
+                    1 => changed.key = "other",
+                    2 => changed.tree = "other",
+                    3 => changed.partition = "other",
+                    4 => changed.graph = "other",
+                    5 => changed.target = "//different:coarse_package_json_test",
+                    6 => changed.inputs = "other",
+                    7 => changed.platform = "other",
+                    8 => changed.cache = false,
+                    9 => changed.comparison.expected.name = "substitute.txt",
+                    10 => changed.comparison.sha256 = ci.chain.digest("other"),
+                    11 => changed.comparison.actual.sha256 = ci.chain.digest("other"),
+                    12 => changed.comparison.expected.sha256 = ci.chain.digest("other"),
+                    13 => changed.oid = tip.clone(),
+                    _ => changed.comparison.executable = "/bin/sh",
+                }
+                let expected: ci.execution.runner.Failure = match i {
+                    9 | 14 => .Declarations, 10 => .Unavailable, _ => .Lost,
+                }
+                let refusal: Option<ci.execution.runner.Failure> = try {
+                    let _ = discover_at(repo, directory, changed, job)?
+                    .None
+                } catch {
+                    ci.execution.runner.Failure.Lost => .Some(ci.execution.runner.Failure.Lost),
+                    ci.execution.runner.Failure.Declarations => .Some(ci.execution.runner.Failure.Declarations),
+                    ci.execution.runner.Failure.Unavailable => .Some(ci.execution.runner.Failure.Unavailable),
+                    _ => ?,
+                }
+                assert refusal == .Some(expected)
+            }
+            // Even a matching digest cannot make a shell expression executable.
+            let other = job.clone()
+            other.graph.declarations = [(job.graph.units[0].id.clone(), "(cd '.' && unexpected-command)")]
+            assert (try workspace(permit, other)) is .Err(.Lost)
+            let alternative = permit.clone()
+            alternative.graph = ci.chain.graph.graph_digest(other.graph)?
+            assert (try workspace(alternative, other)) is .Err(.Declarations)
+            provide { Installed(repo.clone(), source.clone(), permit.clone()) } {
+                assert (try ci.execution.runner.Engine.discover(job)) is .Err(.Declarations)
+            }
+            assert !std.sys.Fs.exists("$directory/claimed-${ci.chain.digest(permit.key)}")?
+        })?
+    }
+}
+
+test "process errors or inconsistent bytes never become a pass or a test failure" {
+    let equal = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [] }
+    assert verdict(equal, true)?
+    assert (try verdict(equal, false)) is .Err(.Evidence)
+    for i in 0..7 {
+        let result = equal.clone()
+        match i {
+            0 => result.timed_out = true,
+            1 => result.truncated = true,
+            2 => result.status = .Code { code: 2 },
+            3 => result.status = .Signal { number: 9 },
+            4 => result.status = .Unknown,
+            5 => result.stderr = std.bytes.of_str("comparison error"),
+            _ => result.spawn = .Some(std.sys.io(.NotFound, "/fixture/missing")),
+        }
+        assert (try verdict(result, true)) is .Err(.Unavailable)
+        assert (try verdict(result, false)) is .Err(.Unavailable)
+    }
+    let different = std.sys.BytesOutput { status: .Code { code: 1 }, stdout: [] }
+    assert !verdict(different, false)?
+    assert (try verdict(different, true)) is .Err(.Evidence)
+    for name in ["", "-", "-s", "../outside", "a/b", ".git", "a b", "x;y", "a\0b", "a\nb", "a|b"] {
+        assert !component(name)
+    }
+    assert !native_image(b"#!/bin/sh\n")
+}
+
+test "a changed checkout, edited read-only bundle, different request or duplicate launch cannot reuse discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "integrity", |dir| {
+            let (source, root, _) = revisions(dir, .Cmp)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let directory = "$dir/private"
+            std.sys.Fs.create_dir_mode(directory, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let permit = approved(state, .Cmp, true)?
+            // A separately issued fresh measurement disables cache use
+            // in the synthesized request as well as in the result.
+            let fresh = ci.chain.heads.measure(state, state.spine[0], true, "cold-fixture")?
+            permit.key = fresh.requests[0].key.clone()
+            permit.cache = false
+            let checkout = "$dir/lease"
+            ci.adapters.git.materialize(repo, root, checkout)?
+            let job = job_of(state, permit, checkout)?
+            let claim = "$directory/claimed-${ci.chain.digest(permit.key)}"
+            provide { Installed(repo.clone(), directory.clone(), permit.clone()) } {
+                let discovered = ci.execution.runner.Engine.discover(job)?
+                let path = discovered.workspace_file
+                let request = ci.adapters.build.synthesized_request(path, job.targets, job.cache,
+                    discovered.ignore_repo_declarations, discovered.package_files)?
+                assert !request.cache
+                for i in 0..4 {
+                    let other = request.clone()
+                    match i {
+                        0 => other.ignore_repo_declarations = false,
+                        1 => other.targets.push("//:extra"),
+                        2 => other.cache = true,
+                        _ => other.workspace_file = "$checkout/package.json",
+                    }
+                    assert (try ci.execution.runner.Engine.run_with_evidence(job, other)) is .Err(.Declarations)
+                }
+                std.sys.Fs.write("$checkout/actual.txt", b"tampered\n")?
+                assert (try ci.execution.runner.Engine.run_with_evidence(job, request)) is .Err(.Lost)
+                std.sys.Fs.write("$checkout/actual.txt", b"expected\n")?
+                let text = std.sys.Fs.read_regular_bounded_nofollow(path, 8192)?.into_str()?
+                std.sys.Fs.remove(path)?
+                publish(directory, path, "{}")?
+                assert (try ci.execution.runner.Engine.run_with_evidence(job, request)) is .Err(.Declarations)
+                assert !std.sys.Fs.exists(claim)?
+                // Only this synthetic fixture restores the original bytes.
+                std.sys.Fs.remove(path)?
+                publish(directory, path, text)?
+                let run = ci.execution.runner.Engine.run_with_evidence(job, request)?
+                assert run.evidence.ok && run.evidence.cold && run.evidence.cache_reads == .Some(0)
+                assert std.sys.Fs.exists(claim)?
+                assert (try ci.execution.runner.Engine.run_with_evidence(job, request)) is .Err(.Unavailable)
+            }
+        })?
+    }
+}
