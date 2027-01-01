@@ -16,6 +16,8 @@ pub struct PlannedTarget {
 pub struct Plan {
     pub verb: str = "check",
     pub pattern: str = "//...",
+    @std.Json(omit_empty) pub patterns: Vec<str> = [],
+    @std.Json(omit_empty) pub warnings: Vec<str> = [],
     pub roots: Vec<str>,
     pub targets: Vec<PlannedTarget>,
     @std.Json(rename: "cacheDisabledReason", omit_empty: true)
@@ -29,6 +31,7 @@ pub struct TargetResult {
     pub status: str,
     pub key: str,
     pub verdict: str,
+    @std.Json(omit_empty) pub blocked_by: Option<str> = .None,
     pub duration_ms: f64,
 }
 
@@ -108,19 +111,18 @@ priv fn key_for(workspace: targets.bun.Workspace, runtime: Runtime, target: targ
 
 priv fn snapshot(session: Session, tests: Vec<targets.bun.Test>) -> Vec<Snapshot>
     needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
-    if tests.is_empty() { fail Refused { message: "Specify at least one target." } }
     let snapshots: Vec<Snapshot> = []
-    let labels: Vec<str> = []
+    let keys = Map.new<str, str>()
     for target in tests {
-        if !target.valid() || labels.contains(target.label) { fail Refused { message: "Invalid or duplicate target ${target.label}" } }
-        labels.push(target.label.clone())
         let files: Vec<str> = []
         for name in target.data {
             let path = std.path.join(session.root, name)
             if std.sys.Fs.resolve(path)? != path { fail Refused { message: "Refusing symlinked input $name" } }
             files.push(std.sys.Fs.read_regular_bounded_nofollow(path, 4 * 1024 * 1024)?.into_str()?)
         }
-        let key = key_for(session.workspace, session.runtime, target, files)
+        let own = key_for(session.workspace, session.runtime, target, files)
+        let key = resolved_key(own, target.dependencies, keys)?
+        keys.insert(target.label.clone(), key.clone())
         snapshots.push(Snapshot { target: target.clone(), files: move files, key: move key })
     }
     move snapshots
@@ -133,12 +135,27 @@ priv fn disabled_reason(session: Session) -> Option<str> needs { std.sys.Fs } {
 /// A plan is descriptive only. run() always reads its own inputs.
 pub fn Session.plan(session: Session, tests: Vec<targets.bun.Test>) -> Plan
     needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
-    let rows = snapshot(session, tests)?
-    let plan = Plan { roots: [], targets: [], cache_disabled_reason: disabled_reason(session) }
+    preview(session, tests, .None)?
+}
+
+pub fn Session.plan_graph(session: Session, tests: Vec<targets.bun.Test>, selection: targets.graph.Selection) -> Plan
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
+    preview(session, tests, .Some(selection.clone()))?
+}
+
+priv fn preview(session: Session, tests: Vec<targets.bun.Test>, selection: Option<targets.graph.Selection>) -> Plan
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
+    let compiled = compile(tests, selection)?
+    let rows = snapshot(session, compiled.tests)?
+    let plan = Plan { roots: move compiled.roots, targets: [], cache_disabled_reason: disabled_reason(session) }
+    if selection is .Some(query) {
+        plan.pattern = query.patterns[0].clone()
+        if query.patterns.len() > 1 { plan.patterns = query.patterns.clone() }
+    }
     let cacheable = session.cache.is_some() && plan.cache_disabled_reason.is_none()
     for row in rows {
-        plan.roots.push(row.target.label.clone())
-        plan.targets.push(PlannedTarget { label: row.target.label.clone(), key: row.key.clone(), cacheable })
+        plan.targets.push(PlannedTarget { label: row.target.label.clone(), key: row.key.clone(),
+            dependencies: row.target.dependencies.clone(), cacheable })
     }
     move plan
 }
@@ -172,8 +189,22 @@ priv fn hit(dir: str, row: Snapshot) -> bool needs { std.sys.Fs } {
 pub fn Session.run(session: Session, tests: Vec<targets.bun.Test>) -> Receipt
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env }
     fails { Refused, std.sys.IoError, std.Malformed, std.os.Errno } {
+    run_compiled(session, compile(tests, .None)?)?
+}
+
+/// Run only the selected closure of trusted, compiled declarations.
+/// Never accept a serialized Plan or a prior key as authority.
+pub fn Session.run_graph(session: Session, tests: Vec<targets.bun.Test>, selection: targets.graph.Selection) -> Receipt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { Refused, std.sys.IoError, std.Malformed, std.os.Errno } {
+    run_compiled(session, compile(tests, .Some(selection.clone()))?)?
+}
+
+priv fn run_compiled(session: Session, compiled: Compiled) -> Receipt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { Refused, std.sys.IoError, std.Malformed, std.os.Errno } {
     let start = std.sys.Clock.now()
-    let rows = snapshot(session, tests)?
+    let rows = snapshot(session, compiled.tests)?
     let revision = identify(session, rows)?
     if revision.runtime != session.binary_stat { fail Refused { message: "Bun changed after opening the build session." } }
     let reason = disabled_reason(session)
@@ -184,27 +215,10 @@ pub fn Session.run(session: Session, tests: Vec<targets.bun.Test>) -> Receipt
         revision: revision.id.clone(), dirty: revision.dirty, cache_enabled: cache.is_some(),
         cache_disabled_reason: move reason,
     }
-    for row in rows {
-        let began = std.sys.Clock.now()
-        let status = if cache is .Some(dir) && hit(dir, row) {
-            receipt.counts.hit += 1
-            "hit"
-        } else if execute(session, row)? == 0 {
-            receipt.counts.ran += 1
-            "ran"
-        } else {
-            if receipt.first_failure_ms.is_none() { receipt.first_failure_ms = .Some(elapsed(start)) }
-            receipt.counts.failed += 1
-            "failed"
-        }
-        receipt.results.push(TargetResult {
-            label: row.target.label.clone(), status: status.clone(), key: row.key.clone(), duration_ms: elapsed(began),
-            verdict: if status == "failed" { "fail" } else { "pass" },
-        })
-    }
+    dispatch(rows, cache, mut receipt, start, |row| execute(session, row)?)?
     // Publish only after observing the same entire input set on both sides
     // of execution. A stale snapshot cannot supply new cache entries.
-    let current = snapshot(session, tests)?
+    let current = snapshot(session, compiled.tests)?
     let after = identify(session, current)?
     receipt.stale = revision.id != after.id || revision.dirty != after.dirty ||
         after.runtime != revision.runtime
@@ -225,8 +239,56 @@ pub fn Session.run(session: Session, tests: Vec<targets.bun.Test>) -> Receipt
             std.sys.Fs.write_atomic(file, std.bytes.of_str(evidence))?
         }
     }
-    receipt.ok = !receipt.stale && receipt.counts.failed == 0 &&
-        receipt.counts.ran + receipt.counts.hit == tests.len()
+    receipt.ok = complete(receipt, rows.len())
     receipt.elapsed_ms = elapsed(start)
     move receipt
+}
+
+priv fn complete(receipt: Receipt, expected: u64) -> bool {
+    expected != 0 && !receipt.stale && receipt.results.len() == expected &&
+        receipt.counts.failed == 0 && receipt.counts.skipped == 0 && receipt.counts.cancelled == 0 &&
+        receipt.counts.ran + receipt.counts.hit == expected
+}
+
+priv fn missing_dependency(row: Snapshot, passed: Set<str>) -> Option<str> {
+    for label in row.target.dependencies {
+        if !passed.contains_str(label) { return .Some(label.clone()) }
+    }
+    .None
+}
+
+// Resolve the first unsatisfied edge before any cache lookup. Otherwise
+// an old consumer hit could make a freshly failed prerequisite look green.
+priv fn dispatch(rows: Vec<Snapshot>, cache: Option<str>, mut receipt: Receipt, start: u64,
+    run: Snapshot -> u8 fails E) needs { std.sys.Fs, std.sys.Clock } fails E {
+    let passed = Set.new<str>()
+    for row in rows {
+        let began = std.sys.Clock.now()
+        let blocked_by = missing_dependency(row, passed)
+        let status = if blocked_by.is_some() {
+            receipt.counts.skipped += 1
+            "skipped"
+        } else if cache is .Some(dir) && hit(dir, row) {
+            receipt.counts.hit += 1
+            "hit"
+        } else if run(row)? == 0 {
+            receipt.counts.ran += 1
+            "ran"
+        } else {
+            if receipt.first_failure_ms.is_none() { receipt.first_failure_ms = .Some(elapsed(start)) }
+            receipt.counts.failed += 1
+            "failed"
+        }
+        let verdict = match status {
+            "failed" => "fail", "skipped" => "skip",
+            _ => {
+                let _ = passed.insert(row.target.label.clone())
+                "pass"
+            },
+        }
+        receipt.results.push(TargetResult {
+            label: row.target.label.clone(), status: move status, key: row.key.clone(), duration_ms: elapsed(began),
+            verdict, blocked_by,
+        })
+    }
 }

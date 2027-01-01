@@ -1,0 +1,158 @@
+namespace smithers.build;
+
+priv fn check_target(label: str, file: str, dependencies: Vec<str> = []) -> targets.bun.Test {
+    targets.bun.Test { label: label.clone(), files: ["./$file"], data: [file.clone()], args: [],
+        dependencies: dependencies.clone() }
+}
+
+priv fn declared_tests() -> Vec<targets.bun.Test> {
+    [
+        check_target("//pkg:test", "top.ts", ["//:right", "//:left"]),
+        check_target("//:left", "left.ts", ["//:base"]),
+        check_target("//:base", "base.ts"),
+        check_target("//:right", "right.ts", ["//:base"]),
+        check_target("//:standalone", "solo.ts"),
+    ]
+}
+
+priv fn fixture_session() -> Session needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    for file in ["top.ts", "left.ts", "base.ts", "right.ts", "solo.ts"] {
+        std.sys.Fs.write("/work/$file", std.bytes.of_str(file))?
+    }
+    Session {
+        root: "/work", temp: "/scratch", cache: .None, binary_stat: std.sys.Fs.stat("/work/base.ts")?,
+        workspace: targets.bun.Workspace { name: "example", minimum_bun: "1.4.0", environment: ["CI=1"] },
+        runtime: Runtime { program: "/bin/bun", revision: "1.4.5", digest: "binary", platform: "mac" },
+    }
+}
+
+test "the old standalone key and public JSON wire stay byte compatible for a leaf" {
+    let runtime = Runtime { program: "/bin/bun", revision: "1.4.5", digest: "binary", platform: "mac" }
+    let project = targets.bun.Workspace { name: "tools", minimum_bun: "1.4.0", environment: ["CI=1"] }
+    let key = key_for(project, runtime, example_target(), ["ab", "c"])
+    assert key == "795147465741c156b70bdd06cc9c932b2f5b91d5eda09697a2b5929fe22d0ae0"
+    assert resolved_key(key, [], Map.new<str, str>())? == key
+    let plan = Plan { roots: ["//:check"], targets: [] }
+    assert std.json.encode(plan) == r#"{"verb":"check","pattern":"//...","roots":["//:check"],"targets":[]}"#
+}
+
+test "selected Bun graph snapshots propagate dependency keys without reading disconnected files" {
+    provide { std.sys.MemFs } {
+        let session = fixture_session()?
+        let declarations = declared_tests()
+        declarations.push(check_target("//unused:test", "not-present.ts"))
+        let query = targets.graph.Selection { patterns: ["//pkg:test", "//:standalone", "//:right"] }
+        let baseline = session.plan_graph(declarations, query)?
+        assert baseline.roots == ["//pkg:test", "//:standalone", "//:right"] && baseline.patterns == query.patterns
+        assert baseline.targets.len() == 5
+        assert baseline.targets[0].label == "//:base" && baseline.targets[1].label == "//:right"
+        assert baseline.targets[2].label == "//:left" && baseline.targets[3].label == "//pkg:test"
+        assert baseline.targets[3].dependencies == ["//:right", "//:left"]
+        assert baseline.targets[4].label == "//:standalone"
+        let shuffled = declarations.clone()
+        shuffled.reverse()
+        assert std.json.encode(session.plan_graph(shuffled, query)?) == std.json.encode(baseline)
+        let changed = declarations.clone()
+        changed[0].dependencies.reverse()
+        let reordered = session.plan_graph(changed, query)?
+        assert reordered.targets[3].key != baseline.targets[3].key
+        assert reordered.targets[2].key == baseline.targets[1].key
+        std.sys.Fs.write("/work/base.ts", b"updated")?
+        let next = session.plan_graph(declarations, query)?
+        for i in 0..4 { assert baseline.targets[i].key != next.targets[i].key }
+        assert baseline.targets[4].key == next.targets[4].key
+        // Invalid, unselected declarations still refuse before any I/O.
+        declarations[5].dependencies.push("//:absent")
+        std.sys.Fs.remove("/work/base.ts")?
+        let refused = try {
+            let _ = session.plan_graph(declarations, query)?
+            false
+        } catch {
+            Refused { message } => message.contains("//:absent"),
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+priv fn receipt_for_test() -> Receipt {
+    Receipt { dirty: false, revision: "fixture", cache_enabled: true }
+}
+
+test "a failed prerequisite suppresses cached consumer passes and leaves independent work runnable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let session = fixture_session()?
+        let planned = compile(declared_tests(), .None)?
+        let rows = snapshot(session, planned.tests)?
+        assert rows.len() == 5 && rows[0].target.label == "//:base" && rows[3].target.label == "//pkg:test"
+        // A consumer's matching success record still cannot bypass a red edge.
+        std.sys.Fs.make_dir_all("/cache")?
+        for i in 1..4 {
+            std.sys.Fs.write(cache_path("/cache", rows[i]), std.bytes.of_str(success(rows[i])))?
+        }
+        let receipt = receipt_for_test()
+        dispatch(rows, .Some("/cache"), mut receipt, 0, |row| {
+            assert row.target.label == "//:base" || row.target.label == "//:standalone"
+            if row.target.label == "//:base" { 1u8 } else { 0u8 }
+        })
+        assert !complete(receipt, rows.len()) && receipt.first_failure_ms == .Some(0.0)
+        assert receipt.counts.failed == 1 && receipt.counts.ran == 1 && receipt.counts.hit == 0
+        assert receipt.counts.skipped == 3 && receipt.results[3].blocked_by == .Some("//:right")
+        assert receipt.results[1].blocked_by == .Some("//:base") && receipt.results[2].blocked_by == .Some("//:base")
+        assert receipt.results[3].status == "skipped" && receipt.results[3].verdict == "skip"
+        assert receipt.results[4].status == "ran"
+        let retry = receipt_for_test()
+        dispatch(rows, .Some("/cache"), mut retry, 0, |row| {
+            assert row.target.label == "//:base" || row.target.label == "//:standalone"
+            0u8
+        })
+        assert complete(retry, rows.len()) && retry.counts.hit == 3 && retry.counts.ran == 2
+        retry.stale = true
+        assert !complete(retry, rows.len()) && !complete(receipt_for_test(), 0)
+    }
+}
+
+priv fn planned(label: str, key: str, dependencies: Vec<str> = []) -> PlannedTarget {
+    PlannedTarget { label: label.clone(), key: key.clone(), dependencies: dependencies.clone(), cacheable: false }
+}
+
+// build-cli/test/MergePlans.test.ts at ab9230be.
+test "lint wins either merge order and discarded build dependencies never return" {
+    for build_first in [true, false] {
+        let build = Plan { verb: "build", roots: ["//:root"], warnings: ["warning"], targets: [
+            planned("//:build-only", "build-dependency"), planned("//:root", "build-root", ["//:build-only"]),
+        ] }
+        let lint = Plan { verb: "lint", roots: ["//:root"], warnings: ["warning"], targets: [
+            planned("//:lint-only", "lint-dependency"), planned("//:root", "lint-root", ["//:lint-only"]),
+        ] }
+        let selected: Vec<Plan> = if build_first { [move build, move lint] } else { [move lint, move build] }
+        let merged = merge_plans(selected)?
+        assert merged.roots == ["//:root"] && merged.targets.len() == 2
+        assert merged.targets[0].label == "//:lint-only" && merged.targets[1].key == "lint-root"
+        assert merged.edges == [targets.graph.Edge { from: "//:lint-only", to: "//:root" }]
+        assert merged.warnings == ["warning"]
+    }
+    let common = Plan { verb: "build", roots: ["//:root"], warnings: ["warning"], targets: [planned("//:root", "same")] }
+    let shared = common.clone()
+    shared.verb = "test"
+    let merged = merge_plans([common.clone(), shared.clone()])?
+    assert merged.targets.len() == 1 && merged.warnings.len() == 1
+    shared.targets[0].key = "different"
+    assert (try merge_plans([common.clone(), shared.clone()])) is .Err(e) && e.message.contains("incompatible execution views")
+    shared.targets[0].key = "same"
+    shared.targets[0].dependencies.push("//:unbound")
+    assert (try merge_plans([common.clone(), shared.clone()])) is .Err(e) && e.message.contains("same key")
+}
+
+test "a selected merge cannot hide a missing action, dependency cycle or duplicate label" {
+    let a = Plan { verb: "lint", roots: ["//:a"], targets: [planned("//:a", "a", ["//:b"])] }
+    let b = Plan { verb: "build", roots: ["//:b"], targets: [planned("//:b", "b", ["//:a"])] }
+    assert (try merge_plans([a.clone()])) is .Err(e) &&
+        e.message == "merged plan depends on missing target //:b"
+    assert (try merge_plans([a.clone(), b.clone()])) is .Err(e) &&
+        e.message == "merged dependency cycle reaches //:a"
+    a.targets.push(planned("//:a", "a"))
+    assert (try merge_plans([move a])) is .Err(e) && e.message.contains("Duplicate target")
+    assert (try merge_plans([])) is .Err(e) && e.message == "no targets selected"
+}
