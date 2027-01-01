@@ -37,7 +37,7 @@ Open [the offline selection report](docs/opencode.md#review-a-bun-selection) to 
 
 ## Check OpenCode’s Blood package
 
-In a trusted OpenCode repository, preview the impact on the pure `ai` library. Add `--run` to execute **every** test in that package with the native guard.
+For OpenCode [#78032 and #78038](docs/opencode.md#check-the-httpclient-library), prepare a Blood package cache and add `--http-cache ABSOLUTE_DIR` when collecting the report. For the earlier zero-dependency `ai` library, run these commands from a trusted OpenCode repository. Add `--run` to execute **every** test in that package with the native guard.
 
 ```sh
 "$BLOODY_CI" opencode blood --base HEAD^1
@@ -936,7 +936,7 @@ The Lean 4.35.0 proof models `reserve` in `packages/core/src/catalog.blood`. Eac
 
 `CodeModeBounds.lean` models `room_for` and `remaining` in the Code Mode transport. The host fixture checks the full container argv, unavailable isolation, the output boundary, and watchdog cleanup after a client dies. The Linux gVisor fixture compiles and runs real Blood programs and checks the applied container policy, compilation and runtime failures, output overflow, termination, and cleanup after client death.
 
-The workflow sanitizer test suppresses three Blood 0.0.19 runtime allocation sites in the scheduler and Linux telemetry. The scheduler sites also appeared with LeakSanitizer explicitly enabled on macOS. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
+The workflow sanitizer test on Blood 0.0.30 retains three suppressions for allocation sites first observed on 0.0.19 in the scheduler and Linux telemetry. The scheduler sites also appeared with LeakSanitizer explicitly enabled on macOS. Smithers allocation checks stay enabled. Remove the suppressions when the pinned runtime passes the check without them. [Original LeakSanitizer report](https://github.com/smithersai/smithers-blood/actions/runs/51499644700)
 
 `test/run_create_upstream.ts` applies the complete pinned JavaScript engine-store migration set to a temporary database. It verifies creation, cancellation, claim and activation, ownership takeover and recovery, step attempt persistence, checkpoint publication, and journal retries across compaction by both writers. It also covers lease renewal and acknowledgement over a JavaScript-owned run and replay from a checkpoint. Run this from a checkout of Smithers `22e35152` with its pinned dependencies installed.
 
@@ -950,4 +950,4 @@ For journal and rewind queries, read the recorded `lineageId` from event metadat
 
 ## Switching from Smithers JS
 
-Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, in-process journal subscriptions and projections, and the full agent catalog remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. Blood 0.0.19 is pre-alpha. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Before considering a switch, the Blood CLI needs to run the same workflows against representative Smithers projects, with compatible outputs, durable state, interruption, retries, and recovery. The compiled Blood action runner now executes and resumes dependency graphs, with the build-summary workflow as an end-to-end fixture. Full workflow semantics, Remote Control, in-process journal subscriptions and projections, and the full agent catalog remain open. Linux and macOS verification, a reversible migration rehearsal, and an independent Fable review of the release candidate are part of that decision. The workspace pins the pre-alpha Blood 0.0.30 toolchain. Live authenticated transports will need a production-approved TLS implementation. [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.30)

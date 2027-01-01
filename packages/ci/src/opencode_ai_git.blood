@@ -60,7 +60,7 @@ priv fn allowed_path(name: str) -> bool {
 
 // git ls-tree -rz. Inspect the mode before opening a single object.
 // Paths are decoded relative to the package, with no implicit checkout.
-priv fn parse_blobs(raw: str) -> Vec<Blob> fails { ci.Error } {
+priv fn parse_blobs(raw: str, http: bool = false) -> Vec<Blob> fails { ci.Error } {
     let result: Vec<Blob> = []
     let names = Set.new<str>()
     if !raw.is_empty() && !raw.ends_with("\0") { fail unsupported() }
@@ -72,17 +72,19 @@ priv fn parse_blobs(raw: str) -> Vec<Blob> fails { ci.Error } {
         }
         let oid = pair[0][12..].clone()
         let name = pair[1][ai_root.len()+1..].clone()
-        if !object_id(oid) || !allowed_path(name) || !names.insert(name.clone()) ||
-            result.len() >= ai_sources + 1 { fail unsupported() }
+        let lock = http && name == "package.lock"
+        if !object_id(oid) || !(lock || allowed_path(name)) || !names.insert(name.clone()) ||
+            result.len() >= ai_sources + (if http { 2u64 } else { 1u64 }) { fail unsupported() }
         result.push(Blob { name: move name, oid: move oid })
     }
     move result
 }
 
-priv fn tree(oid: str) -> Vec<Blob> needs { std.sys.Process } fails { ci.Error, std.sys.IoError } {
-    let raw = git_read(["ls-tree", "-r", "-z", "--full-tree", oid.clone(), "--",
-        "$ai_root/package.blood", "$ai_root/src"], 1048576)?
-    parse_blobs(raw)?
+priv fn tree(oid: str, http: bool) -> Vec<Blob> needs { std.sys.Process } fails { ci.Error, std.sys.IoError } {
+    let args: Vec<str> = ["ls-tree", "-r", "-z", "--full-tree", oid.clone(), "--",
+        "$ai_root/package.blood", "$ai_root/src"]
+    if http { args.push("$ai_root/package.lock") }
+    parse_blobs(git_read(args, 1048576)?, http)?
 }
 
 priv fn source_changes(before: Vec<Blob>, after: Vec<Blob>) -> Vec<str> {
@@ -99,21 +101,36 @@ priv fn source_changes(before: Vec<Blob>, after: Vec<Blob>) -> Vec<str> {
     move changed
 }
 
-priv fn stage(directory: str, entries: Vec<Blob>) needs { std.sys.Process, std.sys.Fs }
+priv fn stage(directory: str, entries: Vec<Blob>, http: bool) -> u64 needs { std.sys.Process, std.sys.Fs }
     fails { ci.Error, std.sys.IoError } {
-    if entries.len() < 2 || !(entries.any { item => item.name == "package.blood" }) { fail unsupported() }
+    let metadata = if http { 2u64 } else { 1u64 }
+    if http && !(entries.any { item => item.name == "package.lock" }) {
+        fail ci.Error { message: "The http.Client profile requires the reviewed package.lock." }
+    }
+    if entries.len() <= metadata || !(entries.any { item => item.name == "package.blood" }) { fail unsupported() }
     let total = 0u64
     for entry in entries {
         let body = git_read(["cat-file", "blob", entry.oid.clone()], ai_file_limit)?
         total += body.len()
         if total > ai_total_limit || body.contains("\0") { fail unsupported() }
-        if entry.name == "package.blood" && !approved_ai_manifest(body) {
-            fail ci.Error { message: "The ai package manifest has changed. Review it against AI.config.blood before running." }
+        if entry.name == "package.blood" {
+            if ci.chain.digest(body) == http_manifest_sha {
+                if !http {
+                    fail ci.Error { message: "This ai manifest uses http.Client. Supply --http-cache ABSOLUTE_DIR with a prepared Blood 0.0.30 package cache." }
+                }
+            } else if http || !approved_ai_manifest(body) {
+                fail ci.Error { message: "The ai package manifest does not match the selected profile in AI.config.blood." }
+            }
+        }
+        if entry.name == "package.lock" && ci.chain.digest(body) != http_lock_sha {
+            fail ci.Error { message: "The ai package.lock does not match the reviewed http.Client dependencies." }
         }
         let dest = std.path.join(directory, entry.name)
         let .Some(parent) = std.path.parent_view(dest) else { fail unsupported() }
         std.sys.Fs.make_dir_all(parent)?
         std.sys.Fs.write(dest, std.bytes.of_str(body))?
     }
-    std.sys.Fs.write("$directory/workspace.blood", std.bytes.of_str(ai_workspace))?
+    let config = if http { http_workspace() } else { ai_workspace }
+    std.sys.Fs.write("$directory/workspace.blood", std.bytes.of_str(config))?
+    entries.len() - metadata
 }

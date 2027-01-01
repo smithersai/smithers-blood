@@ -86,7 +86,7 @@ Both installed commands support [typed chains](../chain/cli/README.md). Supply a
 
 ## Inspect an OpenCode Blood run
 
-Use a saved [OpenCode ai report](../../docs/opencode.md#check-the-pure-ai-package). The tools for Blood operate on individual test names. The Bun tools above operate on files. The host selects the tools from the validated report.
+Use a saved [OpenCode ai report](../../docs/opencode.md#check-the-pure-ai-package). For the [http.Client profile](../../docs/opencode.md#check-the-httpclient-library), supply the package cache only when producing the original report. The offline reader accepts a changed `package.lock` only with a lock digest and conservative selection. Neither manifest nor lock counts toward the source file total. The tools for Blood operate on individual test names. The Bun tools above operate on files. The host selects the tools from the validated report.
 
 ```sh
 smithers-ci opencode blood --base HEAD^1 > ai.json

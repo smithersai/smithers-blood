@@ -17,6 +17,8 @@ The reference is the [Smithers file command at 6f2a69c](https://github.com/smith
 | `S.Workspace`, `S.Cache`, `S.Runtime.Bun`, `S.PackageManager.BunPackages`, `S.Npm.NodeModules`, `S.Host`, `S.Sandboxes`, `S.Sandbox.None` | [smithers.build.open](../packages/build/src/host.blood) and [workspace config](../packages/build-cli/src/WORKSPACE.config.blood) | Identify the workspace, host tooling, dependency inputs, local cache, execution isolation and runtime |
 | `S.Package`, `S.Bun.Test`, `S.file` | [targets.bun.Test](../packages/targets/src/bun.blood), [package config](../packages/build-cli/src/PACKAGE.config.blood) and [Session.plan/run](../packages/build/src/build.blood) | Eight explicit source and test file pairs, `--only-failures` and a distinct result key for each pair |
 
+The mapping above describes the OpenCode wrapper. In this build, `predict bun` and `opencode` both use its model, package scripts and explicit base. The generic upstream command also supported an omitted model, a default base and other script policies.
+
 The original portable wrapper never imported `@smthrs/flows` directly. The Blood runner uses the [flows](../packages/flows) package for the two execution phases. Jest, offline model training, web artifact restoration and the historical job simulator are separate from this Bun command.
 
 The [scanner](../packages/ci/src/graph_lexer.blood) reads JavaScript and TypeScript without evaluating source. It decodes escapes in literal module paths, skips comments, distinguishes common type-only imports, and follows calls inside template expressions. The [fixtures](../packages/ci/src/graph_lexer_tests.blood) exercise regexes, Unicode line boundaries, incomplete edits and cache reuse. Scanner changes invalidate older syntax indexes automatically. Computed paths, shadowed loader names and complex type contexts can still produce missing or extra edges. Run an audit before relying on a skip.
@@ -122,7 +124,7 @@ smithers-ci opencode blood --base HEAD^1 --run > native.json
 
 For a shallow checkout, omit `--base` to treat the complete package as changed. `--at-ms N` fixes the scoring time. The profile reads the OIDs for HEAD and the base once and compares the two committed trees by name and object ID. A rename includes both paths. Local edits, other packages, bootstrap scripts and optional adapters stay outside this workspace.
 
-[AI.config.blood](../packages/ci/src/AI.config.blood) pins a one-package workspace and recognizes the source manifest at [OpenCode 2ecef5d1](https://github.com/anomalyco/opencode/tree/2ecef5d18eee1d76602b6d5452fb870bbe7b99cc/packages/ai-blood) and its minimal equivalent. A changed manifest needs a policy review. The gate accepts at most 1,024 plain source files under `src`, each at most 2 MiB, and 32 MiB total including the manifest. It rejects symbolic links, nested manifests and unsupported path names. OpenCode's full AI workspace pins Blood 0.0.26. This profile exercises the zero-dependency library on the Smithers toolchain.
+[AI.config.blood](../packages/ci/src/AI.config.blood) pins a one-package workspace and recognizes the source manifest at [OpenCode 2ecef5d1](https://github.com/anomalyco/opencode/tree/2ecef5d18eee1d76602b6d5452fb870bbe7b99cc/packages/ai-blood) and its minimal equivalent. A changed manifest needs a policy review. The gate accepts at most 1,024 plain source files under `src`, each at most 2 MiB, and 32 MiB total including the manifest. It rejects symbolic links, nested manifests and unsupported path names. The full AI workspace at that revision pinned Blood 0.0.26. This profile exercises the zero-dependency library on the Smithers toolchain.
 
 | Output | Interpretation |
 | --- | --- |
@@ -136,6 +138,31 @@ A preview or complete pass exits **0**. An observed test failure exits **1** and
 At `2ecef5d1`, the profile checked 62 source files and all 465 tests passed under the native guard. A separate [compiler experiment](../packages/blood/README.md) treated `src/agent_loop.blood` as changed. Six tests were reachable at depth one. All 459 others remained eligible. Seven independent VM traces left the 465 scores unchanged.
 
 To exercise the CLI with a small local fixture, run `python3 -B test/opencode_ai_e2e.py dist/smithers-ci` from this repository. The test commits a regression, checks that the failing test is named, and verifies checkout preservation, policy refusal and cleanup.
+
+### Check the http.Client library
+
+OpenCode [#78032](https://github.com/anomalyco/opencode/pull/78032) moved the library to Blood 0.0.30 with a first-party HTTP client. [#78038](https://github.com/anomalyco/opencode/pull/78038) uses the same package manifest and lock. Both revisions require an explicit cache. The original zero-dependency profile still works without one.
+
+Use a trusted checkout and the matching Blood toolchain. The following preparation step downloads the five locked first-party dependencies. Use a separate cache outside the checkout. The preview and run then use `--frozen`, `BLOOD_OFFLINE=1` and the specified cache. The adapter ignores any inherited package cache and never invokes a package fetch.
+
+```sh
+set -eu
+cache="$(mktemp -d)"
+(cd packages/ai-blood && BLOOD_PKG_CACHE="$cache" blood pkg fetch)
+smithers-ci opencode blood --http-cache "$cache" --base HEAD^1 > ../preview.json
+smithers-ci opencode blood --http-cache "$cache" --base HEAD^1 --run > ../native.json
+smithers-ci opencode blood render --pr 78038 < ../native.json > ../tests.html
+```
+
+Use `--pr 78038` only when labeling that revision. Keep the prepared cache for later runs or delete it when finished. The compiler reads the reviewed grants from [AI.config.blood](../packages/ci/src/AI.config.blood). It receives the committed library source, the exact package manifest and the lock for `http`, `html`, `schedule`, `tls` and `tls.io`. The command rejects even a whitespace change to either metadata file. It ignores repository workspace directives, bench and replay packages and installer scripts. The HTTP library declares capabilities including networking and processes. Offline dependency resolution does not sandbox native tests. Use a separate OS sandbox for untrusted sources.
+
+The JSON includes `opencode.packageLockSha256`. A lock change forces conservative selection and appears in the changed paths. The source count excludes both metadata files. A run on [486ea721](https://github.com/anomalyco/opencode/commit/486ea721375b81f136a256a185ee8fe2016a62ed) covered 67 source files and executed all 483 tests. Of these, 23 were in edited files, 31 were reachable by one or two edges, and 429 were retained. This is a library test, independent of the upstream benchmark, replay and recording checks.
+
+Run the [installed CLI test](../test/opencode_http_e2e.py) from the Bloody Smithers root. It reads only the two pinned metadata files from the supplied directory. Its temporary repository checks an offline preview, a lock-only change, a full guarded run, both renders and rejection of inconsistent inputs.
+
+```sh
+python3 -B test/opencode_http_e2e.py dist/smithers-ci "$OPENCODE/packages/ai-blood" "$cache"
+```
 
 ### Reproduce the change against the parent
 
