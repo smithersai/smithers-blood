@@ -46,3 +46,9 @@ python3 test/wire_e2e.py dist/smithers-ci
 ```
 
 The installed test checks independently computed digests for the catalog and every named schema. To compare directly with a source tree that includes the matching Smithers factory and test fixtures, run `bun --no-install --no-env-file packages/ci/api/test/compare.ts dist/smithers-ci /path/to/smithers/packages/ci`. It compares the exported objects and complete diagnostic arrays, including invalid input, read results and events.
+
+## Drive an MCP session
+
+Start with `mcp.Options` and a [line reader](src/mcp_lines.blood). The default grant is read-only. Pass each byte chunk to `push_bytes` and each completed line to [receive](src/mcp.blood). Write a `Reply` once with a trailing newline. A `Silent` result has no response. On `Dispatch`, run only the validated method and input on the call and return the same call with its outcome to `finish`. It validates host output and preserves notification semantics.
+
+Frames default to 1 MiB. The reader discards an oversized frame through its newline and resumes on the next one. [Partition tests](src/mcp_tests.blood) cover UTF-8 split inside a character, malformed text, duplicate keys and bounded buffering. [Reference cases](src/mcp_oracle_tests.blood) pin negotiation, discovery pages for three grant sets, resource routing and errors. The host owns the transport, identity and grant policy.

@@ -1,0 +1,99 @@
+namespace ci.local.view;
+
+priv fn eligibility_of(input: ViewInput) -> ci.factory.Eligibility {
+    ci.factory.eligibility(ci.factory.EligibilityInput {
+        preferences: input.settings.preferences.clone(), stage: .Unsafe, frontier: [], psi: 0.0,
+        model_valid: true, model_stale: false, active_incident: input.state.incident.is_some(),
+        kill_switch: false, stratum_certified: true,
+    })
+}
+
+priv fn proof_for(input: ViewInput, oid: str) -> Option<ci.factory.projection.Proof> fails { Error } {
+    let proof = input.proofs.get_cloned_str(oid)
+    if proof is .Some(item) && (item.oid != oid || item.epoch != input.state.epoch) { fail Error.InvalidProof }
+    move proof
+}
+
+// The line status consumes spine presence, never entries or decision contents.
+priv fn status_state(state: State) -> ci.factory.projection.CoreState {
+    let spine: Vec<ci.factory.projection.Record> = []
+    if !state.spine.is_empty() { spine.push(ci.factory.projection.Record {}) }
+    ci.factory.projection.CoreState {
+        repo: state.repo.clone(), line: state.line.clone(), epoch: state.epoch, spine,
+        unsafe_head: state.unsafe_head.clone(), safe_head: state.safe_head.clone(), head_lock: state.head_lock.clone(),
+        incident: state.incident, held: state.held.clone(),
+    }
+}
+
+priv fn next_audit(input: ViewInput) -> Option<i64> fails { Error } {
+    let .Some(at) = input.attached_at else { return .None }
+    let hours = input.settings.preferences.cold_hours
+    if hours < 1 || hours > 168 { fail Error.InvalidSettings }
+    if at < 0 || at > ci.factory.time.maximum_ms { fail Error.InvalidTime }
+    .Some(at + hours.to_i64() * 3600000)
+}
+
+priv fn local_pace(input: ViewInput, eligibility: ci.factory.Eligibility)
+    -> ci.factory.projection.Pace fails { Error, ci.factory.time.RangeError } {
+    let settings = input.settings.preferences
+    if input.now < 0 || input.now > ci.factory.time.maximum_ms { fail Error.InvalidTime }
+    let mode = ci.factory.schedule.next_mode(ci.factory.schedule.ModeState {}, ci.factory.schedule.ModeInput {
+        preferences: settings.clone(), eligible: eligibility.omit, repair_active: input.state.incident.is_some(),
+        review_available: false, ready: 0, pressure: 0.0, now: input.now.to_u64(), tick_ms: 1000,
+    })
+    let usage = try { ci.factory.budget.usage(ci.factory.budget.empty_ledger(), input.now, settings.budget_minutes)? }
+        catch { _ => fail Error.InvalidSettings }
+    ci.factory.projection.pace_view(ci.factory.projection.PaceInput {
+        mode, eligibility: eligibility.clone(), usage, budget_minutes: settings.budget_minutes,
+        ready: 0, model: .None, next_audit: next_audit(input)?,
+    })?
+}
+
+priv fn cache_health(input: ViewInput) -> ci.factory.cache_control.CacheHealth {
+    if input.cache is .Some(ledger) { return ci.factory.cache_control.health(ledger, [], [], input.now) }
+    ci.factory.cache_control.CacheHealth { bazel_hit_rate_bps: .None, catastrophic24h: 0,
+        agent_fixes24h: 0, active_silences: 0, pending_investigations: 0 }
+}
+
+priv fn wire<T: std.Json>(kind: str, value: T) -> std.json.Value fails { Error } {
+    let text = std.json.encode(value)
+    if !ci.api.validate_body(kind, text).is_empty() { fail Error.InvalidWire }
+    try { std.json.Value.parse(text)? } catch { _ => fail Error.InvalidWire }
+}
+
+priv fn local_status(input: ViewInput, eligibility: ci.factory.Eligibility)
+    -> std.json.Value fails { Error, ci.factory.time.RangeError } {
+    let safe_proof: Option<ci.factory.projection.Proof> = if input.state.safe_head is .Some(anchor) { proof_for(input, anchor.oid)? } else { .None }
+    let status = ci.factory.projection.status_view(status_state(input.state), ci.factory.projection.StatusFacts {
+        rev: input.settings.rev, seq: 0, scopes: [], detached: input.detached, offline: false, sync: input.sync.clone(),
+        safe_proof, github: ci.factory.projection.provider_view(ci.factory.settlement.local_settlement(), .None)?,
+        lock_since: .None, pace: local_pace(input, eligibility)?, cache_health: cache_health(input),
+        blockers: input.blockers.clone(), updated_at: input.updated_at,
+    })?
+    // Validate the complete response before removing fields injected by
+    // commands.read from the authenticated principal and event snapshot.
+    let .Object { keys, values } = wire("Status", status)? else { fail Error.InvalidWire }
+    let rest = std.json.object()
+    for i in 0u64..keys.len() {
+        if keys[i] is "rev" | "seq" | "scopes" { continue }
+        rest.push(keys[i], values[i])
+    }
+    rest.finish()
+}
+
+/// Project one committed snapshot. Missing decisions suppress only their
+/// revisions. The status still describes the full line.
+pub fn view_of(input: ViewInput) -> ci.factory.commands.View fails { Error } {
+    let eligibility = eligibility_of(input)
+    let status = try { local_status(input, eligibility)? } catch {
+        ci.factory.time.RangeError {} => fail Error.InvalidTime,
+        other => fail other,
+    }
+    let revisions: Vec<std.json.Value> = []
+    for entry in input.state.spine {
+        let .Some(record) = input.decisions.get_cloned_str(entry.oid) else { continue }
+        let revision = revision_of(input, entry, record, eligibility)?
+        revisions.push(revision_snapshot(move revision)?)
+    }
+    ci.factory.commands.View { status, revisions }
+}

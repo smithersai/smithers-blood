@@ -17,3 +17,9 @@ The store keeps public preferences and the hint column separate. Only the public
 The first portable migration uses the same eight table names and SQL statements as Smithers. `l2_factory_local_cursor` preserves the last sequence when pruning removes the final event. Legacy readers derive their cursor from the remaining events and cannot recover an empty log's former position. Historical data already lost by such a reader cannot be reconstructed here.
 
 Run the native tests with `blood test --guard --engine native --all-reaching packages/ci/local/src/`. The [SQLite cases](src/store_tests.blood) exercise reopen, two concurrent connections, rollback, stale writes, expiry, malformed storage and cursor retention. [The exchange test](src/exchange_tests.blood) recovers a settled operation after reopening, checks redaction and clears private guidance. [Schema tests](../factory/src/schema_tests.blood) compare the portable SQL to the reference digest.
+
+## Project a consistent view
+
+Build [ViewInput](src/view_model.blood) from one committed snapshot, its recorded decisions and actual attempts. [view_of](src/view.blood) checks proof identity against the snapshot and keeps unmeasured checks pending. A proof summary alone cannot establish an attempt's time, outcome or output.
+
+The projection keeps all checks for cursor-based inspection. A check beyond the first hundred can block the revision and remains individually readable. [View tests](src/view_tests.blood) exercise the second page, invalid times, proof mismatches, missing signals, history and an aggregate proof with no attempt records.

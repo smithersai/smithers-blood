@@ -20,3 +20,11 @@ The Blood package `ci.chain` has no host capabilities. A host owns identity chec
 An adapter owns identity, safe integer ranges, uniqueness of units and outcomes, and provenance. Validate records before constructing typed inputs. No score, learned label or graph assumption is a verification receipt.
 
 The [reference cases](src/classifier_differential_tests.blood) check decision identities and full model digests. [Graph tests](src/graph_tests.blood) cover content addresses, cycles, closure, assumption scope and embedded text separators. Run `blood test --guard --engine native --all-reaching packages/ci/chain/src/`.
+
+## Verify a v4 proof
+
+Use [decode_proof](src/proof_model.blood) on the original wire text. It rejects duplicate object members even when their spellings differ by a JSON escape. Supply [complete](src/proof.blood) with an independently constructed `Current` from the active subject, plan, issuer policy, clock and admissible earlier proofs. A candidate cannot supply its own trust context.
+
+For each result, `binding_of` binds the planned unit ID, inputs and expected outputs to the observed key and outputs. Resealing a changed result alone fails the comparison. Use `denials` to report all failed predicates in order. Store `record_of` for accepted proofs so [revoke_transitive](src/proof_revocation.blood) can follow reuse across generations when a source or key is withdrawn.
+
+[Reference cases](src/proof_tests.blood) cover a twelve-unit proof, every subject field and 24 revocation closures. [Independent mutations](src/proof_mutation_tests.blood) exercise refusals even when other parts of the candidate are internally consistent.

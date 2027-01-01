@@ -1,0 +1,92 @@
+namespace ci.local.view;
+
+priv const check_limit: u64 = 100
+priv const blocker_limit: u64 = 100
+
+// Match JavaScript's UTF-16 string length while keeping the clipped value
+// valid UTF-8 if a supplementary character crosses the cut.
+priv fn clip(text: str, maximum: u64) -> str {
+    if text.len() <= maximum { return text.clone() }
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() <= maximum { return text.clone() }
+    let end = maximum - 1
+    if units[end - 1] >= 0xd800 && units[end - 1] <= 0xdbff { end -= 1 }
+    "${std.utf16.utf16_to_utf8_lossy(units.slice(0, end))}…"
+}
+
+priv fn check_of(item: ci.chain.graph.Obligation, verified: bool, move attempts: Vec<Attempt>) -> Check {
+    // A summary proof has counts, but does not identify a passing attempt
+    // for this obligation. Never manufacture a check-level success from it.
+    let passed = verified && (attempts.any { attempt => attempt.status == .Pass && attempt.evidence == .Fresh })
+    let blocked = item.blocker.value.is_some()
+    let reason = if passed { "Passed fresh in the proof" }
+        else if item.blocker.value is .Some(message) { clip(message, 512) }
+        else if verified { "No recorded passing attempt for this check" }
+        else { "Not run yet" }
+    let names = std.text.join(item.units, ", ")
+    Check {
+        id: item.id.clone(), job: clip(item.origin.job, 256), matrix: std.json.object().finish(),
+        unit: if names.is_empty() { clip(item.id, 256) } else { clip(names, 256) },
+        status: if passed { "passed_fresh" } else if blocked { "blocked" } else { "pending" },
+        reason, duration_ms: .None, output: .None, source: clip(item.origin.source, 256),
+        evidence: if passed { .Fresh } else { .None }, attempts,
+    }
+}
+
+priv fn revision_of(input: ViewInput, entry: SpineEntry, record: DecisionRecord, eligibility: ci.factory.Eligibility)
+    -> Revision fails { Error } {
+    let proof = proof_for(input, entry.oid)?
+    let required = ci.chain.obligations.required_of(entry.obligations)
+    let verification = if proof.is_some() { "verified" }
+        else if input.state.verifying is .Some(target) && target.oid == entry.oid { "running" }
+        else { "not_requested" }
+    let counts = if proof is .Some(value) { value.counts } else {
+        ci.factory.projection.Counts { required: required.len(), passed_fresh: 0,
+            reused: 0, failed: 0, incomplete: required.len() }
+    }
+    let attempts = input.attempts.get_cloned_str(entry.oid) ?? Map.new<str, Vec<Attempt>>()
+    let items: Vec<Check> = []
+    let blockers: Vec<ci.factory.projection.Issue> = []
+    for item in required {
+        items.push(check_of(item, proof.is_some(), attempts.get_cloned_str(item.id) ?? []))
+        // The unpaged blocker summary is bounded independently of the
+        // checks. All individual blockers remain inspectable on their page.
+        if blockers.len() < blocker_limit && item.blocker.value is .Some(reason) {
+            blockers.push(ci.factory.projection.Issue {
+                code: "blocked_check", message: clip(reason, 512), remedy: "Install what the check needs.",
+            })
+        }
+    }
+    let original_decision = try {
+        ci.factory.projection.decision_view(ci.factory.projection.DecisionFacts {
+            decision: record.decision.clone(), at: record.at, eligibility: eligibility.clone(),
+            selected: record.decision.scores.len().to_i64(), blocked: !blockers.is_empty(), held: false,
+            history: record.history,
+        })?
+    } catch { _ => fail Error.InvalidTime }
+    let checks = Checks { items, next: if required.len() > check_limit { .Some("o$check_limit") } else { .None }, as_of: 0 }
+    Revision {
+        oid: entry.oid.clone(), epoch: input.state.epoch, step_id: record.decision.step_id.clone(),
+        parents: entry.parents.clone(), original_decision, verification, proof, included_in: .None, counts,
+        checks, blockers, repair: .None, replacement: .None, reproduce_cmd: "smithers-ci verify ${entry.oid} --wait",
+    }
+}
+
+// Commands.read pages the stored items after applying the requested cursor.
+// Keep every check privately and validate bounded responses independently,
+// so a bad record on a later page cannot silently enter the snapshot.
+priv fn revision_snapshot(move revision: Revision) -> std.json.Value fails { Error } {
+    if revision.checks.items.len() <= check_limit { return wire("Revision", revision)? }
+    let all = std.mem.replace(mut revision.checks.items, [])
+    let start = 0u64
+    while start < all.len() {
+        let end = start + std.num.min(check_limit, all.len() - start)
+        revision.checks.items = all.slice(start, end)
+        revision.checks.next = if end < all.len() { .Some("o$end") } else { .None }
+        if !ci.api.validate_body("Revision", std.json.encode(revision)).is_empty() { fail Error.InvalidWire }
+        start = end
+    }
+    revision.checks.items = move all
+    revision.checks.next = .Some("o$check_limit")
+    try { std.json.Value.parse(std.json.encode(revision))? } catch { _ => fail Error.InvalidWire }
+}

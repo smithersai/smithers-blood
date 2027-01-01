@@ -1,0 +1,109 @@
+namespace ci.api.mcp;
+
+@derive(Copy)
+priv enum DecodeError { Syntax, Ambiguous }
+
+priv fn decode(json: str) -> std.json.Value fails { DecodeError } {
+    let doc = try { std.json.Doc.parse_with(json, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { _ => fail DecodeError.Syntax }
+    if !smithers.canonical.unique_members(doc.root(), 64) { fail DecodeError.Ambiguous }
+    doc.root().to_value()
+}
+
+priv fn field(object: std.json.Value, name: str) -> Option<str> {
+    let .Some(value) = object.get_view(name) else { return .None }
+    value.as_str()
+}
+
+priv fn too_large(limit: u64) -> Exchange {
+    let json = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Frame too large"}}"#
+    if json.len() > limit { return .Silent }
+    .Reply(move json)
+}
+
+// Every outbound path, including schema pages and failures with a long id,
+// passes the byte limit. A deliberately tiny limit may admit no RPC error.
+priv fn response(id: Option<std.json.Value>, member: str, limit: u64) -> Exchange {
+    let .Some(value) = id else { return .Silent }
+    let encoded = value.encode()
+    let json = "{\"jsonrpc\":\"2.0\",\"id\":$encoded,$member}"
+    if json.len() > limit { return too_large(limit) }
+    .Reply(move json)
+}
+
+priv fn rpc_error(id: Option<std.json.Value>, code: i64, message: str, limit: u64) -> Exchange {
+    response(id, "\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}", limit)
+}
+
+priv fn invalid(limit: u64) -> Exchange { rpc_error(.Some(.Null), -32600, "Invalid request", limit) }
+priv fn malformed(limit: u64) -> Exchange { rpc_error(.Some(.Null), -32700, "Parse error", limit) }
+
+priv fn result(id: Option<std.json.Value>, json: str, limit: u64) -> Exchange {
+    response(id, "\"result\":$json", limit)
+}
+
+priv fn tool_error(id: Option<std.json.Value>, json: str, limit: u64) -> Exchange {
+    let text = std.json.encode(json)
+    result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":true}", limit)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LocalError {
+    code: str, message: str, remedy: str, retryable: bool = false, request: str = "mcp", current_rev: Option<u64> = .None,
+}
+
+priv fn local_error(id: Option<std.json.Value>, code: str, message: str, remedy: str, limit: u64) -> Exchange {
+    let error = LocalError { code: code.clone(), message: message.clone(), remedy: remedy.clone() }
+    tool_error(id, std.json.encode(error), limit)
+}
+
+priv fn limited(call: Call) -> Exchange {
+    if call.uri.is_some() { return too_large(call.limit) }
+    local_error(call.id, "limited", "The result is too large.", "Narrow it with limit.", call.limit)
+}
+
+priv fn internal(call: Call) -> Exchange { rpc_error(call.id, -32603, "Internal error", call.limit) }
+
+priv fn complete(call: Call, json: str) -> Exchange {
+    if json.len() > ci.api.max_wire_bytes { return limited(call) }
+    let reply = try { decode(json)? } catch {
+        DecodeError.Syntax | DecodeError.Ambiguous => return internal(call),
+    }
+    let .Some(ok) = reply.get_view("ok") else { return internal(call) }
+    if ok.as_bool() == .Some(false) {
+        let .Some(error) = reply.get_view("error") else { return internal(call) }
+        let encoded = error.encode()
+        if !ci.api.validate_body("Error", encoded).is_empty() { return internal(call) }
+        if call.uri.is_some() {
+            let code = if field(error, "code") == .Some("missing") { -32002i64 } else { -32603i64 }
+            return rpc_error(call.id, code, field(error, "message") ?? "Internal error", call.limit)
+        }
+        return tool_error(call.id, encoded, call.limit)
+    }
+    if ok.as_bool() != .Some(true) { return internal(call) }
+    let .Some(value) = reply.get_view("value") else { return internal(call) }
+    let body = value.encode()
+    if !ci.api.validate_output(call.name, body).is_empty() {
+        if call.uri.is_some() { return internal(call) }
+        return local_error(call.id, "unknown", "The line could not be shown.", "Retry.", call.limit)
+    }
+    if body.len() > call.limit { return limited(call) }
+    let text = std.json.encode(body)
+    if call.uri is .Some(uri) {
+        let source = std.json.encode(uri)
+        let resource = "{\"contents\":[{\"uri\":$source,\"mimeType\":\"application/json\",\"text\":$text}]}"
+        return result(call.id, resource, call.limit)
+    }
+    let content = "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$body,\"isError\":false}"
+    if content.len() + 128 > call.limit { return limited(call) }
+    result(call.id, content, call.limit)
+}
+
+/// Supply the encoded command outcome. Notifications may dispatch but have
+/// no reply. A host failure or an unreadable outcome returns a generic error.
+pub fn finish(call: Call, outcome_json: str) -> Option<str> {
+    if call.id.is_none() { return .None }
+    if complete(call, outcome_json) is .Reply(json) { return .Some(move json) }
+    .None
+}

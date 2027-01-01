@@ -1,0 +1,112 @@
+namespace ci.api.mcp;
+
+// The reference accepts an all-decimal cursor or an integral JSON number.
+// Its String(cursor) conversion also admits a single-element list.
+priv fn cursor_value(cursor: std.json.Value) -> Option<u64> {
+    match cursor {
+        .Str(text) => decimal(text),
+        .Number { .. } => {
+            let .Some(n) = cursor.as_f64() else { return .None }
+            if !std.f64.is_finite(n) || n < 0.0 || n > 9007199254740991.0 || n.floor() != n { return .None }
+            .Some(n.to_u64())
+        },
+        .List(items) => if items.len() == 1 { cursor_value(items[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn list_tools(options: Options, id: Option<std.json.Value>, params: std.json.Value) -> Exchange {
+    let start: Option<u64> = if params.get_view("cursor") is .Some(value) { cursor_value(value) } else { .Some(0u64) }
+    let .Some(offset) = start else { return rpc_error(id, -32602, "Invalid cursor", options.max_frame_bytes) }
+    if offset > ci.api.methods().len() { return rpc_error(id, -32602, "Invalid cursor", options.max_frame_bytes) }
+    let tools = ci.api.tools(options.grants)
+    tool_page(options, id, tools.view_of(), offset)
+}
+
+priv fn tool_page(options: Options, id: Option<std.json.Value>, tools: [ci.api.Tool], offset: u64) -> Exchange {
+    if offset > tools.len() { return rpc_error(id, -32602, "Invalid cursor", options.max_frame_bytes) }
+    let page = "{\"tools\":["
+    let total = 0u64
+    let end = offset
+    for i in offset..tools.len() {
+        let item = std.json.encode(tools[i])
+        // Always return at least one definition when there is another page.
+        if i > offset && total + item.len() > options.page_bytes { break }
+        if i > offset { page.push(",") }
+        page.push(item)
+        total += item.len()
+        end += 1
+    }
+    if end < tools.len() { page.push("],\"nextCursor\":\"$end\"}") } else { page.push("]}") }
+    result(id, page, options.max_frame_bytes)
+}
+
+priv fn initialize(version: str) -> str {
+    let protocol = std.json.encode(protocol_version)
+    let release = std.json.encode(version)
+    let body = "{\"protocolVersion\":$protocol,"
+    body.push(r#""capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":true,"listChanged":true}},"#)
+    body.push("\"serverInfo\":{\"name\":\"smithers-ci-factory\",\"version\":$release}}")
+    move body
+}
+
+priv fn dispatch(options: Options, method: str, id: Option<std.json.Value>, params: std.json.Value) -> Exchange {
+    let limit = options.max_frame_bytes
+    if id.is_none() && method != "tools/call" && method != "resources/read" { return .Silent }
+    match method {
+        "initialize" => result(id, initialize(options.version), limit),
+        "ping" | "resources/subscribe" | "resources/unsubscribe" => result(id, "{}", limit),
+        "tools/list" => list_tools(options, id, params),
+        "tools/call" => tool(options, id, params),
+        "resources/list" => result(id, resources(false), limit),
+        "resources/templates/list" => result(id, resources(true), limit),
+        "resources/read" => resource(options, id, params),
+        _ => rpc_error(id, -32601, "Method not found", limit),
+    }
+}
+
+priv fn handle(options: Options, message: std.json.Value) -> Exchange {
+    let limit = options.max_frame_bytes
+    if field(message, "jsonrpc") != .Some("2.0") { return invalid(limit) }
+    let .Some(method) = field(message, "method") else { return invalid(limit) }
+    let id: Option<std.json.Value> = try message.get("id")
+    if id is .Some(value) {
+        if value is .Number { .. } {
+            let .Some(n) = value.as_f64() else { return invalid(limit) }
+            if !std.f64.is_finite(n) { return invalid(limit) }
+            if n.floor() == n && std.f64.abs(n) <= 9007199254740991.0 {
+                id = .Some(std.json.Value.from_i64(n.to_i64()))
+            }
+        } else if !(value is .Str { .. }) { return invalid(limit) }
+    }
+    if message.get_view("params") is .Some(params) && params is .Object { .. } {
+        return dispatch(options, method, id, params)
+    }
+    dispatch(options, method, id, std.json.object().finish())
+}
+
+/// Process one complete JSON-RPC line. Only Dispatch authorizes the host to
+/// call a public CI method. All immediate replies omit the transport newline.
+pub fn frame(options: Options, line: str) -> Exchange {
+    if line.len() > options.max_frame_bytes { return too_large(options.max_frame_bytes) }
+    let message = try { decode(line)? } catch {
+        DecodeError.Syntax => return malformed(options.max_frame_bytes),
+        DecodeError.Ambiguous => return invalid(options.max_frame_bytes),
+    }
+    handle(options, message)
+}
+
+pub fn frame_bytes(options: Options, bytes: [u8]) -> Exchange {
+    if bytes.len() > options.max_frame_bytes { return too_large(options.max_frame_bytes) }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes)
+    let .Some(line) = decoded else { return malformed(options.max_frame_bytes) }
+    frame(options, line)
+}
+
+pub fn receive(options: Options, row: Line) -> Exchange {
+    match row {
+        .Oversized => too_large(options.max_frame_bytes),
+        .Invalid => malformed(options.max_frame_bytes),
+        .Frame(line) => frame(options, line),
+    }
+}

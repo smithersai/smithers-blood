@@ -1,0 +1,140 @@
+namespace ci.api.mcp;
+
+test "factory MCP grants require exact flags and authorize only listed tools" {
+    assert local_grants() == ["read"] && grants_of([])? == local_grants(false)
+    assert grants_of(["--allow-run", "--allow-run"])? == ["read", "run"]
+    assert grants_of(["--allow-repair", "--allow-manage", "--allow-attach", "--allow-queue", "--allow-run"])? ==
+        ["read", "repair", "manage", "attach", "queue", "run"]
+    assert (try grants_of(["--allow-run", "--allow-root", "--allow-manage"])) is .Err(error) &&
+        error.unknown == "--allow-root"
+    let options = reference()
+    let sync = rpc("tools/call", r#"{"name":"ci_sync","arguments":{"key":"k","rev":0}}"#)
+    assert frame(options, sync) is .Reply(denied) && denied.contains("This needs the run grant.")
+    options.grants = local_grants(true)
+    assert frame(options, sync) is .Dispatch(call) && call.name == "sync"
+    for name in ["configure", "hint", "detach", "unsilenceCache", "attach", "retryRepair", "enqueue", "withdraw"] {
+        let request = rpc("tools/call", "{\"name\":\"ci_$name\"}")
+        assert frame(options, request) is .Reply(body) && body.contains("Ask for the grant.")
+    }
+    options.grants = []
+    assert frame(options, resource_line("settings")) is .Reply { .. }
+}
+
+test "factory MCP framing detects malformed UTF-8 and survives every multibyte split" {
+    let line = r#"{"jsonrpc":"2.0","id":"雪🩸","method":"tools/call","params":{"name":"ci_settings"}}"#
+    let stream = "$line\r\n\u{feff} \t\n{}\n"
+    let bytes = std.bytes.of_str(stream)
+    for split in 0..bytes.len() + 1 {
+        let reader = line_reader(line.len())
+        let rows = push_bytes(mut reader, bytes[..split])
+        for row in push_bytes(mut reader, bytes[split..]) { rows.push(row.clone()) }
+        assert rows.len() == 2 && rows[0] == .Frame(line.clone()) && rows[1] == .Frame("{}")
+    }
+    let corrupt: Vec<u8> = [0xff, 0x0a, 0xc0, 0x80, 0x0a, 0xe2, 0x0a, 0x7b, 0x7d, 0x0a]
+    let reader = line_reader()
+    let rows = push_bytes(mut reader, corrupt.view_of())
+    assert rows == [Line.Invalid, .Invalid, .Invalid, .Frame("{}")]
+    assert receive(reference(), rows[0]) is .Reply(bad) && bad.contains("Parse error")
+    assert frame_bytes(reference(), corrupt.view_of()) is .Reply(text) && text.contains("-32700")
+    let .Dispatch(call) = frame_bytes(reference(), std.bytes.of_str(line)) else { fail DecodeError.Syntax }
+    assert call.id is .Some(.Str(name)) && name == "雪🩸"
+    assert finish(call, settings_outcome) is .Some(reply) && reply.contains("雪🩸")
+}
+
+test "factory MCP framing drops the complete oversized line and recovers without buffering it" {
+    let reader = line_reader(16)
+    assert push(mut reader, "{\"a\":1}\r\n{\"b\"") == [Line.Frame("{\"a\":1}")]
+    assert push(mut reader, ":2}\n\n") == [Line.Frame("{\"b\":2}")]
+    assert push(mut reader, std.text.repeat("x", 20)).is_empty()
+    assert reader.discarding && reader.buffer.len() == 0
+    assert push(mut reader, "more bytes\n{\"c\":3}\n") == [Line.Oversized, .Frame("{\"c\":3}")]
+    assert push(mut reader, "🩸🩸🩸🩸\r").is_empty()
+    assert push(mut reader, "\n🩸🩸🩸🩸a\n") == [Line.Frame("🩸🩸🩸🩸"), .Oversized]
+    let zero = line_reader(0)
+    assert push(mut zero, "\r\n\n!\n") == [Line.Oversized]
+    assert receive(reference(), .Oversized) is .Reply(error) && error.contains("Frame too large")
+}
+
+test "factory MCP refuses duplicate keys at every depth before dispatch" {
+    let options = Options { version: "1", grants: ci.api.scopes() }
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"ci_settings"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping","meth\u006fd":"tools/call","params":{"name":"ci_settings"}}"#,
+        rpc("tools/call", r#"{"name":"ci_status","na\u006de":"ci_settings"}"#),
+        rpc("tools/call", r#"{"name":"ci_sync","arguments":{"key":"k","rev":0,"\u0072ev":1}}"#),
+        rpc("tools/call", r#"{"name":"ci_configure","arguments":{"key":"k","rev":0,"patch":{"coldHours":1,"coldHours":2}}}"#),
+        rpc("tools/call", r#"{"name":"ci_settings","padding":[{"a":0,"\u0061":1}]}"#),
+    ] {
+        assert frame(options, line) is .Reply(body) && body.contains("-32600")
+    }
+    assert frame(options, rpc("tools/call", r#"{"name":"ci_settings","arguments":null}"#)) is .Dispatch { .. }
+    assert frame(options, rpc("tools/call", r#"{"name":"ci_hint","arguments":{"key":"h","rev":0,"text":"\ud800"}}"#))
+        is .Reply { .. }
+}
+
+test "factory MCP suppresses notification responses and rejects unchecked host replies" {
+    let options = reference()
+    assert frame(options, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .Silent
+    assert frame(options, r#"{"jsonrpc":"2.0","method":"tools/list","params":[]}"#) is .Silent
+    let notification = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"ci_settings"}}"#
+    assert frame(options, notification) is .Dispatch(call) && call.id.is_none() && finish(call, settings_outcome).is_none()
+    for method in ["ping", "resources/subscribe", "resources/unsubscribe"] {
+        assert answer(options, rpc(method)) == r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+    }
+    let request = rpc("tools/call", r#"{"name":"ci_settings"}"#)
+    assert answer(options, request, r#"{"ok":true,"value":{"version":2}}"#).contains("The line could not be shown.")
+    assert answer(options, resource_line("settings"), r#"{"ok":true,"value":{"version":2}}"#).contains("-32603")
+    for bad in ["", "{}", r#"{"ok":true,"ok":false}"#, r#"{"ok":false,"error":{"message":"private"}}"#] {
+        let response = answer(options, request, bad)
+        assert response.contains("-32603") && !response.contains("private")
+    }
+    assert answer(options, request, missing_outcome).contains(r#""isError":true"#)
+    assert answer(options, resource_line("operations/op_404"), missing_outcome).contains("-32002")
+    let unavailable = missing_outcome.replace("missing", "unavailable")
+    assert answer(options, resource_line("status"), unavailable).contains("-32603")
+}
+
+test "factory MCP bounds every byte of discovery, success and error frames" {
+    let options = reference()
+    options.max_frame_bytes = 400
+    let request = rpc("tools/call", r#"{"name":"ci_settings"}"#)
+    let response = answer(options, request, settings_outcome)
+    assert response.contains("The result is too large.") && response.len() <= 400
+    let huge = std.text.repeat("雪", 140)
+    let long_id = std.text.repeat("a", 292)
+    let echo = "{\"jsonrpc\":\"2.0\",\"id\":\"$long_id\",\"method\":\"initialize\"}"
+    for line in [rpc("resources/list"), rpc("resources/templates/list"), huge, echo] {
+        let reply = answer(options, line)
+        assert reply.contains("Frame too large") && reply.len() <= options.max_frame_bytes
+    }
+    options.max_frame_bytes = 260
+    let resource = answer(options, resource_line("settings"), settings_outcome)
+    assert resource.contains("Frame too large") && resource.len() <= 260
+    options.max_frame_bytes = 16
+    assert frame(options, "{") is .Silent && frame(options, request) is .Silent
+}
+
+test "factory MCP generated line partitions preserve order and memory bounds" (seed: u64, mut tape: std.Tape) {
+    let samples = ["{}", "🐚", "雪雪雪", "", " \t", "0123456789", "🩸💧", "ab", "too-long-line"]
+    let limit = tape.pick(12)
+    let reader = line_reader(limit)
+    let wire = std.bytes.Bytes.new()
+    let expected: Vec<Line> = []
+    for i in 0..tape.pick(20) + 1 {
+        let sample = samples[tape.pick(samples.len())]
+        wire.push_str(sample)
+        if tape.pick(2) == 0 { wire.push_byte(13) }
+        wire.push_byte(10)
+        if sample.len() > limit { expected.push(.Oversized) }
+        else if !sample.trim().is_empty() { expected.push(.Frame(sample.clone())) }
+    }
+    let actual: Vec<Line> = []
+    let i = 0u64
+    while i < wire.len() {
+        let end = std.num.min(wire.len(), i + 1 + tape.pick(12))
+        for row in push_bytes(mut reader, wire.view_range(i, end)) { actual.push(row.clone()) }
+        assert reader.buffer.len() <= limit + 1
+        i = end
+    }
+    assert actual == expected && reader.buffer.len() == 0 && !reader.discarding
+}
