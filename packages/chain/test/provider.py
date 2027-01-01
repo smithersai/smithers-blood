@@ -29,9 +29,9 @@ def build(root):
     ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "chain" },
-        Dep { name: "chain.codemode", caps: [.Env, .Process] },
+        Dep { name: "chain.codemode" },
         Dep { name: "chain.sqlite", caps: [.Fs], allow_ffi: true },
-        Dep { name: "codemode", caps: [.Env, .Process] },
+        Dep { name: "codemode" },
         Dep { name: "database", allow_ffi: true },
         Dep { name: "capability" },
         Dep { name: "canonical" }

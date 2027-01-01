@@ -97,6 +97,31 @@ Use `codemode.project_plan(json)` for the validated projection without executing
 
 For an alternate provider, check `request.report.suite` first. Use its optional `base` and native counts, `codemode.tests(report, offset, limit)` and `codemode.test_for(report, target)`. The file-only `selected` helper returns `WrongReport` for these inputs.
 
+## Embed without host grants
+
+Use `Dep { name: "codemode" }` and, for typed queries, `Dep { name: "chain.codemode" }` in a package with `caps: []`. The following consumer uses a deterministic provider. Blood checks the returned tool and value against the report. No Bun installation, bridge or process is involved.
+
+```blood
+namespace report_reader;
+
+priv layer Offline: codemode.Runtime {
+    fn execute(request: codemode.Request) -> str fails { codemode.Error } {
+        if request.code != "return await tools.ci.summary({})" { fail codemode.Error.InvalidProgram }
+        if request.report.excluded.is_some() { fail codemode.Error.InvalidReport }
+        r#"{"ok":true,"value":{"commit":"new","base":"old","total":0,"selected":0},"toolCalls":[{"name":"ci.summary"}]}"#
+    }
+}
+
+pub fn summary() -> std.json.Value fails { codemode.Error } {
+    let input = r#"{"commit":"new","base":"old","total":0,"selected":0,"decisions":[]}"#
+    provide { Offline } { smithers.chain.ci.query(input, .Summary)? }
+}
+```
+
+To run the installed interpreter, the host must grant and supply environment and process access when providing `codemode.Runtime.Anomaly(dir)`. Applications embedding the argument parser also need `Dep { name: "codemode.cli", caps: [.Env, .Process] }`. The public call stays `codemode.cli(args)`. That function additionally needs filesystem and standard I/O services from its caller. Both shipped binaries select Anomaly by default.
+
+Run `python3 -B packages/codemode/test/consumer.py` to compile this example in isolation and confirm that wiring Anomaly into a package with no grants fails at compile time.
+
 ## Supply another provider
 
 Implement the Blood `codemode.Runtime` service in a layer and provide it around `codemode.query(report_json, source)`. Its `execute(request)` receives typed `code` and `report` fields. Existing two-argument calls omit excluded rows. A host can call `codemode.query(report_json, source, true)` to supply `report.excluded`. The field is absent on the default wire and an empty array on authorized plans without exclusions.
