@@ -43,6 +43,8 @@ Run these commands in a trusted Git checkout. The local factory records the comm
 
 Use `check --unsafe` to see the speculative decision after sync. An inspection without test execution exits 3. The head stays speculative until an authenticated runner supplies a complete proof. Local verification reports a blocked operation while that runner is unavailable. The standalone selector can run tests separately. See the [local CLI guide](packages/ci/local/CLI.md) for JSON, settings, event replay and read-only MCP.
 
+[Follow a real check through the Blood host](packages/ci/README.md). The example compares two files in a private Git repository and shows how a failure affects the safe head. The [typed client](packages/ci/api/CLIENT.md) supports all 20 factory methods and event watches.
+
 ## Write a workflow in Blood
 
 The [example application](examples/hello-flow) depends on `flows`. It declares a typed input, binds the name to an action and provides that action through an interpreter layer. It needs no database or subprocess permission.

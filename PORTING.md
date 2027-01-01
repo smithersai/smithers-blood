@@ -4,20 +4,24 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 
 ## Current additions
 
+The [CI host guide](packages/ci/README.md) follows one revision from the API to private Git and SQLite. The two-layer factory comparisons use [Smithers ab9230be](https://github.com/smithersai/smithers/tree/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/ci).
+
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
-| [flow](packages/flow), [patterns](packages/patterns) | Planned bindings, nested calls, branching, timers, approvals, race/quorum, bounded composition and replay | Complete TypeScript schema and authoring parity |
+| [flow](packages/flow), [patterns](packages/patterns) | Nested calls, branches, timers, approvals, race, quorum, compensating sagas, discovered check suites and escalation | Full schema parity, DelegationChain and durable compensation for irreversible actions |
 | [flows](packages/flows) | Typed declarations, plan preflight, local execution, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe, resume and five typed human question kinds | Local execution uses one attempt. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
-| [core](packages/core) | Skill and Markdown lowering, two-node call graphs, model gating, capability ceilings and replayable execution through an injected host | Durable dispatch, provider adapters and remote enforcement |
+| [core](packages/core) | Skill and Markdown lowering, permission ceilings, model gates, [durable SQLite dispatch](packages/core/sqlite) and restart | General discovery, provider adapters and remote enforcement |
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped grants in memory or via [kernel-sqlite](packages/kernel-sqlite), request handling and typed journal replay | Asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
-| [ci.execution](packages/ci/execution) | Drive the two-phase derivation loop on an isolated commit | Remote scheduling and authenticated measurement |
+| [ci.execution](packages/ci/execution) | [Derive](packages/ci/execution/host/DERIVE.md), [verify](packages/ci/execution/VERIFY.md), [plugin](packages/ci/execution/PLUGINS.md), [cache](packages/ci/execution/host/CACHE.md) and [repair](packages/ci/execution/host/REPAIR.md) flows over a durable line | Multi-host scheduling and production authority |
+| [ci.execution.runner](packages/ci/execution/runner), [explicit](packages/ci/execution/explicit) | Private checkout, lookup journal, non-promoting audit and approved native file comparisons | Larger target graphs, isolated project execution and a trusted proof issuer |
+| [ci.execution.refs](packages/ci/execution/refs) | Lease and generation fencing, first-parent replay, atomic private ref writes and interrupted publication recovery | Renewal scheduling, retention and remote authority |
 | [ci.adapters](packages/ci/adapters) | Isolated Git snapshots, first-parent history, patch and blob reads, private materialization, language units, workflow triggers, typed matrices, setup requirements, job dependencies, condition witnesses and per-check blockers, private checkout observations, verified cache producers, isolated counterfactual trees, cold probe replies and trace admission | Live measurement, remote transport, rebase and provider writes |
 | [ci.chain](packages/ci/chain) | Obligations, dependency closure, v4 ranking and learning, resumable analysis, input and output provenance, proof-gated heads, rollback, cache triage, replayable fault isolation and fenced replacement receipts | Authenticated runner, remote refs and reorg execution |
 | [ci.journal](packages/ci/journal) | State blobs, line and step commits, effects, projections, outbox and recovery | Hosted persistence and multi-tenant access |
 | [ci.local](packages/ci/local) | Transactional SQLite line snapshots, event retention, idempotent writes, event replay, local CLI and revision views | Authenticated execution and hosted synchronization |
-| [ci.api](packages/ci/api) | MCP stdio, framing and routing, exported schemas, tool grants, resource templates, input, output and semantic validation | Hosted HTTP transport, authentication and webhooks |
-| [ci.factory](packages/ci/factory) | Command dispatch, event projection, settings, confidence calibration, queue and budget decisions, cold audits and settlement policy | Authenticated evidence, durable line operations and ref writes |
+| [ci.api](packages/ci/api) | MCP, closed schemas, [20 typed client methods and watch](packages/ci/api/CLIENT.md), [HTTP and SSE routing](packages/ci/api/HTTP.md), memory and SQLite hosts | Network service, authentication and production delivery |
+| [ci.factory](packages/ci/factory) | Principal-scoped retries, line-scoped IDs, event projection, settings, calibration, queue, budget, cold audits and settlement policy | Authenticated production evidence and hosted queue dispatch |
 | [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Public store and journal services with shared SQLite implementation | Remote backends and distributed conformance |
 | [merge-queue](packages/merge-queue), [sync](packages/sync) | Queue reducer, replay, scheduling, interval validation, UTF-16 edits | Live JJ, RPC and hosted adapters |
 | [platform-bun](packages/platform-bun), [platform-node](packages/platform-node) | Host processes, file updates, timers, environment | Complete JavaScript host interoperation |
