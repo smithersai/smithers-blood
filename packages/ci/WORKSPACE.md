@@ -89,3 +89,18 @@ Test an installed binary with the [CLI cases](../../test/predictive_e2e.py). Pas
 bun --no-install --no-env-file packages/ci/test/predictive/reference.ts "$SMITHERS" --jsonl > selections.jsonl
 python3 -B test/predictive_e2e.py dist/smithers-ci selections.jsonl
 ```
+
+### Two OpenCode changes
+
+The [OpenCode comparison](test/predictive/opencode.py) reads the pinned commits and first parents from a local Git object store. It builds both input formats in memory and compares the installed Blood CLI with the digest-checked Smithers selectors. The check runs without a worktree for OpenCode. It never loads project code or runs package scripts.
+
+```sh
+python3 -B packages/ci/test/predictive/opencode.py "$OPENCODE" "$SMITHERS" dist/smithers-ci > selections.json
+```
+
+| OpenCode merge | Regular files | Manifests | Package typecheck | TypeScript file check | Blood file check |
+| --- | ---: | ---: | --- | --- | --- |
+| [#77775](https://github.com/anomalyco/opencode/commit/025b02e3367c01a4de32f6bcf8242af75e1123e2) | 18,303 | 41 | 17 packages | 3 files | Skip |
+| [#77922](https://github.com/anomalyco/opencode/commit/773da6773e0afe1ce06f5c46f338efd1a74a910d) | 18,510 | 41 | All | Skip | 2 files |
+
+The example file checks ignore documentation and the other language. Typecheck has no exclusions. The report includes the exact policies, input digests, selected arguments, binary digest and reference revision. All six rows of evidence describe proposed scopes. Run and verify the actual checks independently.
