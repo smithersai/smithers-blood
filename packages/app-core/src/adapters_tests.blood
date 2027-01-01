@@ -1,0 +1,110 @@
+namespace smithers.app_core;
+
+test "both service layers bind one principal and observe one journal" {
+    let engine = setup()?
+    defer engine.close()
+    let evidence = DoorEvidence.Person { session: "person" }
+    let credential = redact("sdk")
+    provide { std.sys.Clock.Test, TestActions, Journal.Memory,
+        SmithersCore.Bound(engine, evidence), SmithersSdk.Bound(engine, credential) } {
+        let query = Query { query: "items" }
+        let core_changes = SmithersCore.changes(query, "0")?
+        defer core_changes.close()
+        let sdk_changes = SmithersSdk.changes("items", "0", .None)?
+        defer sdk_changes.close()
+        assert SmithersCore.catalog(.None)?.entries.len() == 6
+        assert SmithersSdk.catalog()?.len() == 5
+        assert (try SmithersSdk.call("protected", .None)) is .Err(denied) &&
+            denied.reason == .PersonOnly && denied.code == .Some("flow")
+        assert SmithersCore.submit(Intent { operation: "write" })?.journal_seq == 1
+        assert SmithersSdk.read("items", .None)?.cursor == "1" && sdk_changes.drain().len() == 1
+        let payload = std.json.Value.parse(r#"{"key":"second"}"#)?
+        assert SmithersSdk.call("write", .Some(payload))? is .Requested(run) && run.journal_seq == 2
+        assert SmithersCore.read(query)?.rows.len() == 2 && core_changes.drain().len() == 2
+    }
+    let wrong = redact("person")
+    let failed = try {
+        provide { std.sys.Clock.Test, TestActions, Journal.Memory, SmithersSdk.Bound(engine, wrong) } {
+            false
+        }
+    } catch { AuthRefused { reason, .. } => reason == .UnknownCredential }
+    assert failed
+}
+
+test "the four adapters all enforce person-only before running a handler" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, TestActions, Journal.Memory } {
+        let engine = setup()?
+        defer engine.close()
+        let gui = Gui.make(engine, "frame", "editor", "person")?
+        defer gui.close()
+        let cli = Cli.make(engine, "cli")?
+        defer cli.close()
+        let server = McpServer.make(engine, .Http, "rpc")?
+        defer server.close()
+        let sdk = Sdk.make(engine, redact("sdk"))?
+        defer sdk.close()
+        let before = engine.snapshot()?
+        assert gui.host_strip()?.len() == 1 && gui.actions()?.len() == 3
+        let result = cli.run(["protected"])
+        assert result.exit_code == 1 && result.stdout.is_empty() && result.stderr.contains("person_only")
+        let wire = r#"{"jsonrpc":"2.0","id":"test","method":"tools/call","params":{"name":"protected","arguments":{}}}"#
+        assert server.handle(wire) is .Some(reply) && reply.contains("person_only") && reply.contains("agent")
+        assert (try sdk.call("protected")) is .Err(flow) && flow.code == .Some("flow")
+        for tag in ["protected", "write", "unknown"] {
+            let rejection = try { let _ = gui.dispatch(tag)?; "" }
+                catch { PluginRefused { reason, .. } => reason.clone(), _ => ? }
+            assert rejection == match tag {
+                "protected" => "person_only", "write" => "outside_ceiling", _ => "undeclared_event",
+            }
+        }
+        let hidden = try { let _ = gui.read("absent")?; false }
+            catch { PluginRefused { reason, .. } => reason == "undeclared_query", _ => ? }
+        assert hidden
+        let unconfirmed = try { let _ = gui.press("protected")?; false }
+            catch { CoreError { reason, .. } => reason == .ReceiptRequired, _ => ? }
+        assert unconfirmed && before == engine.snapshot()?
+        let press = gui.press("protected", .None, Press { door: .Slash, confirmed: true })?
+        assert press.journal_seq == 1 && gui.read("items")?.rows.len() == 1
+    }
+}
+
+test "independent live readers catch up after a gap and skip other keys and canonically identical values" {
+    provide { std.sys.Clock.Test, TestActions, Journal.Memory } {
+        let engine = setup()?
+        defer engine.close()
+        let gui = Gui.make(engine, "frame", "editor", "person")?
+        defer gui.close()
+        let sdk = Sdk.make(engine, redact("sdk"))?
+        defer sdk.close()
+        let key = Option.Some(std.json.Value.parse(r#"{"key":"x"}"#)?)
+        let live = gui.live("items", key)?
+        defer live.close()
+        assert live.current()?.is_empty()
+        {
+            let early = live.subscribe()?
+            defer early.close()
+            let first = std.json.Value.parse(r#"{"key":"x","count":1}"#)?
+            let _ = sdk.call("write", .Some(first))?
+            assert early.drain()[0].cursor == "1"
+        }
+        let late = live.subscribe()?
+        defer late.close()
+        let _ = sdk.call("write", .Some(std.json.Value.parse(r#"{"key":"y"}"#)?))?
+        let _ = sdk.call("write", .Some(std.json.Value.parse(r#"{"count":1,"key":"x"}"#)?))?
+        let _ = sdk.call("write", .Some(std.json.Value.parse(r#"{"key":"x","count":2}"#)?))?
+        let updates = late.drain()
+        assert updates.len() == 2 && updates[0].cursor == "1" && updates[1].cursor == "4"
+        assert std.json.encode(updates[1].rows) == std.json.encode(live.current()?)
+        let gap = sdk.changes("items", "3", key)?
+        defer gap.close()
+        assert gap.drain().len() == 1
+        let current = sdk.changes("items", "4", key)?
+        defer current.close()
+        assert current.drain().is_empty()
+        for invalid in ["", "-1", "1.0", "0000000000000000"] {
+            let refused = try { let stream = sdk.changes("items", invalid)?; stream.close(); false }
+                catch { CoreError { reason, .. } => reason == .InvalidCursor }
+            assert refused
+        }
+    }
+}

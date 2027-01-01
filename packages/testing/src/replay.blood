@@ -1,0 +1,101 @@
+namespace smithers.testing;
+
+/// Open one stream per claim. A recorded failure follows any partial events,
+/// is observed exactly once by the caller, and never releases the slot.
+pub struct EventStream {
+    priv events: Vec<smithers.model.ModelEvent>,
+    priv failure: Option<ModelFailure>,
+    priv cursor: u64 = 0,
+}
+
+pub fn EventStream.next(mut stream: EventStream) -> Option<smithers.model.ModelEvent> fails { ModelFailure } {
+    if stream.cursor < stream.events.len() {
+        let at = stream.cursor
+        stream.cursor += 1
+        return .Some(stream.events[at].clone())
+    }
+    if stream.cursor == stream.events.len() && stream.failure is .Some(err) {
+        stream.cursor += 1
+        fail err.clone()
+    }
+    .None
+}
+
+pub struct Replay {
+    priv fixture: Fixture,
+    priv shapes: Vec<str>,
+    priv used: Vec<bool>,
+    priv strict: bool,
+}
+
+pub fn replay(fixture: Fixture, strict_request_order: bool = false) -> Replay fails { Error } {
+    let result = Replay { fixture: fixture.clone(), shapes: [], used: [], strict: strict_request_order }
+    for i in 0..fixture.calls.len() {
+        let call = fixture.calls[i]
+        validate_call(call)?
+        result.fixture.calls[i].request = recorded_request(call.request)
+        result.shapes.push(shape(call.request)?)
+        result.used.push(false)
+    }
+    move result
+}
+
+pub fn Replay.unconsumed(state: Replay) -> Vec<RecordedCall> {
+    let open: Vec<RecordedCall> = []
+    for i in 0..state.used.len() {
+        if !state.used[i] { open.push(state.fixture.calls[i].clone()) }
+    }
+    move open
+}
+
+priv fn candidate(state: Replay, digest: str, model: str) -> Option<u64> {
+    let any: Option<u64> = .None
+    for i in 0..state.used.len() {
+        if state.used[i] { continue }
+        if state.strict { return if state.shapes[i] == digest { .Some(i) } else { .None } }
+        if state.shapes[i] != digest { continue }
+        if state.fixture.calls[i].model == model { return .Some(i) }
+        if any.is_none() { any = .Some(i) }
+    }
+    any
+}
+
+pub fn Replay.stream(mut state: Replay, request: smithers.model.ModelRequest) -> EventStream fails { Error } {
+    let digest = shape(request)?
+    let .Some(i) = candidate(state, digest, request.model_id) else {
+        let names: Vec<str> = []
+        for tool in request.tools { names.push(tool.name.clone()) }
+        fail Error { code: .UnscriptedModel, message: "No recording matches this model request",
+            model_id: .Some(request.model_id.clone()), message_count: .Some(request.messages.len()), tool_names: .Some(move names) }
+    }
+    let call = state.fixture.calls[i]
+    if call.model != request.model_id {
+        fail mismatch(.ReplayHarnessMismatch, "Recorded model differs", present(call.model), present(request.model_id))
+    }
+    state.used[i] = true
+    EventStream { events: call.events.clone(), failure: call.failure.clone() }
+}
+
+pub service ModelLike {
+    fn stream(request: smithers.model.ModelRequest) -> EventStream fails { Error };
+    fn unconsumed() -> Vec<RecordedCall>;
+}
+
+pub layer ModelLike.Recorded(move initial: Replay): ModelLike {
+    let state: std.sync.Mutex<Replay> = std.sync.Mutex.new(move initial)
+    fn stream(request: smithers.model.ModelRequest) -> EventStream fails { Error } {
+        let result: Result<EventStream, Error> = state.with { mut current => try current.stream(request) }
+        match result { .Ok(events) => events.clone(), .Err(err) => fail err.clone() }
+    }
+    fn unconsumed() -> Vec<RecordedCall> { state.with { mut current => current.unconsumed() } }
+}
+
+/// Drive the production transcript reducer. The caller provides Random for
+/// its hash table only. Failures propagate without synthesizing settlement.
+pub fn collect(request: smithers.model.ModelRequest) -> smithers.model.ModelSettlement
+    needs { ModelLike, std.sys.Random } fails { Error, ModelFailure, smithers.model.ModelError } {
+    let events = ModelLike.stream(request)?
+    let transcript = smithers.model.Transcript.new()?
+    while events.next()? is .Some(event) { transcript.accept(event)? }
+    transcript.finish()
+}

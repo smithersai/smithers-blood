@@ -1,0 +1,213 @@
+namespace testing_consumer;
+
+@derive(std.Json)
+struct LogCase {
+    entries: Vec<smithers.testing.JournalEntry>,
+    actual: Vec<smithers.testing.JournalEntry>,
+    target: str,
+    status: smithers.testing.Outcome,
+    order: Vec<str>,
+    until: i64,
+}
+
+@derive(std.Json)
+struct LogResult {
+    codes: Vec<str>,
+    prefix: Vec<smithers.testing.JournalEntry>,
+    difference: Option<smithers.testing.Divergence>,
+}
+
+fn verdict(result: Result<(), smithers.testing.Error>) -> str fails { std.json.Bad } {
+    match result {
+        .Ok(_) => "ok",
+        .Err(error) => std.json.decode<str>(std.json.encode(error.code))?,
+    }
+}
+
+fn inspect_log(sample: LogCase) -> LogResult fails { smithers.testing.Error, std.json.Bad } {
+    let log = smithers.testing.expect_journal(sample.entries)
+    let effect = log.effect(sample.target)
+    LogResult {
+        codes: [
+            verdict(try log.executed(sample.target))?,
+            verdict(try log.executed_in_order(sample.order))?,
+            verdict(try log.terminal(sample.status))?,
+            verdict(try effect.at_least_once())?,
+            verdict(try effect.journaled_at_most_once())?,
+            verdict(try effect.idempotency_key("k"))?,
+            verdict(try effect.exactly_once())?,
+            verdict(try smithers.testing.assert_no_divergence(sample.entries, sample.actual))?,
+        ],
+        prefix: log.prefix(sample.until),
+        difference: smithers.testing.first_divergence(sample.entries, sample.actual)?,
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PlanCase {
+    drafts: Vec<smithers.testing.Draft>,
+    edges: Vec<smithers.testing.Edge>,
+    run_id: str, envelope: std.json.Value, digest: str, wanted: str,
+    expected_edges: Vec<smithers.testing.Edge>,
+    accepted: Vec<str>, gold: str, exact: bool, count: u64, envelope_check: std.json.Value,
+}
+
+@derive(std.Json)
+struct PlanResult { snapshot: str, ordered: smithers.testing.Plan, codes: Vec<str> }
+
+fn inspect_plan(sample: PlanCase) -> PlanResult fails { smithers.testing.Error, std.json.Bad } {
+    let plan = smithers.testing.from_drafts(sample.drafts, sample.edges, sample.run_id)?
+    plan.digest = .Some(sample.digest.clone())
+    plan.envelope = .Some(sample.envelope.clone())
+    let snapshot = plan.render()?
+    let check = smithers.testing.expect_plan(plan)
+    let root = check.node("root")?
+    let golden = smithers.testing.Key { id: "root", key: sample.gold.clone() }
+    let actual = smithers.testing.keys(sample.drafts, sample.run_id)?
+    let placement: Option<str> = if sample.exact { .Some("Remote") } else { .None }
+    let expected = if sample.exact { snapshot.clone() } else { "changed" }
+    let codes: Vec<str> = [
+        verdict(try check.contains(sample.wanted))?,
+        verdict(try check.node_count(sample.count))?,
+        verdict(try check.edges(sample.expected_edges, sample.exact))?,
+        verdict(try root.placement(placement))?,
+        verdict(try root.tier("sealed"))?,
+        verdict(try root.declares_effects(["write:out"]))?,
+        verdict(try root.mode(.Some("hard")))?,
+        verdict(try root.key(sample.gold))?,
+        verdict(try smithers.testing.expect_key_goldens(actual, [move golden]))?,
+        verdict(try check.matches_snapshot(expected))?,
+        verdict(try smithers.testing.covers([plan.clone()], [sample.drafts[0].id.clone(), "optional.slow", "a[b]?"], sample.accepted))?,
+        verdict(try check.envelope(.Some(sample.envelope_check.clone())))?,
+    ]
+    PlanResult { snapshot: move snapshot, ordered: plan.ordered(), codes: move codes }
+}
+
+@derive(std.Json)
+struct ReplayCase { fixture: smithers.testing.Fixture, requests: Vec<smithers.model.ModelRequest>, strict: bool }
+
+@derive(std.Json)
+struct Claim { digest: str, events: Vec<smithers.model.ModelEvent>, code: str }
+
+@derive(std.Json)
+struct ReplayResult { outcomes: Vec<Claim>, open: Vec<smithers.testing.RecordedCall> }
+
+fn inspect_replay(sample: ReplayCase) -> ReplayResult fails { smithers.testing.Error, std.json.Bad } {
+    let fixture = smithers.testing.decode_fixture(std.json.encode(sample.fixture))?
+    let initial = smithers.testing.replay(fixture, sample.strict)?
+    provide { smithers.testing.ModelLike.Recorded(move initial) } {
+        let outcomes: Vec<Claim> = []
+        for req in sample.requests {
+            let seen = Claim { digest: smithers.testing.canonical_request_digest(req)?, events: [], code: "ok" }
+            match try smithers.testing.ModelLike.stream(req) {
+                .Err(err) => { seen.code = std.json.decode<str>(std.json.encode(err.code))? },
+                .Ok(events) => {
+                    let stream = events.clone()
+                    loop {
+                        match try stream.next() {
+                            .Ok(.Some(event)) => seen.events.push(event.clone()),
+                            .Ok(.None) => break,
+                            .Err(err) => {
+                                seen.code = std.json.decode<str>(std.json.encode(err.code))?
+                                break
+                            },
+                        }
+                    }
+                },
+            }
+            outcomes.push(move seen)
+        }
+        ReplayResult { outcomes: move outcomes, open: smithers.testing.ModelLike.unconsumed() }
+    }
+}
+
+@derive(std.Json)
+struct Observed {
+    operation: str,
+    @std.Json(raw: true) output: str,
+}
+
+service Trace {
+    fn log(operation: str, data: str);
+    fn read() -> Vec<Observed>;
+}
+
+layer Capture: Trace {
+    let entries: std.sync.Mutex<Vec<Observed>> = std.sync.Mutex.new([])
+    fn log(operation: str, data: str) {
+        entries.with { mut list => list.push(Observed { operation: operation.clone(), output: data.clone() }) }
+    }
+    fn read() -> Vec<Observed> { entries.with { mut list => list.clone() } }
+}
+
+// An independently implemented subject layer. Observe responses at the port
+// while delegating to the public reference store, never to the pin itself.
+layer Subject: smithers.testing.EngineSubject needs { Trace } {
+    let state: std.sync.Mutex<smithers.testing.Memory> = std.sync.Mutex.new(smithers.testing.Memory.new())
+    fn run(request: smithers.testing.Run, mut probe: smithers.testing.Probe)
+        -> smithers.testing.ExecutionResult fails { smithers.testing.Error } {
+        let reply: Result<smithers.testing.ExecutionResult, smithers.testing.Error> =
+            state.with { mut s => try s.run(request, mut probe) }
+        let value = match reply { .Ok(v) => v.clone(), .Err(err) => fail err.clone() }
+        Trace.log("run", std.json.encode(value))
+        move value
+    }
+    fn resume(id: str, mut probe: smithers.testing.Probe)
+        -> smithers.testing.ExecutionResult fails { smithers.testing.Error } {
+        let reply: Result<smithers.testing.ExecutionResult, smithers.testing.Error> =
+            state.with { mut s => try s.resume(id, mut probe) }
+        let value = match reply { .Ok(v) => v.clone(), .Err(err) => fail err.clone() }
+        Trace.log("resume", std.json.encode(value))
+        move value
+    }
+    fn result(id: str) -> smithers.testing.ExecutionResult fails { smithers.testing.Error } {
+        let reply: Result<smithers.testing.ExecutionResult, smithers.testing.Error> = state.with { mut s => try s.result(id) }
+        let value = match reply { .Ok(v) => v.clone(), .Err(err) => fail err.clone() }
+        Trace.log("result", std.json.encode(value))
+        move value
+    }
+    fn journal(id: str) -> Vec<smithers.testing.JournalEntry> fails { smithers.testing.Error } {
+        let reply: Result<Vec<smithers.testing.JournalEntry>, smithers.testing.Error> = state.with { mut s => try s.journal(id) }
+        let value = match reply { .Ok(v) => v.clone(), .Err(err) => fail err.clone() }
+        Trace.log("journal", std.json.encode(value))
+        move value
+    }
+    fn interrupt(id: str) fails { smithers.testing.Error } { state.with { mut s => s.interrupt(id) } }
+}
+
+@derive(std.Json)
+struct PinResult { name: str, observed: Vec<Observed> }
+
+@derive(std.Json)
+struct Inputs { journal: Vec<LogCase>, plans: Vec<PlanCase>, replays: Vec<ReplayCase> }
+
+@derive(std.Json)
+struct Outputs { journal: Vec<LogResult>, plans: Vec<PlanResult>, replays: Vec<ReplayResult>, pins: Vec<PinResult> }
+
+fn inspect(input: Inputs) -> Outputs fails { smithers.testing.Error, std.json.Bad } {
+    let output = Outputs { journal: [], plans: [], replays: [], pins: [] }
+    for row in input.journal { output.journal.push(inspect_log(row)?) }
+    for row in input.plans { output.plans.push(inspect_plan(row)?) }
+    for row in input.replays { output.replays.push(inspect_replay(row)?) }
+    for pin in smithers.testing.sequential_suite() {
+        provide { Capture } {
+            provide { Subject } { pin.run()? }
+            output.pins.push(PinResult { name: pin.name(), observed: Trace.read() })
+        }
+    }
+    move output
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.json.decode<Inputs>(std.sys.Stdio.read_all_bytes(4194304)?.into_str()?)?
+        let result = inspect(input)?
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(std.json.encode(result)))?
+        0
+    } catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid input"); 2 },
+        smithers.testing.Error { message, .. } => { std.sys.Stdio.eprintln(message); 3 },
+        _ => { std.sys.Stdio.eprintln("Fixture I/O failure"); 2 },
+    }
+}

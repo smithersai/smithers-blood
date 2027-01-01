@@ -1,0 +1,123 @@
+namespace smithers.app_core;
+
+priv struct Prepared { facts: Authority, flow: Flow, payload: std.json.Value, hash: str }
+
+priv fn prepare(state: State, principal: Principal, intent: Intent) -> Prepared fails { CoreError } {
+    let tag = intent.operation
+    let facts = who(state, principal, tag)?
+    for item in state.catalog {
+        if item.entry.tag != tag { continue }
+        let .Some(flow) = item.flow else { break }
+        if !delegable(item.entry) && facts.act is .Some(act) {
+            fail refuse(.PersonOnly, tag, item.entry.person_only ?? person_required, .Some(label(act)))
+        }
+        held(facts, tag, item.entry.capabilities)?
+        let payload = admit(item, intent.payload)?
+        let hash = prompt_hash(tag, payload)?
+        return Prepared { facts: move facts, flow: flow.clone(), payload: move payload, hash: move hash }
+    }
+    fail refuse(.NotFound, tag, "no such flow")
+}
+
+pub fn Engine.confirm(engine: Engine, evidence: DoorEvidence, intent: Intent) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { AuthRefused, CoreError } {
+    if !(evidence is .Person { .. }) {
+        fail auth(.UnknownDoor, "only a person door (strip, key, slash or palette) confirms")
+    }
+    engine.store.with_mutex { mut state =>
+        let person = mint(state.credentials, evidence)?
+        let ready = prepare(state, person, intent)?
+        issue(mut state.credentials, person, Confirmed { operation: intent.operation.clone(), target: ready.hash.clone() })?
+    }
+}
+
+priv fn check_receipt(mut state: State, principal: Principal, intent: Intent, prepared: Prepared)
+    needs { std.sys.Clock } fails { CoreError } {
+    if !prepared.flow.protected { return }
+    let tag = intent.operation
+    let .Some(token) = intent.receipt else {
+        fail refuse(.ReceiptRequired, tag, "a protected act needs a receipt the person confirmed")
+    }
+    let confirmed = Confirmed { operation: tag.clone(), target: prepared.hash.clone() }
+    try { redeem(mut state.credentials, token, principal, confirmed)? }
+    catch { AuthRefused { reason, detail, .. } => fail refuse(.ReceiptRequired, tag, detail, .Some(label(reason))) }
+}
+
+priv fn different(state: State, write: Row) -> bool fails { CoreError } {
+    for collection in state.collections {
+        if collection.name == write.collection && collection.rows.lookup(write.key) is .Some(item) {
+            return canonical(item.value)? != canonical(write.row)?
+        }
+    }
+    true
+}
+
+priv fn submit_now(mut state: State, principal: Principal, intent: Intent) -> Requested
+    needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    let ready = prepare(state, principal, intent)?
+    check_receipt(mut state, principal, intent, ready)?
+    let tag = intent.operation
+    let tx = Tx { subject_id: ready.facts.subject.clone(), actor: ready.facts.act, before: state.collections.clone() }
+    let output = try { Handlers.run(tag, ready.payload, mut tx)? }
+        catch { Failed { code, detail } => fail refuse(.OperationFailed, tag, detail, .Some(code.clone())) }
+    if complaint(output).is_some() {
+        fail refuse(.OperationFailed, tag, "the flow's output is not JSON", .Some("invalid_output"))
+    }
+    let changed: Vec<bool> = []
+    for i in 0..tx.draft.len() {
+        if complaint(tx.draft[i].row).is_some() {
+            fail refuse(.OperationFailed, tag, "the flow's row is not JSON", .Some("invalid_output"))
+        }
+        let value = normalized(tx.draft[i].row)?
+        tx.draft[i].row = move value
+        changed.push(different(state, tx.draft[i])?)
+    }
+    let plan = match tx.plan { .Some(plan) => json(plan)?, .None => direct() }
+    let proposal = Proposal { previous: state.head, reserved: state.reserved.clone(),
+        subject: ready.facts.subject.clone(), act: ready.facts.act, operation: tag.clone(), output: normalized(output)?,
+        plan_ref: move plan, prompt_hash: ready.hash.clone(), writes: move tx.draft,
+        owner: if ready.flow.private { .Some(ready.facts.subject.clone()) } else { .None } }
+    // All handler and validation failures precede the durable commit. A
+    // duplicate returns its previous run and never republishes this draft.
+    let decision = Journal.commit(proposal)?
+    match decision {
+        .Duplicate { run } => {
+            if state.causes.entries.lookup(run.output_ref) is .Some(original) && original.owner == proposal.owner &&
+                state.causes.lookup(run.output_ref, ready.facts.subject) is .Found(prior) &&
+                prior.prompt_hash == proposal.prompt_hash && prior.node_id == tag && prior.journal_seq == run.journal_seq &&
+                prior.run_id == run.run_id && std.json.encode(prior) == std.json.encode(run.cause) {
+                return run.clone()
+            }
+            fail refuse(.OperationFailed, tag, "the duplicate does not match this submission", .Some("invalid_duplicate"))
+        },
+        .Committed { sequence } => {
+            let run = proposal.at_sequence(sequence)?
+            for i in 0..proposal.writes.len() {
+                store_row(mut state.collections, proposal.writes[i], sequence, changed[i])
+            }
+            state.head = sequence
+            state.causes.record(run.cause, proposal.owner)
+            notify(mut state)
+            move run
+        },
+    }
+}
+
+pub fn CoreApi.submit(core: CoreApi, intent: Intent) -> Requested
+    needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    core.store.with_mutex { mut state => submit_now(mut state, core.principal, intent)? }
+}
+
+pub fn call(core: CoreApi, tag: str, payload: Option<std.json.Value> = .None, receipt: Option<str> = .None)
+    -> Reply needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    for entry in entries(core)? {
+        if entry.tag == tag && entry.kind == .Query {
+            return .Page(core.read(Query { query: tag.clone(), params: payload.clone() })?)
+        }
+    }
+    .Requested(core.submit(Intent { operation: tag.clone(), payload: payload.clone(), receipt: receipt.clone() })?)
+}
+
+pub fn Reply.value(reply: Reply) -> std.json.Value fails { CoreError } {
+    match reply { .Requested(run) => json(run)?, .Page(page) => json(page)? }
+}

@@ -1,0 +1,167 @@
+namespace consumer;
+
+@derive(std.Json)
+priv struct Action { tag: str, payload: std.json.Value }
+
+@derive(std.Json)
+priv struct Input {
+    client: str,
+    flows: Vec<smithers.app_core.Flow>,
+    projections: Vec<smithers.app_core.Projection>,
+    additions: Vec<smithers.app_core.Flow>,
+    trace: Vec<Action>,
+    wires: Vec<str>,
+    argv: Vec<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct Output {
+    snapshot: str,
+    trace: Vec<std.json.Value>,
+    commands: Vec<smithers.app_core.Command>,
+    skill: str,
+    sdk: Vec<smithers.app_core.Entry>,
+    actions: Vec<smithers.app_core.Entry>,
+    strip: Vec<smithers.app_core.Entry>,
+    palette: Vec<smithers.app_core.Entry>,
+    replies: Vec<Option<str>>,
+    exits: Vec<smithers.app_core.Exit>,
+    pressed: smithers.app_core.Requested,
+}
+
+priv fn field(payload: std.json.Value, key: str) -> str {
+    if payload.get_view(key) is .Some(item) { return item.as_str() ?? "" }
+    ""
+}
+
+priv layer Fixture: smithers.app_core.Handlers {
+    fn run(tag: str, payload: std.json.Value, mut tx: smithers.app_core.Tx)
+        -> std.json.Value fails { smithers.app_core.Failed } {
+        if tag == "plan/upsert-node" || tag == "workflow/start" {
+            let page = field(payload, "page")
+            let block = field(payload, "blockId")
+            let key = "$page#$block"
+            let previous = tx.get("plan", key)
+            let rev = if previous is .Some(row) { field(row, "rev") } else { "" }
+            let result = std.json.object()
+            result.push("page", .Str { value: page.clone() })
+            result.push("blockId", .Str { value: block.clone() })
+            if tag == "workflow/start" {
+                if previous.is_none() { fail smithers.app_core.Failed { code: "missing_plan_node", detail: "the plan has no such block" } }
+                tx.caused_by(smithers.app_core.PlanRef { page: page.clone(), block_id: block.clone(), rev: rev.clone() })
+                result.push("rev", .Str { value: rev.clone() })
+                let plan = result.finish()
+                let next = tx.rows("runs").len() + 1
+                tx.put("runs", "$next", plan)
+                return move plan
+            }
+            let number: Option<u64> = if rev.is_empty() { .Some(0) } else { try std.num.parse_u64(rev[1..]) }
+            let next = (number ?? 0) + 1
+            result.push("title", .Str { value: field(payload, "title") })
+            result.push("rev", .Str { value: "r$next" })
+            let node = result.finish()
+            tx.put("plan", key, node)
+            return move node
+        }
+        match tag {
+            "pane/maximize" => tx.put("panes", "maximized", payload),
+            "run/answer" => tx.put("answers", field(payload, "runId"), payload),
+            "pr/merge" => {
+                if payload.get_view("number") is .Some(n) { tx.put("merges", std.json.encode(n), payload) }
+            },
+            "notes/write" => {
+                let next = tx.rows("notes").len() + 1
+                tx.put("notes", "$next", payload)
+            },
+            "table/export" => tx.put("exports", field(payload, "table"), payload),
+            "edge/flags" | "edge__flags" | "numbers" => (),
+            _ => fail smithers.app_core.Failed { code: "unknown", detail: "unregistered fixture" },
+        }
+        payload.clone()
+    }
+}
+
+priv fn sessions() -> smithers.app_core.Sessions fails { smithers.app_core.AuthRefused } {
+    let caps: Vec<str> = ["plan:write", "workflow:run", "pane:write", "pr:merge"]
+    smithers.app_core.sessions([
+        smithers.app_core.Grant { credential: "cli", kind: .Incur, subject: "will", session: "cli", capabilities: caps.clone() },
+        smithers.app_core.Grant { credential: "mcp", kind: .Mcp, subject: "will", session: "mcp", capabilities: caps.clone() },
+        smithers.app_core.Grant { credential: "sdk", kind: .Sdk, subject: "will", session: "sdk", capabilities: caps.clone() },
+        smithers.app_core.Grant { credential: "frame", kind: .Frame { plugin: "plan-tree" }, subject: "will", session: "frame", capabilities: caps.clone() },
+        smithers.app_core.Grant { credential: "person", kind: .Person, subject: "will", session: "person", capabilities: caps.clone() },
+    ], [smithers.app_core.Installation { plugin: "plan-tree", capabilities: ["plan:write", "workflow:run", "pane:write"] }])?
+}
+
+priv fn trace(input: Input, cli: smithers.app_core.Cli, mcp: smithers.app_core.McpServer, sdk: smithers.app_core.Sdk, gui: smithers.app_core.Gui)
+    -> Vec<std.json.Value> needs { std.sys.Clock, smithers.app_core.Handlers, smithers.app_core.Journal }
+    fails { std.json.Bad, smithers.app_core.CoreError, smithers.app_core.PluginRefused, std.NotFound } {
+    let out: Vec<std.json.Value> = []
+    for item in input.trace {
+        let payload = std.json.encode(item.payload)
+        let tag = item.tag
+        let value = match input.client {
+            "CLI" => std.json.Value.parse(cli.run([tag.clone(), "--input-json", payload.clone()]).stdout)?,
+            "SDK" => sdk.call(tag, .Some(item.payload.clone()))?.value()?,
+            "MCP" => {
+                let method = smithers.app_core.tool_name(tag)
+                let wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$method\",\"arguments\":$payload}}"
+                std.json.Value.parse(mcp.handle(wire) ?? "")?.get("result")?.get("structuredContent")?
+            },
+            _ => {
+                if tag == "ref/cause" || tag == "plan/nodes" || tag == "workflow/runs" {
+                    std.json.Value.parse(std.json.encode(gui.read(tag, .Some(item.payload.clone()))?))?
+                } else {
+                    let dispatched = gui.dispatch(tag, .Some(item.payload.clone()))?
+                    std.json.Value.parse(std.json.encode(dispatched.requested))?
+                }
+            },
+        }
+        out.push(move value)
+    }
+    move out
+}
+
+priv fn run(input: Input) -> Output needs { std.sys.Clock, std.sys.Random, smithers.app_core.Handlers, smithers.app_core.Journal }
+    fails { std.json.Bad, smithers.app_core.CoreError, smithers.app_core.AuthRefused, smithers.app_core.PluginRefused, std.NotFound } {
+    let engine = smithers.app_core.make(smithers.app_core.Options {
+        sessions: sessions()?, flows: input.flows.clone(), projections: input.projections.clone()
+    })?
+    defer engine.close()
+    let cli = smithers.app_core.Cli.make(engine, "cli")?
+    defer cli.close()
+    let mcp = smithers.app_core.McpServer.make(engine, .Stdio, "mcp")?
+    defer mcp.close()
+    let sdk = smithers.app_core.Sdk.make(engine, smithers.app_core.redact("sdk"))?
+    defer sdk.close()
+    let gui = smithers.app_core.Gui.make(engine, "frame", "plan-tree", "person")?
+    defer gui.close()
+    for flow in input.additions { engine.register(.Flow(flow.clone()))? }
+    let values = trace(input, cli, mcp, sdk, gui)?
+    let snapshot = engine.snapshot()?
+    let replies: Vec<Option<str>> = []
+    for wire in input.wires { replies.push(mcp.handle(wire)) }
+    let exits: Vec<smithers.app_core.Exit> = []
+    for args in input.argv { exits.push(cli.run(args)) }
+    let pressed = gui.press("pr/merge", .Some(std.json.Value.parse(r#"{"number":4}"#)?), smithers.app_core.Press { confirmed: true })?
+    Output { trace: move values, snapshot: move snapshot, commands: cli.commands()?, skill: cli.skill()?, sdk: sdk.catalog()?,
+        actions: gui.actions()?, strip: gui.host_strip()?, palette: gui.palette()?, replies: move replies, exits: move exits,
+        pressed: move pressed }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.json.decode<Input>(std.sys.Stdio.read_all_bytes(4194304)?.into_str()?)?
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, Fixture, smithers.app_core.Journal.Memory } {
+            if example.demo()?.rows.len() != 1 { return 2 }
+            let result = run(input)?
+            std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(std.json.encode(result)))?
+        }
+        0
+    } catch {
+        smithers.app_core.CoreError { detail, target, .. } => { std.sys.Stdio.eprintln("$target $detail"); 2 },
+        smithers.app_core.AuthRefused { detail, .. } => { std.sys.Stdio.eprintln(detail); 2 },
+        smithers.app_core.PluginRefused { detail, .. } => { std.sys.Stdio.eprintln(detail); 2 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("malformed JSON"); 2 },
+        _ => { std.sys.Stdio.eprintln("test consumer failed"); 2 },
+    }
+}

@@ -1,0 +1,178 @@
+namespace smithers.app_core;
+
+pub const protocol_version: str = "2025-06-18";
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Annotations { pub read_only_hint: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub input_schema: std.json.Value,
+    pub annotations: Annotations,
+}
+
+pub struct Tools {
+    pub tools: Vec<Tool>,
+    pub by_name: Map<str, Entry>,
+    pub collisions: Set<str>,
+}
+
+pub fn tool_name(tag: str) -> str { tag.replace("/", "__") }
+
+pub fn project(catalog: Vec<Entry>) -> Tools {
+    let result = Tools { tools: [], by_name: Map.new(), collisions: Set.new() }
+    for item in catalog {
+        let name = tool_name(item.tag)
+        if result.by_name.contains(name) { let _ = result.collisions.insert(name.clone()) }
+        else { result.by_name.insert(name.clone(), item.clone()) }
+    }
+    for item in catalog {
+        let name = tool_name(item.tag)
+        if result.collisions.contains(name) || !delegable(item) { continue }
+        result.tools.push(Tool { name: name.clone(), title: item.title.clone(), description: item.description.clone(),
+            input_schema: item.payload.clone(), annotations: Annotations { read_only_hint: item.read_only } })
+    }
+    move result
+}
+
+pub linear struct McpServer { priv core: CoreApi, priv name: str, priv version: str }
+
+pub fn McpServer.make(engine: Engine, transport: Transport, token_ref: str, name: str = "smithers", version: str = "1.0.0")
+    -> McpServer fails { AuthRefused } {
+    McpServer { core: engine.open_mcp(transport, token_ref)?, name: name.clone(), version: version.clone() }
+}
+
+pub fn McpServer.close(move server: McpServer) {
+    let McpServer { core, .. } = move server
+    core.close()
+}
+
+priv fn rpc(id: std.json.Value, result: std.json.Value) -> str {
+    let reply = std.json.object()
+    reply.push("jsonrpc", .Str { value: "2.0" })
+    reply.push("id", id)
+    reply.push("result", result)
+    std.json.encode(reply.finish())
+}
+
+priv fn invalid(id: std.json.Value, code: i64, message: str) -> str {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(code))
+    error.push("message", .Str { value: message.clone() })
+    let reply = std.json.object()
+    reply.push("jsonrpc", .Str { value: "2.0" })
+    reply.push("id", id)
+    reply.push("error", error.finish())
+    std.json.encode(reply.finish())
+}
+
+priv fn refusal_body(code: str, target: str, detail: str, cause: Option<str> = .None,
+    missing_fields: Option<Vec<str>> = .None) -> std.json.Value fails { CoreError } {
+    let result = std.json.object()
+    result.push("code", .Str { value: code.clone() })
+    result.push("operation", .Str { value: target.clone() })
+    result.push("detail", .Str { value: detail.clone() })
+    if cause is .Some(value) { result.push("cause", .Str { value: value.clone() }) }
+    if missing_fields is .Some(names) { result.push("missingFields", json(names)?) }
+    result.finish()
+}
+
+priv fn refused(error: CoreError) -> std.json.Value fails { CoreError } {
+    refusal_body(label(error.reason), error.target, error.detail, error.code, error.missing_fields)?
+}
+
+priv fn initialization(server: McpServer) -> std.json.Value fails { CoreError } {
+    let info = std.json.object()
+    info.push("name", .Str { value: server.name.clone() })
+    info.push("version", .Str { value: server.version.clone() })
+    let result = std.json.object()
+    result.push("protocolVersion", .Str { value: protocol_version })
+    let flags = try { std.json.Value.parse(r#"{"tools":{"listChanged":false}}"#)? }
+        catch { _ => fail refuse(.OperationFailed, "initialize", "invalid capabilities") }
+    result.push("capabilities", flags)
+    result.push("serverInfo", info.finish())
+    result.finish()
+}
+
+priv fn tool_result(value: std.json.Value, failed: bool) -> std.json.Value fails { CoreError } {
+    let block = std.json.object()
+    block.push("type", .Str { value: "text" })
+    block.push("text", .Str { value: canonical(value)? })
+    let content: Vec<std.json.Value> = [block.finish()]
+    let result = std.json.object()
+    if failed { result.push("isError", .Bool { value: true }) }
+    result.push("content", json(content)?)
+    result.push("structuredContent", value)
+    result.finish()
+}
+
+priv fn args_of(params: std.json.Value) -> Option<std.json.Value> {
+    if params.get_view("arguments") is .Some(value) { return .Some(value.to_owned()) }
+    .None
+}
+
+priv fn call_tool(core: CoreApi, params: std.json.Value, id: std.json.Value)
+    -> str needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    let .Some(name) = field(params, "name") else { return invalid(id, -32602, "Unknown tool") }
+    let catalog = try { entries(core)? }
+        catch { error => return rpc(id, tool_result(refusal_body(label(error.reason), name, error.detail)?, true)?) }
+    let tools = project(catalog)
+    let .Some(entry) = tools.by_name.lookup(name) else { return invalid(id, -32602, "Unknown tool") }
+    if tools.collisions.contains(name) {
+        return rpc(id, tool_result(refusal_body("ambiguous_tool", name, "two flows share this tool name")?, true)?)
+    }
+    let result = try { call(core, entry.tag, args_of(params))? }
+        catch { error => return rpc(id, tool_result(refused(error)?, true)?) }
+    rpc(id, tool_result(result.value()?, false)?)
+}
+
+priv fn respond(server: McpServer, id: std.json.Value, method: str, request: std.json.Value)
+    -> str needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    match method {
+        "ping" => rpc(id, std.json.object().finish()),
+        "initialize" => rpc(id, initialization(server)?),
+        "tools/list" => {
+            let result = std.json.object()
+            result.push("tools", json(project(entries(server.core)?).tools)?)
+            rpc(id, result.finish())
+        },
+        "tools/call" => {
+            if request.get_view("params") is .Some(params) { return call_tool(server.core, params.to_owned(), id)? }
+            invalid(id, -32602, "Unknown tool")
+        },
+        _ => invalid(id, -32601, "Method not found"),
+    }
+}
+
+// Wire input is always inert. Duplicate names would let different parsers
+// disagree on the selected command, RPC id or payload.
+priv fn parse_wire(text: str) -> Option<std.json.Value> {
+    if text.len() > smithers.canonical.max_input_bytes { return .None }
+    if (try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })) is .Ok(doc) &&
+        smithers.canonical.unique_members(doc.root(), 64) && (try doc.decode<std.json.Value>()) is .Ok(value) {
+        return .Some(value.clone())
+    }
+    .None
+}
+
+pub fn McpServer.handle(server: McpServer, wire: str) -> Option<str> needs { Handlers, Journal, std.sys.Clock } {
+    let .Some(request) = parse_wire(wire) else { return .Some(invalid(.Null, -32700, "Parse error")) }
+    let method = field(request, "method")
+    if field(request, "jsonrpc") != .Some("2.0") || method.is_none() {
+        return .Some(invalid(.Null, -32600, "Invalid request"))
+    }
+    let .Some(raw) = request.get_view("id") else { return .None }
+    let id = raw.to_owned()
+    if !id.is_str() && !(id.as_f64() is .Some(n) && std.f64.is_finite(n) && std.f64.floor(n) == n) {
+        return .Some(invalid(.Null, -32600, "Invalid request"))
+    }
+    let id = try { normalized(id)? } catch { CoreError { .. } => return .Some(invalid(.Null, -32600, "Invalid request")) }
+    let result = try { respond(server, id, method ?? "", request)? }
+        catch { error => invalid(id, -32603, label(error.reason)) }
+    .Some(move result)
+}

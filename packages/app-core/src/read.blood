@@ -1,0 +1,102 @@
+namespace smithers.app_core;
+
+priv struct Snapshot { page: Page, changed_at: u64, collection: str, key: Option<str> }
+
+priv fn selected(state: State, collection: str, key: Option<str>) -> Snapshot {
+    let page = Page { rows: [], cursor: "${state.head}" }
+    let changed = 0u64
+    for bucket in state.collections {
+        if bucket.name != collection { continue }
+        if key is .Some(name) {
+            if bucket.rows.lookup(name) is .Some(item) {
+                page.rows.push(item.value.clone())
+                changed = item.at
+            }
+        } else {
+            for name in bucket.keys {
+                if bucket.rows.lookup(name) is .Some(item) { page.rows.push(item.value.clone()) }
+            }
+            changed = bucket.at
+        }
+        break
+    }
+    Snapshot { page: move page, changed_at: changed, collection: collection.clone(), key: key.clone() }
+}
+
+priv fn read_now(state: State, principal: Principal, query: Query) -> Snapshot fails { CoreError } {
+    let name = query.query
+    let facts = who(state, principal, name)?
+    for item in state.catalog {
+        if item.entry.tag != name || item.entry.kind != .Query { continue }
+        held(facts, name, item.entry.capabilities)?
+        let params = admit(item, query.params)?
+        if name == cause_query {
+            let reference = field(params, "ref") ?? ""
+            match state.causes.lookup(reference, facts.subject) {
+                .Missing => fail refuse(.ProvenanceMissing, reference, "no receipt was stamped for this reference"),
+                .Private => fail refuse(.Unauthorized, reference, "this output's provenance is private"),
+                .Found(receipt) => return Snapshot {
+                    page: Page { rows: [json(receipt)?], cursor: "${state.head}" },
+                    changed_at: receipt.journal_seq, collection: "", key: .None,
+                },
+            }
+        }
+        if item.collection is .Some(collection) { return selected(state, collection, field(params, "key")) }
+    }
+    fail refuse(.NotFound, name, "no such query")
+}
+
+pub fn CoreApi.read(core: CoreApi, query: Query) -> Page fails { CoreError } {
+    core.store.with_mutex { mut state => read_now(state, core.principal, query)?.page.clone() }
+}
+
+/// A pull stream. Subscription and initial catch-up occur in one critical
+/// section. Each subscriber gets its own queue, drained in commit order.
+pub linear struct Changes {
+    priv store: std.sync.Shared<std.sync.Mutex<State>>,
+    priv id: u64,
+}
+
+pub fn CoreApi.changes(core: CoreApi, query: Query, after: str) -> Changes fails { CoreError } {
+    let .Some(cursor) = cursor_value(after, 15) else {
+        fail refuse(.InvalidCursor, query.query, "the cursor is not one a page gave")
+    }
+    let id = std.sync.next_unique_id()
+    core.store.with_mutex { mut state =>
+        let first = read_now(state, core.principal, query)?
+        let watch = Watch { collection: first.collection.clone(), key: first.key.clone(), immutable: query.query == cause_query }
+        if cursor < first.changed_at { watch.pending.push(first.page.clone()) }
+        state.watches.insert(id, move watch)
+    }
+    Changes { store: core.store.share(), id }
+}
+
+pub fn Changes.drain(stream: Changes) -> Vec<Page> {
+    stream.store.with_mutex { mut state =>
+        let result: Vec<Page> = []
+        if state.watches.remove(stream.id) is .Some(watch) {
+            result = watch.pending.clone()
+            state.watches.insert(stream.id, Watch { collection: watch.collection.clone(), key: watch.key.clone(), immutable: watch.immutable })
+        }
+        move result
+    }
+}
+
+pub fn Changes.close(move stream: Changes) {
+    let Changes { store, id } = move stream
+    store.with_mutex { mut state => let _ = state.watches.remove(id) }
+    std.sync.Shared.release_mutex(move store)
+}
+
+priv fn notify(mut state: State) {
+    for id in state.watches.keys() {
+        if state.watches.index_of_opt(id) is .Some(index) {
+            let current = state.watches.values_view()[index]
+            if current.immutable { continue }
+            let latest = selected(state, current.collection, current.key)
+            if latest.changed_at == state.head {
+                state.watches.with_value_mut(index) { mut watch => watch.pending.push(latest.page.clone()) }
+            }
+        }
+    }
+}

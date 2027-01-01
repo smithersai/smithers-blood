@@ -1,0 +1,207 @@
+namespace smithers.app_core;
+
+priv struct Watch {
+    collection: str,
+    key: Option<str>,
+    pending: Vec<Page> = [],
+    immutable: bool = false,
+}
+
+priv struct State {
+    credentials: Credentials,
+    catalog: Vec<Registered>,
+    collections: Vec<Collection>,
+    causes: Ledger,
+    reserved: Vec<str> = [],
+    head: u64,
+    watches: Map<u64, Watch>,
+}
+
+/// Host-only handle. Delegates receive a CoreApi or a narrower adapter. The
+/// shared mutex serializes draft, journal decision and visibility to readers.
+pub linear struct Engine { priv store: std.sync.Shared<std.sync.Mutex<State>> }
+
+pub linear struct CoreApi {
+    priv store: std.sync.Shared<std.sync.Mutex<State>>,
+    priv principal: Principal,
+}
+
+pub fn Engine.close(move engine: Engine) {
+    let Engine { store } = move engine
+    std.sync.Shared.release_mutex(move store)
+}
+
+pub fn CoreApi.close(move core: CoreApi) {
+    let CoreApi { store, principal: _ } = move core
+    std.sync.Shared.release_mutex(move store)
+}
+
+priv fn register_now(mut state: State, item: Registration) fails { CoreError } {
+    let tag = match item { .Flow(flow) => flow.tag.clone(), .Projection(projection) => projection.name.clone() }
+    if !tag_valid(tag) { fail refuse(.InvalidRegistration, tag, "the tag is outside the flow tag grammar") }
+    for existing in state.catalog {
+        if existing.entry.tag == tag { fail refuse(.InvalidRegistration, tag, "the tag is already registered") }
+    }
+    state.catalog.push(registration(item)?)
+}
+
+priv fn store_row(mut collections: Vec<Collection>, row: Row, at: u64, changed: bool = true) {
+    let index = for i in 0..collections.len() {
+        if collections[i].name == row.collection { break i }
+    } else { collections.len() }
+    if index == collections.len() {
+        collections.push(Collection { name: row.collection.clone(), rows: Map.new() })
+    }
+    // An equal write may still have a different insertion order. Publish
+    // the latest representation without advancing its change cursor.
+    if !changed && collections[index].rows.index_of_opt(row.key) is .Some(slot) {
+        collections[index].rows.with_value_mut(slot) { mut item => item.value = row.row.clone() }
+        return
+    }
+    if !collections[index].rows.contains(row.key) { collections[index].keys.push(row.key.clone()) }
+    collections[index].rows.insert(row.key.clone(), Versioned { value: row.row.clone(), at })
+    collections[index].at = at
+}
+
+pub fn make(options: Options) -> Engine fails { CoreError } {
+    if options.initial_journal_seq > max_head { fail refuse(.InvalidRegistration, "journal", "invalid initial sequence") }
+    let state = State { credentials: credentials(options.sessions), catalog: [cause_entry(options.cause_capabilities)?],
+        collections: [], causes: ledger(), head: options.initial_journal_seq, watches: Map.new() }
+    for item in options.initial_receipts {
+        if !valid_receipt(item.receipt) { fail refuse(.InvalidRegistration, cause_query, "invalid restored receipt") }
+        // Imported references may use a different numbering scheme. Save
+        // just the exceptions that could collide with a future local run.
+        let receipt = item.receipt
+        if receipt.output_ref.starts_with("out/run-") && receipt.output_ref != "out/run-${receipt.journal_seq}" {
+            state.reserved.push(receipt.output_ref.clone())
+        }
+        state.causes.record(receipt, item.owner)
+        state.head = std.num.max(state.head, item.receipt.journal_seq)
+    }
+    for item in options.initial_rows {
+        if complaint(item.row).is_some() { fail refuse(.InvalidRegistration, item.collection, "invalid restored row") }
+        let restored = Row { collection: item.collection.clone(), key: item.key.clone(), row: normalized(item.row)? }
+        store_row(mut state.collections, restored, state.head)
+    }
+    for flow in options.flows { register_now(mut state, .Flow(flow.clone()))? }
+    for projection in options.projections { register_now(mut state, .Projection(projection.clone()))? }
+    Engine { store: std.sync.Shared.new_mutex(move state) }
+}
+
+pub fn Engine.register(engine: Engine, item: Registration) fails { CoreError } {
+    engine.store.with_mutex { mut state => register_now(mut state, item)? }
+}
+
+pub fn Engine.mint(engine: Engine, evidence: DoorEvidence) -> Principal fails { AuthRefused } {
+    engine.store.with_mutex { mut state => mint(state.credentials, evidence)? }
+}
+
+pub fn Engine.authority(engine: Engine, principal: Principal) -> Option<Authority> {
+    engine.store.with_mutex { mut state =>
+        if principal.issuer == state.credentials.issuer { .Some(principal.facts.clone()) } else { .None }
+    }
+}
+
+pub fn Engine.receipt(engine: Engine, principal: Principal, confirmed: Confirmed) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { AuthRefused } {
+    engine.store.with_mutex { mut state => issue(mut state.credentials, principal, confirmed)? }
+}
+
+pub fn Engine.redeem(engine: Engine, token: str, principal: Principal, confirmed: Confirmed)
+    needs { std.sys.Clock } fails { AuthRefused } {
+    engine.store.with_mutex { mut state => redeem(mut state.credentials, token, principal, confirmed)? }
+}
+
+pub fn Engine.bind(engine: Engine, principal: Principal) -> CoreApi {
+    CoreApi { store: engine.store.share(), principal: principal.clone() }
+}
+
+pub fn Engine.open(engine: Engine, evidence: DoorEvidence) -> CoreApi fails { AuthRefused } {
+    let principal = engine.mint(evidence)?
+    engine.bind(principal)
+}
+
+pub fn Engine.open_mcp(engine: Engine, transport: Transport, token_ref: str) -> CoreApi fails { AuthRefused } {
+    engine.open(.Mcp { transport, token_ref: token_ref.clone() })?
+}
+
+pub fn Engine.open_incur(engine: Engine, session_file: str) -> CoreApi fails { AuthRefused } {
+    engine.open(.Incur { session_file: session_file.clone() })?
+}
+
+pub fn Engine.open_sdk(engine: Engine, credential: RunCredential) -> CoreApi fails { AuthRefused } {
+    engine.open(.Sdk { run_credential: credential.clone() })?
+}
+
+pub fn Engine.open_person(engine: Engine, session: str, door: PersonDoor = .Strip) -> CoreApi fails { AuthRefused } {
+    engine.open(.Person { session: session.clone(), door })?
+}
+
+pub fn Engine.open_frame(engine: Engine, session: str, plugin: str) -> CoreApi fails { AuthRefused } {
+    engine.open(.Frame { session: session.clone(), plugin: plugin.clone() })?
+}
+
+priv fn who(state: State, principal: Principal, target: str) -> Authority fails { CoreError } {
+    if principal.issuer != state.credentials.issuer {
+        fail refuse(.Unauthorized, target, "the principal was not minted by this core's Credentials")
+    }
+    principal.facts.clone()
+}
+
+priv fn held(facts: Authority, tag: str, required: Vec<str>) fails { CoreError } {
+    let missing: Vec<str> = []
+    for cap in required { if !facts.capabilities.contains(cap) { missing.push(cap.clone()) } }
+    if !missing.is_empty() { fail refuse(.CapabilityExceeded, tag, "the caller lacks ${std.text.join(missing, ", ")}") }
+}
+
+priv fn cursor_value(text: str, limit: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > limit { return .None }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    value
+}
+
+pub fn CoreApi.catalog(core: CoreApi, cursor: Option<str> = .None) -> CatalogPage fails { CoreError } {
+    core.store.with_mutex { mut state =>
+        let _ = who(state, core.principal, "catalog")?
+        let start = cursor_value(cursor ?? "0", 9) ?? 1000000000u64
+        if start > state.catalog.len() {
+            fail refuse(.InvalidCursor, "catalog", "the cursor is not one a catalog page gave")
+        }
+        let page = CatalogPage { entries: [] }
+        let end = std.num.min(start + catalog_page_size, state.catalog.len())
+        for index in start..end { page.entries.push(state.catalog[index].entry.clone()) }
+        if end < state.catalog.len() { page.next = .Some("$end") }
+        move page
+    }
+}
+
+pub fn entries(core: CoreApi) -> Vec<Entry> fails { CoreError } {
+    let result: Vec<Entry> = []
+    let cursor: Option<str> = .None
+    loop {
+        let page = core.catalog(cursor)?
+        result.append_cloned(page.entries)
+        cursor = page.next.clone()
+        if cursor.is_none() { break }
+    }
+    move result
+}
+
+pub fn Engine.snapshot(engine: Engine) -> str fails { CoreError } {
+    engine.store.with_mutex { mut state =>
+        let out = std.json.object()
+        out.push("head", std.json.Value.from_u64(state.head))
+        let collections = std.json.object()
+        for collection in state.collections {
+            let rows = std.json.object()
+            for key in collection.keys {
+                if collection.rows.lookup(key) is .Some(item) { rows.push(key, item.value) }
+            }
+            collections.push(collection.name, rows.finish())
+        }
+        out.push("collections", collections.finish())
+        out.push("causes", json(state.causes.receipts())?)
+        canonical(out.finish())?
+    }
+}

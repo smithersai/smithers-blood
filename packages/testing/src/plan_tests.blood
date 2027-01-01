@@ -1,0 +1,106 @@
+namespace smithers.testing;
+
+priv fn sample_plan() -> Plan fails { Error } {
+    decode_plan(r#"{"nodes":[{"id":"b","key":"k2","kind":"ActionCall","tier":"sealed","sealed":true,
+        "effects":["write:x,y","read:p","read:p"],"mode":"hard","placement":{"tag":"remote","options":{"z":2,"a":1}}},
+        {"id":"a","key":"k1","kind":"Succeed","tier":"sealed","sealed":true,"effects":[]}],
+        "edges":[{"from":"a","to":"b"}],"digest":"d","envelope":{"10":true,"2":false,"c":{"z":1,"a":2}}}"#)?
+}
+
+test "snapshot orders JSON keys, effects and nodes without mutating source" {
+    let plan = sample_plan()?
+    let checks = expect_plan(plan)
+    let expected = r#"digest d
+envelope {"2":false,"10":true,"c":{"a":2,"z":1}}
+node a key=k1 kind=Succeed tier=sealed sealed=true effects=[]
+node b key=k2 kind=ActionCall placement=remote{"a":1,"z":2} mode=hard tier=sealed sealed=true effects=[read:p,read:p,"write:x,y"]
+edge a -> b"#
+    checks.matches_snapshot(expected)?
+    assert plan.nodes[0].id == "b" && plan.nodes[0].effects[0] == "write:x,y"
+    checks.node_count(2)?
+    checks.contains("b")?
+    checks.keys([Key { id: "a", key: "k1" }])?
+    let b = checks.node("b")?
+    b.mode(.Some("hard"))?
+    b.tier("sealed")?
+    b.placement(.Some("remote"))?
+    b.placement(.Some("remote"), .Some(std.json.Value.parse(r#"{"a":1.0,"z":2}"#)?))?
+    b.declares_effects(["read:p", "write:x,y", "read:p"])?
+    checks.node("a")?.placement(.None)?
+    checks.envelope(plan.envelope)?
+    assert (try checks.node_count(0)) is .Err(Error { code: .NodeCountMismatch, .. })
+    assert (try checks.contains("never")) is .Err(Error { code: .MissingNode, .. })
+    assert (try b.placement(.Some("local"))) is .Err(Error { code: .PlacementMismatch, .. })
+    assert (try b.placement(.Some("remote"), .Some(.Null))) is .Err(Error { code: .PlacementMismatch, .. })
+    assert (try b.key("drift")) is .Err(Error { code: .KeyMismatch, .. })
+    assert (try b.declares_effects(["read:p", "write:x,y"])) is .Err(Error { code: .DeclaredEffectMismatch, .. })
+    assert (try checks.envelope(.None)) is .Err(Error { code: .EnvelopeMismatch, .. })
+    assert (try checks.matches_snapshot("digest d\nwrong")) is .Err(Error { code: .SnapshotMismatch, .. })
+}
+
+test "edge pairs are exact sets, coverage patterns match whole node ids and only star is special" {
+    let a = Edge { from: "a -> b", to: "c" }
+    let b = Edge { from: "a", to: "b -> c" }
+    let check = expect_plan(Plan { nodes: [], edges: [a.clone(), a.clone()] })
+    check.edges([a.clone()], true)?
+    check.edges([])?
+    assert (try check.edges([], true)) is .Err(Error { code: .UnexpectedEdge, .. })
+    assert (try check.edges([b], true)) is .Err(Error { code: .MissingEdge, .. })
+    assert a.render() == r#""a -> b" -> c"#
+    covers([sample_plan()?], ["a", "b", "build😀[x]?", "abc."], ["build*[x]?", "*bc."])?
+    assert (try covers([], ["build😀a?"], ["build*[x]?"])) is .Err(Error { code: .CoverageMismatch, .. })
+    assert (try covers([], ["a\nb"], ["a*b"])) is .Err(Error { code: .CoverageMismatch, .. })
+}
+
+test "a native plan node yields a stable content key and a non-sealed draft is scoped to the run" {
+    let schema = smithers.plan.Schema.make(r#"{"type":"string"}"#)?
+    let root = smithers.plan.Node.succeed("result", smithers.plan.Payload.literal("A")?, schema)?
+    let graph = smithers.plan.build("demo", "example", root)?
+    let plan = from_graph(graph)?
+    let key = "key1_da1a6d3e31e9acf9ecc645a75a048cbec9ef696870dac5c3a21bcb9479b497f8"
+    expect_plan(plan).node("root")?.key(key)?
+    let drafts = decode<GraphDrafts>(graph.drafts())?
+    let record = drafts.nodes[0].clone()
+    record.id = "record"
+    record.material.kind = "compensable"
+    drafts.nodes.push(move record)
+    let normal = keys(drafts.nodes)?
+    let other = keys(drafts.nodes, "another")?
+    expect_key_goldens(normal, [Key { id: "root", key: key.clone() },
+        Key { id: "record", key: "key1_78aac2122dba7c6bad5a55da6a16894ec2b1140df6576be47d12ad04bbd0c455" }])?
+    assert (try expect_key_goldens(other, normal)) is .Err(Error { code: .KeyGoldenMismatch, .. })
+    assert normal[0].key == other[0].key && normal[1].key != other[1].key
+}
+
+test "declarations, NFC sets and positional input modes participate in the identity" {
+    let a = Draft { id: "base", material: Material { kind: "sealed", version: "v",
+        body: std.json.Value.parse(r#"{"_tag":"ActionCall"}"#)?, layers: ["é", "é"], capabilities: ["c", "a", "a"],
+        effects: .Some(std.json.Value.parse(r#"{"boundaryMode":"hard","reads":[{"b":1,"a":2}],"writes":[],"removes":["file"]}"#)?),
+        placement: .Some(std.json.Value.parse(r#"{"_tag":"remote","zone":"east"}"#)?), inputs: [] } }
+    let b = a.clone()
+    b.id = "next"
+    b.material.inputs = [.Pending { from: "base" }, .Ref { from: "base", path: [] }, .Ref { from: "base", path: ["key"] }]
+    let plan = from_drafts([a.clone(), b.clone()], [Edge { from: "base", to: "next" }])?
+    let base = expect_plan(plan).node("base")?
+    base.placement(.Some("remote"), .Some(std.json.Value.parse(r#"{"zone":"east"}"#)?))?
+    base.declares_effects(["remove:file", r#"read:{"a":2,"b":1}"#])?
+    let changed = a.clone()
+    changed.material.layers = ["é"]
+    changed.material.capabilities = ["a", "c"]
+    assert keys([changed.clone()])?[0].key == plan.nodes[0].key
+    b.material.inputs[1] = .Pending { from: "base" }
+    assert keys([changed.clone(), b.clone()])?[1].key != plan.nodes[1].key
+    assert (try keys([b.clone()])) is .Err(Error { code: .MissingDependency, .. })
+    assert (try keys([a.clone(), a.clone()])) is .Err(Error { code: .InputDecodeFailed, .. })
+}
+
+priv fn valid_plan() -> Result<Plan, Error> { try sample_plan() }
+priv fn invalid_plan() -> Result<Plan, Error> { try decode_plan("[]") }
+
+test "the pure plan boundary returns checked plans and reports failed computations" {
+    let plan = expect_pure(valid_plan)?
+    let assertions = expect_plan(plan)
+    assertions.placement("b", .Some("remote"))?
+    assertions.declares_effects("a", [])?
+    assert (try expect_pure(invalid_plan)) is .Err(Error { code: .PurityViolation, .. })
+}

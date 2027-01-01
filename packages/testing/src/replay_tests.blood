@@ -1,0 +1,136 @@
+namespace smithers.testing;
+
+priv fn request(model: str, prompt: str) -> smithers.model.ModelRequest {
+    smithers.model.ModelRequest { model_id: model.clone(), system: [],
+        messages: [.User { content: [.Text { text: prompt.clone() }] }], tools: [], params: smithers.model.GenerationParams {} }
+}
+
+priv fn answer(model: str, prompt: str, text: str) -> RecordedCall {
+    RecordedCall { request: request(model, prompt), model: model.clone(),
+        events: [.TextDelta { id: "s", text: text.clone() }, .Settle { stop_reason: .Stop }] }
+}
+
+priv fn samples() -> Fixture {
+    Fixture { calls: [answer("a", "first", "one"), answer("b", "first", "two"), answer("a", "first", "three")] }
+}
+
+test "fixture identity omits run hints and uses JS integer-key enumeration within schemas" {
+    let req = request("fixture", "ask")
+    let digest = canonical_request_digest(req)?
+    assert digest == r#"{"messages":[{"content":[{"text":"ask","type":"text"}],"role":"user"}],"modelId":"fixture","params":{},"system":[],"tools":[]}"#
+    req.cache_key = .Some("run-a")
+    req.cache_boundary = .Some(5)
+    assert canonical_request_digest(req)? == digest
+    req.params.temperature = .Some(0.0)
+    assert canonical_request_digest(req)? != digest
+    req.tools = [smithers.model.ToolDefinition { name: "lookup", description: "bound",
+        parameters: std.json.Value.parse(r#"{"z":1,"10":true,"2":false,"__proto__":"data"}"#)? }]
+    assert canonical_request_digest(req)?.contains(r#"{"2":false,"10":true,"__proto__":"data","z":1}"#)
+}
+
+test "first writer index and consuming replay have different duplicate semantics" {
+    let fixture = decode_fixture(std.json.encode(samples()))?
+    let index = fixture.index()?
+    let a = request("a", "first")
+    let b = request("b", "first")
+    let found = index.lookup(a)?
+    assert found is .Some(call) && call.events[0] is .TextDelta { text: "one", .. }
+    assert index.lookup(request("a", "unknown"))?.is_none()
+    let state = replay(fixture)?
+    assert (try state.stream(request("wrong", "first"))) is .Err(Error { code: .ReplayHarnessMismatch, .. })
+    assert (try state.stream(request("a", "unknown"))) is .Err(Error { code: .UnscriptedModel, .. })
+    assert state.unconsumed().len() == 3
+    let second = state.stream(b)?
+    assert second.next()? is .Some(.TextDelta { text: "two", .. })
+    let first = state.stream(a)?
+    let third = state.stream(a)?
+    assert first.next()? is .Some(.TextDelta { text: "one", .. })
+    assert third.next()? is .Some(.TextDelta { text: "three", .. })
+    assert state.unconsumed().is_empty()
+    assert (try state.stream(a)) is .Err(Error { code: .UnscriptedModel, .. })
+}
+
+test "strict claims never skip over the next open occurrence and a failed claim consumes nothing" {
+    let initial = replay(samples(), true)?
+    provide { ModelLike.Recorded(move initial) } {
+        let b = request("b", "first")
+        assert (try ModelLike.stream(b)) is .Err(Error { code: .ReplayHarnessMismatch, .. })
+        assert (try ModelLike.stream(request("a", "other"))) is .Err(Error { code: .UnscriptedModel, .. })
+        assert ModelLike.unconsumed().len() == 3
+        let _ = ModelLike.stream(request("a", "first"))?
+        let _ = ModelLike.stream(b)?
+        assert ModelLike.unconsumed().len() == 1
+    }
+}
+
+test "a typed failure follows partial events and remains consumed after failure" {
+    let call = answer("a", "question", "partial")
+    call.events = [.TextDelta { id: "s", text: "partial" }]
+    call.failure = .Some(ModelFailure { code: .RateLimited, message: "slow", retry_after_millis: .Some(35.0) })
+    let fixture = decode_fixture(std.json.encode(Fixture { calls: [move call] }))?
+    let state = replay(fixture)?
+    let stream = state.stream(request("a", "question"))?
+    assert stream.next()? is .Some(.TextDelta { text: "partial", .. })
+    let failed = try stream.next()
+    assert failed is .Err(err) && err.code == .RateLimited && err.retry_after_millis == .Some(35.0)
+    assert stream.next()?.is_none() && state.unconsumed().is_empty()
+}
+
+test "replay drives the native model transcript including retry reset and token usage" {
+    let call = answer("a", "question", "current")
+    call.events = [.TextDelta { id: "s", text: "discard" }, .Usage { counters: smithers.model.Usage { input_tokens: .Some(17.0) }},
+        .Retry { attempt: 2, code: "transport", delay_millis: 25.0 }, .TextDelta { id: "s", text: "current" },
+        .Usage { counters: smithers.model.Usage { output_tokens: .Some(2.0) }}, .Settle { stop_reason: .Length }]
+    let fixture = decode_fixture(std.json.encode(Fixture { calls: [move call] }))?
+    let initial = replay(fixture)?
+    provide { ModelLike.Recorded(move initial), std.sys.Random.Fixed } {
+        let result = collect(request("a", "question"))?
+        assert result.message.content.len() == 1 && result.message.content[0] is .Text { text: "current" }
+        assert result.message.stop_reason is .Length
+        assert result.usage.input_tokens.is_none() && result.usage.output_tokens == .Some(2.0)
+        assert ModelLike.unconsumed().is_empty()
+    }
+}
+
+test "strict wire decode rejects corrupt fixture evidence instead of changing the request" {
+    let raw = std.json.encode(Fixture { calls: [answer("a", "q", "reply")] })
+    for bad in [
+        raw.replace(r#""model":"a""#, r#""model":"b""#),
+        raw.replace(r#""params":{}"#, r#""params":{"maxTokens":null}"#),
+        raw.replace(r#""type":"text-delta""#, r#""type":"opaque""#),
+        raw.replace(r#""stopReason":"stop""#, r#""stopReason":"stop","unknown":true"#),
+        raw.replace(r#""type":"text-delta""#, r#""type":"text-delta","t\u0079pe":"text-delta""#),
+    ] {
+        assert (try decode_fixture(bad)) is .Err(Error { code: .FixtureNotEncodable, .. })
+    }
+}
+
+test "nonfinite request numbers cannot collapse into a shared fixture identity" {
+    let req = request("m", "x")
+    for bad in [std.f64.NAN, std.f64.INFINITY] {
+        req.params.top_p = .Some(bad)
+        assert (try canonical_request_digest(req)) is .Err(Error { code: .FixtureNotEncodable, .. })
+    }
+}
+
+test "nonconsuming index never leaks run-specific hints from typed fixture input" {
+    let call = answer("a", "question", "reply")
+    call.request.cache_key = .Some("one-run")
+    call.request.cache_boundary = .Some(2)
+    let fixture = Fixture { calls: [move call] }
+    let selected = fixture.index()?.lookup(request("a", "question"))?
+    assert selected is .Some(item) && item.request.cache_key.is_none() && item.request.cache_boundary.is_none()
+}
+
+test "an unscripted request error identifies the call without serializing private prompt content" {
+    let req = request("local", "private-note")
+    req.tools = [smithers.model.ToolDefinition { name: "echo", description: "private-instruction",
+        parameters: std.json.Value.parse(r#"{"private-schema":true}"#)? }]
+    let state = replay(Fixture { calls: [] })?
+    let result = try state.stream(req)
+    if result is .Err(err) {
+        assert err.code == .UnscriptedModel && err.model_id == .Some("local") && err.message_count == .Some(1)
+        assert err.tool_names is .Some(names) && names.len() == 1 && names[0] == "echo"
+        assert !std.json.encode(err).contains("private-")
+    } else { assert false }
+}

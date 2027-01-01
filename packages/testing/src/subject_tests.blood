@@ -1,0 +1,137 @@
+namespace smithers.testing;
+
+test "all sequential pins execute against a fresh reference engine and registry copies are independent" {
+    let cases = sequential_suite()
+    assert cases.len() == 5
+    cases.truncate(0)
+    assert sequential_suite().len() == 5
+    for pin in sequential_suite() {
+        provide { EngineSubject.InMemory(Memory.new()) } { pin.run()? }
+    }
+    provide { EngineSubject.Unavailable } {
+        assert (try Pin.DistinctExecutions.run()) is .Err(Error { code: .EngineUnavailable, .. })
+    }
+}
+
+// Lose the same output twice, once in the log and once in the resumed result.
+// Merely testing that resume agrees with the fresh run would allow this.
+priv layer LostOutput: EngineSubject {
+    let state: std.sync.Mutex<Memory> = std.sync.Mutex.new(Memory.new())
+    fn run(request: Run, mut probe: Probe) -> ExecutionResult fails { Error } {
+        let reply: Result<ExecutionResult, Error> = state.with { mut s => try s.run(request, mut probe) }
+        match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+    }
+    fn resume(id: str, mut probe: Probe) -> ExecutionResult fails { Error } {
+        let reply: Result<ExecutionResult, Error> = state.with { mut s => try s.resume(id, mut probe) }
+        let result = match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+        result.value = .Some(.Null)
+        move result
+    }
+    fn journal(id: str) -> Vec<JournalEntry> fails { Error } {
+        let reply: Result<Vec<JournalEntry>, Error> = state.with { mut s => try s.journal(id) }
+        let entries = match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+        if entries.len() >= 2 { entries[1].value_json = "null" }
+        move entries
+    }
+    fn result(_id: str) -> ExecutionResult fails { Error } { fail unavailable("result") }
+    fn interrupt(_id: str) fails { Error } { fail unavailable("interrupt") }
+}
+
+test "a lost output in both fresh and resumed evidence is a named violation" {
+    provide { LostOutput } {
+        let outcome = try Pin.CompletedPrefix.run()
+        assert outcome is .Err(Error { code: .ConformanceViolation, pin: .Some("replay/completed-prefix"), .. })
+    }
+}
+
+priv fn hard_stop() -> Run {
+    Run { execution_id: .Some("id"), payload: string("value"), flow: FlowSpec { name: "review", steps: [
+        StepSpec { key: "a", sealed: true },
+        StepSpec { key: "park", sealed: false, behavior: .SuspendOnce { report_key: false }},
+    ] }}
+}
+
+test "layer replacement keeps the journal and only resumes the unfinished step" {
+    let store = Memory.new()
+    let probe = Probe.new()
+    assert store.run(hard_stop(), mut probe)?.status == .Suspended
+    let before = store.journal("id")?
+    provide { EngineSubject.InMemory(move store) } {
+        let result = EngineSubject.resume("id", mut probe)?
+        assert result.status == .Completed && result.value is .Some(.Str { value: "value" })
+        assert EngineSubject.result("id")?.status == .Completed
+        let journal = expect_journal(EngineSubject.journal("id")?)
+        assert_no_divergence(before, journal.prefix(1))?
+        EngineSubject.interrupt("id")?
+        assert EngineSubject.resume("id", mut probe)?.status == .Completed
+        assert probe.count("a") == 1 && probe.count("park") == 2
+    }
+}
+
+test "interrupt is idempotent at a suspended frontier and failures are terminal" {
+    let probe = Probe.new()
+    provide { EngineSubject.InMemory(Memory.new()) } {
+        assert (try EngineSubject.result("nope")) is .Err(Error { code: .EngineUnavailable, .. })
+        EngineSubject.interrupt("nope")?
+        let _ = EngineSubject.run(hard_stop(), mut probe)?
+        EngineSubject.interrupt("id")?
+        EngineSubject.interrupt("id")?
+        assert EngineSubject.resume("id", mut probe)?.status == .Aborted
+        let entries = EngineSubject.journal("id")?
+        assert entries.len() == 3 && entries[2].step_key == "park" && entries[2].outcome == .Aborted
+        assert probe.count("park") == 1
+        let run = Run { flow: FlowSpec { name: "broken", steps: [
+            StepSpec { key: "f", sealed: false, behavior: .Fail { value: string("no") }}, StepSpec { key: "tail", sealed: true },
+        ] }, payload: .Null }
+        let first = EngineSubject.run(run, mut probe)?
+        assert first.status == .Failed && first.value is .Some(.Str { value: "no" })
+        assert EngineSubject.resume(first.execution_id, mut probe)?.status == .Failed
+        assert probe.count("f") == 1 && probe.count("tail") == 0
+    }
+}
+
+test "identity conflict refuses rebinding, preserves equal object payloads and skips reserved generated ids" {
+    let store = Memory.new()
+    let probe = Probe.new()
+    let request = Run { execution_id: .Some("memory-0"), flow: FlowSpec { name: "flow", steps: [] },
+        payload: std.json.Value.parse(r#"{"a":1,"b":2}"#)? }
+    let first = store.run(request, mut probe)?
+    request.payload = std.json.Value.parse(r#"{"b":2,"a":1.0}"#)?
+    assert store.run(request, mut probe)?.execution_id == first.execution_id
+    request.idempotency_key = .Some("key")
+    request.payload = .Null
+    assert (try store.run(request, mut probe)) is .Err(Error { code: .ExecutionConflict, field: .Some("payload"), .. })
+    request.execution_id = .None
+    assert store.run(request, mut probe)?.execution_id == "memory-1"
+    request.execution_id = .Some("explicit")
+    assert store.run(request, mut probe)?.execution_id == "memory-1"
+    request.flow.name = "changed"
+    assert (try store.run(request, mut probe)) is .Err(Error { code: .ExecutionConflict, field: .Some("flow"), .. })
+}
+
+test "generated interleavings distinguish sealed aliases from repeated occurrences through replay"
+    (seed: u64, mut tape: std.Tape) {
+    let steps: Vec<StepSpec> = []
+    let count = 1 + tape.pick(16)
+    let total = 0u64
+    let seen = Set.new<str>()
+    for _ in 0..count {
+        let key = "k-${tape.pick(4)}"
+        let sealed = tape.pick(2) == 0
+        if !sealed || seen.insert(key.clone()) { total += 1 }
+        steps.push(StepSpec { key: move key, sealed })
+    }
+    steps.push(StepSpec { key: "park", sealed: false, behavior: .SuspendOnce { report_key: false }})
+    let run = Run { flow: FlowSpec { name: "f", steps: move steps }, payload: string("hello") }
+    let store = Memory.new()
+    let probe = Probe.new()
+    let first = store.run(run, mut probe)?
+    assert first.status == .Suspended
+    assert store.journal(first.execution_id)?.len() == total + 1
+    let last = store.resume(first.execution_id, mut probe)?
+    assert last.status == .Completed && last.value is .Some(.Str { value: "hello" })
+    assert store.journal(first.execution_id)?.len() == total + 2
+    let calls = 0u64
+    for i in 0..4 { calls += probe.count("k-$i") }
+    assert probe.count("park") == 2 && calls == total
+}

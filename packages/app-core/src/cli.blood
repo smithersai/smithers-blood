@@ -1,0 +1,302 @@
+namespace smithers.app_core;
+
+@derive(std.Json)
+pub struct Flag {
+    pub flag: str,
+    pub field: str,
+    @std.Json(rename: "type") pub kind: str,
+    pub required: bool,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Command {
+    pub name: str,
+    pub description: str,
+    pub options: std.json.Value,
+    pub flags: Vec<Flag>,
+    pub read_only: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Exit {
+    pub exit_code: u64,
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+pub linear struct Cli { priv core: CoreApi, priv name: str }
+
+pub fn Cli.make(engine: Engine, session_file: str, name: str = "smithers") -> Cli fails { AuthRefused } {
+    Cli { core: engine.open_incur(session_file)?, name: name.clone() }
+}
+
+pub fn Cli.close(move cli: Cli) {
+    let Cli { core, .. } = move cli
+    core.close()
+}
+
+pub fn flag_of(name: str) -> str {
+    let out = "--"
+    for point in name.chars() {
+        if point >= 65 && point <= 90 {
+            out.push("-")
+            std.text.push_scalar(mut out, point + 32)
+        } else if point == 95 { out.push("-") }
+        else { std.text.push_scalar(mut out, point) }
+    }
+    move out
+}
+
+pub fn reserved_flags() -> Vec<str> { ["--out-format", "--format", "--input-json"] }
+pub fn arg_flag_of(name: str) -> str { "--arg.$name" }
+
+pub fn flags_of(entry: Entry) -> Vec<Flag> {
+    let result: Vec<Flag> = []
+    let names = Map.new<str, u64>()
+    let required = missing(entry.payload, std.json.object().finish())
+    if entry.payload.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let flag = flag_of(keys[i])
+            let count = names.lookup(flag) ?? 0
+            names.insert(move flag, count + 1)
+        }
+        let reserved = reserved_flags()
+        for i in 0..keys.len() {
+            let short = flag_of(keys[i])
+            let exact = reserved.contains(short) || short.starts_with("--arg.") || names.lookup(short) != .Some(1)
+            let raw = field(values[i], "type") ?? ""
+            let kind = match raw { "string" | "integer" | "number" | "boolean" => raw.clone(), _ => "json" }
+            result.push(Flag { flag: if exact { arg_flag_of(keys[i]) } else { short.clone() },
+                field: keys[i].clone(), kind: move kind, required: required.contains(keys[i]),
+                description: field(values[i], "description") })
+        }
+    }
+    move result
+}
+
+pub fn Cli.commands(cli: Cli) -> Vec<Command> fails { CoreError } {
+    let out: Vec<Command> = []
+    for entry in delegated(cli.core)? {
+        out.push(Command { name: entry.tag.clone(), description: entry.description.clone(),
+            options: entry.payload.clone(), flags: flags_of(entry), read_only: entry.read_only })
+    }
+    move out
+}
+
+pub fn Command.run(command: Command, cli: Cli, payload: std.json.Value) -> Reply
+    needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    call(cli.core, command.name, .Some(payload.clone()))?
+}
+
+priv fn js_space(point: std.text.Char) -> bool {
+    point == 0xfeff || point == 0x0b || (point != 0x85 && std.text.is_whitespace(point))
+}
+
+priv fn trimmed(text: str) -> view str from { text } {
+    let start = 0u64
+    let end = text.len()
+    while start < end {
+        let point = std.text.decode_char(text, start)
+        if !js_space(point.c) { break }
+        start += point.len
+    }
+    while end > start {
+        let point = text.floor_char_boundary(end - 1)
+        if !js_space(std.text.decode_char(text, point).c) { break }
+        end = point
+    }
+    text[start..end]
+}
+
+// Number(text) also accepts arbitrarily long base-2, 8 and 16 integers.
+// Retain 53 bits, a guard and a sticky bit so rounding happens just once.
+priv fn radix_number(digits: str, bits: u64) -> Option<std.json.Value> {
+    if digits.is_empty() { return .None }
+    let prefix = 0u64
+    let dropped = 0u64
+    let guard = false
+    let sticky = false
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let value = if std.text.is_ascii_digit(b) { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { return .None }
+        if value >= (1u64 << bits) { return .None }
+        for j in 0..bits {
+            let bit = (value >> (bits - 1 - j)) & 1
+            if prefix < (1u64 << 52) { prefix = prefix * 2 + bit }
+            else {
+                if dropped == 0 { guard = bit != 0 } else { sticky = sticky || bit != 0 }
+                dropped += 1
+                if dropped > 971 { return .None }
+            }
+        }
+    }
+    if guard && (sticky || prefix % 2 == 1) { prefix += 1 }
+    let result = prefix.to_f64() * std.f64.pow(2.0, dropped.to_f64())
+    if !std.f64.is_finite(result) { return .None }
+    .Some(std.json.Value.from_f64(result))
+}
+
+priv fn number(text: str) -> Option<std.json.Value> {
+    let source = trimmed(text)
+    let lower = source.lower()
+    if lower.starts_with("0x") { return radix_number(lower[2..], 4) }
+    if lower.starts_with("0o") { return radix_number(lower[2..], 3) }
+    if lower.starts_with("0b") { return radix_number(lower[2..], 1) }
+    if !source.is_empty() && (try std.num.parse_f64(source)) is .Ok(n) && std.f64.is_finite(n) {
+        return .Some(std.json.Value.from_f64(n))
+    }
+    .None
+}
+
+priv fn value_of(flag: Flag, text: str) -> Option<std.json.Value> {
+    match flag.kind {
+        "string" => .Some(.Str { value: text.clone() }),
+        "integer" | "number" => number(text),
+        "boolean" => match text {
+            "true" => .Some(.Bool { value: true }),
+            "false" => .Some(.Bool { value: false }),
+            _ => .None,
+        },
+        _ => parse_wire(text),
+    }
+}
+
+priv fn usage(detail: str) -> Exit {
+    let data = std.json.object()
+    data.push("code", .Str { value: "usage" })
+    data.push("detail", .Str { value: detail.clone() })
+    Exit { exit_code: 2, stderr: "${std.json.encode(data.finish())}\n" }
+}
+
+priv fn known(flags: Vec<Flag>, flag: str) -> Option<Flag> {
+    for item in flags {
+        if flag.starts_with("--arg.") {
+            if item.field == flag[6..] { return .Some(item.clone()) }
+        } else if item.flag == flag { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn parse_flags(name: str, argv: Vec<str>, flags: Vec<Flag>, mut md: bool) -> std.json.Value fails { Exit } {
+    let given = Set.new<str>()
+    let payload = std.json.object()
+    let whole: Option<std.json.Value> = .None
+    let at = 1u64
+    while at < argv.len() {
+        let flag = argv[at]
+        if at + 1 >= argv.len() { fail usage("$flag needs a value") }
+        let text = argv[at + 1]
+        at += 2
+        if flag == "--out-format" || flag == "--format" {
+            if text != "json" && text != "md" {
+                let detail = "$flag is the output format, json or md"
+                for item in flags {
+                    if flag_of(item.field) == flag {
+                        detail.push("; the payload field ${item.field} is ${item.flag}")
+                        break
+                    }
+                }
+                fail usage(detail)
+            }
+            md = text == "md"
+        } else if flag == "--input-json" {
+            if whole.is_some() { fail usage("--input-json is given twice") }
+            whole = parse_wire(text)
+            if !(whole is .Some(value) && value.is_object()) { fail usage("--input-json takes a JSON object") }
+        } else {
+            let .Some(item) = known(flags, flag) else { fail usage("$name has no flag $flag") }
+            if !given.insert(item.field.clone()) { fail usage("${item.field} is given twice") }
+            let .Some(value) = value_of(item, text) else { fail usage("$flag takes ${item.kind}") }
+            payload.push(item.field, value)
+        }
+    }
+    if whole is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if given.contains(keys[i]) { fail usage("${keys[i]} is given twice") }
+            payload.push(keys[i], values[i])
+        }
+    }
+    payload.finish()
+}
+
+priv fn cli_run(cli: Cli, argv: Vec<str>) -> Exit needs { Handlers, Journal, std.sys.Clock } fails { CoreError } {
+    if argv.is_empty() || argv[0].starts_with("--") {
+        return usage("usage: ${cli.name} <command> [--field value]...")
+    }
+    let name = argv[0]
+    let payload = std.json.object().finish()
+    let md = false
+    for item in entries(cli.core)? {
+        if item.tag == name {
+            payload = try { parse_flags(name, argv, flags_of(item), mut md)? } catch { result => return result.clone() }
+            break
+        }
+    }
+    let reply = call(cli.core, name, .Some(move payload))?
+    let text = canonical(reply.value()?)?
+    if md {
+        // JSON.stringify(JSON.parse(canonical), null, 2) enumerates array
+        // indices before the remaining lexically sorted object names.
+        let plain = try { std.json.Value.parse(text)? }
+            catch { _ => fail refuse(.OperationFailed, name, "could not decode the response") }
+        let ordered = normalized(plain)?
+        let body = try { std.json.format_pretty(std.json.encode(ordered))? }
+            catch { _ => fail refuse(.OperationFailed, name, "could not format the response") }
+        return Exit { exit_code: 0, stdout: "# $name\n\n```json\n$body\n```\n" }
+    }
+    Exit { exit_code: 0, stdout: "$text\n" }
+}
+
+pub fn Cli.run(cli: Cli, argv: Vec<str>) -> Exit needs { Handlers, Journal, std.sys.Clock } {
+    try { cli_run(cli, argv)? } catch {
+        error => {
+            let body = try { canonical(refused(error)?)? } catch {
+                CoreError { .. } => r#"{"code":"operation_failed","detail":"cannot encode refusal","operation":"cli"}"#,
+            }
+            Exit { exit_code: 1, stderr: "$body\n" }
+        },
+    }
+}
+
+pub fn Cli.skill(cli: Cli) -> str fails { CoreError } {
+    let all = entries(cli.core)?
+    let binary = cli.name
+    let lines: Vec<str> = [
+        "---", "name: $binary", "description: Run $binary flows and read $binary queries from the command line.",
+        "---", "", "# $binary", "",
+        "Every command acts as your agent. Add `--out-format md` for Markdown; the default is one line of JSON.",
+        "Name any payload field exactly with `--arg.<field> <value>`, or pass the whole payload with `--input-json '<object>'`.",
+        "A flow's output carries `cause`, its provenance. Read any output's provenance with `ref/cause --ref <outputRef>`.",
+        "", "## Commands", "",
+    ]
+    let person: Vec<str> = []
+    for item in all {
+        if !delegable(item) {
+            let reason = item.person_only.clone() ?? item.title.clone()
+            person.push("- `${item.tag}`: $reason")
+            continue
+        }
+        lines.push("### `$binary ${item.tag}`")
+        lines.push("")
+        lines.push("${item.title}. ${item.description}")
+        lines.push("")
+        for option in flags_of(item) {
+            let required = if option.required { " (required)" } else { "" }
+            lines.push("- `${option.flag} <${option.kind}>`$required")
+        }
+        lines.push("")
+    }
+    if !person.is_empty() {
+        lines.push("## Person-only")
+        lines.push("")
+        lines.push("The person runs these in the app. No command runs them.")
+        lines.push("")
+        lines.append_cloned(person)
+        lines.push("")
+    }
+    std.text.join(lines, "\n")
+}

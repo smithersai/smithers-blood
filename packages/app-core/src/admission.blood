@@ -1,0 +1,135 @@
+namespace smithers.app_core;
+
+@derive(Copy)
+priv struct Budget { bytes: u64 = 0, nodes: u64 = 0 }
+
+priv fn bounded(value: std.json.Value, depth: u64, mut budget: Budget) -> Option<str> {
+    if depth > 32 { return .Some("exceeds the maximum JSON depth of 32") }
+    budget.nodes += 1
+    if budget.nodes > 16384 { return .Some("contains more than 16384 JSON values") }
+    if value.is_array() || value.is_object() {
+        if value.len() > 4096 { return .Some("exceeds the JSON members limit") }
+        budget.bytes += if value.len() == 0 { 2 } else { 1 + value.len() }
+    }
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return .Some("contains a malformed object") }
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                let size = smithers.canonical.encoded_text_bytes(keys[i])
+                if size > 256 { return .Some("contains an unbounded or ill-formed object key") }
+                if !seen.insert(keys[i].clone()) { return .Some("contains a duplicate object key") }
+                budget.bytes += size + 1
+                if budget.bytes > 65536 { return .Some("exceeds the JSON byte limit") }
+                if bounded(values[i], depth + 1, mut budget) is .Some(error) { return .Some(error.clone()) }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                if bounded(items[i], depth + 1, mut budget) is .Some(error) { return .Some(error.clone()) }
+            }
+        },
+        .Str { value: text } => {
+            let size = smithers.canonical.encoded_text_bytes(text)
+            if size > 65536 { return .Some("contains unbounded or ill-formed text") }
+            budget.bytes += size
+        },
+        .Number { value: number } => {
+            if decimal_value(number.text) is .Some(decimal) {
+                budget.bytes += decimal.len()
+            } else { return .Some("contains a non-finite number") }
+        },
+        _ => budget.bytes += std.json.encode(value).len(),
+    }
+    if budget.bytes > 65536 { return .Some("exceeds the JSON byte limit") }
+    .None
+}
+
+priv fn complaint(value: std.json.Value) -> Option<str> {
+    let budget = Budget {}
+    bounded(value, 0, mut budget)
+}
+
+priv fn missing(schema: std.json.Value, payload: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if schema.get_view("required") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(name) && payload.get_view(name).is_none() { result.push(name.clone()) }
+        }
+    }
+    move result
+}
+
+priv fn admit(item: Registered, raw: Option<std.json.Value>) -> std.json.Value fails { CoreError } {
+    let tag = item.entry.tag
+    if raw is .Some(input) && complaint(input) is .Some(why) { fail refuse(.InvalidPayload, tag, why) }
+    let value = match raw { .Some(payload) => normalized(payload)?, .None => std.json.object().finish() }
+    if !value.is_object() { fail refuse(.InvalidPayload, tag, "the payload is not an object") }
+    if item.shape.validate(value) is .Some(location) {
+        let error = refuse(.InvalidPayload, tag, "the payload fails its schema at $location")
+        let fields = missing(item.entry.payload, value)
+        if !fields.is_empty() { error.missing_fields = .Some(move fields) }
+        fail move error
+    }
+    move value
+}
+
+priv fn tag_valid(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 256 || !std.text.is_ascii_lower(tag.byte(0)) { return false }
+    let level = 0u64
+    let first = false
+    for i in 1..tag.len() {
+        let b = tag.byte(i)
+        if first && !std.text.is_ascii_alnum(b) { return false }
+        first = false
+        if b == '/' {
+            if level == 3 { return false }
+            level += 1
+            first = true
+        } else if b != '-' && b != '_' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) &&
+            !(level != 0 && (b == '.' || std.text.is_ascii_upper(b))) { return false }
+    }
+    !first
+}
+
+priv fn schema(value: std.json.Value, tag: str) -> smithers.plugin.JsonSchema fails { CoreError } {
+    try { smithers.plugin.JsonSchema.resolve(value)? }
+    catch { _ => fail refuse(.InvalidRegistration, tag, "the registration's metadata is not JSON") }
+}
+
+priv fn cause_entry(capabilities: Vec<str>) -> Registered fails { CoreError } {
+    let payload = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"ref":{"type":"string","minLength":1}},"required":["ref"],"additionalProperties":false}"#)?
+    } catch { _ => fail refuse(.InvalidRegistration, cause_query, "invalid cause schema") }
+    let entry = Entry { kind: .Query, tag: cause_query, title: "Cause of an output",
+        description: "The run, attempt and plan revision that produced an output.",
+        payload: payload.clone(), capabilities: capabilities.clone(), protected: false, read_only: true }
+    Registered { entry: move entry, shape: schema(payload, cause_query)? }
+}
+
+priv fn registration(item: Registration) -> Registered fails { CoreError } {
+    match item {
+        .Flow(flow) => {
+            if complaint(flow.payload).is_some() || field(flow.payload, "type") != .Some("object") {
+                fail refuse(.InvalidRegistration, flow.tag, "a flow's payload schema must be an object")
+            }
+            let person_only = flow.person_only.clone()
+            if person_only.is_none() && flow.protected { person_only = .Some(person_required) }
+            let shape = schema(flow.payload, flow.tag)?
+            let entry = Entry { kind: .Flow, tag: flow.tag.clone(), title: flow.title.clone(),
+                description: flow.description.clone() ?? flow.title.clone(), payload: shape.value(),
+                capabilities: flow.capabilities.clone(), person_only: move person_only,
+                protected: flow.protected, read_only: false }
+            Registered { entry: move entry, shape: move shape, flow: .Some(flow.clone()) }
+        },
+        .Projection(query) => {
+            let payload = try {
+                std.json.Value.parse(r#"{"type":"object","properties":{"key":{"type":"string","minLength":1}},"additionalProperties":false}"#)?
+            } catch { _ => fail refuse(.InvalidRegistration, query.name, "invalid projection schema") }
+            let entry = Entry { kind: .Query, tag: query.name.clone(), title: query.title.clone(),
+                description: query.description.clone() ?? query.title.clone(), payload: payload.clone(),
+                capabilities: query.capabilities.clone(), protected: false, read_only: true }
+            Registered { entry: move entry, shape: schema(payload, query.name)?, collection: .Some(query.collection.clone()) }
+        },
+    }
+}

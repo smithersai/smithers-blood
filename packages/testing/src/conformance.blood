@@ -1,0 +1,154 @@
+namespace smithers.testing;
+
+@derive(Copy, Eq)
+pub enum Pin { DistinctExecutions, IdempotencyKey, DigestKeyStability, CompletedPrefix, SuspendedFrontier }
+
+/// A fresh selection of the five sequential cases. These make no claim of
+/// exercising the separate fiber cancellation or racing contracts.
+pub fn sequential_suite() -> Vec<Pin> {
+    [.DistinctExecutions, .IdempotencyKey, .DigestKeyStability, .CompletedPrefix, .SuspendedFrontier]
+}
+
+pub fn Pin.name(pin: Pin) -> str {
+    match pin {
+        .DistinctExecutions => "identity/distinct-executions",
+        .IdempotencyKey => "identity/idempotency-key",
+        .DigestKeyStability => "identity/digest-key-stability",
+        .CompletedPrefix => "replay/completed-prefix",
+        .SuspendedFrontier => "replay/suspended-frontier",
+    }
+}
+
+priv fn violation(pin: Pin, message: str) -> Error {
+    Error { code: .ConformanceViolation, message: message.clone(), pin: .Some(pin.name()) }
+}
+
+priv fn require(pin: Pin, ok: bool, message: str) fails { Error } {
+    if !ok { fail violation(pin, message) }
+}
+
+priv fn occurrences(entries: Vec<JournalEntry>, key: str, status: Outcome) -> u64 {
+    let n = 0u64
+    for item in entries {
+        if item.step_key == key && item.outcome == status { n += 1 }
+    }
+    n
+}
+
+priv fn completed(entries: Vec<JournalEntry>, key: str) -> Option<std.json.Value> fails { Error } {
+    for item in entries {
+        if item.step_key == key && item.outcome == .Completed { return item.value()? }
+    }
+    .None
+}
+
+priv fn command(name: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("command", string(name))
+    obj.finish()
+}
+
+priv fn identity(pin: Pin) needs { EngineSubject } fails { Error } {
+    let join = pin == .IdempotencyKey
+    let suffix = if join { "idempotent" } else { "distinct" }
+    let key = "identity/$suffix/step"
+    let step = StepSpec { key: key.clone(), sealed: false, behavior: if join { .InvocationCount } else { .InvocationText } }
+    let run = Run { flow: FlowSpec { name: "testing/identity/$suffix", steps: [move step] }, payload: command("same-payload"),
+        idempotency_key: if join { .Some("identity/idempotent/shared") } else { .None } }
+    let probe = Probe.new()
+    let first = EngineSubject.run(run, mut probe)?
+    let a = EngineSubject.journal(first.execution_id)?
+    let second = EngineSubject.run(run, mut probe)?
+    let b = EngineSubject.journal(second.execution_id)?
+    if join {
+        require(pin, first.execution_id == second.execution_id, "Repeated idempotency key allocated a new execution")?
+        require(pin, probe.count(key) == 1, "An idempotent join must execute one step overall")?
+        require(pin, same(.Some(json(first)?), .Some(json(second)?))?, "Joined execution results differ")?
+        require(pin, first_divergence(a, b)?.is_none(), "Joined journals differ")?
+    } else {
+        require(pin, first.execution_id != second.execution_id, "Unkeyed runs reused an execution id")?
+        require(pin, probe.count(key) == 2, "Unkeyed runs must execute independently")?
+        require(pin, occurrences(a, key, .Completed) == 1 && occurrences(b, key, .Completed) == 1,
+            "Each execution must own a single completed entry")?
+        require(pin, first_divergence(a, b)?.is_some(), "Distinct executions lost their distinct journal outputs")?
+    }
+}
+
+priv fn digest_stability(pin: Pin) needs { EngineSubject } fails { Error } {
+    let sealed = StepSpec { key: "identity/digest/sealed-content", sealed: true }
+    let call = StepSpec { key: "identity/digest/unsealed-call", sealed: false }
+    let flow = FlowSpec { name: "testing/identity/digest-key-stability", steps: [sealed.clone(), call.clone(), sealed.clone(), call.clone()] }
+    let run = Run { flow: move flow, payload: command("digest-tripwire"), execution_id: .Some("testing/identity/digest-key-stability/execution") }
+    let probe = Probe.new()
+    let result = EngineSubject.run(run, mut probe)?
+    let entries = EngineSubject.journal(result.execution_id)?
+    require(pin, result.status == .Completed, "Digest-key flow did not complete")?
+    require(pin, probe.count(sealed.key) == 1, "Sealed aliases must reuse the first completion")?
+    require(pin, occurrences(entries, sealed.key, .Completed) == 1, "Sealed digest needs one completed entry")?
+    require(pin, probe.count(call.key) == 2, "Repeated unsealed steps must execute separately")?
+    require(pin, occurrences(entries, call.key, .Completed) == 2, "Unsealed occurrences lost their separate journal outcomes")?
+}
+
+priv fn completed_prefix(pin: Pin) needs { EngineSubject } fails { Error } {
+    let a = "replay/completed-prefix/prefix"
+    let b = "replay/completed-prefix/terminal"
+    let c = "replay/completed-prefix/frontier"
+    let flow = FlowSpec { name: "testing/replay/completed-prefix", steps: [
+        StepSpec { key: a.clone(), sealed: true, behavior: .Wrap { field: "decision", value: "prefix" } },
+        StepSpec { key: b.clone(), sealed: true, behavior: .Wrap { field: "output", value: "completed" } },
+        StepSpec { key: c.clone(), sealed: false, behavior: .SuspendOnce { report_key: false }},
+    ] }
+    let id = "testing/replay/completed-prefix/execution"
+    let run = Run { flow: move flow, payload: command("deterministic"), execution_id: .Some(id.clone()) }
+    let probe = Probe.new()
+    let fresh = EngineSubject.run(run, mut probe)?
+    let before = EngineSubject.journal(id)?
+    let replayed = EngineSubject.resume(id, mut probe)?
+    let after = EngineSubject.journal(id)?
+    require(pin, fresh.status == .Suspended && replayed.status == .Completed, "Expected suspension followed by completion")?
+    require(pin, probe.count(a) == 1 && probe.count(b) == 1, "Resume re-executed a sealed prefix step")?
+    require(pin, probe.count(c) == 2, "Resume did not re-enter just the suspended frontier")?
+    // Independent values: losing the same data in both the resumed result
+    // and the fresh journal must still trip this case.
+    let prefix = decode<std.json.Value>(r#"{"input":{"command":"deterministic"},"decision":"prefix"}"#)?
+    let output = decode<std.json.Value>(r#"{"input":{"input":{"command":"deterministic"},"decision":"prefix"},"output":"completed"}"#)?
+    require(pin, same(replayed.value, .Some(output.clone()))?, "Resume lost the completed prefix output")?
+    require(pin, same(completed(before, a)?, .Some(move prefix))? && same(completed(before, b)?, .Some(move output))?,
+        "Fresh journal did not contain both expected outputs")?
+    let retained = after.clone()
+    if retained.len() > before.len() { retained.truncate(before.len()) }
+    require(pin, first_divergence(before, retained)?.is_none(), "Replay changed the journal prefix")?
+    require(pin, occurrences(after, a, .Completed) == 1 && occurrences(after, b, .Completed) == 1,
+        "Replay must retain one completion per prefix step")?
+}
+
+priv fn suspended_frontier(pin: Pin) needs { EngineSubject } fails { Error } {
+    let a = "replay/suspended-frontier/prefix"
+    let b = "replay/suspended-frontier/frontier"
+    let id = "testing/replay/suspended-frontier/execution"
+    let run = Run { flow: FlowSpec { name: "testing/replay/suspended-frontier", steps: [
+        StepSpec { key: a.clone(), sealed: true },
+        StepSpec { key: b.clone(), sealed: false, behavior: .SuspendOnce { report_key: true }},
+    ] }, payload: command("suspend-once"), execution_id: .Some(id.clone()) }
+    let probe = Probe.new()
+    let suspended = EngineSubject.run(run, mut probe)?
+    let before = EngineSubject.journal(id)?
+    require(pin, suspended.status == .Suspended, "A self-interrupted frontier must suspend")?
+    require(pin, occurrences(before, b, .Suspended) == 1, "Expected one suspension at the exact frontier key")?
+    let resumed = EngineSubject.resume(id, mut probe)?
+    let after = EngineSubject.journal(id)?
+    require(pin, resumed.status == .Completed, "Resuming the suspended frontier did not complete")?
+    require(pin, probe.count(a) == 1 && probe.count(b) == 2, "Resume did not execute only the suspended step")?
+    require(pin, occurrences(after, a, .Completed) == 1, "The completed prefix must stay journaled once")?
+    require(pin, occurrences(after, b, .Suspended) == 1 && occurrences(after, b, .Completed) == 1,
+        "Suspension and completion must use the same step key")?
+}
+
+pub fn Pin.run(pin: Pin) needs { EngineSubject } fails { Error } {
+    match pin {
+        .DistinctExecutions | .IdempotencyKey => identity(pin)?,
+        .DigestKeyStability => digest_stability(pin)?,
+        .CompletedPrefix => completed_prefix(pin)?,
+        .SuspendedFrontier => suspended_frontier(pin)?,
+    }
+}

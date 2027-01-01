@@ -1,0 +1,142 @@
+namespace smithers.app_core;
+
+test "catalog pages stay ordered and detached across late registrations" {
+    let engine = setup()?
+    defer engine.close()
+    let client = engine.open_mcp(.Stdio, "rpc")?
+    defer client.close()
+    for i in 0..70 {
+        engine.register(.Flow(Flow { tag: "worker/Check.$i", title: "Test $i", payload: object_schema() }))?
+    }
+    let page = client.catalog()?
+    assert page.entries.len() == 64 && page.next == .Some("64")
+    page.entries[0].tag = "spoof"
+    let tail = client.catalog(page.next)?
+    assert tail.entries.len() == 12 && tail.next.is_none()
+    let all = entries(client)?
+    assert all[0].tag == cause_query && all[75].tag == "worker/Check.69"
+    for cursor in ["", "77", "x", "-1", "1.0", "0000000000"] {
+        assert (try client.catalog(.Some(cursor.clone()))) is .Err(error) && error.reason == .InvalidCursor
+    }
+    for tag in ["", cause_query, "items", "Upper", "1", "a/.b", "a/", "a//b", "a/b/c/d/e", std.text.repeat("a", 257)] {
+        let item = Registration.Flow(Flow { tag: tag.clone(), title: tag.clone(), payload: object_schema() })
+        assert (try engine.register(item)) is .Err(err) && err.reason == .InvalidRegistration
+    }
+    let schema = std.json.Value.parse(r#"{"type":"integer"}"#)?
+    let invalid = Registration.Flow(Flow { tag: "bad", title: "Bad schema", payload: move schema })
+    assert (try engine.register(invalid)) is .Err(err) && err.reason == .InvalidRegistration
+    assert entries(client)?.len() == 76
+}
+
+test "only typed SDK credentials and verified door facts determine authority" {
+    let engine = setup()?
+    defer engine.close()
+    for text in [r#"null"#, r#"{"kind":"mcp","tokenRef":"rpc","transport":"udp"}"#,
+        r#"{"kind":"gui","door":"frame","session":"frame"}"#, r#"{"kind":"incur","sessionFile":1}"#,
+        r#"{"kind":"sdk","runCredential":"sdk"}"#, r#"{"kind":"gui","door":"other","session":"person"}"#] {
+        let raw = std.json.Value.parse(text)?
+        assert (try evidence_of(raw)) is .Err(error) && error.reason == .UnknownDoor
+    }
+    let raw = std.json.Value.parse(r#"{"kind":"gui","door":"frame","session":"frame","plugin":"editor","subject":"other","act":"person","capabilities":["write"]}"#)?
+    let principal = engine.mint(evidence_of(raw)?)?
+    assert engine.authority(principal) is .Some(facts) && facts.subject == "a" &&
+        facts.act == .Some(.App) && facts.capabilities == ["read"]
+    assert (try engine.mint(.Sdk { run_credential: redact("rpc") })) is .Err(error) &&
+        error.reason == .UnknownCredential && !error.detail.contains("rpc")
+    let grant = Grant { credential: "dup", kind: .Sdk, subject: "a", session: "s" }
+    assert (try sessions([grant.clone(), grant])) is .Err(duplicate) && duplicate.reason == .UnknownCredential
+}
+
+priv fn object_field(key: str, member: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, member)
+    out.finish()
+}
+
+test "bounded object fields are checked before dispatch and schema failures identify missing names" {
+    provide { std.sys.Clock.Test, Journal.Memory, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let core = engine.open_person("person")?
+        defer core.close()
+        let schema = std.json.Value.parse(r#"{"type":"object","required":["x","b"],"properties":{"x":{"type":"string"},"b":{"type":"boolean"}}}"#)?
+        engine.register(.Flow(Flow { tag: "checked", title: "Checked", payload: move schema }))?
+        assert (try core.submit(Intent { operation: "checked" })) is .Err(error) &&
+            error.reason == .InvalidPayload && error.missing_fields == .Some(["x", "b"])
+        let before = engine.snapshot()?
+        let bad: Vec<std.json.Value> = [.Null, std.json.Value.parse("[]")?,
+            object_field("x", .Str { value: std.text.repeat("x", 65529) }),
+            object_field(std.text.repeat("x", 255), .Null),
+            object_field("x", .Number { value: std.json.Number { text: "01" } }),
+            object_field("x", .Number { value: std.json.Number { text: "1e999" } }),
+            std.json.Value.parse("${std.text.repeat("{\"x\":", 33)}0${std.text.repeat("}", 33)}")?,
+        ]
+        for input in bad {
+            let intent = Intent { operation: "write", payload: .Some(input.clone()) }
+            assert (try core.submit(intent)) is .Err(reason) && reason.reason == .InvalidPayload
+        }
+        assert engine.snapshot()? == before
+        let limit = object_field("x", .Str { value: std.text.repeat("x", 65528) })
+        assert core.submit(Intent { operation: "write", payload: .Some(limit) })?.journal_seq == 1
+        let small = object_field(std.text.repeat("y", 254), .Null)
+        assert core.submit(Intent { operation: "write", payload: .Some(small) })?.journal_seq == 2
+    }
+}
+
+priv layer Oversized: Handlers {
+    fn run(tag: str, payload: std.json.Value, mut tx: Tx) -> std.json.Value {
+        let big = std.json.Value.Str { value: std.text.repeat("🚀", 16384) }
+        if tag == "write" { tx.put("items", "bar", payload); return move big }
+        tx.put("items", "bar", big)
+        payload.clone()
+    }
+}
+
+test "oversized flow outputs and invalid draft rows leave no journal or projection updates" {
+    provide { std.sys.Clock.Test, Journal.Memory, Oversized } {
+        let engine = setup()?
+        defer engine.close()
+        let core = engine.open_person("person")?
+        defer core.close()
+        let before = engine.snapshot()?
+        for tag in ["write", "private"] {
+            assert (try core.submit(Intent { operation: tag.clone() })) is .Err(error) &&
+                error.reason == .OperationFailed && error.code == .Some("invalid_output")
+        }
+        assert engine.snapshot()? == before
+    }
+}
+
+test "MCP drops notifications and rejects ambiguous input without performing the operation" {
+    provide { std.sys.Clock.Test, Journal.Memory, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let server = McpServer.make(engine, .Stdio, "rpc")?
+        defer server.close()
+        let before = engine.snapshot()?
+        assert server.handle(r#"{"jsonrpc":"2.0","id":1e2,"method":"ping"}"#) ==
+            .Some(r#"{"jsonrpc":"2.0","id":100,"result":{}}"#)
+        assert server.handle(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"write"}}"#).is_none()
+        let duplicate = r#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"other","name":"write"}}"#
+        assert server.handle(duplicate) is .Some(reply) && reply.contains("-32700")
+        assert engine.snapshot()? == before
+    }
+}
+
+test "the CLI renders numeric flags and property names using ECMAScript conventions" {
+    provide { std.sys.Clock.Test, Journal.Memory, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let cli = Cli.make(engine, "cli")?
+        defer cli.close()
+        let schema = std.json.Value.parse(r#"{"type":"object","properties":{"count":{"type":"number"}}}"#)?
+        engine.register(.Flow(Flow { tag: "count", title: "Numbers", payload: move schema }))?
+        let first = cli.run(["count", "--count", "\u{feff}+3\u{a0}"])
+        assert first.exit_code == 0 && first.stdout.contains(r#""count":3"#)
+        let rounded = cli.run(["count", "--count", "0x10000000000000801"])
+        assert rounded.exit_code == 0 && rounded.stdout.contains(r#""count":18446744073709556000"#)
+        assert cli.run(["count", "--count", "\u{85}3"]).exit_code == 2
+        let md = cli.run(["count", "--format", "md", "--input-json", r#"{"11":1e3,"2":1,"03":3}"#])
+        assert md.exit_code == 0 && md.stdout.contains("\"2\": 1,\n    \"11\": 1000,\n    \"03\": 3")
+    }
+}

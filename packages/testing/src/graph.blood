@@ -1,0 +1,174 @@
+namespace smithers.testing;
+
+@derive(std.Json)
+@std.Json(tag: "_tag")
+pub enum Input {
+    Literal { value: std.json.Value },
+    Ref { from: str, path: Vec<str> },
+    Pending { from: str },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Material {
+    pub kind: str,
+    pub version: str,
+    pub body: std.json.Value,
+    pub inputs: Vec<Input>,
+    pub layers: Vec<str>,
+    pub capabilities: Vec<str>,
+    @std.Json(omit_empty) pub nondeterministic: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub effects: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub placement: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct Draft { pub id: str, pub material: Material }
+
+@derive(std.Json)
+priv struct GraphDrafts { pub nodes: Vec<Draft> }
+
+priv fn normalized(values: Vec<str>) -> Vec<str> fails { Error } {
+    let seen = Set.new<str>()
+    let result: Vec<str> = []
+    for item in values {
+        let name = try { smithers.unicode.nfc(item)? } catch { _ => fail invalid() }
+        if seen.insert(name.clone()) { result.push(move name) }
+    }
+    result.sort_by { a, b => compare(a, b) }
+    move result
+}
+
+priv fn reference(source: str, prior: Map<str, str>, style: str, path: Vec<str>) -> std.json.Value fails { Error } {
+    let .Some(key) = prior.get_cloned_str(source) else {
+        fail problem(.MissingDependency, "Missing digest for graph dependency $source")
+    }
+    let input = std.json.object()
+    input.push("kind", string("digest"))
+    input.push("digest", string(key))
+    input.push("reference", string(style))
+    if !path.is_empty() { input.push("path", json(path)?) }
+    input.finish()
+}
+
+priv fn input_value(input: Input, prior: Map<str, str>) -> std.json.Value fails { Error } {
+    match input {
+        .Literal { value } => {
+            let literal = std.json.object()
+            literal.push("kind", string("literal"))
+            literal.push("value", value)
+            literal.finish()
+        },
+        .Pending { from } => reference(from, prior, "pending", [])?,
+        .Ref { from, path } => reference(from, prior, if path.is_empty() { "ref" } else { "ref-projected" }, path)?,
+    }
+}
+
+priv fn content(material: Material, prior: Map<str, str>) -> std.json.Value fails { Error } {
+    let body = std.json.object()
+    body.push("version", string(material.version))
+    body.push("declaration", material.body)
+    if material.nondeterministic is .Some(value) { body.push("nondeterministic", value) }
+    if material.effects is .Some(value) { body.push("effects", value) }
+    if material.placement is .Some(value) { body.push("placement", value) }
+    let inputs = std.json.object()
+    for i in 0..material.inputs.len() { inputs.push("$i", input_value(material.inputs[i], prior)?) }
+    let capabilities = std.json.object()
+    capabilities.push("declared", json(normalized(material.capabilities)?)?)
+    let identity = std.json.object()
+    identity.push("kind", string("content"))
+    identity.push("body", body.finish())
+    identity.push("inputs", inputs.finish())
+    identity.push("layers", json(normalized(material.layers)?)?)
+    identity.push("capabilities", capabilities.finish())
+    identity.finish()
+}
+
+priv fn ordinal(draft: Draft, run_id: str, position: u64) -> std.json.Value fails { Error } {
+    let identity = std.json.object()
+    identity.push("kind", string("ordinal"))
+    identity.push("runId", string(run_id))
+    identity.push("parentScope", string(draft.id))
+    identity.push("ordinal", json(position)?)
+    identity.push("tier", string(draft.material.kind))
+    identity.finish()
+}
+
+/// Dispatch keys. Non-sealed work is run-local, even for identical payloads.
+pub fn keys(drafts: Vec<Draft>, run_id: str = "plan") -> Vec<Key> fails { Error } {
+    let prior = Map.new<str, str>()
+    let result: Vec<Key> = []
+    for i in 0..drafts.len() {
+        let draft = drafts[i]
+        if prior.get_cloned_str(draft.id).is_some() { fail problem(.InputDecodeFailed, "Duplicate draft '${draft.id}'") }
+        let identity = if draft.material.kind == "sealed" { content(draft.material, prior)? } else { ordinal(draft, run_id, i)? }
+        // Reject ambiguous input before passing through canonical JSON. Its
+        // duplicate-key policy must never silently determine a test key.
+        let source = json(identity)?
+        let text = try { smithers.canonical.encode(source)? } catch { _ => fail invalid() }
+        let key = "key1_${smithers.crypto.digest_sync(text)}"
+        prior.insert(draft.id.clone(), key.clone())
+        result.push(Key { id: draft.id.clone(), key: move key })
+    }
+    move result
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Effects {
+    pub reads: Vec<std.json.Value>, pub writes: Vec<std.json.Value>,
+    pub removes: Vec<std.json.Value> = [], pub boundary_mode: str,
+}
+
+priv fn add_effects(mut result: Vec<str>, kind: str, values: Vec<std.json.Value>) fails { Error } {
+    for value in values {
+        let label = if value is .Str { value: text } { text.clone() } else { stable(value)? }
+        result.push("$kind:$label")
+    }
+}
+
+priv fn placement(raw: std.json.Value) -> Placement fails { Error } {
+    let .Object { keys, values } = raw else { fail invalid() }
+    let .Some(.Str { value: tag }) = raw.get_view("_tag") else { fail invalid() }
+    let options = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != "_tag" { options.push(keys[i], values[i]) }
+    }
+    Placement { tag: tag.clone(), options: options.finish() }
+}
+
+/// Project graph drafts with the node tag in the declaration body. The
+/// caller supplies graph edges separately, just like Graph.edges in Plan.ts.
+pub fn from_drafts(drafts: Vec<Draft>, edges: Vec<Edge>, run_id: str = "plan") -> Plan fails { Error } {
+    let digests = keys(drafts, run_id)?
+    let nodes: Vec<PlanNode> = []
+    for i in 0..drafts.len() {
+        let draft = drafts[i]
+        let material = draft.material
+        let .Some(.Str { value: kind }) = material.body.get_view("_tag") else { fail invalid() }
+        let item = PlanNode { id: draft.id.clone(), key: digests[i].key.clone(), kind: kind.clone(),
+            tier: material.kind.clone(), sealed: material.kind == "sealed" }
+        if material.effects is .Some(raw) {
+            let effects = decode<Effects>(std.json.encode(raw))?
+            item.mode = .Some(effects.boundary_mode.clone())
+            add_effects(mut item.effects, "read", effects.reads)?
+            add_effects(mut item.effects, "write", effects.writes)?
+            add_effects(mut item.effects, "remove", effects.removes)?
+            item.effects.sort_by { a, b => compare(a, b) }
+        }
+        if material.placement is .Some(raw) { item.placement = .Some(placement(raw)?) }
+        nodes.push(move item)
+    }
+    Plan { nodes: move nodes, edges: edges.clone() }
+}
+
+/// The native builder already resolves dependencies. Draft-level scheduling
+/// defaults must not enter the declaration or change its content digest.
+pub fn from_graph(graph: smithers.plan.Graph, run_id: str = "plan") -> Plan fails { Error } {
+    let drafts = decode<GraphDrafts>(graph.drafts())?
+    let edges: Vec<Edge> = []
+    for call in graph.calls() {
+        for dep in call.depends_on { edges.push(Edge { from: dep.clone(), to: call.id.clone() }) }
+    }
+    from_drafts(drafts.nodes, edges, run_id)?
+}

@@ -1,0 +1,232 @@
+namespace smithers.app_core;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Act { Agent, App, Flow }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PersonDoor { Strip, Key, Slash, Palette }
+
+@derive(Copy, Eq)
+pub enum Transport { Stdio, Http }
+
+/// Opaque by construction. In particular no JSON decoder can create an SDK
+/// credential or a principal by asserting a subject, role or capability list.
+pub struct RunCredential { priv value: str }
+
+pub fn redact(move value: str) -> RunCredential { RunCredential { value: move value } }
+
+pub enum DoorEvidence {
+    Mcp { transport: Transport, token_ref: str },
+    Incur { session_file: str },
+    Sdk { run_credential: RunCredential },
+    Person { session: str, door: PersonDoor = .Strip },
+    Frame { session: str, plugin: str },
+}
+
+pub enum GrantKind { Mcp, Incur, Sdk, Person, Frame { plugin: str } }
+
+pub struct Grant {
+    pub credential: str,
+    pub kind: GrantKind,
+    pub subject: str,
+    pub session: str,
+    pub capabilities: Vec<str> = [],
+    pub ceiling: Option<Vec<str>> = .None,
+}
+
+pub struct Installation { pub plugin: str, pub capabilities: Vec<str> }
+
+pub struct Sessions {
+    priv grants: Map<str, Grant>,
+    priv plugins: Map<str, Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct Authority {
+    pub subject: str,
+    pub session: str,
+    pub door: str,
+    @std.Json(omit_empty) pub act: Option<Act> = .None,
+    pub capabilities: Vec<str>,
+    @std.Json(omit_empty) pub plugin: Option<str> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AuthReason {
+    UnknownCredential, UnknownDoor, DoorMismatch, NotAPerson, ReceiptInvalid, ReceiptExpired,
+}
+
+@derive(std.Json)
+pub struct AuthRefused {
+    @std.Json(rename: "_tag") pub tag: str = "@smthrs/app-core/AuthRefused",
+    pub reason: AuthReason,
+    pub detail: str,
+}
+
+priv fn auth(reason: AuthReason, detail: str) -> AuthRefused { AuthRefused { reason, detail: detail.clone() } }
+
+pub struct Principal { priv issuer: u64, priv facts: Authority }
+
+pub const receipt_lifetime: u64 = 60000;
+
+@derive(Eq)
+pub struct Confirmed { pub operation: str, pub target: str }
+
+priv struct Confirmation {
+    subject: str,
+    session: str,
+    confirmed: Confirmed,
+    expires: u64,
+}
+
+priv struct Credentials {
+    issuer: u64,
+    sessions: Sessions,
+    receipts: Map<str, Confirmation>,
+}
+
+pub fn sessions(grants: Vec<Grant>, plugins: Vec<Installation> = []) -> Sessions fails { AuthRefused } {
+    let by_key = Map.new<str, Grant>()
+    for grant in grants {
+        if by_key.contains(grant.credential) { fail auth(.UnknownCredential, "ambiguous credential") }
+        by_key.insert(grant.credential.clone(), grant.clone())
+    }
+    let installed = Map.new<str, Vec<str>>()
+    for item in plugins {
+        if installed.contains(item.plugin) { fail auth(.DoorMismatch, "ambiguous installation") }
+        installed.insert(item.plugin.clone(), item.capabilities.clone())
+    }
+    Sessions { grants: move by_key, plugins: move installed }
+}
+
+priv fn credentials(source: Sessions) -> Credentials {
+    Credentials { issuer: std.sync.next_unique_id(), sessions: source.clone(), receipts: Map.new() }
+}
+
+priv fn field(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(item) { return item.as_str() }
+    .None
+}
+
+pub fn evidence_of(input: std.json.Value) -> DoorEvidence fails { AuthRefused } {
+    if !input.is_object() { fail auth(.UnknownDoor, "the evidence is not an object") }
+    if complaint(input).is_some() { fail auth(.UnknownDoor, "the evidence is not valid JSON") }
+    let kind = field(input, "kind") ?? ""
+    match kind {
+        "mcp" => {
+            let transport = field(input, "transport") ?? ""
+            if (transport == "stdio" || transport == "http") && field(input, "tokenRef") is .Some(token) {
+                return .Mcp { token_ref: token.clone(), transport: if transport == "stdio" { .Stdio } else { .Http } }
+            }
+            fail auth(.UnknownDoor, "mcp evidence needs a transport and a token reference")
+        },
+        "incur" => {
+            if field(input, "sessionFile") is .Some(path) { return .Incur { session_file: path.clone() } }
+            fail auth(.UnknownDoor, "incur evidence needs a session file")
+        },
+        "sdk" => fail auth(.UnknownDoor, "sdk evidence needs a run credential"),
+        "gui" => {
+            let .Some(session) = field(input, "session") else { fail auth(.UnknownDoor, "gui evidence needs a session") }
+            let door = field(input, "door") ?? ""
+            if door == "frame" {
+                if field(input, "plugin") is .Some(name) { return .Frame { session: session.clone(), plugin: name.clone() } }
+                fail auth(.UnknownDoor, "frame evidence needs a plugin")
+            }
+            let person: PersonDoor = match door {
+                "strip" => .Strip, "key" => .Key, "slash" => .Slash, "palette" => .Palette,
+                _ => fail auth(.UnknownDoor, "the gui door is not one of strip, key, slash, palette or frame"),
+            }
+            .Person { session: session.clone(), door: person }
+        },
+        _ => fail auth(.UnknownDoor, "the door is not one of mcp, incur, sdk or gui"),
+    }
+}
+
+priv fn person_door(door: PersonDoor) -> str {
+    match door { .Strip => "gui.strip", .Key => "gui.key", .Slash => "gui.slash", .Palette => "gui.palette" }
+}
+
+priv fn within(held: Vec<str>, ceiling: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in held { if ceiling.contains(item) { out.push(item.clone()) } }
+    move out
+}
+
+priv fn mint(source: Credentials, evidence: DoorEvidence) -> Principal fails { AuthRefused } {
+    let key = match evidence {
+        .Mcp { token_ref, .. } => token_ref.clone(),
+        .Incur { session_file } => session_file.clone(),
+        .Sdk { run_credential } => run_credential.value.clone(),
+        .Person { session, .. } | .Frame { session, .. } => session.clone(),
+    }
+    let kind = match evidence { .Mcp { .. } => "mcp", .Sdk { .. } => "sdk", .Incur { .. } => "incur", _ => "gui" }
+    let unknown = auth(.UnknownCredential, "no $kind credential matches")
+    let .Some(grant) = source.sessions.grants.lookup(key) else { fail unknown.clone() }
+    let caps = if grant.ceiling is .Some(ceiling) { within(grant.capabilities, ceiling) } else { grant.capabilities.clone() }
+    let facts = Authority { subject: grant.subject.clone(), session: grant.session.clone(), door: kind.clone(),
+        capabilities: move caps }
+    match evidence {
+        .Mcp { .. } => { if !(grant.kind is .Mcp) { fail unknown.clone() }; facts.act = .Some(.Agent) },
+        .Incur { .. } => { if !(grant.kind is .Incur) { fail unknown.clone() }; facts.act = .Some(.Agent) },
+        .Sdk { .. } => { if !(grant.kind is .Sdk) { fail unknown.clone() }; facts.act = .Some(.Flow) },
+        .Person { door, .. } => {
+            if grant.kind is .Frame { .. } { fail auth(.DoorMismatch, "a frame credential does not open a person door") }
+            if !(grant.kind is .Person) { fail unknown.clone() }
+            facts.door = person_door(door)
+        },
+        .Frame { plugin, .. } => {
+            if grant.kind is .Person { fail auth(.DoorMismatch, "a person session does not open a frame") }
+            let .Frame { plugin: installed } = grant.kind else { fail unknown.clone() }
+            if installed != plugin { fail auth(.DoorMismatch, "the frame credential belongs to another plugin installation") }
+            facts.act = .Some(.App)
+            facts.door = "gui.frame"
+            facts.plugin = .Some(installed.clone())
+            facts.capabilities = within(facts.capabilities, source.sessions.plugins.lookup(installed) ?? [])
+        },
+    }
+    Principal { issuer: source.issuer, facts: move facts }
+}
+
+priv fn issue(mut source: Credentials, principal: Principal, confirmed: Confirmed) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { AuthRefused } {
+    if principal.issuer != source.issuer || principal.facts.act.is_some() {
+        fail auth(.NotAPerson, "only the person confirms a protected act")
+    }
+    let bytes = try { std.sys.Random.bytes(16)? }
+        catch { _ => fail auth(.ReceiptInvalid, "receipt randomness unavailable") }
+    // Keep the opaque 128-bit token shape while separating issuances even
+    // under a deterministic test entropy source. Production still requires
+    // secure host randomness. A consumed handle must never reopen.
+    let digest = sha256("app-core/receipt/${source.issuer}/${std.sync.next_unique_id()}/${std.enc.hex_str(bytes)}")
+    let token = digest[..32].clone()
+    if bytes.len() != 16 || source.receipts.contains(token) { fail auth(.ReceiptInvalid, "receipt randomness unavailable") }
+    let now = std.sys.Clock.now() / 1000000
+    for key in source.receipts.keys() {
+        if source.receipts.lookup(key) is .Some(item) && now >= item.expires {
+            let _ = source.receipts.remove(key)
+        }
+    }
+    source.receipts.insert(token.clone(), Confirmation { subject: principal.facts.subject.clone(),
+        session: principal.facts.session.clone(),
+        confirmed: confirmed.clone(), expires: now + receipt_lifetime })
+    move token
+}
+
+priv fn redeem(mut source: Credentials, token: str, principal: Principal, confirmed: Confirmed)
+    needs { std.sys.Clock } fails { AuthRefused } {
+    if principal.issuer != source.issuer { fail auth(.NotAPerson, "only the person spends a receipt") }
+    let receipt = source.receipts.lookup(token)
+    let _ = source.receipts.remove(token)
+    if principal.facts.act.is_some() { fail auth(.NotAPerson, "only the person spends a receipt") }
+    if receipt is .Some(item) && item.session == principal.facts.session &&
+        item.subject == principal.facts.subject && item.confirmed == confirmed {
+        if std.sys.Clock.now() / 1000000 >= item.expires {
+            fail auth(.ReceiptExpired, "the receipt is older than 60 seconds")
+        }
+        return
+    }
+    fail auth(.ReceiptInvalid, "the receipt does not confirm this act")
+}

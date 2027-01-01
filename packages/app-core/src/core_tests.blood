@@ -1,0 +1,176 @@
+namespace smithers.app_core;
+
+priv fn object_schema() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("type", .Str { value: "object" })
+    obj.finish()
+}
+
+priv fn setup() -> Engine fails { AuthRefused, CoreError } {
+    let source = sessions([
+        Grant { credential: "person", kind: .Person, subject: "a", session: "s", capabilities: ["write", "read"] },
+        Grant { credential: "other", kind: .Person, subject: "b", session: "s2", capabilities: ["write", "read"] },
+        Grant { credential: "rpc", kind: .Mcp, subject: "a", session: "m", capabilities: ["write"] },
+        Grant { credential: "cli", kind: .Incur, subject: "a", session: "i", capabilities: ["write"] },
+        Grant { credential: "sdk", kind: .Sdk, subject: "a", session: "sdk", capabilities: ["write"] },
+        Grant { credential: "frame", kind: .Frame { plugin: "editor" }, subject: "a", session: "f",
+            capabilities: ["write", "edit", "read"], ceiling: .Some(["read", "edit"]) },
+    ], [Installation { plugin: "editor", capabilities: ["write", "read"] }])?
+    make(Options { sessions: move source, flows: [
+        Flow { tag: "write", title: "Write", capabilities: ["write"], payload: object_schema() },
+        Flow { tag: "private", title: "Private", private: true, payload: object_schema() },
+        Flow { tag: "protected", title: "Protected", protected: true, payload: object_schema() },
+        Flow { tag: "fail", title: "Fail", payload: object_schema() },
+    ], projections: [Projection { name: "items", title: "Rows", collection: "items" }] })?
+}
+
+priv layer TestActions: Handlers {
+    fn run(tag: str, payload: std.json.Value, mut tx: Tx) -> std.json.Value fails { Failed } {
+        if tag == "private" { return payload.clone() }
+        let key = field(payload, "key") ?? "first"
+        tx.put("items", key, payload)
+        if tag == "fail" { fail Failed { code: "failed", detail: "discard draft" } }
+        if tx.get("items", key).is_none() { fail Failed { code: "inconsistent", detail: "write not visible" } }
+        tx.caused_by(PlanRef { page: "p", block_id: "b", rev: "r1" })
+        payload.clone()
+    }
+}
+
+test "principals and frame ceilings belong to an issuer, never payload data" {
+    provide { std.sys.Clock.Test, Journal.Memory, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let other = setup()?
+        defer other.close()
+        let person = engine.mint(.Person { session: "person" })?
+        let foreign = other.bind(person)
+        defer foreign.close()
+        assert other.authority(person).is_none()
+        assert (try foreign.catalog()) is .Err(error) && error.reason == .Unauthorized
+        assert (try engine.mint(.Person { session: "frame" })) is .Err(mixed) && mixed.reason == .DoorMismatch
+        assert (try engine.mint(.Frame { session: "frame", plugin: "else" })) is .Err(wrong) && wrong.reason == .DoorMismatch
+        let app = engine.open_frame("frame", "editor")?
+        defer app.close()
+        assert (try app.submit(Intent { operation: "write" })) is .Err(missing) && missing.reason == .CapabilityExceeded
+        assert (try app.submit(Intent { operation: "protected" })) is .Err(denied) &&
+            denied.reason == .PersonOnly && denied.code == .Some("app")
+        assert engine.snapshot()? == r#"{"causes":[],"collections":{},"head":0}"#
+    }
+}
+
+test "published rows and plan receipts advance atomically, a repeated write does not notify" {
+    provide { std.sys.Clock.Test, Journal.Memory, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let person = engine.open_person("person")?
+        defer person.close()
+        let query = Query { query: "items" }
+        let changes = person.changes(query, "0")?
+        defer changes.close()
+        let run = person.submit(Intent { operation: "write" })?
+        assert run.journal_seq == 1 && run.output_ref == "out/run-1"
+        assert field(run.cause.plan_ref, "blockId") == .Some("b")
+        assert changes.drain().len() == 1 && changes.drain().is_empty()
+        let _ = person.submit(Intent { operation: "write" })?
+        assert changes.drain().is_empty()
+        let first = engine.snapshot()?
+        assert (try person.submit(Intent { operation: "fail" })) is .Err(failure) && failure.code == .Some("failed")
+        assert first == engine.snapshot()? && person.read(query)?.cursor == "2"
+    }
+}
+
+test "an attempted spend binds issuer, payload, operation and session at a strict 60 second deadline" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Journal.Memory, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let first = engine.open_person("person", .Palette)?
+        defer first.close()
+        let other = engine.open_person("other")?
+        defer other.close()
+        let intent = Intent { operation: "protected", payload: .Some(std.json.Value.parse(r#"{"text":"approved"}"#)?) }
+        let evidence = DoorEvidence.Person { session: "person", door: .Key }
+        assert (try first.submit(intent)) is .Err(required) && required.reason == .ReceiptRequired
+        intent.receipt = .Some(engine.confirm(evidence, intent)?)
+        let changed = intent.clone()
+        changed.payload = .Some(std.json.Value.parse(r#"{"text":"changed"}"#)?)
+        assert (try first.submit(changed)) is .Err(mismatch) && mismatch.code == .Some("receipt_invalid")
+        assert (try first.submit(intent)) is .Err(spent) && spent.code == .Some("receipt_invalid")
+        intent.receipt = .Some(engine.confirm(evidence, intent)?)
+        assert (try other.submit(intent)) is .Err(foreign) && foreign.code == .Some("receipt_invalid")
+        intent.receipt = .Some(engine.confirm(evidence, intent)?)
+        std.sys.Clock.Test.advance(std.time.millis(60000))
+        assert (try first.submit(intent)) is .Err(expired) && expired.code == .Some("receipt_expired")
+        intent.receipt = .Some(engine.confirm(evidence, intent)?)
+        std.sys.Clock.Test.advance(std.time.millis(59999))
+        let run = first.submit(intent)?
+        assert run.journal_seq == 1 && run.cause.prompt_hash == prompt_hash("protected", std.json.Value.parse(r#"{"text":"approved"}"#)?)?
+        assert (try first.submit(intent)) is .Err(replay) && replay.code == .Some("receipt_invalid")
+    }
+}
+
+test "foreign issuers cannot spend a token, but a local delegate consumes a presented token" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engine = setup()?
+        defer engine.close()
+        let other = setup()?
+        defer other.close()
+        let person = engine.mint(.Person { session: "person", door: .Slash })?
+        let foreign = other.mint(.Person { session: "person" })?
+        let app = engine.mint(.Frame { session: "frame", plugin: "editor" })?
+        let target = Confirmed { operation: "merge", target: "target" }
+        assert (try engine.receipt(foreign, target)) is .Err(denied) && denied.reason == .NotAPerson
+        let token = engine.receipt(person, target)?
+        assert (try engine.redeem(token, foreign, target)) is .Err(wrong) && wrong.reason == .NotAPerson
+        engine.redeem(token, person, target)?
+        let another = engine.receipt(person, target)?
+        assert another != token
+        assert (try engine.redeem(another, app, target)) is .Err(not_person) && not_person.reason == .NotAPerson
+        assert (try engine.redeem(another, person, target)) is .Err(spent) && spent.reason == .ReceiptInvalid
+    }
+}
+
+priv layer Failing: Journal {
+    fn commit(_proposal: Proposal) -> Commit fails { CoreError } {
+        fail refuse(.OperationFailed, "write", "storage refused")
+    }
+}
+
+priv layer Once: Journal {
+    let saved: std.sync.Mutex<Option<Requested>> = std.sync.Mutex.new<Option<Requested>>(.None)
+    fn commit(proposal: Proposal) -> Commit fails { CoreError } {
+        saved.with { mut first =>
+            if first is .Some(prior) { Commit.Duplicate { run: prior.clone() } }
+            else {
+                first = .Some(proposal.at_sequence(10)?)
+                Commit.Committed { sequence: 10 }
+            }
+        }
+    }
+}
+
+test "journal failure and duplicate acknowledgements never publish drafts or notify listeners" {
+    provide { std.sys.Clock.Test, TestActions } {
+        let engine = setup()?
+        defer engine.close()
+        let core = engine.open_person("person")?
+        defer core.close()
+        let intent = Intent { operation: "write" }
+        let live = core.changes(Query { query: "items" }, "0")?
+        defer live.close()
+        let before = engine.snapshot()?
+        provide { Failing } {
+            assert (try core.submit(intent)) is .Err(rejected) && rejected.detail == "storage refused"
+            assert before == engine.snapshot()? && live.drain().is_empty()
+        }
+        provide { Once } {
+            let committed = core.submit(intent)?
+            let after = engine.snapshot()?
+            assert committed.journal_seq == 10 && live.drain().len() == 1
+            assert core.submit(intent)?.output_ref == committed.output_ref
+            assert live.drain().is_empty() && engine.snapshot()? == after
+            let changed = Intent { operation: "write", payload: .Some(std.json.Value.parse(r#"{"new":true}"#)?) }
+            assert (try core.submit(changed)) is .Err(bad) && bad.code == .Some("invalid_duplicate")
+            assert live.drain().is_empty() && engine.snapshot()? == after
+        }
+    }
+}

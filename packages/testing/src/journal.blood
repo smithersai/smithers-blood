@@ -1,0 +1,155 @@
+namespace smithers.testing;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Outcome { Completed, Aborted, Failed, Suspended }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct JournalEntry {
+    pub index: i64,
+    pub step_key: str,
+    pub kind: str,
+    pub outcome: Outcome,
+    @std.Json(raw: true, rename: "value", omit_empty) priv value_json: str = "",
+}
+
+pub fn entry(index: i64, step_key: str, kind: str, outcome: Outcome, value: Option<std.json.Value> = .None)
+    -> JournalEntry {
+    JournalEntry { index, step_key: step_key.clone(), kind: kind.clone(), outcome,
+        value_json: if value is .Some(item) { std.json.encode(item) } else { "" } }
+}
+
+pub fn JournalEntry.value(item: JournalEntry) -> Option<std.json.Value> fails { Error } {
+    if item.value_json.is_empty() { .None } else { .Some(decode<std.json.Value>(item.value_json)?) }
+}
+
+pub fn decode_journal(raw: str) -> Vec<JournalEntry> fails { Error } {
+    let items = decode<Vec<JournalEntry>>(raw)?
+    for item in items {
+        if item.value()? is .Some(value) { let _ = stable(value, true)? }
+    }
+    move items
+}
+
+pub struct Journal {
+    priv entries: Vec<JournalEntry>,
+    priv keys: Vec<str>,
+}
+
+// Number positions explicitly: sort stability is significant on tied indices.
+pub fn expect_journal(unordered: Vec<JournalEntry>) -> Journal {
+    let order: Vec<u64> = []
+    for i in 0..unordered.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let left = unordered[a].index
+        let right = unordered[b].index
+        if left == right { a.cmp(b) } else { left.cmp(right) }
+    }
+    let entries: Vec<JournalEntry> = []
+    let keys: Vec<str> = []
+    for i in order {
+        entries.push(unordered[i].clone())
+        keys.push(unordered[i].step_key.clone())
+    }
+    Journal { entries: move entries, keys: move keys }
+}
+
+pub fn Journal.prefix(log: Journal, until_index: i64) -> Vec<JournalEntry> {
+    let result: Vec<JournalEntry> = []
+    for item in log.entries {
+        if item.index > until_index { break }
+        result.push(item.clone())
+    }
+    move result
+}
+
+pub fn Journal.executed(log: Journal, step_key: str) fails { Error } {
+    if !log.keys.contains(step_key) {
+        fail mismatch(.StepNotExecuted, "Expected step '${step_key}' to execute", present(step_key), .Some(json(log.keys)?))
+    }
+}
+
+/// The keys form a subsequence. Intervening entries are allowed.
+pub fn Journal.executed_in_order(log: Journal, keys: Vec<str>) fails { Error } {
+    let at = 0u64
+    for key in log.keys {
+        if at == keys.len() { return }
+        if key == keys[at] { at += 1 }
+    }
+    if at < keys.len() {
+        fail mismatch(.ExecutionOrderMismatch, "Expected steps to execute in order", .Some(json(keys)?), .Some(json(log.keys)?))
+    }
+}
+
+pub fn Journal.terminal(log: Journal, status: Outcome) fails { Error } {
+    if !log.entries.is_empty() {
+        let last = log.entries[log.entries.len()-1].outcome
+        if last == status { return }
+        fail mismatch(.TerminalStatusMismatch, "Unexpected terminal status", .Some(json(status)?), .Some(json(last)?))
+    }
+    fail mismatch(.TerminalStatusMismatch, "Expected a terminal status in an empty journal", .Some(json(status)?), .None)
+}
+
+pub struct EffectExpectations {
+    priv key: str,
+    priv keys: Vec<str>,
+    priv kinds: Vec<str>,
+    priv matching: Vec<JournalEntry>,
+}
+
+pub fn Journal.effect(log: Journal, key: str) -> EffectExpectations {
+    let kinds: Vec<str> = []
+    let matching: Vec<JournalEntry> = []
+    for item in log.entries {
+        if item.step_key != key { continue }
+        kinds.push(item.kind.clone())
+        if item.kind == "effect" { matching.push(item.clone()) }
+    }
+    EffectExpectations { key: key.clone(), keys: log.keys.clone(), kinds: move kinds, matching: move matching }
+}
+
+priv fn effect_kind(effect: EffectExpectations) fails { Error } {
+    if effect.matching.is_empty() && !effect.kinds.is_empty() {
+        fail mismatch(.EffectKindMismatch, "Expected '${effect.key}' to be journaled as an effect",
+            present("effect"), .Some(json(effect.kinds)?))
+    }
+}
+
+pub fn EffectExpectations.at_least_once(effect: EffectExpectations) fails { Error } {
+    effect_kind(effect)?
+    if effect.matching.is_empty() {
+        fail mismatch(.EffectNotExecuted, "Expected effect '${effect.key}' to execute at least once",
+            present(effect.key), .Some(json(effect.keys)?))
+    }
+}
+
+pub fn EffectExpectations.journaled_at_most_once(effect: EffectExpectations) fails { Error } {
+    effect_kind(effect)?
+    if effect.matching.len() > 1 {
+        fail mismatch(.EffectJournaledMoreThanOnce, "More than one journaled effect '${effect.key}'",
+            .Some(json(1u64)?), .Some(json(effect.matching.len())?))
+    }
+}
+
+pub fn EffectExpectations.idempotency_key(effect: EffectExpectations, key: str) fails { Error } {
+    effect.at_least_once()?
+    let first: Option<std.json.Value> = .None
+    for item in effect.matching {
+        if item.value()? is .Some(value) && value.get_view("idempotencyKey") is .Some(observed) {
+            if first.is_none() && observed.as_str() != .Some(key.clone()) { first = .Some(observed.to_owned()) }
+        } else {
+            // An absent key anywhere takes precedence over a wrong key.
+            fail mismatch(.MissingIdempotencyKey, "Effect '${effect.key}' carries no idempotency key",
+                present(key), .Some(json(effect.keys)?))
+        }
+    }
+    if first.is_some() {
+        fail mismatch(.IdempotencyKeyMismatch, "Unexpected idempotency key for '${effect.key}'", present(key), first)
+    }
+}
+
+/// Journal entries cannot establish how often an external side effect happened.
+pub fn EffectExpectations.exactly_once(effect: EffectExpectations) fails { Error } {
+    fail problem(.ExactlyOnceUnsupported, "Exactly-once is unsupported for effect '${effect.key}'")
+}

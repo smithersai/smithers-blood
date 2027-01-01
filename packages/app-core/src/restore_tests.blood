@@ -1,0 +1,93 @@
+namespace smithers.app_core;
+
+priv fn prior_receipt() -> CauseReceipt {
+    CauseReceipt { output_ref: "prior", node_id: "import", journal_seq: 13, run_id: "run-a",
+        prompt_hash: sha256("synthetic"), attempt: 2, plan_ref: direct() }
+}
+
+test "restored provenance keeps first ownership, exact plan and highest sequence" {
+    provide { std.sys.Clock.Test, TestActions, Journal.Memory } {
+        let baseline = prior_receipt()
+        let revised = baseline.clone()
+        revised.journal_seq = 15
+        revised.prompt_hash = sha256("overwrite")
+        let credentials = sessions([
+            Grant { credential: "owner", subject: "a", session: "s1", kind: .Person, capabilities: ["audit"] },
+            Grant { credential: "other", subject: "b", session: "s2", kind: .Person, capabilities: ["audit"] },
+            Grant { credential: "denied", subject: "a", session: "s3", kind: .Person },
+        ])?
+        let engine = make(Options { sessions: move credentials, initial_journal_seq: 2,
+            initial_receipts: [InitialReceipt { receipt: baseline.clone(), owner: .Some("a") }, InitialReceipt { receipt: move revised }],
+            initial_rows: [Row { collection: "items", key: "initial", row: direct() }],
+            projections: [Projection { name: "items", title: "Items", collection: "items" }],
+            flows: [Flow { tag: "private", title: "Private", payload: object_schema(), private: true }],
+            cause_capabilities: ["audit"] })?
+        defer engine.close()
+        let owner = engine.open_person("owner")?
+        defer owner.close()
+        let other = engine.open_person("other")?
+        defer other.close()
+        let denied = engine.open_person("denied")?
+        defer denied.close()
+        let query = Query { query: cause_query, params: .Some(std.json.Value.parse(r#"{"ref":"prior"}"#)?) }
+        assert (try denied.read(query)) is .Err(caps) && caps.reason == .CapabilityExceeded
+        assert (try other.read(query)) is .Err(hidden) && hidden.reason == .Unauthorized
+        let page = owner.read(query)?
+        assert page.cursor == "15" && std.json.encode(page.rows[0]) == std.json.encode(baseline)
+        let changes = owner.changes(query, "13")?
+        defer changes.close()
+        let replay = owner.changes(Query { query: "items" }, "14")?
+        defer replay.close()
+        assert replay.drain()[0].cursor == "15"
+        let run = owner.submit(Intent { operation: "private" })?
+        assert run.journal_seq == 16 && field(run.cause.plan_ref, "origin") == .Some("direct")
+        let after = Query { query: cause_query, params: .Some(std.json.Value.parse(r#"{"ref":"out/run-16"}"#)?) }
+        assert (try other.read(after)) is .Err(blocked) && blocked.reason == .Unauthorized
+        assert owner.read(after)?.cursor == "16" && changes.drain().is_empty()
+        let unknown = Query { query: cause_query, params: .Some(std.json.Value.parse(r#"{"ref":"fake"}"#)?) }
+        assert (try other.read(unknown)) is .Err(missing) && missing.reason == .ProvenanceMissing
+    }
+}
+
+test "the journal sees a conflicting restored output reference before committing anything" {
+    provide { std.sys.Clock.Test, TestActions, Reserved } {
+        let receipt = prior_receipt()
+        receipt.output_ref = "out/run-14"
+        let grant = Grant { credential: "a", subject: "a", session: "s", kind: .Person }
+        let engine = make(Options { sessions: sessions([grant])?,
+            initial_receipts: [InitialReceipt { receipt: move receipt }],
+            flows: [Flow { tag: "write", title: "Write", payload: object_schema() }] })?
+        defer engine.close()
+        let person = engine.open_person("a")?
+        defer person.close()
+        let before = engine.snapshot()?
+        assert (try person.submit(Intent { operation: "write" })) is .Err(collision) &&
+            collision.code == .Some("reserved_before_commit")
+        assert before == engine.snapshot()?
+    }
+}
+
+priv layer Reserved: Journal {
+    fn commit(proposal: Proposal) -> Commit fails { CoreError } {
+        if (try proposal.at_sequence(14)) is .Err(error) && error.code == .Some("invalid_sequence") {
+            fail refuse(.OperationFailed, proposal.operation, "choose a different sequence", .Some("reserved_before_commit"))
+        }
+        .Committed { sequence: 14 }
+    }
+}
+
+test "a confirmation cannot cross subjects even when a grant table reuses a session label" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engine = make(Options { sessions: sessions([
+            Grant { credential: "one", subject: "one", session: "shared", kind: .Person },
+            Grant { credential: "two", subject: "two", session: "shared", kind: .Person },
+        ])? })?
+        defer engine.close()
+        let a = engine.mint(.Person { session: "one" })?
+        let b = engine.mint(.Person { session: "two" })?
+        let target = Confirmed { operation: "run", target: "sha" }
+        let token = engine.receipt(a, target)?
+        assert (try engine.redeem(token, b, target)) is .Err(error) && error.reason == .ReceiptInvalid
+        assert (try engine.redeem(token, a, target)) is .Err(burned) && burned.reason == .ReceiptInvalid
+    }
+}

@@ -1,0 +1,149 @@
+namespace smithers.testing;
+
+priv struct Execution {
+    flow: FlowSpec,
+    payload: std.json.Value,
+    payload_key: str,
+    result: ExecutionResult,
+    journal: Vec<JournalEntry> = [],
+    slots: Map<str, u64> = Map.new(),
+    frontier: Option<str> = .None,
+}
+
+/// Sequential reference subject. Keep this value across layer replacements
+/// to exercise resume against a previously suspended execution.
+pub struct Memory {
+    priv next: u64 = 0,
+    priv by_id: Map<str, u64> = Map.new(),
+    priv by_key: Map<str, str> = Map.new(),
+    priv executions: Vec<Execution> = [],
+}
+
+pub fn Memory.new() -> Memory { Memory {} }
+
+priv fn claim(mut store: Memory, request: Run) -> u64 fails { Error } {
+    let payload_key = stable(request.payload, true)?
+    let joined: Option<str> = if request.idempotency_key is .Some(key) { store.by_key.get_cloned_str(key) } else { .None }
+    let id = if joined is .Some(existing) { existing.clone() }
+        else if request.execution_id is .Some(explicit) { explicit.clone() }
+        else {
+            while store.by_id.get_cloned_str("memory-${store.next}").is_some() { store.next += 1 }
+            let selected = "memory-${store.next}"
+            store.next += 1
+            move selected
+        }
+    let at = if store.by_id.get_cloned_str(id) is .Some(found) {
+        let prior = store.executions[found]
+        if prior.flow.name != request.flow.name {
+            fail Error { code: .ExecutionConflict, message: "Flow changed for execution '$id'", field: .Some("flow"),
+                expected: present(prior.flow.name), actual: present(request.flow.name) }
+        }
+        if prior.payload_key != payload_key {
+            fail Error { code: .ExecutionConflict, message: "Payload changed for execution '$id'", field: .Some("payload") }
+        }
+        found
+    } else {
+        let index = store.executions.len()
+        store.by_id.insert(id.clone(), index)
+        store.executions.push(Execution { flow: request.flow.clone(), payload: request.payload.clone(), payload_key: move payload_key,
+            result: ExecutionResult { execution_id: id.clone(), status: .Suspended } })
+        index
+    }
+    // Bind a new idempotency key only after the request has passed conflict checks.
+    if request.idempotency_key is .Some(key) && joined.is_none() { store.by_key.insert(key.clone(), id.clone()) }
+    at
+}
+
+priv fn record(mut run: Execution, key: str, outcome: Outcome, value: Option<std.json.Value>) {
+    let i = run.journal.len().to_i64()
+    run.journal.push(entry(i, key, "step", outcome, value))
+}
+
+priv fn drive(mut run: Execution, mut probe: Probe) -> ExecutionResult fails { Error } {
+    if run.result.status != .Suspended { return run.result.clone() }
+    let input = run.payload.clone()
+    for i in 0..run.flow.steps.len() {
+        let step = run.flow.steps[i].clone()
+        let slot = if step.sealed { "sealed:${step.key}" } else { "$i" }
+        if run.slots.get_cloned_str(slot) is .Some(at) {
+            let .Some(value) = run.journal[at].value()? else { fail invalid() }
+            input = value.clone()
+            continue
+        }
+        match probe.invoke(step, input)? {
+            .Completed { value } => {
+                run.slots.insert(move slot, run.journal.len())
+                record(mut run, step.key, .Completed, .Some(value.clone()))
+                input = value.clone()
+            },
+            .Suspended => {
+                run.frontier = .Some(step.key.clone())
+                record(mut run, step.key, .Suspended, .None)
+                return run.result.clone()
+            },
+            .Failed { value } => {
+                record(mut run, step.key, .Failed, .Some(value.clone()))
+                run.result.status = .Failed
+                run.result.value = .Some(value.clone())
+                return run.result.clone()
+            },
+        }
+    }
+    run.result.status = .Completed
+    run.result.value = .Some(move input)
+    run.result.clone()
+}
+
+pub fn Memory.run(mut store: Memory, request: Run, mut probe: Probe) -> ExecutionResult fails { Error } {
+    let i = claim(mut store, request)?
+    drive(mut store.executions[i], mut probe)?
+}
+
+priv fn locate(store: Memory, id: str) -> u64 fails { Error } {
+    let .Some(i) = store.by_id.get_cloned_str(id) else { fail unavailable("execution '$id'") }
+    i
+}
+
+pub fn Memory.resume(mut store: Memory, id: str, mut probe: Probe) -> ExecutionResult fails { Error } {
+    let i = locate(store, id)?
+    drive(mut store.executions[i], mut probe)?
+}
+
+pub fn Memory.result(store: Memory, id: str) -> ExecutionResult fails { Error } {
+    store.executions[locate(store, id)?].result.clone()
+}
+
+pub fn Memory.journal(store: Memory, id: str) -> Vec<JournalEntry> fails { Error } {
+    store.executions[locate(store, id)?].journal.clone()
+}
+
+pub fn Memory.interrupt(mut store: Memory, id: str) {
+    let .Some(i) = store.by_id.get_cloned_str(id) else { return }
+    if store.executions[i].result.status != .Suspended { return }
+    if store.executions[i].frontier is .Some(key) {
+        let name = key.clone()
+        record(mut store.executions[i], name, .Aborted, .None)
+    }
+    store.executions[i].result.status = .Aborted
+}
+
+pub layer EngineSubject.InMemory(move initial: Memory): EngineSubject {
+    let state: std.sync.Mutex<Memory> = std.sync.Mutex.new(move initial)
+    fn run(request: Run, mut probe: Probe) -> ExecutionResult fails { Error } {
+        let reply: Result<ExecutionResult, Error> = state.with { mut s => try s.run(request, mut probe) }
+        match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+    }
+    fn resume(id: str, mut probe: Probe) -> ExecutionResult fails { Error } {
+        let reply: Result<ExecutionResult, Error> = state.with { mut s => try s.resume(id, mut probe) }
+        match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+    }
+    fn result(id: str) -> ExecutionResult fails { Error } {
+        let reply: Result<ExecutionResult, Error> = state.with { mut s => try s.result(id) }
+        match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+    }
+    fn journal(id: str) -> Vec<JournalEntry> fails { Error } {
+        let reply: Result<Vec<JournalEntry>, Error> = state.with { mut s => try s.journal(id) }
+        match reply { .Ok(value) => value.clone(), .Err(err) => fail err.clone() }
+    }
+    fn interrupt(id: str) fails { Error } { state.with { mut s => s.interrupt(id) } }
+}

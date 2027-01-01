@@ -1,0 +1,107 @@
+namespace testing_consumer;
+
+// Observe only dispatches which cross the real workflow action boundary.
+// These rows are a test trace. They make no claim about persistent writes.
+priv shareable service Observations {
+    fn record(key: str, outcome: smithers.testing.Outcome, value: str);
+    fn entries() -> Vec<smithers.testing.JournalEntry>;
+}
+
+priv layer Log: Observations {
+    let state: std.sync.Mutex<Vec<smithers.testing.JournalEntry>> = std.sync.Mutex.new([])
+    fn record(key: str, outcome: smithers.testing.Outcome, value: str) {
+        state.with { mut rows =>
+            let n = rows.len().to_i64()
+            rows.push(smithers.testing.entry(n, key, "step", outcome, .Some(.Str { value: value.clone() })))
+        }
+    }
+    fn entries() -> Vec<smithers.testing.JournalEntry> { state.with { mut rows => rows.clone() } }
+}
+
+priv layer Observe(move declaration: smithers.plan.Action, reject: bool): smithers.flow.SchemaHandlers
+    needs { Observations } {
+    fn declaration(name: str) -> Option<smithers.plan.Action> {
+        if name == declaration.name { .Some(declaration.clone()) } else { .None }
+    }
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        if reject {
+            Observations.record(call.step, .Failed, "declined")
+            return .Failed { error: r#""declined""# }
+        }
+        let input = try { std.json.decode<str>(call.input)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+        let output = "$input!"
+        Observations.record(call.step, .Completed, output)
+        .Succeeded { value: std.json.encode(output) }
+    }
+}
+
+priv fn action() -> smithers.plan.Action fails { smithers.plan.Error } {
+    let text = smithers.plan.Schema.make(r#"{"type":"string"}"#)?
+    smithers.plan.Action { name: "mark", implementation_version: "v1", payload: text.clone(), success: text.clone(), error: move text }
+}
+
+priv fn author() -> smithers.plan.Graph fails { smithers.plan.Error } {
+    let mark = action()?
+    let first = mark.call("first", smithers.plan.Payload.literal("go")?)?
+    let next = mark.call("next", smithers.plan.Payload.from(first.planned()))?
+    smithers.plan.build("demo", "two-steps", first.and_then("both", next)?)?
+}
+
+test "typed public plan matches actual workflow calls and replay after successful projection" {
+    let graph = author()?
+    let plan = smithers.testing.from_graph(graph)?
+    let expected = smithers.testing.expect_plan(plan)
+    expected.node_count(3)?
+    expected.edges([
+        smithers.testing.Edge { from: "root.andThen", to: "root.then" },
+        smithers.testing.Edge { from: "root.andThen", to: "root" },
+        smithers.testing.Edge { from: "root.then", to: "root" },
+    ], true)?
+    let flow = smithers.flow.from_graph(graph)?
+    let prior = provide { Log, Observe(action()?, false), smithers.flow.SchemaActions,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let encoded = std.json.encode(flow.plan("check", "null")?)
+        assert Observations.entries().is_empty()
+        let result = std.json.decode<smithers.flow.Plan>(encoded)?.execute()?
+        assert result.status == "completed" && result.outputs[2].value == r#""go!!""#
+        let rows = Observations.entries()
+        let observed = smithers.testing.expect_journal(rows)
+        observed.executed_in_order(["root.andThen", "root.then"])?
+        observed.terminal(.Completed)?
+        assert rows.len() == 2 && rows[1].value()? is .Some(.Str { value: "go!!" })
+        move rows
+    }
+    provide { Log, Observe(action()?, false), smithers.flow.SchemaActions,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let _ = flow.execute("different", "null")?
+        smithers.testing.assert_no_divergence(prior, Observations.entries())?
+    }
+}
+
+test "workflow rejection is visible and the dependent action never starts" {
+    provide { Log, Observe(action()?, true), smithers.flow.SchemaActions,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let flow = smithers.flow.from_graph(author()?)?
+        let result = flow.execute("reject", "null")?
+        assert result.status == "failed" && result.failed_step == .Some("root.andThen")
+        let actual = smithers.testing.expect_journal(Observations.entries())
+        actual.executed("root.andThen")?
+        actual.terminal(.Failed)?
+        assert (try actual.executed("root.then")) is .Err(smithers.testing.Error { code: .StepNotExecuted, .. })
+    }
+}
+
+test "changed action version invalidates a stored plan before invoking a handler" {
+    let flow = smithers.flow.from_graph(author()?)?
+    let previous = provide { smithers.keys.Digest.Native, std.sys.Random.Fixed } { flow.plan("stored", "null")? }
+    let changed = action()?
+    changed.implementation_version = "v2"
+    provide { Log, Observe(move changed, false), smithers.flow.SchemaActions,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let refused = try { let _ = previous.execute()?; false } catch {
+            smithers.workflow.WorkflowError.ActionContractMismatch => true, other => fail other,
+        }
+        assert refused
+        assert Observations.entries().is_empty()
+    }
+}
