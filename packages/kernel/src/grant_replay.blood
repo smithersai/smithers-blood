@@ -1,0 +1,160 @@
+namespace smithers.grants;
+
+@derive(std.Json)
+priv struct EnvelopeIdentity {
+    @std.Json(rename: "planDigest") plan_digest: str,
+    scope: EnvelopeScope,
+    patterns: Vec<str>,
+}
+
+// Upstream signs the canonical, sorted set of action:resource strings. A
+// remembered envelope retains its plan, but not the originating run id.
+priv fn envelope_signature(digest: str, scope: EnvelopeScope,
+    patterns: Vec<smithers.capability.CapabilityPattern>) -> str {
+    let keys: Vec<str> = []
+    for pattern in patterns { keys.push("${pattern.action}:${pattern.resource}") }
+    keys.sort_by { a, b =>
+        if std.text.is_ascii(a) && std.text.is_ascii(b) { std.text.cmp(a, b) }
+        else { std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a), std.utf16.utf8_to_utf16(b)) }
+    }
+    keys.dedup()
+    let body = std.json.encode(EnvelopeIdentity { plan_digest: digest.clone(), scope, patterns: move keys })
+    "sha256:${smithers.crypto.digest_sync(body)}"
+}
+
+priv fn record_of(event: GrantEvent) -> smithers.journal.GrantRecord {
+    match event {
+        .Once { .. } => .Once,
+        .Denied { .. } => .Denied,
+        .Run { .. } => .Run,
+        .Remembered { .. } => .Remembered,
+        .Envelope { scope, .. } => if scope == .Run { .RunEnvelope } else { .RememberedEnvelope },
+    }
+}
+
+priv fn wire_pattern(pattern: smithers.capability.CapabilityPattern) -> bool {
+    smithers.capability.is_pattern_action(pattern.action) && smithers.capability.resource_within_limit(pattern.resource)
+}
+
+priv fn wire_patterns(patterns: Vec<smithers.capability.CapabilityPattern>) -> bool {
+    for pattern in patterns { if !wire_pattern(pattern) { return false } }
+    true
+}
+
+// Blood stores action names as strings. Apply the upstream schema refinements
+// before skipping audit events or approvals for an older plan.
+priv fn wire_capabilities(event: GrantEvent) -> bool {
+    match event {
+        .Once { capability, pattern, .. } | .Denied { capability, pattern, .. } |
+        .Remembered { capability, pattern, .. } | .Run { capability, pattern, .. } => {
+            if !smithers.capability.is_action(capability.action) ||
+                !smithers.capability.resource_within_limit(capability.resource) || !wire_pattern(pattern) {
+                return false
+            }
+        },
+        .Envelope { patterns, .. } => return wire_patterns(patterns),
+    }
+    if event is .Run { ceiling, .. } {
+        for group in ceiling { if !wire_patterns(group) { return false } }
+    }
+    true
+}
+
+priv fn decode_entry(entry: smithers.journal.Entry, policy: bool, run: str) -> GrantEvent fails { GrantError } {
+    if entry.payload.len() > max_event_bytes { fail GrantError.Limit }
+    let .Ok(doc) = try std.json.Doc.parse_with(entry.payload, std.json.ParseOptions { surrogates: .Reject })
+        else { fail GrantError.InvalidResolution }
+    let root = doc.root()
+    if !smithers.canonical.unique_members(root, 8) || root.get("scope").is_none() ||
+        root.get("eventType").is_none() { fail GrantError.InvalidResolution }
+    if root.get("planDigest") is .Some(value) && value.is_null() { fail GrantError.InvalidResolution }
+    let .Ok(event) = try std.json.decode<GrantEvent>(entry.payload) else { fail GrantError.InvalidResolution }
+    let record = record_of(event)
+    if record.policy() != policy || entry.event_type != record.event_type() || !wire_capabilities(event) {
+        fail GrantError.InvalidResolution
+    }
+    let valid = match event {
+        .Once { event_type, run_id, scope, .. } | .Denied { event_type, run_id, scope, .. } =>
+            event_type == entry.event_type && scope == "once" && run_id == run,
+        .Run { event_type, run_id, scope, .. } => event_type == entry.event_type && scope == "run" && run_id == run,
+        .Remembered { event_type, run_id, scope, .. } =>
+            event_type == entry.event_type && scope == "remembered" && valid_identity(run_id),
+        .Envelope { event_type, run_id, .. } => event_type == entry.event_type &&
+            (if policy { valid_identity(run_id) } else { run_id == run }),
+    }
+    if !valid { fail GrantError.InvalidResolution }
+    move event
+}
+
+priv fn replay_pattern(mut state: State, mut seen: Map<str, bool>, key: str, set: smithers.capability.CapabilitySet)
+    fails { GrantError } {
+    if seen.contains_str(key) { return }
+    if state.config.configured_count + state.grants.len() >= max_rules { fail GrantError.Limit }
+    seen.insert(key.clone(), true)
+    state.grants.push(set.clone())
+}
+
+priv fn replay_entry(mut state: State, mut seen: Map<str, bool>, event: GrantEvent, digest: str) fails { GrantError } {
+    match event {
+        .Once { .. } | .Denied { .. } => {},
+        .Remembered { capability, pattern, request_id, tier, .. } => {
+            let set = pattern_set(pattern)?
+            if pattern.action != capability.action || !set.allows(capability) ||
+                (!smithers.capability.literal_resource(pattern.resource) && pattern.resource == capability.resource) {
+                fail GrantError.InvalidResolution
+            }
+            // The same absolute write can have a different tier after a
+            // workspace move. It does not authorize the new workspace.
+            if tier_of(capability, state.config.root) != tier { return }
+            let request = PendingRequest { request_id: request_id.clone(), capability: capability.clone(), tier }
+            if !valid_pattern(pattern, request, state.config.root) { fail GrantError.InvalidResolution }
+            replay_pattern(mut state, mut seen, std.json.encode(pattern), set)?
+        },
+        .Run { capability, pattern, request_id, tier, plan_digest, ceiling, .. } => {
+            if plan_digest != digest { return }
+            let set = pattern_set(pattern)?
+            let request = PendingRequest { request_id: request_id.clone(), capability: capability.clone(), tier }
+            if tier_of(capability, state.config.root) != tier || !set.allows(capability) ||
+                !valid_pattern(pattern, request, state.config.root) { fail GrantError.InvalidResolution }
+            let .Ok(bound) = try smithers.capability.CapabilitySet.from_groups(ceiling)
+                else { fail GrantError.InvalidResolution }
+            let .Ok(grant) = try set.intersect(bound) else { fail GrantError.Limit }
+            let key = std.json.encode((pattern.clone(), bound.snapshot()))
+            replay_pattern(mut state, mut seen, key, grant)?
+        },
+        .Envelope { plan_digest, patterns, scope, .. } => {
+            if scope == .Run && plan_digest != digest { return }
+            if !valid_identity(plan_digest) || patterns.len() > 256 { fail GrantError.InvalidResolution }
+            let signature = envelope_signature(plan_digest, scope, patterns)
+            for pattern in patterns {
+                let set = pattern_set(pattern)?
+                if !smithers.capability.is_action(pattern.action) || (pattern.action == "fs:write" &&
+                    !smithers.capability.literal_resource(pattern.resource) && !write_inside(pattern, state.config.root)) {
+                    fail GrantError.InvalidResolution
+                }
+                replay_pattern(mut state, mut seen, std.json.encode(pattern), set)?
+            }
+            state.signatures.insert(move signature, true)
+            if state.signatures.len() > max_rules { fail GrantError.Limit }
+        },
+    }
+}
+
+priv fn replay_stream(mut state: State, cursor: GrantCursor, stream: str, source: str,
+    policy: bool, digest: str) needs { GrantLedger } fails { GrantError } {
+    let after: Option<u64> = .None
+    let known = smithers.journal.grant_event_types()
+    let seen: Map<str, bool> = Map.new()
+    loop {
+        let .Ok(page) = try GrantLedger.page(cursor, policy, after) else { fail GrantError.JournalFailed }
+        if page.entries.is_empty() && page.has_more { fail GrantError.InvalidResolution }
+        for entry in page.entries {
+            if entry.run_id != stream || (after is .Some(last) && entry.seq <= last) { fail GrantError.InvalidResolution }
+            after = .Some(entry.seq)
+            if entry.source_id != source || !known.contains(entry.event_type) { continue }
+            let event = decode_entry(entry, policy, state.config.run_id)?
+            replay_entry(mut state, mut seen, event, digest)?
+        }
+        if !page.has_more { break }
+    }
+}

@@ -1,0 +1,103 @@
+namespace smithers.grants;
+
+pub struct InitialEnvelope {
+    pub scope: EnvelopeScope = .Run,
+    pub patterns: Vec<smithers.capability.CapabilityPattern>,
+}
+
+/// Prepared, validated state. Only restore() can supply its initial cursor.
+pub struct Restored { priv state: State, priv cursor: GrantCursor }
+
+priv fn commit(mut store: Restored, move staged: State, event: GrantEvent)
+    needs { GrantLedger } fails { GrantError } {
+    let .Ok(cursor) = try GrantLedger.append(store.cursor, record_of(event), std.json.encode(event))
+        else { fail GrantError.JournalFailed }
+    store.cursor = move cursor
+    store.state = move staged
+}
+
+priv fn grant_durable(mut store: Restored, digest: str, scope: EnvelopeScope,
+    patterns: Vec<smithers.capability.CapabilityPattern>, narrow: smithers.capability.CapabilitySet)
+    -> Option<GrantEvent> needs { GrantLedger } fails { GrantError } {
+    let staged = store.state.clone()
+    let .Some(event) = install(mut staged, digest, scope, patterns, narrow)? else { return .None }
+    commit(mut store, move staged, event)?
+    .Some(move event)
+}
+
+pub fn restore(move config: StoreConfig, policy_run_id: str, source_id: str, envelope: Option<InitialEnvelope> = .None)
+    -> Restored needs { GrantLedger } fails { GrantError } {
+    let .Some(digest) = config.plan_digest.clone() else { fail GrantError.InvalidResolution }
+    if config.run_id == policy_run_id || !valid_identity(policy_run_id) || !valid_identity(source_id) ||
+        !smithers.run_store.durable_identifier(config.run_id) || !smithers.run_store.durable_identifier(source_id) ||
+        !smithers.run_store.durable_identifier(policy_run_id) || digest.contains("\0") || config.root.contains("\0") {
+        fail GrantError.InvalidResolution
+    }
+    let run = config.run_id.clone()
+    let .Ok(cursor) = try GrantLedger.snapshot(run, policy_run_id, source_id)
+        else { fail GrantError.JournalFailed }
+    if cursor.run != run || cursor.policy != policy_run_id || cursor.source != source_id {
+        fail GrantError.InvalidResolution
+    }
+    let state = State { config: move config }
+    replay_stream(mut state, cursor, policy_run_id, source_id, true, digest)?
+    replay_stream(mut state, cursor, run, source_id, false, digest)?
+    let store = Restored { state: move state, cursor: move cursor }
+    if envelope is .Some(initial) {
+        let _ = grant_durable(mut store, digest, initial.scope, initial.patterns, smithers.capability.CapabilitySet.unrestricted())?
+    }
+    move store
+}
+
+/// One mutex serializes approval and persistence. An unsuccessful transaction
+/// leaves the original queue, cursor and visible grants untouched.
+pub layer GrantStore.Journal(move store: Restored): GrantStore needs { GrantLedger } {
+    let data: std.sync.Mutex<Restored> = std.sync.Mutex.new(move store)
+    fn evaluate(request: smithers.capability.Capability, narrow: smithers.capability.CapabilitySet)
+        -> smithers.permission.RuleEffect fails { GrantError } {
+        let result: Result<smithers.permission.RuleEffect, GrantError> = data.with { mut saved =>
+            let state = saved.state
+            try { .Ok(preview(state, effective(state, narrow)?, request)) } catch { error => .Err(error) }
+        }
+        result?
+    }
+    fn check(request: smithers.capability.Capability, narrow: smithers.capability.CapabilitySet) fails { GrantError } {
+        let result: Result<(), GrantError> = data.with { mut saved =>
+            try { check_request(mut saved.state, request, narrow)?; .Ok(()) } catch { error => .Err(error) }
+        }
+        result?
+    }
+    fn list(narrow: smithers.capability.CapabilitySet) -> Vec<PendingRequest> fails { GrantError } {
+        let result: Result<Vec<PendingRequest>, GrantError> = data.with { mut saved =>
+            try { .Ok(visible(saved.state, narrow)?) } catch { error => .Err(error) }
+        }
+        result?
+    }
+    fn reply(request_id: str, resolution: Resolution, supplied: Option<smithers.capability.CapabilityPattern>,
+        narrow: smithers.capability.CapabilitySet) -> GrantEvent fails { GrantError } {
+        let result: Result<GrantEvent, GrantError> = data.with { mut saved =>
+            try {
+                let staged = saved.state.clone()
+                let event = answer(mut staged, request_id, resolution, supplied, narrow)?
+                commit(mut saved, move staged, event)?
+                .Ok(move event)
+            } catch { error => .Err(error) }
+        }
+        result?
+    }
+    fn grant_envelope(plan_digest: str, scope: EnvelopeScope, patterns: Vec<smithers.capability.CapabilityPattern>,
+        narrow: smithers.capability.CapabilitySet) -> Option<GrantEvent> fails { GrantError } {
+        let result: Result<Option<GrantEvent>, GrantError> = data.with { mut saved =>
+            try { .Ok(grant_durable(mut saved, plan_digest, scope, patterns, narrow)?) } catch { error => .Err(error) }
+        }
+        result?
+    }
+    fn close() {
+        data.with { mut saved =>
+            saved.state.closed = true
+            saved.state.pending = []
+            saved.state.grants = []
+            saved.state.signatures = Map.new()
+        }
+    }
+}

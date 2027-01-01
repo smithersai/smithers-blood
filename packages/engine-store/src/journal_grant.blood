@@ -1,0 +1,87 @@
+namespace smithers.journal;
+
+/// The kernel owns this ledger independently of workflow ownership. The
+/// unfenced writer accepts only these audit records. Appender stays fenced.
+@derive(Copy, Eq)
+pub enum GrantRecord { Once, Denied, Run, Remembered, RunEnvelope, RememberedEnvelope }
+
+pub fn GrantRecord.event_type(record: GrantRecord) -> str {
+    match record {
+        .Once => "flows.kernel.grant.once.v1",
+        .Denied => "flows.kernel.grant.denied.v1",
+        .Run => "flows.kernel.grant.run.v2",
+        .Remembered => "flows.kernel.grant.remembered.v1",
+        .RunEnvelope | .RememberedEnvelope => "flows.kernel.grant.envelope.v1",
+    }
+}
+
+pub fn GrantRecord.policy(record: GrantRecord) -> bool {
+    record == .Remembered || record == .RememberedEnvelope
+}
+
+/// Include legacy run approvals so replay refuses them explicitly. A v1
+/// row has no captured ceiling and must never provide authority.
+pub fn grant_event_types() -> Vec<str> {
+    [
+        GrantRecord.Once.event_type(), GrantRecord.Denied.event_type(), GrantRecord.Run.event_type(),
+        GrantRecord.Remembered.event_type(), GrantRecord.RunEnvelope.event_type(), "flows.kernel.grant.run.v1",
+    ]
+}
+
+pub struct GrantStream { pub run: str, pub policy: str, pub source: str }
+
+pub fn grant_tail_in(db: smithers.sqlite.Connection, run: str, source: str) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, JournalError } {
+    require_append_schema(db)?
+    if compaction_floor(db, run)? is .Some(floor) { fail JournalError.Compacted { checkpoint_seq: floor } }
+    let query = smithers.sqlite.prepare(db, "SELECT max(seq) FROM main.flows_journal_events WHERE run_id = ? AND source_id = ?")?
+    defer smithers.sqlite.finalize(move query)?
+    smithers.sqlite.bind_text(query, 1, .Some(run.clone()))?
+    smithers.sqlite.bind_text(query, 2, .Some(source.clone()))?
+    if !smithers.sqlite.next(query)? { fail JournalError.DecodeFailed }
+    sequence(query, 0)?
+}
+
+priv fn grant_event(stream: GrantStream, record: GrantRecord, payload: str)
+    -> PreparedEvent needs { Redaction } fails { JournalError } {
+    if payload.len() > 256 * 1024 { fail JournalError.EntryLimit }
+    let run = if record.policy() { stream.policy.clone() } else { stream.run.clone() }
+    try {
+        let doc = std.json.Doc.parse_with(payload, std.json.ParseOptions { surrogates: .Reject })?
+        if !smithers.canonical.unique_members(doc.root(), 8) { fail JournalError.InvalidEvent }
+        let body = doc.root().to_value()
+        let (tag, scope) = match record {
+            .Run => ("RunGrant", "run"),
+            .Remembered => ("RememberedGrant", "remembered"),
+            .Once => ("OnceGrant", "once"),
+            .Denied => ("DeniedGrant", "once"),
+            .RunEnvelope => ("EnvelopeGrant", "run"),
+            .RememberedEnvelope => ("EnvelopeGrant", "remembered"),
+        }
+        if body.get("_tag")?.as_str() != .Some("@smthrs/kernel/GrantEvent/$tag") ||
+            body.get("eventType")?.as_str() != .Some(record.event_type()) ||
+            body.get("scope")?.as_str() != .Some(scope.clone()) ||
+            body.get("runId")?.as_str() != .Some(stream.run.clone()) { fail JournalError.InvalidEvent }
+        let event = prepare_event(run, EventInput {
+            source_id: stream.source.clone(), event_type: record.event_type(), payload: body.clone(),
+        })?
+        // Never turn a redacted resource into a different live grant.
+        if smithers.canonical.encode(body)? != smithers.canonical.encode(smithers.canonical.parse(event.payload)?)? {
+            fail JournalError.InvalidEvent
+        }
+        move event
+    } catch {
+        _ => fail JournalError.InvalidEvent,
+    }
+}
+
+/// Caller holds an immediate SQLite transaction. This operation has no
+/// general event type argument and cannot append workflow lifecycle events.
+pub fn append_grant_in(db: smithers.sqlite.Connection, stream: GrantStream, record: GrantRecord, payload: str, now: u64)
+    -> DurableReceipt needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, JournalError } {
+    if stream.run == stream.policy || now >= max_seq { fail JournalError.InvalidEvent }
+    let event = provide { Redaction.Durable } { grant_event(stream, record, payload)? }
+    require_append_schema(db)?
+    append_in(db, event, now)?
+}

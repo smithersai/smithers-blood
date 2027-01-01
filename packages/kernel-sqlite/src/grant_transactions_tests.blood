@@ -1,0 +1,164 @@
+namespace smithers.grants;
+
+priv fn fixture_sql(path: str, sql: str)
+    needs { std.sys.Fs, std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error } {
+    let db = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    smithers.sqlite.execute(db, sql)?
+}
+
+test "durable approval cannot consume a pending request or install a rule before commit" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "grants", |dir| {
+            let path = "$dir/grants.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let request = test_request("fs:read", "docs/a")
+            let all = smithers.capability.CapabilitySet.unrestricted()
+            fixture_sql(path, """
+                CREATE TRIGGER refuse BEFORE INSERT ON flows_journal_events BEGIN
+                    SELECT RAISE(ABORT, 'test persistence failure');
+                END
+                """)?
+            provide { GrantLedger.Sqlite(path.clone()) } {
+                let restored = open_grants()?
+                provide { GrantStore.Journal(move restored) } {
+                    assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+                    for decision in [Resolution.Remembered, Resolution.Once, Resolution.Deny, Resolution.Run] {
+                        assert (try GrantStore.reply("permission-1", decision, .None, all)) is .Err(.JournalFailed)
+                        assert GrantStore.list(all)?.len() == 1
+                        assert GrantStore.evaluate(request, all)? == .Ask
+                    }
+                    let patterns: Vec<smithers.capability.CapabilityPattern> = [test_pattern("fs:read", "**")]
+                    assert (try GrantStore.grant_envelope("plan-1", .Run, patterns, all)) is .Err(.JournalFailed)
+                    assert GrantStore.evaluate(request, all)? == .Ask
+                    fixture_sql(path, "DROP TRIGGER refuse")?
+                    let _ = GrantStore.reply("permission-1", .Run, .None, all)?
+                    GrantStore.check(request, all)?
+                }
+                let cursor = GrantLedger.snapshot("run", "policy", "kernel")?
+                assert GrantLedger.page(cursor, true, .None)?.entries.is_empty()
+                assert GrantLedger.page(cursor, false, .None)?.entries.len() == 1
+            }
+        })?
+    }
+}
+
+test "a stale writer cannot append on top of an unseen decision in either stream" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "grants", |dir| {
+            let path = "$dir/grants.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let all = smithers.capability.CapabilitySet.unrestricted()
+            let request = test_request("fs:read", "a")
+            provide { GrantLedger.Sqlite(path.clone()) } {
+                let first = open_grants()?
+                let stale = open_grants()?
+                let cursor = GrantLedger.snapshot("run", "policy", "kernel")?
+                provide { GrantStore.Journal(move first) } { request_grant(request, .Remembered)? }
+                assert (try GrantLedger.page(cursor, false, .None)) is .Err(.SequenceConflict)
+                provide { GrantStore.Journal(move stale) } {
+                    assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+                    assert (try GrantStore.reply("permission-1", .Run, .None, all)) is .Err(.JournalFailed)
+                    assert GrantStore.evaluate(request, all)? == .Ask
+                    assert GrantStore.list(all)?.len() == 1
+                }
+                let restored = open_grants()?
+                provide { GrantStore.Journal(move restored) } { GrantStore.check(request, all)? }
+                fixture_sql(path, "INSERT INTO flows_journal_checkpoints VALUES ('policy',0,'{}',1,2)")?
+                assert (try open_grants()) is .Err(.JournalFailed)
+            }
+        })?
+    }
+}
+
+test "remembered and run envelope signatures survive restart, order changes and plan changes" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "grants", |dir| {
+            let path = "$dir/grants.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let all = smithers.capability.CapabilitySet.unrestricted()
+            let a = test_pattern("fs:read", "a")
+            let b = test_pattern("fs:read", "b")
+            let init = InitialEnvelope { scope: .Remembered, patterns: [b.clone(), a.clone(), b.clone()] }
+            provide { GrantLedger.Sqlite(move path) } {
+                for run in ["run", "run", "other"] {
+                    let opts = Options { workspace_root: "/workspace", run_id: run.clone(), plan_digest: .Some("plan-1") }
+                    let opened = restore(StoreConfig.prepare(move opts)?, "policy", "kernel", .Some(init.clone()))?
+                    provide { GrantStore.Journal(move opened) } {
+                        GrantStore.check(test_request("fs:read", "a"), all)?
+                        GrantStore.check(test_request("fs:read", "b"), all)?
+                        assert GrantStore.grant_envelope("plan-1", .Remembered, [a.clone(), b.clone()], all)?.is_none()
+                        let _ = GrantStore.grant_envelope("plan-1", .Run, [test_pattern("model:call", "x")], all)?
+                    }
+                    let cursor = GrantLedger.snapshot(run, "policy", "kernel")?
+                    assert GrantLedger.page(cursor, true, .None)?.entries.len() == 1
+                    assert GrantLedger.page(cursor, false, .None)?.entries.len() == 1
+                }
+                let fresh = open_grants("run", "plan-2")?
+                provide { GrantStore.Journal(move fresh) } {
+                    GrantStore.check(test_request("fs:read", "a"), all)?
+                    assert GrantStore.evaluate(test_request("model:call", "x"), all)? == .Ask
+                }
+            }
+        })?
+    }
+}
+
+test "a page of audit rows cannot hide a later grant or a malformed trusted record" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "grants", |dir| {
+            let path = "$dir/grants.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let all = smithers.capability.CapabilitySet.unrestricted()
+            let request = test_request("fs:read", "docs/a")
+            provide { GrantLedger.Sqlite(path.clone()) } {
+                let initial = open_grants()?
+                provide { GrantStore.Journal(move initial) } { request_grant(request, .Once)? }
+                fixture_sql(path, """
+                    WITH RECURSIVE copies(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM copies WHERE n < 63)
+                    INSERT INTO flows_journal_events
+                    SELECT run_id, n, 'audit-' || n, source_id, n, emitted_at_ms, event_type, payload_json, meta_json
+                    FROM flows_journal_events, copies WHERE run_id = 'run' AND seq = 0
+                    """)?
+                let populated = open_grants()?
+                provide { GrantStore.Journal(move populated) } { request_grant(request, .Run)? }
+                let cursor = GrantLedger.snapshot("run", "policy", "kernel")?
+                assert GrantLedger.page(cursor, false, .None)?.has_more
+                let after = open_grants()?
+                provide { GrantStore.Journal(move after) } { GrantStore.check(request, all)? }
+                fixture_sql(path, """
+                    UPDATE flows_journal_events SET payload_json = json_remove(payload_json, '$.ceiling')
+                    WHERE run_id = 'run' AND seq = 64
+                    """)?
+                assert (try open_grants()) is .Err(.InvalidResolution)
+                let _ = open_grants("run", "plan-1", "other")?
+            }
+        })?
+    }
+}
+
+test "redaction cannot persist a changed permission resource" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "grants", |dir| {
+            let path = "$dir/grants.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let all = smithers.capability.CapabilitySet.unrestricted()
+            let request = test_request("fs:read", "examples/ghp_placeholder")
+            provide { GrantLedger.Sqlite(move path) } {
+                let opened = open_grants()?
+                provide { GrantStore.Journal(move opened) } {
+                    assert (try request_grant(request, .Remembered)) is .Err(.JournalFailed)
+                    assert GrantStore.evaluate(request, all)? == .Ask && GrantStore.list(all)?.len() == 1
+                }
+                let cursor = GrantLedger.snapshot("run", "policy", "kernel")?
+                assert GrantLedger.page(cursor, true, .None)?.entries.is_empty()
+            }
+        })?
+    }
+}

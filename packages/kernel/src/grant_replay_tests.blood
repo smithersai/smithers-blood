@@ -1,0 +1,177 @@
+namespace smithers.grants;
+
+// The same JSON representation emitted by JournalGrantStore, separated
+// from the engine's SQL writer so decoding tests can exercise corrupt rows.
+priv const run_payload: str = r#"{"_tag":"@smthrs/kernel/GrantEvent/RunGrant","eventType":"flows.kernel.grant.run.v2","requestId":"permission-1","runId":"ci","planDigest":"plan","capability":{"action":"fs:write","resource":"/repo/file.txt"},"pattern":{"action":"fs:write","resource":"/repo/**"},"ceiling":[[{"action":"fs:write","resource":"/repo/file.txt"}]],"scope":"run","tier":"compensable"}"#;
+
+priv fn replay_row(body: str) -> smithers.journal.Entry {
+    smithers.journal.Entry {
+        run_id: "ci", seq: 0, source_id: "kernel", source_seq: 0, event_id: "example", emitted_at_ms: 0,
+        event_type: "flows.kernel.grant.run.v2", payload: body.clone(), meta: "null",
+    }
+}
+
+priv layer GrantLedger.Pages(move entries: Vec<smithers.journal.Entry>, more: bool): GrantLedger {
+    fn snapshot(run: str, policy: str, source: str) -> GrantCursor fails { smithers.journal.JournalError } {
+        GrantCursor {
+            path: "fixture", run: run.clone(), policy: policy.clone(), source: source.clone(),
+            run_tail: .None, policy_tail: .None,
+        }
+    }
+    fn page(cursor: GrantCursor, policy: bool, after: Option<u64>) -> smithers.journal.EntriesPage
+        fails { smithers.journal.JournalError } {
+        let selected: Vec<smithers.journal.Entry> = []
+        for entry in entries {
+            if (entry.run_id == cursor.policy) == policy { selected.push(entry.clone()) }
+        }
+        smithers.journal.EntriesPage { entries: move selected, has_more: !policy && more }
+    }
+    fn append(cursor: GrantCursor, record: smithers.journal.GrantRecord, payload: str)
+        -> GrantCursor fails { smithers.journal.JournalError } {
+        fail smithers.journal.JournalError.InvalidEvent
+    }
+}
+
+priv fn rejects(row: smithers.journal.Entry) -> bool {
+    provide { GrantLedger.Pages([row.clone()], false) } {
+        let .Ok(config) = try test_config() else { return false }
+        (try restore(move config, "policy", "kernel")) is .Err(.InvalidResolution)
+    }
+}
+
+test "reject mixed tags, wrong streams, ambiguous JSON and grant patterns that exceed the approved tier" {
+    assert !rejects(replay_row(run_payload))
+    for (before, after) in [
+        ("\"runId\":\"ci\"", "\"runId\":\"wrong\""),
+        ("\"scope\":\"run\"", "\"scope\":\"remembered\""),
+        ("\"scope\":\"run\",", ""),
+        ("\"eventType\":\"flows.kernel.grant.run.v2\",", ""),
+        ("\"scope\":\"run\"", "\"scope\":\"once\",\"scope\":\"run\""),
+        ("\"requestId\":", "\"patterns\":[],\"requestId\":"),
+        ("\"planDigest\":\"plan\"", "\"planDigest\":null"),
+        ("RunGrant", "RememberedGrant"),
+        ("\"ceiling\":", "\"unknown\":"),
+        ("\"compensable\"", "\"irreversible\""),
+        ("\"/repo/**\"", "\"**\""),
+        ("\"/repo/**\"", "\"/repo/other\""),
+        ("\"/repo/file.txt\"", "\"/repo/**\""),
+        ("\"action\":\"fs:write\"", "\"action\":\"unknown\""),
+    ] {
+        let body = run_payload.replace(before, after)
+        assert body != run_payload && rejects(replay_row(body))
+    }
+    let legacy = replay_row(run_payload)
+    legacy.event_type = "flows.kernel.grant.run.v1"
+    assert rejects(legacy)
+    let moved = replay_row(run_payload)
+    moved.run_id = "policy"
+    assert rejects(moved)
+}
+
+test "foreign or unrelated events are ignored and replay cannot follow a repeating cursor" {
+    let other = replay_row("{}")
+    other.source_id = "other"
+    let unrelated = replay_row("{}")
+    unrelated.seq = 1
+    unrelated.event_type = "other.event"
+    provide { GrantLedger.Pages([move other, move unrelated], false) } {
+        let _ = restore(test_config()?, "policy", "kernel")?
+    }
+    provide { GrantLedger.Pages([replay_row(run_payload)], true) } {
+        assert (try restore(test_config()?, "policy", "kernel")) is .Err(.InvalidResolution)
+    }
+    provide { GrantLedger.Pages([], true) } {
+        assert (try restore(test_config()?, "policy", "kernel")) is .Err(.InvalidResolution)
+    }
+}
+
+test "replay retains configured vetoes and intersects every grant with both caller and current root" {
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    let a = test_request("fs:write", "/repo/file.txt")
+    let exact = test_pattern(a.action, a.resource)
+    let blocked = test_pattern("fs:write", "/repo/other")
+    provide { GrantLedger.Pages([replay_row(run_payload)], false) } {
+        let restored = restore(test_config()?, "policy", "kernel")?
+        provide { GrantStore.Journal(move restored) } {
+            GrantStore.check(a, all)?
+            assert GrantStore.evaluate(test_request("fs:write", blocked.resource), all)? == .Ask
+            assert GrantStore.evaluate(a, smithers.capability.CapabilitySet.none())? == .Deny
+        }
+        let config = StoreConfig.prepare(Options {
+            workspace_root: "/repo", run_id: "ci", plan_digest: .Some("plan"),
+            rules: [smithers.permission.Rule { effect: .Deny, pattern: move exact }],
+        })?
+        let vetoed = restore(move config, "policy", "kernel")?
+        provide { GrantStore.Journal(move vetoed) } { assert GrantStore.evaluate(a, all)? == .Deny }
+        let r = StoreConfig.prepare(Options {
+            workspace_root: "/repo", run_id: "ci", plan_digest: .Some("plan"),
+            ceiling: smithers.capability.CapabilitySet.from_patterns([move blocked])?,
+        })?
+        let restricted = restore(move r, "policy", "kernel")?
+        provide { GrantStore.Journal(move restricted) } { assert GrantStore.evaluate(a, all)? == .Deny }
+    }
+}
+
+test "a remembered write from another workspace cannot be promoted to irreversible" {
+    let row = replay_row(std.json.encode(GrantEvent.Remembered {
+        request_id: "permission-1", run_id: "earlier", capability: test_request("fs:write", "/other/a"),
+        pattern: test_pattern("fs:write", "/other/**"), tier: .Compensable,
+    }))
+    row.run_id = "policy"
+    row.event_type = "flows.kernel.grant.remembered.v1"
+    provide { GrantLedger.Pages([row.clone()], false) } {
+        let restored = restore(test_config()?, "policy", "kernel")?
+        provide { GrantStore.Journal(move restored) } {
+            assert GrantStore.evaluate(test_request("fs:write", "/other/a"), smithers.capability.CapabilitySet.unrestricted())? == .Ask
+        }
+    }
+    row.payload = row.payload.replace("/other/**", "/wrong/**")
+    assert rejects(row)
+}
+
+test "scope identities, approval size and canonical envelope signatures" {
+    provide { GrantLedger.Pages([], false) } {
+        assert (try restore(test_config()?, "ci", "kernel")) is .Err(.InvalidResolution)
+        assert (try restore(test_config()?, "policy", "")) is .Err(.InvalidResolution)
+        assert (try restore(test_config()?, "policy", "x\0y")) is .Err(.InvalidResolution)
+        let config = StoreConfig.prepare(Options { workspace_root: "/repo", run_id: "ci" })?
+        assert (try restore(move config, "policy", "kernel")) is .Err(.InvalidResolution)
+    }
+    // @smthrs/kernel/GrantStore.envelopeSignature on the same vector.
+    let a = test_pattern("fs:read", "a")
+    let b = test_pattern("fs:read", "b")
+    assert envelope_signature("plan-1", .Remembered, [a.clone(), move b, move a]) ==
+        "sha256:b660b494ceb4efc256c89b8e41e84a6ec27a44f4749108eeeb4434d7a118dc49"
+}
+
+test "an obsolete plan is skipped only after its event passes the wire schema" {
+    let other = run_payload.replace("\"plan\"", "\"old\"")
+    assert !rejects(replay_row(other))
+    assert rejects(replay_row(other.replace("fs:write", "fiction:invalid")))
+    let audit = replay_row(std.json.encode(GrantEvent.Once {
+        request_id: "permission-2", run_id: "ci", capability: test_request("unknown", "x"),
+        pattern: test_pattern("unknown", "x"), tier: .Sealed,
+    }))
+    audit.event_type = "flows.kernel.grant.once.v1"
+    assert rejects(audit)
+}
+
+test "replay collapses duplicate rules and checks combined capacity before persisting an envelope" {
+    let rows: Vec<smithers.journal.Entry> = []
+    for i in 0..2 {
+        let row = replay_row(run_payload)
+        row.seq = i
+        rows.push(move row)
+    }
+    let rules: Vec<smithers.permission.Rule> = []
+    for _ in 0..1023 {
+        rules.push(smithers.permission.Rule { effect: .Ask, pattern: test_pattern("fs:read", "**") })
+    }
+    let opts = Options { workspace_root: "/repo", run_id: "ci", plan_digest: .Some("plan"), rules: move rules }
+    provide { GrantLedger.Pages(move rows, false) } {
+        let _ = restore(StoreConfig.prepare(opts.clone())?, "policy", "kernel")?
+        let envelope = InitialEnvelope { patterns: [test_pattern("net:get", "docs")] }
+        let config = StoreConfig.prepare(move opts)?
+        assert (try restore(move config, "policy", "kernel", .Some(move envelope))) is .Err(.Limit)
+    }
+}

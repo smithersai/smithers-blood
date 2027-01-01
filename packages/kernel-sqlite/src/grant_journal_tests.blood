@@ -1,0 +1,104 @@
+namespace smithers.grants;
+
+priv fn test_pattern(action: str, resource: str) -> smithers.capability.CapabilityPattern {
+    smithers.capability.CapabilityPattern { action: action.clone(), resource: resource.clone() }
+}
+
+priv fn test_request(action: str, resource: str) -> smithers.capability.Capability {
+    smithers.capability.Capability { action: action.clone(), resource: resource.clone() }
+}
+
+priv fn open_grants(run: str = "run", digest: str = "plan-1", source: str = "kernel") -> Restored
+    needs { GrantLedger } fails { GrantError } {
+    let options = Options { workspace_root: "/workspace", run_id: run.clone(), plan_digest: .Some(digest.clone()) }
+    restore(StoreConfig.prepare(move options)?, "policy", source)?
+}
+
+priv fn request_grant(request: smithers.capability.Capability, decision: Resolution)
+    needs { GrantStore } fails { GrantError } {
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    let .Err(.PermissionRequired(pending)) = try GrantStore.check(request, all) else { fail GrantError.RequestNotFound }
+    let _ = GrantStore.reply(pending.request_id, decision, .None, all)?
+}
+
+test "SQLite replay binds run grants to the plan and original requesting ceiling" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "grant", |dir| {
+            let path = "$dir/grants.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let all = smithers.capability.CapabilitySet.unrestricted()
+            let exact = test_pattern("fs:write", "/workspace/file.txt")
+            let narrow = smithers.capability.CapabilitySet.from_patterns([exact.clone()])?
+            let wide = test_pattern("fs:write", "/workspace/**")
+            let request = test_request("fs:write", exact.resource)
+            let other = test_request("fs:write", "/workspace/other.txt")
+            let read = test_request("fs:read", "docs/guide")
+            let once = test_request("net:get", "preview")
+            let denied = test_request("net:post", "blocked")
+            provide { GrantLedger.Sqlite(path.clone()) } {
+                let initial = open_grants()?
+                provide { GrantStore.Journal(move initial) } {
+                    assert (try GrantStore.check(request, narrow)) is .Err(.PermissionRequired)
+                    let pending = GrantStore.list(all)?
+                    let event = GrantStore.reply(pending[0].request_id, .Run, .Some(wide.clone()), all)?
+                    assert event is .Run
+                    assert GrantStore.evaluate(request, all)? == .Allow
+                    assert GrantStore.evaluate(other, all)? == .Ask
+                    request_grant(read, .Remembered)?
+                    request_grant(once, .Once)?
+                    request_grant(denied, .Deny)?
+                    GrantStore.close()
+                    assert (try GrantStore.evaluate(read, all)) is .Err(.StoreClosed)
+                }
+            }
+            // New service, new connections. The only shared state is SQLite.
+            provide { GrantLedger.Sqlite(path.clone()) } {
+                let reopened = open_grants()?
+                provide { GrantStore.Journal(move reopened) } {
+                    GrantStore.check(request, all)?
+                    GrantStore.check(read, all)?
+                    for item in [other.clone(), once.clone(), denied.clone()] {
+                        assert GrantStore.evaluate(item, all)? == .Ask
+                    }
+                    assert GrantStore.list(all)?.is_empty()
+                }
+                for run in ["run", "next"] {
+                    let fresh = open_grants(run, "plan-2")?
+                    provide { GrantStore.Journal(move fresh) } {
+                        for item in [request.clone(), other.clone(), once.clone(), denied.clone()] {
+                            assert GrantStore.evaluate(item, all)? == .Ask
+                        }
+                        GrantStore.check(read, all)?
+                    }
+                }
+                let foreign = open_grants("run", "plan-1", "different")?
+                provide { GrantStore.Journal(move foreign) } {
+                    for item in [request.clone(), other.clone(), read.clone(), once.clone(), denied.clone()] {
+                        assert GrantStore.evaluate(item, all)? == .Ask
+                    }
+                }
+            }
+            provide { GrantLedger.Sqlite(move path) } {
+                let cursor = GrantLedger.snapshot("run", "policy", "kernel")?
+                let run = GrantLedger.page(cursor, false, .None)?
+                let policy = GrantLedger.page(cursor, true, .None)?
+                assert run.entries.len() == 3 && policy.entries.len() == 1
+                assert run.entries[0].event_type == "flows.kernel.grant.run.v2"
+                assert run.entries[1].event_type == "flows.kernel.grant.once.v1"
+                assert run.entries[2].event_type == "flows.kernel.grant.denied.v1"
+                assert policy.entries[0].event_type == "flows.kernel.grant.remembered.v1"
+                assert policy.entries[0].source_id == "kernel"
+                // @smthrs/kernel JournalGrantStore.make, the same four replies,
+                // SHA-256 of JSON.stringify(events.map(e => e.payload)).
+                let emitted: Vec<GrantEvent> = []
+                for raw in [run.entries[0].payload.clone(), policy.entries[0].payload.clone(),
+                    run.entries[1].payload.clone(), run.entries[2].payload.clone()] {
+                    emitted.push(std.json.decode<GrantEvent>(raw)?)
+                }
+                assert smithers.crypto.digest_sync(std.json.encode(emitted)) ==
+                    "3efb62bd3909140bfa997f1d9559b7c513ec5ee87745afecbfca9aa0bfc71166"
+            }
+        })?
+    }
+}

@@ -1,0 +1,71 @@
+namespace smithers.grants;
+
+priv fn require_grant_cursor(db: smithers.sqlite.Connection, path: str, cursor: GrantCursor)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, smithers.journal.JournalError } {
+    if path != cursor.path || smithers.journal.grant_tail_in(db, cursor.policy, cursor.source)? != cursor.policy_tail ||
+        smithers.journal.grant_tail_in(db, cursor.run, cursor.source)? != cursor.run_tail { fail smithers.journal.JournalError.SequenceConflict }
+}
+
+pub layer GrantLedger.Sqlite(move path: str): GrantLedger needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Clock
+} {
+    fn snapshot(run: str, policy: str, source: str) -> GrantCursor fails { smithers.journal.JournalError } {
+        if !path.starts_with("/") || run == policy || !smithers.run_store.durable_identifier(run) ||
+            !smithers.run_store.durable_identifier(policy) || !smithers.run_store.durable_identifier(source) {
+            fail smithers.journal.JournalError.InvalidEvent
+        }
+        try {
+            let db = smithers.sqlite.open(path, .Live)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "BEGIN")?
+            GrantCursor {
+                path: path.clone(), source: source.clone(), run: run.clone(), policy: policy.clone(),
+                run_tail: smithers.journal.grant_tail_in(db, run, source)?, policy_tail: smithers.journal.grant_tail_in(db, policy, source)?,
+            }
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail smithers.journal.JournalError.ReadFailed { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail smithers.journal.JournalError.ReadFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn page(cursor: GrantCursor, policy: bool, after: Option<u64>) -> smithers.journal.EntriesPage fails { smithers.journal.JournalError } {
+        let run = if policy { cursor.policy.clone() } else { cursor.run.clone() }
+        try {
+            let db = smithers.sqlite.open(path, .Live)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "BEGIN")?
+            require_grant_cursor(db, path, cursor)?
+            smithers.journal.read_entries_in(db, smithers.journal.EntriesOptions {
+                run_id: move run, after, limit: 64, event_types: smithers.journal.grant_event_types(),
+            })?
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail smithers.journal.JournalError.ReadFailed { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail smithers.journal.JournalError.ReadFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+
+    fn append(cursor: GrantCursor, record: smithers.journal.GrantRecord, payload: str) -> GrantCursor fails { smithers.journal.JournalError } {
+        let stream = smithers.journal.GrantStream {
+            run: cursor.run.clone(), policy: cursor.policy.clone(), source: cursor.source.clone(),
+        }
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail smithers.journal.JournalError.InvalidEvent }
+        try {
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+            require_grant_cursor(db, path, cursor)?
+            let receipt = smithers.journal.append_grant_in(db, stream, record, payload, ns.to_u64() / 1000000)?
+            smithers.sqlite.execute(db, "COMMIT")?
+            let next = cursor.clone()
+            if record.policy() { next.policy_tail = .Some(receipt.seq) } else { next.run_tail = .Some(receipt.seq) }
+            move next
+        } catch {
+            smithers.sqlite.Error { stage, code } => fail smithers.journal.JournalError.SinkFailed { stage, code: .Some(code) },
+            std.sys.IoError { .. } => fail smithers.journal.JournalError.SinkFailed { stage: .Filesystem, code: .None },
+            _ => ?,
+        }
+    }
+}
