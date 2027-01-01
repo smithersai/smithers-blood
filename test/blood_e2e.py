@@ -147,6 +147,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert any(d["ensures"] for d in evidence["definitions"])
 
     (root / "prior.json").write_text(json.dumps(first))
+    # Score a proposed edit using only the stored prior report and the two source trees.
+    bench = Path(__file__).resolve().parents[1] / "bench"
+    with tempfile.TemporaryDirectory() as proposal:
+        new = Path(proposal)
+        (new / "src").mkdir()
+        for f in [root / "package.blood", *src.glob("*.blood")]:
+            (new / f.relative_to(root)).write_bytes(f.read_bytes())
+        (new / "src" / "limit.blood").write_text((src / "limit.blood").read_text().replace("return 10", "return 9"))
+        payload = subprocess.check_output(
+            [sys.executable, "-B", bench / "blood_matrix.py", bench / "blood" / "withTraces.json",
+             root, new, root / "prior.json"], timeout=20)
+        features, = json.loads(payload)["rows"]
+        assert len(features) == 18 and features[15] == 1
+        inferred = json.loads(subprocess.check_output([cli, "predict", "blood", "infer"], input=payload, timeout=20))
+        probability, = inferred["probabilities"]
+        assert 0 < probability < 1
     at = str(first["completedAt"] + 1)
     prior = ("--baseline", "prior.json", "--", "src/limit.blood")
     run(root, "collect", "demo", at, *prior, status=2)
@@ -166,3 +182,5 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "assert(" not in json.dumps(failed)
     verify_replay(root)
     print("Blood evidence and cold-start scores verified")
+
+subprocess.run([sys.executable, "-B", bench / "test_blood_benchmark.py", cli], check=True, timeout=90)

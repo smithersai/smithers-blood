@@ -113,7 +113,10 @@ from per-test scores.
   output and replay tokens. The collector caps each subprocess at 120 seconds
   and 16 MiB per stream and limits its input document to 64 MiB.
 
-This is an opt-in plugin. It creates no model or database migration.
+Use [the paired benchmark](../../bench/BLOOD.md) to train Blood-specific
+models with `predict blood fit` and score rows with `predict blood infer`.
+Both commands accept the same JSON as the TypeScript and VibeLang plugin.
+They leave live ranking and the database unchanged.
 Remove stored JSON when finished. Discard incompatible reports and regenerate
 them after a compiler change. See the [analysis guide](ANALYSIS.md) for
 additional compiler, verification and profiling techniques.
