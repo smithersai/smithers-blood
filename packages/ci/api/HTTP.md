@@ -34,7 +34,7 @@ let exchange = ci.api.http.route(request, request_id, principal)
   for a domain refusal, or `.Success { value, rev }` using the current
   revision from the same transaction. The SQLite example in
   [the local tests](../local/src/http_tests.blood) uses `ci.local.exchange`
-  inside `ci.local.update`.
+  inside `ci.local.update`. Follow the returned `Location` verbatim. The default operation ID includes the repository and line scope, and hosts may supply a different ID.
 
 Both interfaces accept an origin-form path and query or a normalized
 absolute HTTP(S) URL. For byte bodies use `handle_bytes(request, bytes)`
