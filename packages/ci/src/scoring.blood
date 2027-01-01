@@ -65,18 +65,40 @@ pub struct Model {
     priv gbdt_weight: f64,
 }
 
+// Limits from Validate.ts. The CLI authenticates the pinned file before
+// calling this decoder. Here we check the arrays and numeric inputs used by
+// inference, including fractional history counts produced by decay.
+priv const max_trees: u64 = 512
+priv const max_nodes: u64 = 2048
+
+priv fn valid_counts(runs: f64, failures: f64) -> bool {
+    std.f64.is_finite(runs) && std.f64.is_finite(failures) && failures >= 0.0 && failures <= runs
+}
+
+priv fn check_pairs(pairs: Map<str, Pair>) fails { InvalidModel } {
+    pairs.for_each { _, pair =>
+        if !valid_counts(pair.runs, pair.failures) { fail InvalidModel {} }
+    }
+}
+
 pub fn load(json: str) -> Model fails { InvalidModel } {
     let model = try { std.json.decode<Model>(json)? } catch { _ => fail InvalidModel {} }
     if model.schema_version != 2 || model.feature_version != "predictive-features-v3" ||
-        model.gbdt_weight < 0.0 || model.gbdt_weight > 1.0 || model.calibrator.slope <= 0.0 {
+        !std.f64.is_finite(model.base_log_odds) || !std.f64.is_finite(model.gbdt_weight) ||
+        model.gbdt_weight < 0.0 || model.gbdt_weight > 1.0 || model.trees.len() > max_trees ||
+        !std.f64.is_finite(model.calibrator.slope) || model.calibrator.slope < 0.0 ||
+        !std.f64.is_finite(model.calibrator.intercept) ||
+        !valid_counts(model.history.total_runs, model.history.total_fails) {
         fail InvalidModel {}
     }
     for tree in model.trees {
         let n = tree.feature.len()
-        if n == 0 || tree.threshold.len() != n || tree.left.len() != n || tree.right.len() != n || tree.value.len() != n {
+        if n == 0 || n > max_nodes || tree.threshold.len() != n || tree.left.len() != n ||
+            tree.right.len() != n || tree.value.len() != n {
             fail InvalidModel {}
         }
         for i in 0..n {
+            if !std.f64.is_finite(tree.threshold[i]) || !std.f64.is_finite(tree.value[i]) { fail InvalidModel {} }
             if tree.feature[i] == -1 { continue }
             if tree.feature[i] < 0 || tree.feature[i] >= 51 || tree.left[i] <= i.to_i64() ||
                 tree.right[i] <= i.to_i64() || tree.left[i] >= n.to_i64() || tree.right[i] >= n.to_i64() {
@@ -84,7 +106,15 @@ pub fn load(json: str) -> Model fails { InvalidModel } {
             }
         }
     }
+    check_pairs(model.history.file_targets)?
+    check_pairs(model.history.dir_targets)?
+    check_pairs(model.history.ext_targets)?
+    check_pairs(model.history.project_pairs)?
     model.history.targets.for_each { _, target =>
+        if !valid_counts(target.runs, target.streak) || !valid_counts(target.decayed_runs, target.decayed_fails) ||
+            !valid_counts(target.trans_runs, target.trans_fails) || !std.f64.is_finite(target.duration_ema_ms) {
+            fail InvalidModel {}
+        }
         for item in target.recent {
             if item.len() != 2 || item[1] > 2 { fail InvalidModel {} }
         }
@@ -104,10 +134,11 @@ priv struct Features {
     history: Evidence,
 }
 
-priv fn features(change: Change, file: str, project: str, distance: i64, move history: Evidence) -> Features {
+priv fn features(change: Change, file: str, supplied_project: str, distance: i64, move history: Evidence) -> Features {
+    let project = effective_project(file, supplied_project)
     Features {
         distance, normalized: if distance < 0 { 1.0 } else { distance.to_f64() / (1.0 + distance.to_f64()) },
-        same_project: change.prefixes.contains(project),
+        same_project: if project == "." { change.root_file } else { change.prefixes.contains(project) },
         prefix: prefix_ratio(change, project),
         overlap: dice(change, file, project),
         label: label_signals(change, file),
@@ -201,6 +232,7 @@ priv fn ensemble(model: Model, inputs: [f64; 51], prior_margin: f64) -> f64 {
 }
 
 pub fn score(model: Model, change: Change, file: str, project: str, distance: i64) -> f64 {
+    if model.calibrator.slope == 0.0 { return sigmoid(model.calibrator.intercept) }
     let f = features(change, file, project, distance, evidence(model.history, change, file, project))
     let margin = ensemble(model, vector(f, change), structural(f, change))
     sigmoid(model.calibrator.slope * margin + model.calibrator.intercept)

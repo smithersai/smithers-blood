@@ -129,6 +129,22 @@ assert native([start(0, {"type": "tool_use", "name": "no id"})], error="invalid_
 assert native([{"type": "error", "error": {"type": "overloaded_error", "message": "private diagnostic"}}],
               error="rate_limited") == []
 
+# Misclassifying an oversized request as generic input failure prevents
+# context compaction. A funding limit also takes priority over a retry.
+for kind, message, code in [
+    ("invalid_request_error", "request exceeds the available context size", "context_overflow"),
+    ("exceed_context_size_error", "input refused", "context_overflow"),
+    ("invalid_request_error", "exceeds the available tool count", "invalid_request"),
+    ("rate_limit_error", "billingHardLimit", "quota_exceeded"),
+    ("overloaded_error", "permissionDenied", "authentication"),
+]:
+    interrupted = [start(0, {"type": "text", "text": "visible"}),
+                   {"type": "error", "error": {"type": kind, "message": message}}, {"type": "message_stop"}]
+    assert native(interrupted, error=code) == [
+        {"type": "text-start", "id": "text-0"},
+        {"type": "text-delta", "id": "text-0", "text": "visible"},
+    ]
+
 proc = subprocess.Popen([binary, "model", "anthropic"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE)
 try:

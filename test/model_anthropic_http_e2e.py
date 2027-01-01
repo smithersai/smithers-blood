@@ -14,6 +14,10 @@ import time
 
 binary = Path(sys.argv[1]).resolve()
 key = "fixture-key_v1.123"
+# Replay the exact envelopes checked against the pinned TypeScript protocol.
+faults = json.loads(Path(__file__).with_name("model_anthropic_faults.json").read_text(encoding="utf-8"))
+responses = {name: (case["status"], "application/json", json.dumps(case["body"]).encode())
+             for name, case in faults.items()}
 seen = []
 release = threading.Event()
 
@@ -78,6 +82,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             return
 
         status, media, body = {
+            **responses,
             "rate": (429, "application/json", b'{"error":{"type":"rate_limit_error","message":"secret body"}}'),
             "quota": (429, "application/json", b'{"error":{"details":{"error_code":"enforced_spend_limit_reached"}}}'),
             "auth": (401, "text/html", b"<html>secret</html>"),
@@ -159,6 +164,8 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl', *args, '--cacert', {str(cert)!r}])
                                ("invalid-stream", "invalid_provider_output"), ("redirect", "transport"),
                                ("large-error", "invalid_request")]:
                 send(case, failure=code)
+            for name, case in faults.items():
+                send(name, failure=case["code"])
             partial = send("eof")
             assert all(event["type"] != "settle" for event in partial)
             transcript = subprocess.run([binary, "model", "transcript"],
@@ -168,7 +175,7 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl', *args, '--cacert', {str(cert)!r}])
             assert send("eof", mode="anthropic-complete") == [json.loads(transcript.stdout)]
             send("auth", failure="authentication", mode="anthropic-complete")
             assert all(path == "/v1/messages" for path, _ in seen)
-            assert len(seen) == 13
+            assert len(seen) == 13 + len(faults)
         finally:
             release.set()
             http.shutdown()

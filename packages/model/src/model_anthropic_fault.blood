@@ -1,0 +1,117 @@
+namespace smithers.model;
+
+priv fn has_any(text: str, phrases: [str]) -> bool {
+    for phrase in phrases { if text.contains(phrase) { return true } }
+    false
+}
+
+// Provider codes can elide a separator or use a single dash, underscore
+// or space. Some vocabulary also accepts ECMAScript whitespace.
+priv fn joined(text: str, words: [str], whitespace: bool = true) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let start = text.find_from(words[0], at) ?? text.len()
+        if start == text.len() { break }
+        let pos = start + words[0].len()
+        let matches = for i in 1..words.len() {
+            if pos == text.len() { return false }
+            let byte = text.byte(pos)
+            if byte == '-' || byte == '_' || byte == ' ' { pos += 1 }
+            else if whitespace && (byte < 32 || byte >= 128) {
+                let next = pos + std.text.decode_char(text, pos).len
+                if blank_ndjson(text[pos..next]) { pos = next }
+            }
+            if !std.text.matches_at(text, pos, words[i]) { break false }
+            pos += words[i].len()
+        } else { true }
+        if matches { return true }
+        at = start + 1
+    }
+    false
+}
+
+priv fn exhausted(text: str) -> bool {
+    joined(text, ["insufficient", "quota"], false) || joined(text, ["quota", "exceeded"], false) ||
+        joined(text, ["billing", "hard", "limit"], false) || joined(text, ["credit", "balance"], false) ||
+        has_any(text, ["purchase credits", "no credits", "payment required"])
+}
+
+priv fn overflow_signal(text: str) -> bool {
+    if has_any(text, ["maximum context length", "prompt is too long", "prompt too long",
+        "too many tokens", "too many input tokens", "reduce the length of the messages"]) { return true }
+    let words = text.replace("-", " ").replace("_", " ")
+    if has_any(words, ["context exceeded", "context overflow", "context length exceeded",
+        "context length overflow", "context window exceeded", "context window overflow"]) { return true }
+    let at = 0u64
+    while at < words.len() {
+        let start = words.find_from("exceed", at) ?? words.len()
+        if start == words.len() { break }
+        at = start + 6
+        if std.text.matches_at(words, at, "s") { at += 1 }
+        if !std.text.matches_at(words, at, " ") { continue }
+        at += 1
+        if std.text.matches_at(words, at, "the ") { at += 4 }
+        if std.text.matches_at(words, at, "available ") { at += 10 }
+        if std.text.matches_at(words, at, "context size") || std.text.matches_at(words, at, "context length") ||
+            std.text.matches_at(words, at, "context window") { return true }
+    }
+    false
+}
+
+priv fn is_quote(byte: u8) -> bool { byte == 39 || byte == 34 || byte == 96 }
+priv fn word_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' }
+
+// HTTP request errors may quote a rejected tool or field name. The quoted
+// words cannot establish quota, authentication, rate or content refusals.
+priv fn without_quoted_names(message: str) -> str {
+    let text = ""
+    let start = 0u64
+    let at = 0u64
+    while at < message.len() {
+        let quote = message.byte(at)
+        if !is_quote(quote) || (at > 0 && word_byte(message.byte(at - 1))) { at += 1; continue }
+        let end = at + 1
+        while end < message.len() && !is_quote(message.byte(end)) { end += 1 }
+        if end == message.len() { break }
+        if message.byte(end) == quote && (end + 1 == message.len() || !word_byte(message.byte(end + 1))) {
+            text.push(message[start..at])
+            text.push(" ")
+            at = end + 1
+            start = at
+        } else { at = end }
+    }
+    text.push(message[start..])
+    move text
+}
+
+// Shared by HTTP error envelopes and SSE errors after a successful response.
+// Return only a typed classification, never the provider's own diagnostics.
+priv fn provider_reason(status: Option<u64>, code: str, message: str) -> ModelError {
+    let http = status ?? 0
+    if http == 401 || http == 403 { return .Authentication }
+    if http == 402 && code == "out_of_credit" { return .OutOfCredit }
+    let rejected = http == 400 || http == 404 || http == 409 || http == 413 || http == 422
+    let original = std.text.ascii_lower_str("$code $message")
+    let text = if rejected { std.text.ascii_lower_str("$code ${without_quoted_names(message)}") } else { original.clone() }
+    if http == 402 || exhausted(text) { return .QuotaExceeded }
+    if http < 500 && (text.contains("authentication") || joined(text, ["invalid", "api", "key"]) ||
+        joined(text, ["incorrect", "api", "key"]) || joined(text, ["permission", "denied"])) {
+        return .Authentication
+    }
+    if http == 429 || http == 529 || original.contains("overloaded") || joined(text, ["rate", "limit"]) ||
+        joined(text, ["usage", "limit"]) || text.contains("too many requests") { return .RateLimited }
+    if joined(text, ["content", "policy"]) || joined(text, ["content", "filter"]) || text.contains("safety") ||
+        joined(text, ["cyber", "security"]) || joined(text, ["cyber", "policy"]) || text.contains("content was flagged") {
+        return .ContentPolicy
+    }
+    if overflow_signal(original) { return .ContextOverflow }
+    if rejected || joined(text, ["invalid", "request"]) { return .InvalidRequest }
+    if http >= 500 || joined(text, ["server", "error"]) || joined(text, ["internal", "error"]) ||
+        joined(text, ["service", "unavailable"]) || original.contains("api_error") { return .ProviderInternal }
+    .Unknown
+}
+
+priv fn anthropic_fault(reported: Option<AnthropicFault>) -> ModelError {
+    let .Some(fault) = reported else { return .Unknown }
+    provider_reason(.None, fault.kind ?? "", fault.message ?? "Anthropic Messages stream error")
+}

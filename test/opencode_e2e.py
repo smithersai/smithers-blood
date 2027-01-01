@@ -66,6 +66,13 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     assert result["audit"]["batches"][0]["files"] == ["./src/dynamic.test.ts"]
     disabled = run(*flags, "--run", code=1, SMITHERS_PREDICTIVE_CI="OFF")
     assert disabled["disabled"] and disabled["selected"] == 2 and disabled["result"]["failed"]
+    # The switch follows ECMAScript trim(). A BOM is whitespace and NEL is not.
+    for setting in [{"SMITHERS_PREDICTIVE_CI": "\ufeffDisabled\u3000"},
+                    {"SMITHERS_CI_PREDICTIVE_OFF": "\u2001on\ufeff"}]:
+        off = run(*flags, **setting)
+        assert off["disabled"] and off["selected"] == off["total"] == 2
+    enabled = run(*flags, SMITHERS_CI_PREDICTIVE_OFF="\u0085yes")
+    assert not enabled["disabled"] and enabled["selected"] == 1
     (src / "new.test.ts").write_text('throw Error("only plan")')
     dirty = run(*flags)
     assert dirty["selected"] == 2 and dirty["factory"]["status"] == "dirty"

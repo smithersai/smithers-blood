@@ -11,6 +11,14 @@ const Effect: typeof import("effect/Effect") = await import(url("effect/Effect")
 const Schema: typeof import("effect/Schema") = await import(url("effect/Schema"))
 const { protocol } = await import(join(model, "src/AnthropicMessages.ts"))
 const binary = resolve(process.argv[2])
+// The local TLS integration test consumes this same fixture. Check its labels
+// against Smithers without a network client, account or provider credentials.
+const faults: Record<string, {status: number; body: unknown; code: string}> =
+  await Bun.file(new URL("./model_anthropic_faults.json", import.meta.url)).json()
+for (const [name, row] of Object.entries(faults)) {
+  const actual = protocol.classifyError(row.status, JSON.stringify(row.body))
+  assert.equal(actual.code, row.code, name)
+}
 const wire = (x: unknown) => JSON.parse(JSON.stringify(x))
 
 const start = (index: number, content_block: unknown) => ({type: "content_block_start", index, content_block})
@@ -20,6 +28,7 @@ const terminal = {type: "message_stop"}
 const reason = (stop_reason: string | null) => ({type: "message_delta", delta: {stop_reason}})
 const partial = (index: number, partial_json: string) => delta(index, {type: "input_json_delta", partial_json})
 
+let compared = 0
 async function compare(events: ReadonlyArray<unknown>) {
   const sse = Buffer.from(events.map(value => `data: ${JSON.stringify(value)}\r\n\r\n`).join(""))
   const result = Bun.spawnSync([binary, "model", "anthropic"], {stdin: sse})
@@ -49,6 +58,7 @@ async function compare(events: ReadonlyArray<unknown>) {
   assert.equal(result.exitCode, Number(error !== undefined), JSON.stringify({events, stdout: result.stdout.toString()}))
   assert.equal(result.stderr.toString(), error === undefined ? "" : error + "\n")
   assert.deepEqual(decoded, wire(expected), JSON.stringify(events))
+  compared++
 }
 
 await compare([{type: "message_start", message: {id: "msg", usage: {input_tokens: 10,
@@ -87,6 +97,30 @@ for (const type of ["authentication_error", "overloaded_error", "api_error", "in
 }
 await compare([{type: "error", error: {type: "invalid_request_error", message: "maximum context length exceeded"}}])
 
+// The same SSE envelope can instruct the caller to shrink the context,
+// wait for funding, retry, or fix a malformed request. Read the expected
+// outcome from the actual protocol, including any earlier delivered deltas.
+for (const [type, message] of [
+  ["invalid_request_error", "request (33012 tokens) exceeds the available context size (32768 tokens)"],
+  ["exceed_context_size_error", "input refused"],
+  ["invalid_request_error", "would exceed-the-context-window"],
+  ["invalid_request_error", "EXCEEDS_AVAILABLE_CONTEXT_LENGTH"],
+  ["invalid_request_error", "request exceeds the available message count"],
+  ["rate_limit_error", "billingHardLimit"],
+  ["overloaded_error", "creditBalance too low"],
+  ["overloaded_error", "permissionDenied"],
+  ["incorrectAPIKey", "request refused"],
+  ["invalid_request_error", "usage\tlimit"],
+  ["invalid_request_error", "cyberPolicy"],
+  ["serviceUnavailable", "try again"],
+  ["unknown_event", "api error"],
+  ["unknown_event", "no-credits"],
+  ["api_error", "quota exceeded"],
+  ["api_error", "content was flagged"]
+]) {
+  await compare([start(0, { type: "text", text: "visible" }), { type: "error", error: { type, message } }, terminal])
+}
+
 const seed = 80641
 let state = seed
 const sample = (range: number) => {
@@ -109,4 +143,4 @@ for (let trial = 0; trial < 70; trial++) {
   if (trial % 7 !== 0) events.push(reason(trial % 3 ? "tool_use" : "max_tokens"), terminal)
   await compare(events)
 }
-console.log(`Matched 87 Anthropic event streams against the pinned Effect protocol, seed ${seed}.`)
+console.log(`Matched ${compared} Anthropic event streams and ${Object.keys(faults).length} HTTP errors against the pinned Effect protocol, seed ${seed}.`)

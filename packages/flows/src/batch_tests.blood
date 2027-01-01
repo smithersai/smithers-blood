@@ -1,0 +1,105 @@
+namespace flows;
+
+priv fn chunk(name: str, files: Vec<str>) -> Project {
+    Project { project: name.clone(), cwd: "packages/$name", args: ["test", "--timeout", "5000"], files: files.clone() }
+}
+
+// The sentinel fails on the very first invocation, making accidental work
+// observable even if validation later discovers a malformed audit.
+priv layer BatchAction.Probe: BatchAction {
+    fn execute(project: Project, files: Vec<str>) -> u8 fails { std.sys.IoError } {
+        if project.project == "sentinel" { fail std.sys.io(.NotFound, "unexpected launch") }
+        if files.is_empty() { return 97 }
+        if files[0] == "./red.test.ts" { 7 } else { 0 }
+    }
+}
+
+test "one project split around a peer still runs as one ordered group per phase" {
+    provide { BatchAction.Probe, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let selected: Vec<Project> = [chunk("a", ["./first file.test.ts"]), chunk("b", ["./peer.test.ts"]),
+            chunk("a", ["./second.test.ts", "./third.test.ts"])]
+        let audit: Vec<Project> = [chunk("a", ["./red.test.ts"]), chunk("a", ["./review.test.ts"])]
+        let result = execute(selected, .Some(move audit))?
+        assert result.result.batches.len() == 2
+        let expected: Vec<str> = ["./first file.test.ts", "./second.test.ts", "./third.test.ts"]
+        assert result.result.batches.any { batch => batch.project == "a" && batch.files == expected }
+        assert result.result.batches.any { batch => batch.project == "b" && batch.files.len() == 1 }
+        assert result.audit is .Some(checked) && checked.batches.len() == 1 &&
+            checked.batches[0].files.len() == 2 && checked.batches[0].exit_code == 7
+        assert result.false_green == .Some(true) && result.exit_code == 1
+    }
+}
+
+test "a conflicting cwd or command rejects both phases before dispatch" {
+    provide { BatchAction.Probe, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let first = chunk("sentinel", ["./first.test.ts"])
+        let second = chunk("sentinel", ["./second.test.ts"])
+        second.cwd = "different"
+        let within = try execute([first.clone(), second.clone()], .None)
+        assert within is .Err(error) && error.kind is .Invalid
+        second.cwd = first.cwd.clone()
+        second.args.push("--isolate")
+        let across = try execute([first.clone()], .Some([second.clone()]))
+        assert across is .Err(error) && error.kind is .Invalid
+    }
+}
+
+test "malformed audit arguments cannot start selected work" {
+    provide { BatchAction.Probe, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let first = chunk("sentinel", ["./first.test.ts"])
+        for i in 0..13 {
+            let invalid = chunk("audit", ["./ok.test.ts"])
+            match i {
+                0 => invalid.project = "",
+                1 => invalid.cwd = "",
+                2 => invalid.args = [],
+                3 => invalid.args.push("argument\0tail"),
+                4 => invalid.files.push(""),
+                5 => invalid.files.push("./embedded\0nul.test.ts"),
+                6 => invalid.files.push("--watch"),
+                7 => invalid.files.push("./"),
+                8 => invalid.files.push("/outside.test.ts"),
+                9 => invalid.files.push("./suite/../outside.test.ts"),
+                10 => invalid.files.push("../peer.test.ts"),
+                11 => invalid.cwd = "dir\0other",
+                _ => invalid.args[0] = "",
+            }
+            let answer = try execute([first.clone()], .Some([move invalid]))
+            assert answer is .Err(error) && error.kind is .Invalid
+        }
+    }
+}
+
+// FileTestCommand.ts runBatches vectors from a capture host. Each count is
+// the number of ASCII padding characters at *exactly* 24,000 JS code units
+// after "./red.test.ts", its three-unit overhead, "./" and the given suffix.
+// Use those independent numbers so a bug in utf16_count cannot move the test.
+test "JS boundaries and exact argument text survive grouping and report serialization" (seed: u64) {
+    provide { BatchAction.Probe, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let endings: Vec<str> = ["一", "e\u{301}", "🚀", "👩‍🔬", "\n\t\"\\", "a\u{2028}b", "bmp🙂end", "  two words  "]
+        let padding: Vec<u64> = [23981, 23980, 23980, 23977, 23978, 23979, 23974, 23969]
+        let index = seed % endings.len()
+        for offset in 0..3 {
+            let pad = std.text.repeat("x", padding[index] - 1 + offset)
+            let second = "./$pad${endings[index]}"
+            let first = chunk("pkg", ["./red.test.ts"])
+            let rest = chunk("pkg", [second.clone(), "./tail.test.ts"])
+            let result = execute([move first, move rest], .None)?
+            let wire = "{${fields(result)}}"
+            let roundtrip = std.json.decode<Report>(wire)?
+            let batches = roundtrip.result.batches
+            let split = offset == 2
+            assert batches.len() == (if split { 3 } else { 2 })
+            assert batches[0].files[0] == "./red.test.ts" && batches[0].exit_code == 7
+            if split {
+                assert batches[0].files.len() == 1
+                assert batches[1].files.len() == 1 && batches[1].files[0] == second && batches[1].exit_code == 0
+            } else {
+                assert batches[0].files.len() == 2 && batches[0].files[1] == second
+            }
+            let last = batches[batches.len()-1]
+            assert last.files.len() == 1 && last.files[0] == "./tail.test.ts" && last.exit_code == 0
+            assert roundtrip.result.failed && roundtrip.exit_code == 1 && roundtrip.false_green.is_none()
+        }
+    }
+}
