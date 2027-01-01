@@ -44,7 +44,7 @@ The permit's `cache` field must equal `!fresh` for that exact request. All compa
 
 ## Check without promotion
 
-Use [the audit API](../runner/README.md#audit-one-revision) for a speculative run. Make the permit for the exact `audit_request` key and set `cache` to `!call.cold`. Install only `Installed` around the call to `ci.execution.runner.audit`. A check can be complete while the safe head is still absent. The [native audit test](src/audit_tests.blood) compares equal and unequal files, verifies the exit code recorded in each receipt and repeats each operation from SQLite. No test changes public refs or runs a repository script.
+Use [the audit API](../runner/README.md#audit-one-revision) for a speculative run. Make the permit for the exact `audit_request` key and set `cache` to `!call.cold`. Install only `Installed` around the call to `ci.execution.runner.audit`. A check can be complete while the safe head is still absent. The [native audit test](src/audit_tests.blood) compares equal and unequal files, verifies the exit code recorded in each receipt and repeats each operation from SQLite. The test also passes the recorded proof to the [local view](../../local/README.md#show-actual-attempts) and checks that a modified attempt cannot reuse the proof ID. No test changes public refs or runs a repository script.
 
 ## Host requirements and limits
 

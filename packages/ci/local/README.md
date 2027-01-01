@@ -51,4 +51,18 @@ Run the native tests with `blood test --guard --engine native --all-reaching pac
 
 Build [ViewInput](src/view_model.blood) from one committed snapshot, its recorded decisions and actual attempts. [view_of](src/view.blood) checks proof identity against the snapshot and keeps unmeasured checks pending. A proof summary alone cannot establish an attempt's time, outcome or output.
 
+### Show actual attempts
+
+Supply measurements oldest first in `ViewInput.measurements` or `Snapshot.measurements`. A host can build each entry from the [audit](../execution/runner/README.md#audit-one-revision) result after authentication.
+
+```blood
+let observed = ci.local.view.Observation { complete: result.complete, at: now_ms, cold: call.cold }
+let item = ci.local.view.measurement_of(result.proof, observed)?
+snapshot.measurements.push(move item)
+```
+
+The host owns durable retention and the completeness decision. The projection checks content identity, time, per-unit uniqueness and counts. It never promotes a revision. The newest measurement in the active epoch determines the revision card. A failed rerun supersedes a previous success. The line status separately retains the exact proof that advanced the safe head, even across an epoch change, until that proof is revoked.
+
+Check attempts follow the proof's row order and are limited to 32 per check. Missing rows leave a check pending or blocked. A fresh result without a passing try displays as reused. Failure messages are clipped at 512 UTF-16 units and remain valid UTF-8. The [reference cases](src/measurements_tests.blood) cover all 25 pairs of unit statuses across five retry histories. To regenerate the digest, run `bun --no-install packages/ci/local/test/measurements_reference.ts /path/to/smithers/packages/ci` against `ab9230be`.
+
 The projection keeps all checks for cursor-based inspection. A check beyond the first hundred can block the revision and remains individually readable. [View tests](src/view_tests.blood) exercise the second page, invalid times, proof mismatches, missing signals, history and an aggregate proof with no attempt records.

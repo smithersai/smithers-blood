@@ -1,0 +1,153 @@
+namespace ci.local.view;
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct MeasuredRow {
+    pub unit: str, pub status: ci.chain.classifier.ResultStatus, pub attempt: str,
+    pub tries: Vec<ci.chain.classifier.Try>, pub failure: ci.chain.graph.Nullable,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Measurement {
+    pub oid: str, pub proof: ci.factory.projection.Proof, pub rows: Vec<MeasuredRow>,
+    pub complete: bool, pub at: i64,
+}
+
+priv fn label(status: ci.chain.classifier.ResultStatus) -> str {
+    match status {
+        .PassedFresh => "passed_fresh", .Reused => "reused", .Failed => "failed",
+        .Skipped => "skipped", .Cancelled => "cancelled",
+    }
+}
+
+priv fn outcomes(rows: Vec<MeasuredRow>) -> Vec<ci.factory.projection.Row> {
+    let results: Vec<ci.factory.projection.Row> = []
+    for row in rows { results.push(ci.factory.projection.Row { status: label(row.status) }) }
+    move results
+}
+
+@derive(Copy, Eq)
+pub struct Observation { pub complete: bool, pub at: i64, pub cold: bool }
+
+/// Reduce an authenticated proof to the local read model. Completeness
+/// comes from the verifier or audit, never from the rows or process exit.
+pub fn measurement_of(proof: ci.chain.proof.Proof, observed: Observation) -> Measurement fails { Error } {
+    let complete = observed.complete
+    let at = observed.at
+    let cold = observed.cold
+    let .Ok(id) = try ci.chain.proof.proof_id(proof) else { fail Error.InvalidProof }
+    if !ci.chain.proof.valid_proof(proof) || id != proof.id || (cold && !proof.fresh) { fail Error.InvalidProof }
+    let rows: Vec<MeasuredRow> = []
+    for row in proof.rows {
+        rows.push(MeasuredRow {
+            unit: row.unit.clone(), status: row.status, attempt: row.attempt.clone(),
+            tries: row.tries.clone(), failure: row.failure.clone(),
+        })
+    }
+    let subject = ci.factory.projection.Subject {
+        oid: proof.subject.oid.clone(), epoch: proof.subject.epoch, plan: proof.subject.plan.clone(),
+    }
+    let core = ci.factory.projection.CoreProof { id: proof.id.clone(), subject, rows: outcomes(rows) }
+    let summary = try { ci.factory.projection.proof_view(core, at, cold)? } catch { _ => fail Error.InvalidTime }
+    let measured = Measurement { oid: proof.subject.oid.clone(), proof: move summary, rows, complete, at }
+    validate_measurement(measured)?
+    move measured
+}
+
+priv fn validate_measurement(item: Measurement) fails { Error } {
+    let proof = item.proof
+    let stamp = try { ci.factory.time.iso_time(item.at)? } catch { _ => fail Error.InvalidTime }
+    if item.oid != proof.oid || proof.verified_at != stamp || proof.id.is_empty() ||
+        proof.counts != ci.factory.projection.counts_of(outcomes(item.rows)) {
+        fail Error.InvalidProof
+    }
+    if item.complete && (item.rows.is_empty() || proof.counts.failed != 0 || proof.counts.incomplete != 0 ||
+        (proof.cold && proof.counts.reused > 0)) { fail Error.InvalidProof }
+    let seen = Set.new<str>()
+    for row in item.rows {
+        if row.unit.is_empty() || row.attempt.is_empty() || !seen.insert(row.unit.clone()) { fail Error.InvalidProof }
+    }
+}
+
+// Keep just offsets. The host provides observations in commit order.
+// Only the current epoch has revision cards. An older proof may still
+// be the exact proof that advanced a retained safe anchor.
+priv struct History {
+    latest: Map<str, u64>, revoked: Set<str>, safe: Option<u64>,
+}
+
+priv fn index_measurements(input: ViewInput) -> History fails { Error } {
+    let index = History { latest: Map.new(), revoked: Set.new(), safe: .None }
+    for id in input.state.revoked { let _ = index.revoked.insert(id.clone()) }
+    for i in 0..input.measurements.len() {
+        let item = input.measurements[i]
+        validate_measurement(item)?
+        if item.proof.epoch == input.state.epoch { index.latest.insert(item.oid.clone(), i) }
+        if item.complete && input.state.safe_head is .Some(anchor) && anchor.oid == item.oid &&
+            input.state.safe_proof_id is .Some(id) && item.proof.id == id && !index.revoked.contains_str(id) {
+            index.safe = .Some(i)
+        }
+    }
+    move index
+}
+
+priv fn attempt_id(proof: str, row: MeasuredRow, n: u64) -> str {
+    let key = std.json.Writer.new()
+    key.begin_array()
+    key.str("attempt")
+    key.str(proof)
+    key.str(row.unit)
+    key.str(row.attempt)
+    key.u64(n)
+    key.end_array()
+    let digest = ci.chain.digest(key.finish())
+    "a${digest[0..40]}"
+}
+
+priv fn attempts_of(mut out: Vec<Attempt>, proof: ci.factory.projection.Proof, row: MeasuredRow) {
+    for i in 0..row.tries.len() {
+        if out.len() == 32 { return }
+        let status: AttemptStatus = match row.tries[i] { .Pass => .Pass, .Fail => .Fail, .Infra => .Infra }
+        let failure: Option<str> = if status == .Fail && row.failure.value is .Some(text) {
+            .Some(clip(text, 512))
+        } else { .None }
+        out.push(Attempt {
+            id: attempt_id(proof.id, row, i), at: proof.verified_at.clone(), cold: proof.cold, status,
+            duration_ms: 0, evidence: if row.status == .Reused { .Observed } else { .Fresh },
+            output: .None, failure,
+        })
+    }
+}
+
+priv fn priority(status: ci.chain.classifier.ResultStatus) -> u64 {
+    match status { .PassedFresh => 0, .Reused => 1, .Skipped => 2, .Cancelled => 3, .Failed => 4 }
+}
+
+priv fn measured_check(item: ci.chain.graph.Obligation, measurement: Measurement, positions: Map<str, u64>) -> Check {
+    let result = check_of(item, false, [])
+    if item.units.is_empty() { return move result }
+    let order: Vec<u64> = []
+    for unit in item.units {
+        let .Some(offset) = positions.get_cloned_str(unit) else { return move result }
+        order.push(offset)
+    }
+    // Attempts use measurement order even when the obligation declared
+    // its units in a different order.
+    order.sort()
+    let worst = ci.chain.classifier.ResultStatus.PassedFresh
+    for i in 0..order.len() {
+        if i > 0 && order[i] == order[i - 1] { return check_of(item, false, []) }
+        let row = measurement.rows[order[i]]
+        if priority(row.status) > priority(worst) { worst = row.status }
+        attempts_of(mut result.attempts, measurement.proof, row)
+    }
+    if worst == .PassedFresh && !(result.attempts.any { a => a.status == .Pass }) { worst = .Reused }
+    result.status = label(worst)
+    result.evidence = match worst { .PassedFresh => .Fresh, .Reused => .Observed, _ => .None }
+    result.reason = match worst {
+        .PassedFresh => "Passed fresh", .Reused => "Reused a recorded pass",
+        .Skipped => "Skipped", .Cancelled => "Cancelled", .Failed => "Failed",
+    }
+    move result
+}
