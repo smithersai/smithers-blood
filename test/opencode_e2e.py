@@ -79,6 +79,9 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     preview = run(*flags)
     assert preview["total"] == 2 and preview["selected"] == 1 and "result" not in preview
     assert [d["reason"] for d in preview["decisions"]] == ["edited", "predicted-skip"]
+    # The threshold is deliberately maximal. A literal read informs the
+    # model but does not guarantee selection, so the audit remains essential.
+    assert preview["decisions"][1]["distance"] == 1, preview["decisions"][1]
     assert preview["factory"]["status"] == "speculative"
     heads = preview["factory"]["heads"]
     assert heads["unsafeHead"] == heads["pending"] == preview["commit"]
@@ -192,4 +195,57 @@ with TemporaryDirectory(prefix="opencode-deleted-") as temp:
     assert restored["syntaxMisses"] == 1 and restored["selected"] == 0
     assert all("deletedInput" not in row for row in restored["decisions"])
     render(restored)
-print("OpenCode selector passed preview, filters, cache, false green, failure, mandatory, deletion, kill switch and invalid requests.")
+
+# Missing data files remain addressable by path. Their contents, including
+# non-UTF-8 bytes, are never inputs to syntax parsing or module resolution.
+with TemporaryDirectory(prefix="opencode-refs-") as temp:
+    repo = Path(temp)
+    home = repo / ".git" / "home"
+    git("init", "--quiet", "--template=")
+    home.mkdir()
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "ci@example.invalid")
+    for folder in ("pkg", "sibling"):
+        root = repo / folder
+        (root / "src").mkdir(parents=True)
+        (root / "package.json").write_text('{"scripts":{"test":"bun test"}}')
+        (root / "src/a.test.ts").write_text("Bun.file('./flag.bin')")
+    src = repo / "pkg/src"
+    (src / "b.test.ts").write_text("import './helper'")
+    (src / "helper.ts").write_text("new URL('../flag.bin', import.meta.url)")
+    (src / "c.test.ts").write_text("import 'flag.bin'")
+    fixture = repo / "pkg/flag.bin"
+    fixture.write_bytes(bytes([0xff, 0]))
+    git("add", ".")
+    git("commit", "-qm", "base")
+    fixture.write_bytes(bytes([0xfe, 0]))
+    git("commit", "-qam", "edit binary fixture")
+    args = ("--at-ms", "1798784243054")
+    changed = run(*args)
+    rows = changed["decisions"]
+    assert [r["distance"] for r in rows] == [1, 2, -1, -1], rows
+    # Two identically spelled reads share syntax, never the package root.
+    assert changed["syntaxMisses"] == 4 and changed["syntaxHits"] == 1
+    assert [r["run"] for r in rows] == [True, False, False, False], rows
+    # A v3 reader used unqualified strings for both imports and file reads.
+    # Its source hashes still match, so versioning must trigger a cold parse.
+    cache = repo / ".git/smithers-ci/predictive/bun-imports-blood-v1.json"
+    index = json.loads(cache.read_bytes())
+    old = {digest: [value.lstrip("\0") for value in edges]
+           for digest, edges in index["imports"].items()}
+    cache.write_text(json.dumps({"version": 3, "imports": old}))
+    rebuilt = run(*args)
+    assert rebuilt["syntaxMisses"] == 4 and rebuilt["decisions"] == rows
+    fixture.unlink()
+    deleted = run(*args)
+    assert deleted["changed"] == ["pkg/flag.bin"]
+    assert deleted["syntaxMisses"] == 0 and deleted["decisions"] == rows
+    assert not any("deletedInput" in row for row in rows)
+    render(deleted)
+    fixture.write_bytes(bytes([0xff, 0]))
+    other = repo / "sibling/flag.bin"
+    other.write_bytes(bytes([0]))
+    moved = run(*args)
+    assert moved["syntaxMisses"] == 0 and moved["changed"] == ["sibling/flag.bin"]
+    assert [r["distance"] for r in moved["decisions"]] == [-1, -1, -1, 1]
+print("OpenCode selector passed preview, filters, cache, false green, failure, mandatory, deletion, literal fixtures, kill switch and invalid requests.")

@@ -48,6 +48,7 @@ priv struct Walk {
     seen: Vec<bool>,
     reverse: Vec<Vec<u64>>,
     removed: Map<str, u64>,
+    reads: Map<str, Vec<u64>> = Map.new(),
 }
 
 priv fn link(mut walk: Walk, files: Map<str, str>, parent: u64, target: Option<u64>) {
@@ -62,12 +63,42 @@ priv fn link(mut walk: Walk, files: Map<str, str>, parent: u64, target: Option<u
 // Preserve every current edge. A missing higher-priority file can also
 // change resolution, e.g. deleting x.ts exposes x/index.ts. Re-probe only
 // when Git observed a deleted module. Never parse or enqueue a removed file.
-priv fn link_import(mut walk: Walk, files: Map<str, str>, index: Resolver, parent: u64, file: str, spec: str) {
-    link(mut walk, files, parent, resolve(files, index, file, spec))
-    if walk.removed.is_empty() { return }
-    if resolve(files, index, file, spec, walk.removed) is .Some(id) && id >= files.len() {
+priv fn link_import(mut walk: Walk, files: Map<str, str>, index: Resolver, parent: u64, file: str, spec: str) -> bool {
+    let target = resolve(files, index, file, spec)
+    link(mut walk, files, parent, target)
+    if !walk.removed.is_empty() && resolve(files, index, file, spec, walk.removed) is .Some(id) && id >= files.len() {
         walk.reverse[id].push(parent)
     }
+    target.is_some()
+}
+
+// A literal reader uses its package directory. A URL or __dirname path is
+// relative to the source module and still gets normal extension probes.
+// Keep exact paths for absent data without opening or parsing data files.
+priv fn link_reference(mut walk: Walk, files: Map<str, str>, index: Resolver, parent: u64, file: str, path: str) {
+    let exact = if path.starts_with("./") || path.starts_with("../") {
+        let normalized = std.path.normalize_in(.Posix, "${directory(file)}/$path")
+        if normalized == "." || normalized == ".." || normalized.starts_with("../") { return }
+        if link_import(mut walk, files, index, parent, file, path) { return }
+        // Any removed module was already linked by the extra probe above.
+        if walk.removed.contains_str(normalized) { return }
+        move normalized
+    } else {
+        let dir = project_of(files, file)
+        let name = if dir == "." { path.clone() } else { "$dir/$path" }
+        if files.index_of_str_opt(name) is .Some(id) {
+            link(mut walk, files, parent, .Some(id))
+            return
+        }
+        if walk.removed.get_cloned_str(name) is .Some(id) {
+            walk.reverse[id].push(parent)
+            return
+        }
+        move name
+    }
+    let slot = walk.reads.ensure(move exact, [])
+    let reads = walk.reads.values_view_mut()
+    reads[slot].push(parent)
 }
 
 // An edited dependency may be nearer than a deleted one. Walk deletions
@@ -101,6 +132,18 @@ priv fn distances(files: Map<str, str>, changed: Vec<str>, walk: Walk) -> Vec<i6
         if depths[id] >= 0 { continue }
         depths[id] = 0
         queue.push(id)
+    }
+    // Seed direct readers only after all depth-zero edits. This preserves
+    // breadth-first ordering even if a reader is itself edited.
+    if !walk.reads.is_empty() {
+        for path in changed {
+            let .Some(readers) = walk.reads.get_view_str(path) else { continue }
+            for id in readers {
+                if depths[id] >= 0 { continue }
+                depths[id] = 1
+                queue.push(id)
+            }
+        }
     }
     let i = 0u64
     while i < queue.len() {
@@ -159,7 +202,7 @@ priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec
         let .Some(setup) = nearest(files, paths[id], "bunfig.toml") else { continue }
         link(mut walk, files, id, .Some(setup))
         if resolver.setup.get_view(setup) is .Some(preload) {
-            for target in preload { link_import(mut walk, files, resolver, id, paths[setup], target) }
+            for target in preload { let _ = link_import(mut walk, files, resolver, id, paths[setup], target) }
         }
     }
     let active = Map.new<str, Vec<str>>()
@@ -181,7 +224,11 @@ priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec
             imports(sources[id])
         }
         for specifier in syntax {
-            link_import(mut walk, files, resolver, id, paths[id], specifier)
+            if specifier.starts_with("\0") {
+                link_reference(mut walk, files, resolver, id, paths[id], specifier[1..].clone())
+            } else {
+                let _ = link_import(mut walk, files, resolver, id, paths[id], specifier)
+            }
         }
         i += 1
     }

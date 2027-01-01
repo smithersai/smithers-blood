@@ -8,6 +8,8 @@ For Blood projects, [rank tests with compiler and VM evidence](packages/blood/RE
 
 ## Try the OpenCode selector
 
+Literal file reads such as `Bun.file("flag.json")` now contribute to dependency distance even when the fixture has been deleted. This can change the score without making a test mandatory. The first run rebuilds older syntax caches once.
+
 When a tracked JavaScript or TypeScript module disappears, the selector follows its surviving importers and requires their tests, even at threshold 1. Inspect `deletedInput` on the decision to trace the missing source. The [OpenCode guide](docs/opencode.md) explains this deliberate difference from upstream.
 
 Use macOS arm64 or Linux x86-64 with [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang, Git, Python 3 and Bun 1.4.5. Install the SQLite development library for the durable runtime. From this checkout, build and run the self-contained regression fixture.
