@@ -1,0 +1,121 @@
+namespace ci.execution.refs;
+
+// The first three tables use the State adapter's original columns.
+// Keep a separate grant history so a release retry cannot delete a new
+// owner's lease and an applied receipt cannot be claimed by another lock.
+priv const schema: [str; 4] = [
+    "CREATE TABLE IF NOT EXISTS l1_ref_authority (lineage TEXT PRIMARY KEY,
+        last_fence INTEGER NOT NULL, generation INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS l1_ref_lease (lineage TEXT PRIMARY KEY, lock TEXT NOT NULL, lock_id TEXT NOT NULL,
+        owner TEXT NOT NULL, fence INTEGER NOT NULL, intent TEXT NOT NULL, expires INTEGER NOT NULL, generation TEXT)",
+    "CREATE TABLE IF NOT EXISTS l1_ref_intent (lineage TEXT NOT NULL, intent TEXT NOT NULL, fence INTEGER NOT NULL,
+        old TEXT NOT NULL, new TEXT NOT NULL, replacement TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL,
+        PRIMARY KEY (lineage, intent))",
+    "CREATE TABLE IF NOT EXISTS l1_ref_grant (lineage TEXT NOT NULL, fence INTEGER NOT NULL, intent TEXT NOT NULL,
+        lock TEXT NOT NULL, captured TEXT, response TEXT, released INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (lineage, fence))",
+]
+
+priv enum Param { Text(str), Number(u64), Optional(Option<str>) }
+
+priv fn bind(stmt: smithers.sqlite.Statement, args: Vec<Param>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let index = 1i32
+    for arg in args {
+        match arg {
+            .Text(data) => smithers.sqlite.bind_text(stmt, index, .Some(data.clone()))?,
+            .Number(data) => smithers.sqlite.bind_natural(stmt, index, .Some(data))?,
+            .Optional(data) => smithers.sqlite.bind_text(stmt, index, data)?,
+        }
+        index += 1
+    }
+}
+
+priv fn text(stmt: smithers.sqlite.Statement, column: i32)
+    -> str needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    let .Some(value) = smithers.sqlite.text(stmt, column, 2097152)? else { fail ci.execution.repair.RefReason.Unavailable }
+    move value
+}
+
+priv fn number(stmt: smithers.sqlite.Statement, column: i32)
+    -> u64 needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    let .Some(value) = smithers.sqlite.natural(stmt, column)? else { fail ci.execution.repair.RefReason.Unavailable }
+    value
+}
+
+priv fn scalar(db: smithers.sqlite.Connection, sql: str, args: Vec<Param>) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, args)?
+    if !smithers.sqlite.next(stmt)? { fail ci.execution.repair.RefReason.Unavailable }
+    number(stmt, 0)?
+}
+
+priv fn write(db: smithers.sqlite.Connection, sql: str, args: Vec<Param>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, args)?
+    if smithers.sqlite.next(stmt)? || scalar(db, "SELECT changes()", [])? != 1 {
+        fail ci.execution.repair.RefReason.Unavailable
+    }
+}
+
+priv fn initialize(db: smithers.sqlite.Connection) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    for ddl in schema { smithers.sqlite.execute(db, ddl)? }
+    if scalar(db, "SELECT count(*) FROM pragma_table_info('l1_ref_lease') WHERE name = 'generation'", [])? == 0 {
+        smithers.sqlite.execute(db, "ALTER TABLE l1_ref_lease ADD COLUMN generation TEXT")?
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+@derive(Copy)
+priv struct Position { last: u64, generation: u64 }
+
+priv fn position(db: smithers.sqlite.Connection, lineage: str) -> Position
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT last_fence, generation FROM l1_ref_authority WHERE lineage = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(lineage.clone())])?
+    if !smithers.sqlite.next(stmt)? { return Position { last: 0, generation: 0 } }
+    Position { last: number(stmt, 0)?, generation: number(stmt, 1)? }
+}
+
+priv struct Lease { lock: ci.chain.core.Lock, intent: str, expires: u64, captured: Option<str> }
+
+priv fn lease(db: smithers.sqlite.Connection, lineage: str) -> Option<Lease>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.execution.repair.RefReason, ci.chain.EncodingError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT lock, lock_id, owner, fence, intent, expires, generation
+        FROM l1_ref_lease WHERE lineage = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(lineage.clone())])?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let lock = ci.chain.decode_wire<ci.chain.core.Lock>(text(stmt, 0)?)?
+    if lock.id != text(stmt, 1)? || lock.owner != text(stmt, 2)? || lock.fence != number(stmt, 3)? {
+        fail ci.execution.repair.RefReason.Unavailable
+    }
+    .Some(Lease { lock: move lock, intent: text(stmt, 4)?, expires: number(stmt, 5)?,
+        captured: smithers.sqlite.text(stmt, 6, 64)? })
+}
+
+priv struct Record {
+    intent: str, fence: u64, old: str, next: str, response: str, status: str, created: u64,
+}
+
+priv fn record(db: smithers.sqlite.Connection, lineage: str, intent: str) -> Option<Record>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT fence, old, new, replacement, status, created
+        FROM l1_ref_intent WHERE lineage = ? AND intent = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(lineage.clone()), .Text(intent.clone())])?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(Record { intent: intent.clone(), fence: number(stmt, 0)?, old: text(stmt, 1)?, next: text(stmt, 2)?,
+        response: text(stmt, 3)?, status: text(stmt, 4)?, created: number(stmt, 5)? })
+}

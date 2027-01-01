@@ -1,0 +1,115 @@
+namespace ci.execution.refs;
+
+pub const lease_ms: u64 = 30000
+pub const renew_ms: u64 = 10000
+pub const recovery_retention_ms: u64 = 2592000000
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } fails { ci.execution.repair.RefReason } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail ci.execution.repair.RefReason.Unavailable }
+    ns.to_u64() / 1000000
+}
+
+priv fn granted(db: smithers.sqlite.Connection, a: Authority, lock: ci.chain.core.Lock, released: bool)
+    -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.execution.repair.RefReason, ci.chain.EncodingError } {
+    if a.owner != lock.owner { return false }
+    scalar(db, "SELECT EXISTS(SELECT 1 FROM l1_ref_grant WHERE lineage = ? AND fence = ? AND lock = ? AND released = ?)",
+        [.Text(a.lineage.clone()), .Number(lock.fence), .Text(ci.chain.canonical_json(lock)?),
+         .Number(if released { 1 } else { 0 })])? == 1
+}
+
+priv fn held(db: smithers.sqlite.Connection, a: Authority, lock: ci.chain.core.Lock, allow_expired: bool)
+    -> Lease needs { std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.execution.repair.RefReason, ci.chain.EncodingError } {
+    let current = position(db, a.lineage)?
+    let .Some(row) = lease(db, a.lineage)? else { fail ci.execution.repair.RefReason.StaleFence }
+    if row.lock != lock || current.last != lock.fence || current.generation != lock.generation ||
+        !granted(db, a, lock, false)? || scalar(db,
+            "SELECT EXISTS(SELECT 1 FROM l1_ref_grant WHERE lineage = ? AND fence = ? AND intent = ? AND captured IS ?)",
+            [.Text(a.lineage.clone()), .Number(lock.fence), .Text(row.intent.clone()), .Optional(row.captured.clone())])? != 1 {
+        fail ci.execution.repair.RefReason.StaleFence
+    }
+    if !allow_expired && row.expires <= now_ms()? { fail ci.execution.repair.RefReason.LeaseExpired }
+    move row
+}
+
+priv fn grant(db: smithers.sqlite.Connection, a: Authority, refs: Names, intent: ci.execution.repair.LockIntent)
+    -> ci.chain.core.Lock
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason, smithers.sqlite.Error } {
+    let current = position(db, a.lineage)?
+    let captured = ci.adapters.git.read_ref(a.repo, refs.generation)?
+    let head = ci.adapters.git.read_ref(a.repo, refs.managed)?
+    let now = now_ms()?
+    if lease(db, a.lineage)? is .Some(row) {
+        if row.intent == intent.intent && row.lock.owner == a.owner && row.lock.fence == intent.fence {
+            if row.lock.expected != intent.expected || row.lock.epoch != intent.epoch ||
+                row.lock.incident != intent.incident || row.lock.generation != intent.generation {
+                fail ci.execution.repair.RefReason.Conflict
+            }
+            let _ = held(db, a, row.lock, false)?
+            if row.captured != captured { fail ci.execution.repair.RefReason.StaleFence }
+            if head != .Some(intent.expected.clone()) { fail ci.execution.repair.RefReason.ExpectedMismatch }
+            return row.lock.clone()
+        }
+        if row.expires > now { fail ci.execution.repair.RefReason.Conflict }
+    }
+    if intent.fence != current.last + 1 || intent.generation < current.generation {
+        fail ci.execution.repair.RefReason.StaleFence
+    }
+    if head != .Some(intent.expected.clone()) { fail ci.execution.repair.RefReason.ExpectedMismatch }
+    if intent.intent.is_empty() || intent.incident.is_empty() || intent.fence > 9007199254740991 ||
+        intent.generation > 9007199254740991 || intent.epoch > 9007199254740991 {
+        fail ci.execution.repair.RefReason.Conflict
+    }
+    let token = std.json.Writer.new()
+    token.begin_array()
+    token.str("lease")
+    token.str(a.lineage)
+    token.str(a.owner)
+    token.u64(intent.fence)
+    token.u64(now)
+    token.end_array()
+    let lock = ci.chain.core.Lock {
+        id: ci.chain.canonical_digest(("lock", a.lineage.clone(), intent.intent.clone(), intent.fence))?,
+        owner: a.owner.clone(), fence: intent.fence, expected: intent.expected.clone(), epoch: intent.epoch,
+        base_proof: .None, generation: intent.generation, incident: intent.incident.clone(),
+        lease: ci.chain.digest(token.finish()),
+    }
+    let body = ci.chain.canonical_json(lock)?
+    write(db, "INSERT INTO l1_ref_authority VALUES (?, ?, ?) ON CONFLICT(lineage) DO UPDATE SET
+        last_fence = excluded.last_fence, generation = excluded.generation
+        WHERE l1_ref_authority.last_fence + 1 = excluded.last_fence",
+        [.Text(a.lineage.clone()), .Number(lock.fence), .Number(lock.generation)])?
+    write(db, "INSERT INTO l1_ref_grant (lineage, fence, intent, lock, captured) VALUES (?, ?, ?, ?, ?)",
+        [.Text(a.lineage.clone()), .Number(lock.fence), .Text(intent.intent.clone()), .Text(body.clone()),
+         .Optional(captured.clone())])?
+    write(db, "INSERT INTO l1_ref_lease (lineage, lock, lock_id, owner, fence, intent, expires, generation)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(lineage) DO UPDATE SET lock = excluded.lock,
+        lock_id = excluded.lock_id, owner = excluded.owner, fence = excluded.fence, intent = excluded.intent,
+        expires = excluded.expires, generation = excluded.generation WHERE l1_ref_lease.expires <= ?",
+        [.Text(a.lineage.clone()), .Text(move body), .Text(lock.id.clone()), .Text(lock.owner.clone()),
+         .Number(lock.fence), .Text(intent.intent.clone()), .Number(now + lease_ms), .Optional(captured.clone()), .Number(now)])?
+    move lock
+}
+
+priv fn change_lease(db: smithers.sqlite.Connection, a: Authority, lock: ci.chain.core.Lock, release: bool)
+    needs { std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.execution.repair.RefReason, ci.chain.EncodingError } {
+    if release && granted(db, a, lock, true)? { return }
+    let _ = held(db, a, lock, release)?
+    let body = ci.chain.canonical_json(lock)?
+    if release {
+        write(db, "DELETE FROM l1_ref_lease WHERE lineage = ? AND lock_id = ? AND owner = ? AND fence = ? AND lock = ?",
+            [.Text(a.lineage.clone()), .Text(lock.id.clone()), .Text(lock.owner.clone()), .Number(lock.fence), .Text(body.clone())])?
+        write(db, "UPDATE l1_ref_grant SET released = 1 WHERE lineage = ? AND fence = ? AND lock = ? AND released = 0",
+            [.Text(a.lineage.clone()), .Number(lock.fence), .Text(move body)])?
+    } else {
+        let now = now_ms()?
+        write(db, "UPDATE l1_ref_lease SET expires = ? WHERE lineage = ? AND lock_id = ? AND owner = ? AND fence = ?
+            AND lock = ? AND expires > ?",
+            [.Number(now + lease_ms), .Text(a.lineage.clone()), .Text(lock.id.clone()), .Text(lock.owner.clone()),
+             .Number(lock.fence), .Text(move body), .Number(now)])?
+    }
+}

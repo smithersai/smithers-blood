@@ -1,0 +1,81 @@
+namespace ci.execution.refs;
+
+priv layer NoProbes: ci.execution.repair.Runner {
+    fn probe(key: str, demand: ci.chain.core.Demand)
+        -> ci.chain.core.Answer fails { ci.execution.repair.RunnerError } {
+        assert false
+        fail ci.execution.repair.RunnerError { key: key.clone(), reason: .Unavailable }
+    }
+}
+
+priv fn queue(repo: ci.adapters.git.Repository, oids: Vec<str>) -> ci.chain.core.Transition
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError } {
+    let state = ci.chain.core.initial_state(ci.chain.core.LineInit {
+        tenant: "tenant", repo: "repo", line: "main",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Replace] }],
+    })?
+    for order in 0..oids.len() {
+        let info = ci.adapters.git.commit_info(repo, oids[order])?
+        let subject = ci.chain.proof.Subject {
+            lineage: state.lineage.clone(), epoch: 0, oid: info.oid.clone(), tree: info.tree.clone(),
+            parents: info.parents.clone(), obligations: "o", graph: "g", plan: "plan", inputs: "inputs",
+            tools: "tools", platform: "platform", env: "env", rules: state.rules.clone(), trust: state.trust.clone(),
+        }
+        state.seq += 1
+        state.generation += 1
+        state.cursor = .Some(info.oid.clone())
+        state.unsafe_head = .Some(info.oid.clone())
+        state.order = .Some(order)
+        state.spine.push(ci.chain.core.SpineEntry {
+            oid: move info.oid, tree: move info.tree, parents: move info.parents, order, seq: state.seq,
+            subject: move subject, obligations: [], units: [], decision: "d",
+        })
+    }
+    ci.chain.reconcile.open_withdrawn(state, .Queue, .Some(oids[0].clone()), oids[2], .None, [oids[1].clone()])?
+}
+
+test "repair resumes after losing each of the grant, merge replay and release responses" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "queue", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let base = revision(repo, [], "base", false, "anchor")?
+            let withdrawn = revision(repo, [base.clone()], "changed", false, "withdrawn")?
+            let side = revision(repo, [base.clone()], "base", true, "side")?
+            let tip = revision(repo, [withdrawn.clone(), side.clone()], "changed", true, "merge")?
+            let step = queue(repo, [base.clone(), withdrawn.clone(), tip.clone()])?
+            let a = authority(dir, repo, "owner")
+            a.lineage = step.state.lineage.clone()
+            a.orders.insert(tip.clone(), 2)
+            advance(a, .None, tip)?
+            let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, a.directory)?
+            ci.journal.commit(db, a.directory, ci.journal.Committed {
+                before: "initial", state: move step.state, requests: move step.requests, facts: move step.facts,
+            })?
+            let options = ci.execution.repair.RepairOptions { issuer: "host" }
+            provide { Private(a.clone()), NoProbes } {
+                for _ in 0..3 {
+                    // The authority commits on its own connection. Lose
+                    // only the host's attempt to accept that disposition.
+                    smithers.sqlite.execute(db, "CREATE TEMP TRIGGER lose_step BEFORE INSERT ON l1_step
+                        BEGIN SELECT RAISE(ABORT, 'lost host response'); END")?
+                    assert (try ci.execution.repair.repair_step(db, a.directory, a.lineage, options)) is .Err(error) &&
+                        error.detail == "journal:database"
+                    smithers.sqlite.execute(db, "DROP TRIGGER lose_step")?
+                    assert ci.execution.repair.repair_step(db, a.directory, a.lineage, options)?.is_some()
+                }
+                assert ci.execution.repair.repair_step(db, a.directory, a.lineage, options)?.is_none()
+            }
+            let state = ci.execution.line.load_line(db, a.directory, a.lineage)?
+            assert state.head_lock.is_none() && state.incident.is_none() && state.replaced.len() == 1
+            assert state.held.len() == 1 && state.held[0].order == 2 && state.held[0].parents == [base.clone()]
+            assert state.held[0].tree == ci.adapters.git.commit_info(repo, side)?.tree
+            assert ci.adapters.git.read_ref(repo, names(a.lineage)?.managed)? == .Some(state.held[0].oid.clone())
+            assert count(a)? == 2 && ci.journal.strict_outbox(db, a.lineage)?.is_empty()
+            assert scalar(db, "SELECT count(*) FROM l1_ref_intent WHERE status = 'applied'", [])? == 1
+            assert scalar(db, "SELECT count(*) FROM l1_ref_grant WHERE released = 1", [])? == 1
+        })?
+    }
+}

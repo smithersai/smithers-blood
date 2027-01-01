@@ -1,0 +1,172 @@
+namespace ci.execution.refs;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Note { lineage: str, intent: str, fence: u64, generation: u64, old: str }
+
+priv fn settle(db: smithers.sqlite.Connection, lineage: str, row: Record, status: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ci.execution.repair.RefReason } {
+    write(db, "UPDATE l1_ref_intent SET status = ? WHERE lineage = ? AND intent = ? AND fence = ? AND status = 'written'",
+        [.Text(status.clone()), .Text(lineage.clone()), .Text(row.intent.clone()), .Number(row.fence)])?
+}
+
+priv fn validate(a: Authority, refs: Names, row: Record) -> ci.execution.repair.Replacement
+    fails { ci.chain.EncodingError, ci.execution.repair.RefReason } {
+    let result = ci.chain.decode_wire<ci.execution.repair.Replacement>(row.response)?
+    if !oid(row.old) || !oid(row.next) || result.recovery_ref != "${refs.recovery}/${row.fence}" ||
+        result.replay.len() != result.survivors.len() ||
+        result.receipt != receipt(a.lineage, row.intent, row.fence, row.old, row.next, result.replay)? {
+        fail ci.execution.repair.RefReason.Unavailable
+    }
+    for i in 0..result.replay.len() {
+        if result.replay[i].target != result.survivors[i].oid { fail ci.execution.repair.RefReason.Unavailable }
+    }
+    move result
+}
+
+// The wire receipt covers the replay map. Also bind the full survivor
+// records, dropped ids and accepted orders to the original grant.
+priv fn original_grant(db: smithers.sqlite.Connection, a: Authority, row: Record) -> ci.chain.core.Lock
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.execution.repair.RefReason, ci.chain.EncodingError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT lock FROM l1_ref_grant
+        WHERE lineage = ? AND fence = ? AND intent = ? AND response = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(a.lineage.clone()), .Number(row.fence), .Text(row.intent.clone()), .Text(ci.chain.digest(row.response))])?
+    if !smithers.sqlite.next(stmt)? { fail ci.execution.repair.RefReason.Unavailable }
+    let lock = ci.chain.decode_wire<ci.chain.core.Lock>(text(stmt, 0)?)?
+    if lock.fence != row.fence || lock.expected != row.old { fail ci.execution.repair.RefReason.Unavailable }
+    move lock
+}
+
+// A writer holds the SQLite lock from the last lease check through the
+// Git transaction and status change. Recovery cannot race that interval.
+priv fn settle_written(db: smithers.sqlite.Connection, a: Authority, refs: Names) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason, smithers.sqlite.Error } {
+    let intents: Vec<str> = []
+    {
+        let stmt = smithers.sqlite.prepare(db, "SELECT intent FROM l1_ref_intent
+            WHERE lineage = ? AND status = 'written' ORDER BY fence")?
+        defer smithers.sqlite.finalize(move stmt)?
+        bind(stmt, [.Text(a.lineage.clone())])?
+        while smithers.sqlite.next(stmt)? { intents.push(text(stmt, 0)?) }
+    }
+    let applied: Vec<str> = []
+    if intents.is_empty() { return move applied }
+    let note: Option<Note> = if ci.adapters.git.read_ref(a.repo, refs.companion)? is .Some(id) {
+        .Some(ci.chain.decode_wire<Note>(ci.adapters.git.read_blob(a.repo, id)?)?)
+    } else { .None }
+    for intent in intents {
+        let .Some(row) = record(db, a.lineage, intent)? else { fail ci.execution.repair.RefReason.Unavailable }
+        let pinned = ci.adapters.git.read_ref(a.repo, "${refs.recovery}/${row.fence}")?
+        if note is .Some(value) && value.intent == intent && value.fence == row.fence {
+            let _ = validate(a, refs, row)?
+            let lock = original_grant(db, a, row)?
+            let .Some(id) = ci.adapters.git.read_ref(a.repo, refs.generation)? else { fail ci.execution.repair.RefReason.Unavailable }
+            let gen = ci.chain.decode_wire<Generation>(ci.adapters.git.read_blob(a.repo, id)?)?
+            if gen.lineage != a.lineage || gen.publisher != lock.owner || gen.tip != row.next || gen.n == 0 ||
+                value.generation != lock.generation || value.lineage != a.lineage || value.old != row.old ||
+                pinned != .Some(row.old.clone()) ||
+                ci.adapters.git.read_ref(a.repo, refs.managed)? != .Some(row.next.clone()) {
+                fail ci.execution.repair.RefReason.Unavailable
+            }
+            settle(db, a.lineage, row, "applied")?
+            applied.push(intent.clone())
+        } else {
+            if pinned.is_some() { fail ci.execution.repair.RefReason.Unavailable }
+            settle(db, a.lineage, row, "aborted")?
+        }
+    }
+    move applied
+}
+
+priv fn prior(db: smithers.sqlite.Connection, a: Authority, refs: Names, lock: ci.chain.core.Lock,
+    intent: str, dropped: Vec<str>) -> Option<ci.execution.repair.Replacement>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason, smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let _ = settle_written(db, a, refs)?
+    let existing = record(db, a.lineage, intent)?
+    if existing is .Some(row) && row.status != "aborted" {
+        if row.status != "applied" && row.status != "pruned" { fail ci.execution.repair.RefReason.Unavailable }
+        if a.owner != lock.owner || original_grant(db, a, row)? != lock { fail ci.execution.repair.RefReason.StaleFence }
+        let result = validate(a, refs, row)?
+        if result.dropped != dropped { fail ci.execution.repair.RefReason.Conflict }
+        smithers.sqlite.execute(db, "COMMIT")?
+        committed = true
+        return .Some(move result)
+    }
+    if held(db, a, lock, false)?.intent != intent { fail ci.execution.repair.RefReason.StaleFence }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    .None
+}
+
+priv fn remember(db: smithers.sqlite.Connection, a: Authority, lock: ci.chain.core.Lock, row: Record)
+    needs { std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.chain.EncodingError, ci.execution.repair.RefReason, smithers.sqlite.Error } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    if held(db, a, lock, false)?.intent != row.intent { fail ci.execution.repair.RefReason.StaleFence }
+    write(db, "UPDATE l1_ref_grant SET response = ? WHERE lineage = ? AND fence = ? AND intent = ? AND released = 0",
+        [.Text(ci.chain.digest(row.response)), .Text(a.lineage.clone()), .Number(lock.fence), .Text(row.intent.clone())])?
+    write(db, "INSERT INTO l1_ref_intent VALUES (?, ?, ?, ?, ?, ?, 'written', ?)
+        ON CONFLICT(lineage,intent) DO UPDATE SET fence = excluded.fence, old = excluded.old,
+        new = excluded.new, replacement = excluded.replacement, status = 'written', created = excluded.created
+        WHERE l1_ref_intent.status = 'aborted'",
+        [.Text(a.lineage.clone()), .Text(row.intent.clone()), .Number(row.fence), .Text(row.old.clone()),
+         .Text(row.next.clone()), .Text(row.response.clone()), .Number(row.created)])?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+priv fn replace(db: smithers.sqlite.Connection, a: Authority, refs: Names, lock: ci.chain.core.Lock,
+    intent: str, dropped: Vec<str>) -> ci.execution.repair.Replacement
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason, smithers.sqlite.Error } {
+    if prior(db, a, refs, lock, intent, dropped)? is .Some(result) { return result.clone() }
+    // Materialization may take longer than a lease. Do not hold the
+    // database writer lock while replaying the first-parent survivors.
+    let row = prepare(a, refs, lock, intent, dropped)?
+    let result = validate(a, refs, row)?
+    remember(db, a, lock, row)?
+    let body = ci.chain.canonical_json(Note {
+        lineage: a.lineage.clone(), intent: intent.clone(), fence: lock.fence, generation: lock.generation,
+        old: lock.expected.clone(),
+    })?
+    let blob = ci.adapters.git.write_blob(a.repo, body)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let .Some(current) = record(db, a.lineage, intent)? else { fail ci.execution.repair.RefReason.Unavailable }
+    if current.status != "written" || current.fence != row.fence || current.response != row.response ||
+        current.old != row.old || current.next != row.next { fail ci.execution.repair.RefReason.Unavailable }
+    let companion = ci.adapters.git.read_ref(a.repo, refs.companion)?
+    let granted_lease = held(db, a, lock, false)?
+    let captured = granted_lease.captured
+    let next = generation(a, captured, row.next)?
+    let edits: Vec<str> = [
+        change(result.recovery_ref, .None, row.old)?,
+        change(refs.managed, .Some(row.old.clone()), row.next)?,
+        change(refs.companion, companion, blob)?,
+        change(refs.generation, captured, next)?,
+    ]
+    if granted_lease.intent != intent { fail ci.execution.repair.RefReason.StaleFence }
+    if granted_lease.expires <= now_ms()? { fail ci.execution.repair.RefReason.LeaseExpired }
+    if !transaction(a.repo, edits)? {
+        let moved = ci.adapters.git.read_ref(a.repo, refs.generation)? != captured
+        settle(db, a.lineage, row, "aborted")?
+        smithers.sqlite.execute(db, "COMMIT")?
+        committed = true
+        if moved { fail ci.execution.repair.RefReason.StaleFence }
+        fail ci.execution.repair.RefReason.ExpectedMismatch
+    }
+    settle(db, a.lineage, row, "applied")?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move result
+}

@@ -1,0 +1,126 @@
+namespace ci.execution.refs;
+
+priv struct Names { managed: str, companion: str, generation: str, recovery: str }
+
+priv fn names(lineage: str) -> Names fails { ci.execution.repair.RefReason } {
+    if lineage.is_empty() || lineage.len() > 128 { fail ci.execution.repair.RefReason.Unavailable }
+    for c in std.bytes.of_str(lineage) {
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { fail ci.execution.repair.RefReason.Unavailable }
+    }
+    Names {
+        managed: "refs/smithers/managed/$lineage", companion: "refs/smithers/intent/$lineage",
+        generation: "refs/smithers/gen/$lineage", recovery: "refs/smithers/recovery/$lineage",
+    }
+}
+
+// Never use an arbitrary revision expression, even in the stdin batch.
+priv fn oid(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for c in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+// Same restricted Git environment as ci.adapters.git. No shell, hooks,
+// remote transports, inherited configuration or repository executables.
+priv fn command(repo: ci.adapters.git.Repository, args: Vec<str>) -> std.sys.Command
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.adapters.git.Error } {
+    // The adapter checks that the private store is still the same directory.
+    let _ = ci.adapters.git.read_ref(repo, "HEAD")?
+    let directory = ci.adapters.git.git_dir(repo)
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = directory.clone()
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "HOME=/dev/null", "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1",
+        "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=",
+        "GIT_PROTOCOL_FROM_USER=0", "GIT_OPTIONAL_LOCKS=0", "GIT_PAGER=cat",
+        "GIT_COMMITTER_NAME=smithers-ci", "GIT_COMMITTER_EMAIL=ci@smithers.invalid",
+    ])
+    cmd.args = [
+        "--no-pager", "--no-optional-locks", "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null",
+        "-c", "core.symlinks=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+        "-c", "submodule.recurse=false", "-c", "protocol.allow=never", "-c", "credential.helper=",
+        "-c", "commit.gpgSign=false", "-c", "pack.threads=1", "-c", "checkout.workers=1",
+        "--git-dir=$directory",
+    ]
+    cmd.args.append_cloned(args)
+    cmd.timeout_ns = 30000000000u64
+    move cmd
+}
+
+priv fn change(ref_name: str, old: Option<str>, next: str) -> str fails { ci.execution.repair.RefReason } {
+    if !oid(next) { fail ci.execution.repair.RefReason.Unavailable }
+    if old is .Some(id) {
+        if !oid(id) { fail ci.execution.repair.RefReason.Unavailable }
+        return "update $ref_name $next $id"
+    }
+    "create $ref_name $next"
+}
+
+priv fn transaction(repo: ci.adapters.git.Repository, lines: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.adapters.git.Error, ci.execution.repair.RefReason } {
+    let input = "start\n"
+    for line in lines {
+        if line.contains("\n") || line.contains("\r") || line.contains("\0") { fail ci.execution.repair.RefReason.Unavailable }
+        input.push("$line\n")
+    }
+    input.push("prepare\ncommit\n")
+    let cmd = command(repo, ["update-ref", "--no-deref", "--stdin"])?
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd)?
+    try { child.write_all(input)? } catch { error => { child.abort(); fail error } }
+    let output = child.close()?
+    if output.timed_out { fail ci.execution.repair.RefReason.Unavailable }
+    output.status is .Code(0)
+}
+
+@derive(Copy, std.Json)
+priv struct Counter { n: u64 }
+
+@derive(std.Json)
+priv struct Generation { lineage: str, n: u64, publisher: str, tip: str }
+
+priv fn generation(a: Authority, captured: Option<str>, tip: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason } {
+    let count = 0u64
+    if captured is .Some(id) {
+        let raw = ci.adapters.git.read_blob(a.repo, id)?
+        // A foreign blob still fences the next transaction by object id.
+        if (try ci.chain.decode_wire<Counter>(raw)) is .Ok(value) { count = value.n }
+    }
+    if count >= 9007199254740991 { fail ci.execution.repair.RefReason.Unavailable }
+    let body = ci.chain.canonical_json(Generation {
+        lineage: a.lineage.clone(), n: count + 1, publisher: a.owner.clone(), tip: tip.clone(),
+    })?
+    ci.adapters.git.write_blob(a.repo, body)?
+}
+
+priv fn fast_forward(repo: ci.adapters.git.Repository, base: str, tip: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.adapters.git.Error, ci.execution.repair.RefReason } {
+    let cmd = command(repo, ["merge-base", "--is-ancestor", base.clone(), tip.clone()])?
+    let output = std.sys.run_bytes(cmd, 8192)?
+    if output.timed_out || output.truncated { fail ci.execution.repair.RefReason.Unavailable }
+    match output.status {
+        .Code(0) => true, .Code(1) => false, _ => fail ci.execution.repair.RefReason.Unavailable,
+    }
+}
+
+priv fn publish_advance(db: smithers.sqlite.Connection, a: Authority, refs: Names, expected: Option<str>, next: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason, smithers.sqlite.Error } {
+    if !oid(next) { fail ci.execution.repair.RefReason.ExpectedMismatch }
+    let _ = ci.adapters.git.commit_info(a.repo, next)?
+    let captured = ci.adapters.git.read_ref(a.repo, refs.generation)?
+    if lease(db, a.lineage)? is .Some(active) && active.expires > now_ms()? { fail ci.execution.repair.RefReason.Conflict }
+    if expected is .Some(old) && (!oid(old) || !fast_forward(a.repo, old, next)?) {
+        fail ci.execution.repair.RefReason.ExpectedMismatch
+    }
+    let moved = transaction(a.repo, [
+        change(refs.managed, expected, next)?, change(refs.generation, captured, generation(a, captured, next)?)?,
+    ])?
+    if !moved { fail ci.execution.repair.RefReason.ExpectedMismatch }
+}

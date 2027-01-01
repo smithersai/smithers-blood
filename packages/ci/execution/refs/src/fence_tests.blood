@@ -1,0 +1,102 @@
+namespace ci.execution.refs;
+
+test "two owners cannot share a grant, expired tokens cannot move refs and stale releases do not free newer owners" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "owners", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner-a")
+            let b = authority(dir, repo, "owner-b")
+            let base = revision(repo, [], "a", false, "base")?
+            let tip = revision(repo, [base.clone()], "b", false, "tip")?
+            advance(a, .None, tip)?
+            let ask = intent("shared", tip, 1)
+            let first = acquire(a, ask)?
+            assert (try acquire(b, ask)) is .Err(e) && e.reason == .Conflict && e.intent == "shared"
+            assert (try advance(b, .Some(tip.clone()), tip)) is .Err(e) && e.reason == .Conflict
+            let changed = ask.clone()
+            changed.incident = "other"
+            assert (try acquire(a, changed)) is .Err(e) && e.reason == .Conflict
+            let forged = first.clone()
+            forged.lease = "other"
+            assert (try renew(a, forged)) is .Err(e) && e.reason == .StaleFence
+            assert (try release(b, first)) is .Err(e) && e.reason == .StaleFence && e.intent == first.id
+            assert (try apply(a, first, "different", [])) is .Err(e) && e.reason == .StaleFence && e.intent == "different"
+            renew(a, first)?
+            let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "UPDATE l1_ref_lease SET expires = 0")?
+            assert (try apply(a, first, "shared", [tip.clone()])) is .Err(e) && e.reason == .LeaseExpired
+            assert (try acquire(b, ask)) is .Err(e) && e.reason == .StaleFence
+            assert (try acquire(b, intent("gap", tip, 3))) is .Err(e) && e.reason == .StaleFence
+            let lower = intent("lower", tip, 2)
+            lower.generation = 0
+            assert (try acquire(b, lower)) is .Err(e) && e.reason == .StaleFence
+            assert (try acquire(b, intent("wrong", base, 2))) is .Err(e) && e.reason == .ExpectedMismatch
+            let next = acquire(b, intent("shared", tip, 2))?
+            assert (try renew(a, first)) is .Err(e) && e.reason == .StaleFence
+            assert (try release(a, first)) is .Err(e) && e.reason == .StaleFence
+            assert (try apply(a, first, "shared", [tip.clone()])) is .Err(e) && e.reason == .StaleFence
+            renew(b, next)?
+            release(b, next)?
+            assert count(a)? == 1
+        })?
+    }
+}
+
+test "Git rejects a changed companion generation atomically even when the managed tip is unchanged" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "companion", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner")
+            let refs = names(a.lineage)?
+            let base = revision(repo, [], "base", false, "base")?
+            let tip = revision(repo, [base.clone()], "tip", false, "tip")?
+            advance(a, .None, tip)?
+            let lock = acquire(a, intent("first", tip, 1))?
+            let captured = ci.adapters.git.read_ref(repo, refs.generation)?
+            let rival = ci.adapters.git.write_blob(repo, "rival")?
+            assert transaction(repo, [change(refs.generation, captured, rival)?])?
+            assert (try apply(a, lock, "first", [tip.clone()])) is .Err(e) && e.reason == .StaleFence
+            assert ci.adapters.git.read_ref(repo, refs.generation)? == .Some(rival.clone())
+            assert ci.adapters.git.read_ref(repo, refs.managed)? == .Some(tip.clone())
+            assert ci.adapters.git.read_ref(repo, refs.companion)?.is_none()
+            assert ci.adapters.git.read_ref(repo, "${refs.recovery}/1")?.is_none()
+            assert (try acquire(a, intent("first", tip, 1))) is .Err(e) && e.reason == .StaleFence
+            release(a, lock)?
+            let second = acquire(a, intent("second", tip, 2))?
+            let replaced = apply(a, second, "second", [tip.clone()])?
+            assert replaced.survivors.is_empty() && count(a)? == 1
+            assert ci.adapters.git.read_ref(repo, refs.managed)? == .Some(base.clone())
+            assert ci.adapters.git.read_ref(repo, replaced.recovery_ref)? == .Some(tip.clone())
+            release(a, second)?
+        })?
+    }
+}
+
+test "only fast forwards enter the managed namespace, invalid input cannot name another ref" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "advance", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner")
+            let refs = names(a.lineage)?
+            let root = revision(repo, [], "base", false, "base")?
+            let left = revision(repo, [root.clone()], "left", false, "left")?
+            let right = revision(repo, [root.clone()], "right", false, "right")?
+            let other = revision(repo, [], "other", false, "other")?
+            advance(a, .None, root)?
+            advance(a, .Some(root.clone()), left)?
+            assert (try advance(a, .Some(left.clone()), right)) is .Err(e) && e.reason == .ExpectedMismatch
+            assert (try advance(a, .Some(left.clone()), other)) is .Err(e) && e.reason == .ExpectedMismatch
+            assert (try advance(a, .Some(root.clone()), left)) is .Err(e) && e.reason == .ExpectedMismatch
+            assert (try advance(a, .Some(left.clone()), "HEAD")) is .Err(e) && e.reason == .ExpectedMismatch
+            let wrong = a.clone()
+            wrong.lineage = "../heads/main"
+            assert (try advance(wrong, .None, root)) is .Err(e) && e.reason == .Unavailable
+            assert count(a)? == 2 && ci.adapters.git.read_ref(repo, refs.managed)? == .Some(left.clone())
+            assert ci.adapters.git.read_ref(repo, "refs/heads/main")?.is_none()
+        })?
+    }
+}

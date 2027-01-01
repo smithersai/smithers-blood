@@ -1,0 +1,119 @@
+namespace ci.execution.refs;
+
+test "SQLite fails after Git commits, the recorded companion resolves the exact intent once" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "landed", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner")
+            let refs = names(a.lineage)?
+            let base = revision(repo, [], "base", false, "base")?
+            let tip = revision(repo, [base.clone()], "tip", false, "tip")?
+            advance(a, .None, tip)?
+            let lock = acquire(a, intent("lost", tip, 1))?
+            {
+                let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, "CREATE TRIGGER before_settlement BEFORE UPDATE ON l1_ref_intent
+                    WHEN NEW.status = 'applied' BEGIN SELECT RAISE(ABORT, 'lost response'); END")?
+                assert (try apply(a, lock, "lost", [tip.clone()])) is .Err(e) && e.reason == .Unavailable && e.intent == "lost"
+                assert record(db, a.lineage, "lost")? is .Some(row) && row.status == "written"
+                assert ci.adapters.git.read_ref(repo, refs.managed)? == .Some(base.clone()) && count(a)? == 2
+                assert ci.adapters.git.read_ref(repo, "${refs.recovery}/1")? == .Some(tip.clone())
+                smithers.sqlite.execute(db, "DROP TRIGGER before_settlement")?
+            }
+            assert recover(a)? == ["lost"]
+            assert recover(a)?.is_empty()
+            let saved = apply(a, lock, "lost", [tip.clone()])?
+            release(a, lock)?
+            assert apply(a, lock, "lost", [tip.clone()])?.receipt == saved.receipt
+            assert count(a)? == 2
+            let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            assert record(db, a.lineage, "lost")? is .Some(row) && row.status == "applied" &&
+                row.response == ci.chain.canonical_json(saved)?
+        })?
+    }
+}
+
+test "an interrupted prepared intent with no matching companion is aborted and no new publication is inferred" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "prepared", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner")
+            let refs = names(a.lineage)?
+            let tip = revision(repo, [], "tip", false, "tip")?
+            advance(a, .None, tip)?
+            let lock = acquire(a, intent("prepared", tip, 1))?
+            let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let row = prepare(a, refs, lock, "prepared", [])?
+            remember(db, a, lock, row)?
+            assert recover(a)?.is_empty()
+            assert record(db, a.lineage, "prepared")? is .Some(aborted) && aborted.status == "aborted"
+            assert count(a)? == 1 && ci.adapters.git.read_ref(repo, refs.companion)?.is_none()
+            let result = apply(a, lock, "prepared", [])?
+            assert result.survivors.is_empty() && count(a)? == 2
+            assert ci.adapters.git.read_ref(repo, refs.managed)? == .Some(tip.clone())
+            let _ = apply(a, lock, "prepared", [])?
+            assert count(a)? == 2
+        })?
+    }
+}
+
+test "acquisition rollback preserves the next fence and a lease expiring after preparation cannot publish" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "rollback", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner")
+            let refs = names(a.lineage)?
+            let base = revision(repo, [], "base", false, "base")?
+            let tip = revision(repo, [base.clone()], "tip", false, "tip")?
+            let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            // Pre-generation schema. Initialization must upgrade in place.
+            smithers.sqlite.execute(db, "CREATE TABLE l1_ref_lease (lineage TEXT PRIMARY KEY, lock TEXT NOT NULL,
+                lock_id TEXT NOT NULL, owner TEXT NOT NULL, fence INTEGER NOT NULL, intent TEXT NOT NULL, expires INTEGER NOT NULL)")?
+            advance(a, .None, tip)?
+            smithers.sqlite.execute(db, "CREATE TRIGGER abort_grant BEFORE INSERT ON l1_ref_lease
+                BEGIN SELECT RAISE(ABORT, 'loss'); END")?
+            let request = intent("will-expire", tip, 1)
+            assert (try acquire(a, request)) is .Err(e) && e.reason == .Unavailable
+            assert position(db, a.lineage)?.last == 0
+            assert scalar(db, "SELECT count(*) FROM l1_ref_grant", [])? == 0
+            smithers.sqlite.execute(db, "DROP TRIGGER abort_grant")?
+            let lock = acquire(a, request)?
+            smithers.sqlite.execute(db, "CREATE TRIGGER expire AFTER INSERT ON l1_ref_intent
+                BEGIN UPDATE l1_ref_lease SET expires = 0; END")?
+            assert (try apply(a, lock, request.intent, [tip.clone()])) is .Err(e) && e.reason == .LeaseExpired
+            assert recover(a)?.is_empty()
+            assert ci.adapters.git.read_ref(repo, refs.managed)? == .Some(tip.clone()) && count(a)? == 1
+            assert ci.adapters.git.read_ref(repo, "${refs.recovery}/1")?.is_none()
+        })?
+    }
+}
+
+test "a changed lease capture or altered recorded response is not authority for another attempt" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "binding", |dir| {
+            let repo = ci.adapters.git.init_private("$dir/store.git")?
+            defer ci.adapters.git.cleanup(repo)?
+            let a = authority(dir, repo, "owner")
+            let tip = revision(repo, [], "tip", false, "tip")?
+            advance(a, .None, tip)?
+            let lock = acquire(a, intent("bound", tip, 1))?
+            let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "UPDATE l1_ref_lease SET generation = NULL")?
+            assert (try apply(a, lock, "bound", [])) is .Err(e) && e.reason == .StaleFence
+            assert count(a)? == 1
+            smithers.sqlite.execute(db, "UPDATE l1_ref_lease SET generation = (SELECT captured FROM l1_ref_grant)")?
+            let _ = apply(a, lock, "bound", [])?
+            smithers.sqlite.execute(db, "UPDATE l1_ref_intent SET replacement = '{}' WHERE intent = 'bound'")?
+            assert (try apply(a, lock, "bound", [])) is .Err(e) && e.reason == .Unavailable
+            assert count(a)? == 2
+        })?
+    }
+}

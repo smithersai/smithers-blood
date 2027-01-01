@@ -1,0 +1,104 @@
+namespace ci.execution.refs;
+
+pub struct Authority {
+    pub repo: ci.adapters.git.Repository, pub directory: str, pub lineage: str,
+    pub owner: str, pub orders: Map<str, u64>,
+}
+
+priv enum Action {
+    Advance { expected: Option<str>, next: str },
+    Acquire { intent: ci.execution.repair.LockIntent },
+    Lease { lock: ci.chain.core.Lock, release: bool },
+    Replace { lock: ci.chain.core.Lock, intent: str, dropped: Vec<str> },
+    Recover,
+}
+
+priv enum Reply {
+    Done, Granted { lock: ci.chain.core.Lock },
+    Applied { result: ci.execution.repair.Replacement }, Recovered { intents: Vec<str> },
+}
+
+priv fn execute(a: Authority, action: Action) -> Reply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason,
+        smithers.sqlite.Error, ci.journal.Error } {
+    let refs = names(a.lineage)?
+    if a.owner.is_empty() { fail ci.execution.repair.RefReason.Unavailable }
+    let db = smithers.sqlite.open(ci.journal.ready_database(a.directory)?, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    ci.journal.initialize(db, a.directory)?
+    initialize(db)?
+    if action is .Replace { lock, intent, dropped } {
+        return .Applied { result: replace(db, a, refs, lock, intent, dropped)? }
+    }
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    if action is .Acquire { .. } | .Advance { .. } {
+        let _ = settle_written(db, a, refs)?
+    }
+    let reply: Reply = match action {
+        .Acquire { intent } => .Granted { lock: grant(db, a, refs, intent)? },
+        .Advance { expected, next } => { publish_advance(db, a, refs, expected, next)?; .Done },
+        .Lease { lock, release } => { change_lease(db, a, lock, release)?; .Done },
+        .Recover => .Recovered { intents: settle_written(db, a, refs)? },
+        .Replace { .. } => fail ci.execution.repair.RefReason.Unavailable,
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move reply
+}
+
+priv fn refused(intent: str, reason: ci.execution.repair.RefReason) -> ci.execution.repair.ManagedRefsError {
+    ci.execution.repair.ManagedRefsError { intent: intent.clone(), reason }
+}
+
+priv fn call(a: Authority, action: Action, id: str) -> Reply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.repair.ManagedRefsError } {
+    try { execute(a, action)? } catch {
+        ci.execution.repair.RefReason.StaleFence => fail refused(id, .StaleFence),
+        ci.execution.repair.RefReason.ExpectedMismatch => fail refused(id, .ExpectedMismatch),
+        ci.execution.repair.RefReason.LeaseExpired => fail refused(id, .LeaseExpired),
+        ci.execution.repair.RefReason.Conflict => fail refused(id, .Conflict),
+        _ => fail refused(id, .Unavailable),
+    }
+}
+
+pub fn advance(a: Authority, expected: Option<str>, next: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.repair.ManagedRefsError } {
+    let _ = call(a, .Advance { expected: expected.clone(), next: next.clone() }, next)?
+}
+
+pub fn renew(a: Authority, lock: ci.chain.core.Lock)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.repair.ManagedRefsError } {
+    let _ = call(a, .Lease { lock: lock.clone(), release: false }, lock.id)?
+}
+
+pub fn recover(a: Authority) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.repair.ManagedRefsError } {
+    let .Recovered { intents } = call(a, .Recover, a.lineage)? else { fail refused(a.lineage, .Unavailable) }
+    move intents
+}
+
+pub layer Private(move a: Authority): ci.execution.repair.ManagedRefs
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn acquire(intent: ci.execution.repair.LockIntent) -> ci.chain.core.Lock fails { ci.execution.repair.ManagedRefsError } {
+        let .Granted { lock } = call(a, .Acquire { intent: intent.clone() }, intent.intent)? else {
+            fail refused(intent.intent, .Unavailable)
+        }
+        move lock
+    }
+    fn replace(lock: ci.chain.core.Lock, intent: str, dropped: Vec<str>) -> ci.execution.repair.Replacement
+        fails { ci.execution.repair.ManagedRefsError } {
+        let op = Action.Replace { lock: lock.clone(), intent: intent.clone(), dropped: dropped.clone() }
+        let .Applied { result } = call(a, op, intent)? else { fail refused(intent, .Unavailable) }
+        move result
+    }
+    fn release(lock: ci.chain.core.Lock) fails { ci.execution.repair.ManagedRefsError } {
+        let _ = call(a, .Lease { lock: lock.clone(), release: true }, lock.id)?
+    }
+}

@@ -1,0 +1,124 @@
+namespace ci.execution.refs;
+
+priv fn receipt(lineage: str, intent: str, fence: u64, old: str, next: str, replay: Vec<ci.execution.repair.Replay>)
+    -> str fails { ci.chain.EncodingError } {
+    let body = std.json.Writer.new()
+    body.begin_array()
+    body.str("replaced")
+    body.str(lineage)
+    body.str(intent)
+    body.u64(fence)
+    body.str(old)
+    body.str(next)
+    try { body.raw(ci.chain.canonical_json(replay)?)? } catch { _ => fail ci.chain.EncodingError.Invalid }
+    body.end_array()
+    ci.chain.digest(body.finish())
+}
+
+priv struct Plan { base: str, rest: Vec<str> }
+
+priv fn plan(repo: ci.adapters.git.Repository, head: str, dropped: Vec<str>) -> Plan
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.execution.repair.RefReason } {
+    if dropped.is_empty() { return Plan { base: head.clone(), rest: [] } }
+    let spine = ci.adapters.git.first_parents(repo, .None, head, 100000)?
+    let removed = Set.new<str>()
+    for value in dropped {
+        if !oid(value) || !removed.insert(value.clone()) { fail ci.execution.repair.RefReason.Conflict }
+    }
+    let base = ""
+    let rest: Vec<str> = []
+    let found = 0u64
+    for i in 0..spine.len() {
+        if removed.contains_str(spine[i]) {
+            if i == 0 { fail ci.execution.repair.RefReason.Conflict }
+            if found == 0 { base = spine[i - 1].clone() }
+            found += 1
+        } else if found > 0 { rest.push(spine[i].clone()) }
+    }
+    if found != dropped.len() { fail ci.execution.repair.RefReason.Conflict }
+    Plan { base: move base, rest: move rest }
+}
+
+priv fn read_pointer(path: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, ci.execution.repair.RefReason } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16384)?
+    try { data.into_str()?.trim() } catch { _ => fail ci.execution.repair.RefReason.Unavailable }
+}
+
+priv fn remove_owned(repo: ci.adapters.git.Repository, path: str, identity: std.sys.FileId)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ci.adapters.git.Error, ci.execution.repair.RefReason } {
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .Dir) || info.file_id() != .Some(identity) || std.sys.Fs.resolve(path)? != path {
+        fail ci.execution.repair.RefReason.Unavailable
+    }
+    let cmd = command(repo, ["worktree", "remove", "--force", "--", path.clone()])?
+    let result = std.sys.run_bytes(cmd, 8192)?
+    if !(result.status is .Code(0)) || result.timed_out { fail ci.execution.repair.RefReason.Unavailable }
+}
+
+// Only a worktree newly materialized by this call is writable. Keep an
+// empty commit when a survivor's changes are already present on its base.
+priv fn replay(a: Authority, lock: ci.chain.core.Lock, series: Plan, mut result: ci.execution.repair.Replacement)
+    -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason } {
+    if series.rest.is_empty() { return series.base.clone() }
+    let parent = std.path.parent(ci.adapters.git.git_dir(a.repo)) ?? ""
+    let id = ci.chain.digest(lock.lease)
+    let path = "$parent/replay-$id"
+    ci.adapters.git.materialize(a.repo, series.base, path)?
+    let .Some(identity) = std.sys.Fs.lstat(path)?.file_id() else { fail ci.execution.repair.RefReason.Unavailable }
+    defer remove_owned(a.repo, path, identity)?
+    let previous = ci.adapters.git.clean_checkout(a.repo, path, series.base)?
+    let pointer = read_pointer("$path/.git")?
+    if !pointer.starts_with("gitdir: /") { fail ci.execution.repair.RefReason.Unavailable }
+    let admin = pointer[8..]
+    if (std.path.parent(admin) ?? "") != "${ci.adapters.git.git_dir(a.repo)}/worktrees" {
+        fail ci.execution.repair.RefReason.Unavailable
+    }
+    for source in series.rest {
+        let .Some(order) = a.orders.get_cloned_str(source) else { fail ci.execution.repair.RefReason.Unavailable }
+        let info = ci.adapters.git.commit_info(a.repo, source)?
+        let cmd = command(a.repo, [])?
+        cmd.cwd = path.clone()
+        cmd.args.push("--git-dir=$admin")
+        cmd.args.push("--work-tree=$path")
+        cmd.args.append_cloned(["cherry-pick", "--empty=keep", "--allow-empty", "--no-gpg-sign"])
+        if info.parents.len() > 1 { cmd.args.push("-m"); cmd.args.push("1") }
+        cmd.args.push(source.clone())
+        let picked = std.sys.run_bytes(cmd, 65536)?
+        if picked.timed_out || picked.truncated { fail ci.execution.repair.RefReason.Unavailable }
+        if !(picked.status is .Code(0)) { fail ci.execution.repair.RefReason.Conflict }
+        let target = read_pointer("$admin/HEAD")?
+        let next = ci.adapters.git.clean_checkout(a.repo, path, target)?
+        if next.parents.len() != 1 || next.parents[0] != previous.oid { fail ci.execution.repair.RefReason.Unavailable }
+        let diff = ci.chain.canonical_digest(ci.adapters.git.patch_of(a.repo, target)?)?
+        result.replay.push(ci.execution.repair.Replay {
+            source: source.clone(), target: target.clone(), empty: next.tree == previous.tree,
+        })
+        result.survivors.push(ci.chain.classifier.Commit {
+            oid: move target, tree: next.tree.clone(), parents: next.parents.clone(), order, diff: .Some(move diff),
+        })
+        previous = move next
+    }
+    move previous.oid
+}
+
+priv fn prepare(a: Authority, refs: Names, lock: ci.chain.core.Lock, intent: str, dropped: Vec<str>) -> Record
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.chain.EncodingError, ci.execution.repair.RefReason } {
+    let old = lock.expected
+    if ci.adapters.git.read_ref(a.repo, refs.managed)? != .Some(old.clone()) {
+        fail ci.execution.repair.RefReason.ExpectedMismatch
+    }
+    let fence = lock.fence
+    let result = ci.execution.repair.Replacement {
+        receipt: "", survivors: [], dropped: dropped.clone(), recovery_ref: "${refs.recovery}/$fence", replay: [],
+    }
+    let next = replay(a, lock, plan(a.repo, old, dropped)?, mut result)?
+    result.receipt = receipt(a.lineage, intent, fence, old, next, result.replay)?
+    Record {
+        intent: intent.clone(), fence, old: old.clone(), next: move next, response: ci.chain.canonical_json(result)?,
+        status: "written", created: now_ms()?,
+    }
+}
