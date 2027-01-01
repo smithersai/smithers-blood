@@ -1,0 +1,109 @@
+namespace ci.replay.failures;
+
+test "bounded display uses UTF-16 units, preserves scalar boundaries and removes terminal formatting" {
+    let a = std.text.repeat("a", 199)
+    assert first_line("\r\n  $a🩸z") == a
+    let before = std.text.repeat("猫", 198)
+    assert first_line("${before}🩸z") == "${before}🩸"
+    assert first_line(" \n\u{feff}\u{61c}\u{200b}ok\u{202e}then\tend\nanother") == "ok then end"
+    assert diagnostic_tail("\x1b[31mred\x1b[0m\u{9b}?25l\nok\r\t", 99) == "red\nok  "
+    assert diagnostic_tail("1234\n雪🩸", 8) == "雪🩸"
+    assert diagnostic_tail("1234\n雪🩸", 9) == "1234\n雪🩸"
+    assert diagnostic_tail("1234\n雪🩸", 5) == "雪🩸"
+    assert diagnostic_tail("1234\n雪🩸", 3) == ""
+    assert diagnostic_tail("tail\ncut", 0) == ""
+    assert diagnostic_tail("a\nb\nc", 3) == "c"
+    assert printed_limit_of(0) == 8000000 && printed_limit_of(31) == 8000000
+    assert printed_limit_of(32) == 8192000 && printed_limit_of(250) == 64000000
+    assert printed_limit_of(18446744073709551615u64) == 64000000
+}
+
+test "synthetic written values are withheld after color stripping without hiding references or descriptors" {
+    let fake = "ghp_${std.text.repeat("q", 24)}"
+    assert readable("denied: \x1b[31m$fake\x1b[0m") == "denied: [withheld]"
+    assert command_line("deploy $fake\nignore") == "deploy [withheld]"
+    assert scrub("API_TOKEN=sample was refused") == "[withheld] was refused"
+    assert scrub("AUTH_TOKEN='two lines\nstill one value'; done") == "[withheld]; done"
+    assert scrub("npm flags --token sample") == "npm flags [withheld]"
+    assert scrub("Authorization: Bearer synthetic") == "[withheld]"
+    assert scrub("X-Api-Key: synthetic") == "[withheld]"
+    assert scrub("https://user:placeholder@invalid.test/x") == "[withheld]invalid.test/x"
+    assert scrub("curl --silent -u name:placeholder end") == "[withheld] end"
+    assert scrub("mysql -pxyz data") == "[withheld] data"
+    assert scrub("-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\nnext") == "[withheld]\nnext"
+    assert scrub("-----BEGIN TEST PRIVATE KEY-----\nunfinished") == "[withheld]"
+    for text in ["TOKEN_FILE=path", "ACCESS_KEY_NAME=public", "TOKEN=", "TOKEN=$$REFERENCE", "PASSWORD='$$REF'",
+        "x_notpassword=value", "curl -u user:$$REF", "mysql -p$$REF", "token count", "quoted '--token -n'"] {
+        assert scrub(text) == text
+    }
+    assert diagnostic_tail("TOKEN=synthetic\nother", 14) == "other"
+}
+
+test "inventory privacy distinguishes references, metadata, inline values and nested diagnostic fields" {
+    for name in ["API_KEY", "NODE_AUTH_TOKEN", "GPG_PASSPHRASE", "NPMTOKEN", "PGPASSWORD",
+        "DB_PASS", "SIGNING_KEY", "MYSQL_PWD", "key_encryption_key", "Credentials"] {
+        assert is_secret_name(name)
+        assert is_literal_secret(name, "example")
+        assert !is_literal_secret(name, "$${{ matrix.key }}")
+        assert !is_literal_secret(name, "")
+    }
+    for name in ["auth", "pass", "TOKEN_FILE", "API_KEY_NAME", "PWD", "MAX_TOKENS", "TOKENIZERS_PARALLELISM"] {
+        assert !is_secret_name(name) && !is_literal_secret(name, "example")
+    }
+    assert is_literal_secret("ALERT_WEBHOOK_URL", "https://invalid.test/path")
+    assert !is_literal_secret("ALERT_WEBHOOK_URL", "path")
+    assert !is_literal_secret("MIRROR", "https://invalid.test/download/release/v22.0.0/")
+    assert is_literal_secret("MIRROR", "https://invalid.test/api/webhooks/synthetic")
+    let input = ci.chain.decode_wire<std.json.Value>(r#"{"a":["TOKEN=one",1,null,true],"TOKEN=two":{"b":"TOKEN=three"}}"#)?
+    assert std.json.encode(scrub_json(input)?) == r#"{"a":["[withheld]",1,null,true],"[withheld]":{"b":"[withheld]"}}"#
+    let collision = ci.chain.decode_wire<std.json.Value>(r#"{"TOKEN=one":1,"TOKEN=two":2}"#)?
+    let got: Option<std.json.Value> = try scrub_json(collision)
+    assert got.is_none()
+}
+
+test "discarding a partial line also discards sensitive continuations of that line" {
+    let text = "setup\nTOKEN='demo\nsynthetic'\nerror: unavailable"
+    assert diagnostic_tail(text, "demo\nsynthetic'\nerror: unavailable".len()) ==
+        "[withheld]\nerror: unavailable"
+    let header = "intro\n\x1b[33mAuthorization:\x1b[0m Bearer\nsynthetic\nblocked"
+    assert diagnostic_tail(header, "Bearer\nsynthetic\nblocked".len()) == "[withheld]\nblocked"
+    let block = "-----BEGIN FAKE PRIVATE KEY-----\n${std.text.repeat("x", 4300)}\nsynthetic\n-----END FAKE PRIVATE KEY-----\nend"
+    assert diagnostic_tail(block, 60) == "[withheld]\nend"
+    let ending = "error: synthetic'\n"
+    let body = "TOKEN='demo\n$ending${std.text.repeat("x", reason_output_limit-ending.len()-2)}"
+    assert !reason_of(StepOutput { stderr: body, stdout: "" }).contains("synthetic")
+}
+
+test "caller-built JSON with mismatched members is rejected, and depth is finite" {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "x")
+    let value = std.json.Value.Object { keys: move keys, values: std.buf.new<std.json.Value>() }
+    let malformed: Option<std.json.Value> = try scrub_json(value)
+    assert malformed.is_none()
+    let nested = std.json.Value.Null
+    for _ in 0..65 {
+        let items = std.buf.new<std.json.Value>()
+        std.buf.push(mut items, move nested)
+        nested = .List { items: move items }
+    }
+    let deep: Option<std.json.Value> = try scrub_json(nested)
+    assert deep.is_none()
+}
+
+test "surrounding Unicode never breaks byte scans or a single-line display boundary" {
+    let data = ["A", "é", "猫", "🩸", "\u{2068}", "\x1b[34m"]
+    for left in data {
+        for right in data {
+            let text = "$left error: $right TOKEN=synthetic"
+            let safe = reason_of(StepOutput { stderr: text.clone(), stdout: "" })
+            assert !safe.contains("synthetic") && !safe.contains("\x1b") && !safe.contains("\u{2068}")
+            let shown = printed_failure("command failed (exit 2): shell -c '$left$right'\n$text")
+            assert shown.error == safe && shown.exit_code == .Some(2)
+            for limit in 0..14 {
+                let tail = diagnostic_tail("$text\n$left\n$right", limit)
+                assert !tail.contains("synthetic") && !tail.contains("\x1b")
+            }
+        }
+    }
+    assert first_line("one\u{2028}two\u{2029}three") == "one two three"
+}

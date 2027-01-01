@@ -1,0 +1,163 @@
+namespace ci.replay.failures;
+
+priv fn failed(label: str, message: str) -> TargetResult {
+    TargetResult {
+        label: label.clone(), status: .Failed, key: "", duration_ms: 1.0,
+        error: .Some(message.clone()), exit_code: .Some(7),
+    }
+}
+
+test "failure identity is a scrubbed first line and exit per label until that label passes" {
+    let marks = Map.new<str, str>()
+    let row = failed("//:one", "  \x1b[31merror:\x1b[0m TOKEN=first\nnext")
+    assert failure_mark(row) == "7 error: [withheld]"
+    assert !failed_as_before(marks, row)
+    remember(mut marks, [row.clone()])
+    row.error = .Some("error: TOKEN=second\nanother")
+    assert failed_as_before(marks, row)
+    row.exit_code = .Some(8)
+    assert !failed_as_before(marks, row)
+    row.exit_code = .Some(7)
+    row.label = "//:two"
+    assert !failed_as_before(marks, row)
+    row.label = "//:one"
+    for status in [TargetStatus.Skipped, TargetStatus.Cancelled] {
+        let other = row.clone()
+        other.status = status
+        assert !failed_as_before(marks, other)
+        remember(mut marks, [move other])
+        assert failed_as_before(marks, row)
+    }
+    for status in [TargetStatus.Hit, TargetStatus.Ran] {
+        let pass = row.clone()
+        pass.status = status
+        remember(mut marks, [row.clone(), move pass])
+        assert !failed_as_before(marks, row)
+    }
+    row.error = .None
+    row.exit_code = .None
+    assert failure_mark(row) == " "
+}
+
+test "stall projections change only long failed results without a normal observed exit" {
+    let why = no_progress(0.05)
+    assert why == "it made no progress for 0.05 minutes"
+    assert no_progress(1.0) == "it made no progress for 1 minute"
+    let labels: Vec<str> = ["a", "b"]
+    let unknown = stopped_results(.None, labels, 3000.0, why)
+    assert unknown.len() == 2 && unknown[1].label == "b" && unknown[1].status == .Failed
+    assert unknown[0].duration_ms == 3000.0 && made_no_progress(unknown[0])
+    assert stopped_results(.Some([]), labels, 3000.0, why).is_empty()
+    let rows: Vec<TargetResult> = []
+    for exit in [Option<i64>.None, .Some(137), .Some(-1), .Some(1), .Some(0), .Some(143)] {
+        for status in [TargetStatus.Failed, TargetStatus.Cancelled, TargetStatus.Ran] {
+            for duration in [2999.0f64, 3000.0f64, 3001.0f64] {
+                let row = failed("case", "known")
+                row.duration_ms = duration
+                row.status = status
+                row.exit_code = exit
+                row.command = .Some("data")
+                row.attempts = .Some([Attempt { passed: false, duration_ms: duration }])
+                rows.push(move row)
+            }
+        }
+    }
+    let revised = stopped_results(.Some(rows.clone()), labels, 3000.0, why)
+    assert rows.len() == 54 && revised.len() == rows.len()
+    let count = 0u64
+    for i in 0..rows.len() {
+        if made_no_progress(revised[i]) {
+            count += 1
+            assert revised[i].exit_code.is_none() && revised[i].duration_ms >= 3000.0 && revised[i].status == .Failed
+            assert revised[i].command == .Some("data") && revised[i].attempts.is_some()
+            assert !std.json.encode(revised[i]).contains("exitCode")
+        } else { assert std.json.encode(revised[i]) == std.json.encode(rows[i]) }
+    }
+    assert count == 6
+}
+
+test "step names, empty commands and skipped labels preserve failure order" {
+    let names = Map.new<str, StepName>()
+    names.insert("//:a", StepName { step: "lint", command: "make lint\nmake more" })
+    names.insert("//:b", StepName { step: "\n", command: "" })
+    let a = failed("//:a", "bad")
+    a.command = .Some("ignored")
+    a.fix = .Some("check API_TOKEN=test")
+    let b = failed("//:b", "")
+    b.command = .Some("ignored too")
+    b.exit_code = .None
+    let skip = failed("//:skip", "ignored")
+    skip.status = .Skipped
+    let c = failed("\u{202e}", "unknown")
+    let failures = failures_of([a.clone(), move skip, b.clone(), move c], names)
+    assert failures.len() == 3 && failures[2].step == "(unnamed step)"
+    assert failures[0] == StepFailure {
+        step: "lint", reason: "bad", exit_code: .Some(7),
+        command: .Some("make lint"), fix: .Some("check [withheld]"),
+    }
+    assert failures[1] == StepFailure { step: "//:b", reason: "no reason was given" }
+    assert sentence_of(failures[0]) == "lint failed with exit code 7: bad"
+    assert sentence_of(failures[1]) == "//:b failed: no reason was given"
+    assert failures_of([a])[0].command == .Some("ignored")
+    let summary = no_job_passed("abcdef012", failures[0], .Some("012345678"))
+    assert summary == std.text.join([
+        "this repository's CI does not pass on this machine, so there is no speedup to measure. No job passed at abcdef0 or at 0123456.",
+        "First failure at abcdef0:", "  step     lint", "  command  make lint", "  exit     7", "  error    bad",
+        "  fix      check [withheld]",
+    ], "\n")
+}
+
+test "not stored advice is limited to known installers and differs from a cache miss" {
+    let row = failed("//:a", "bad")
+    row.not_reused = .Some("previous result changed")
+    let names = Map.new<str, StepName>()
+    names.insert("//:a", StepName {
+        step: "install", command: "npm install --ignore-scripts", variant_of: .Some("linux\nignored"), after: .Some(2),
+    })
+    let miss = not_reused_of([row.clone()], names)
+    assert miss.len() == 1 && miss[0].kept && miss[0].fix.is_none() && miss[0].variant_of == .Some("linux")
+    row.not_stored = .Some("it opened a network connection (npm to invalid.test port 443)")
+    let npm = not_reused_of([row.clone()], names)
+    assert !npm[0].kept && npm[0].fix == .Some("commit package-lock.json, install with `npm ci`, and this step and the 2 after it can be reused")
+    assert not_reused_of([row.clone()])[0].fix.is_none()
+    row.not_stored = .Some("it opened a network connection (uv to invalid.test port 443)")
+    assert not_reused_of([row.clone()])[0].fix == .Some("commit uv.lock, run it with `uv run --locked`, and this step can be reused")
+    row.not_stored = .Some("it fetched a file, with no go.sum to say what it fetches")
+    assert not_reused_of([row.clone()])[0].fix == .Some("commit go.sum and this step can be reused")
+    for status in [TargetStatus.Hit, TargetStatus.Skipped, TargetStatus.Cancelled] {
+        row.status = status
+        assert not_reused_of([row.clone()]).is_empty()
+    }
+    assert npm_install(" npm  i \t --offline ") && !npm_install("npm i package") && !npm_install("npm ci")
+}
+
+test "a baseline needs an actual pass and the newest commitment supplies its first failure" {
+    let first = RunRecord { commit: .Some("aaaaaaaa"), results: [failed("compile", "old")] }
+    let last = RunRecord { commit: .Some("bbbbbbbb"), results: [failed("lint", "new"), failed("unit", "later")] }
+    assert nothing_passed([]).is_none()
+    let expected = std.text.join([
+        "this repository's CI does not pass on this machine, so there is no speedup to measure. No step passed at any of the 2 replayed commits.",
+        "First failure at bbbbbbb:", "  step     lint", "  exit     7", "  error    new",
+    ], "\n")
+    assert nothing_passed([first.clone(), last.clone()]) == .Some(move expected)
+    for status in [TargetStatus.Hit, TargetStatus.Ran] {
+        first.results[0].status = status
+        assert nothing_passed([first.clone(), last.clone()]).is_none()
+    }
+    last.results.clear()
+    assert nothing_passed([last]) is .Some(none) && none.ends_with("At bbbbbbb, the patterns selected nothing that ran.")
+}
+
+test "public summaries sanitize caller supplied fields and single-line commit labels before rendering" {
+    let row = StepFailure {
+        step: "build\ninjected", reason: "rejected TOKEN=synthetic", command: .Some("cmd \u{202e}item"),
+        fix: .Some("hint\ninjected"),
+    }
+    assert sentence_of(row) == "build failed: rejected [withheld]"
+    let summary = no_job_passed("foo\nbad", row, .Some("bar\u{202e}\nbad"))
+    assert !summary.contains("injected") && !summary.contains("synthetic") && !summary.contains("bad")
+    assert !summary.contains("\u{202e}") && summary.contains("cmd  item")
+    assert summary.contains("No job passed at foo or at bar.")
+    let run = RunRecord { commit: .Some("foo\nbad"), results: [] }
+    assert nothing_passed([move run]) is .Some(message) && !message.contains("bad")
+}

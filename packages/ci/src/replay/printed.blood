@@ -1,0 +1,117 @@
+namespace ci.replay.failures;
+
+// Decode only the error envelope. Extra producer diagnostics may be
+// present. Nothing here expands or evaluates the command or its arguments.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ExecError {
+    @std.Json(rename: "_tag") tag: Option<str> = .None,
+    argv: Option<Vec<str>> = .None,
+    exit_code: Option<f64> = .None,
+    stdout: Option<str> = .None,
+    stderr: Option<str> = .None,
+}
+
+priv fn argv_text(argv: Vec<str>) -> str {
+    if argv.len() >= 2 && argv[argv.len()-2] == "-c" { return argv[argv.len()-1].clone() }
+    std.text.join(argv, " ")
+}
+
+priv fn shell_text(text: str) -> view str from { text } {
+    let .Ok(i) = try std.text.find(text, " -c ") else { return text }
+    if i == 0 { return text }
+    for c in text[..i].chars() { if ci.ecma_space(c) { return text } }
+    text[i+4..]
+}
+
+// One quote-state pass. Most commands stop at their first line break.
+// A quoted script can begin in the first eight lines. A generated runner's
+// final invocation takes precedence even if the prelude contains quotes.
+priv fn end_of_command(text: str) -> u64 {
+    let invocation = "\n__smithers_ci_step '\\''"
+    let call = std.text.find(text, invocation) ?? text.len()
+    let runner = call != text.len()
+    let quoted = if runner { '\'' } else { 0u8 }
+    let script = runner
+    let spanned = runner
+    let first = text.len()
+    let lines = 0u64
+    let i = if runner { call + invocation.len() - 4 } else { 0 }
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' && quoted != '\'' { i += 1 }
+        else if quoted != 0 {
+            if b == quoted { quoted = 0 }
+            else if b == '\n' && script { spanned = true }
+        } else if quote(b) {
+            quoted = b
+            script = script || (i >= 3 && text.byte(i-3) == '-' && text.byte(i-2) == 'c' && text.byte(i-1) == ' ')
+        } else if b == '\n' {
+            if spanned { return i }
+            if first == text.len() { first = i }
+            lines += 1
+            if lines >= 8 { break }
+        } else if b == ' ' && !spanned { script = false }
+        i += 1
+    }
+    if spanned && (quoted == 0 || runner) { return text.len() }
+    if first < text.len() { return first }
+    if quoted == 0 { return text.len() }
+    std.text.find(text, "\n") ?? text.len()
+}
+
+priv fn heading(text: str) -> Option<(u64, f64)> {
+    let marker = "command failed (exit "
+    if !text.starts_with(marker) { return .None }
+    let at = marker.len()
+    let negative = starts(text, at, "-")
+    if negative { at += 1 }
+    let end = digits_end(text, at)
+    if end == at || !starts(text, end, "): ") { return .None }
+    let value: f64 = 0.0
+    for i in at..end {
+        value = value * 10.0 + (text.byte(i) - '0').to_u64().to_f64()
+        if value > 9007199254740991.0 { break }
+    }
+    .Some((end+3, if negative { -value } else { value }))
+}
+
+priv fn observed_exit(code: f64) -> Option<i64> {
+    if !std.f64.is_finite(code) || code < 0.0 || code > 9007199254740991.0 || code.floor() != code { return .None }
+    .Some(code.to_i64())
+}
+
+priv fn failed_with(code: f64, stderr: str, stdout: str, command: str, table: SignalTable) -> PrintedFailure {
+    let exit = observed_exit(code)
+    let error = if termination(stderr) is .Some((signal, start, end)) {
+        if code < 0.0 { exit = .Some(signal_exit(signal, table)) }
+        reason_from("${stderr[..start]}${stderr[end..]}", stdout, exit)
+    } else { reason_from(stderr, stdout, exit) }
+    PrintedFailure { error: move error, command: .Some(command_line(command)), exit_code: exit }
+}
+
+pub fn printed_failure(printed: str, table: SignalTable = .Native) -> PrintedFailure {
+    let first = std.text.find(printed, "\n") ?? printed.len()
+    let raw = printed[..first]
+    if ci.ecma_trim(raw).starts_with("{") {
+        let envelope: Option<ExecError> = try ci.chain.decode_wire<ExecError>(raw)
+        // Decide by the decoded tag. A JSON slash or letter can be escaped
+        // and duplicate members can hide a tag from a string search.
+        let withheld = PrintedFailure { error: "unreadable execution failure" }
+        let .Some(error) = envelope else { return move withheld }
+        if error.tag == .Some("smithers-build/ExecError") {
+            if error.exit_code is .Some(code) && error.stderr is .Some(stderr) &&
+                error.stdout is .Some(stdout) && error.argv is .Some(argv) {
+                return failed_with(code, stderr, stdout, argv_text(argv), table)
+            }
+            return move withheld
+        }
+    }
+    let .Some((start, code)) = heading(printed) else {
+        return PrintedFailure { error: command_line(printed) }
+    }
+    let rest = printed[start..]
+    let end = end_of_command(rest)
+    let after = if end == rest.len() { end } else { end+1 }
+    failed_with(code, rest[after..], "", shell_text(rest[..end]), table)
+}

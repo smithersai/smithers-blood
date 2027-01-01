@@ -1,0 +1,190 @@
+namespace ci.replay.failures;
+
+// A match returns an exclusive byte offset. Zero means no match. These
+// scanners only recognize written values, never expand a variable or URL.
+
+priv fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn quote(b: u8) -> bool { b == '"' || b == '\'' }
+priv fn scheme(b: u8) -> bool { alnum(b) || b == '+' || b == '.' || b == '-' }
+
+priv fn descriptor(part: str) -> bool {
+    match part {
+        "FILE" | "PATH" | "NAME" | "LIMIT" | "URL" | "DIR" | "ID" | "TTL" | "COUNT" |
+        "SIZE" | "HEADER" | "ENV" | "VAR" | "LENGTH" | "TYPE" | "MAX" | "MIN" |
+        "ENABLED" | "REQUIRED" | "EXPIRY" | "TIMEOUT" | "PREFIX" | "SUFFIX" => true,
+        _ => false,
+    }
+}
+
+priv fn assignment_name(name: str) -> bool {
+    let is_upper = true
+    let is_lower = true
+    let parts = 0u64
+    let paired = false
+    let pair = false
+    let secret = false
+    let final = ""
+    for part in name.split("_") {
+        if part.is_empty() { return false }
+        for b in std.bytes.of_str(part) {
+            if lower(b) { is_upper = false }
+            if upper(b) { is_lower = false }
+        }
+        pair = (part == "KEY" || part == "key") && paired
+        paired = match part {
+            "PRIVATE" | "SECRET" | "SIGNING" | "ENCRYPTION" | "DEPLOY" | "SSH" | "API" | "ACCESS" | "api" => true,
+            _ => false,
+        }
+        if pair || (match part {
+            "TOKEN" | "SECRET" | "PASSWORD" | "PASSWD" | "PASSPHRASE" | "PGPASSWORD" |
+            "APIKEY" | "CREDENTIAL" | "CREDENTIALS" => true,
+            _ => false,
+        }) { secret = true }
+        parts += 1
+        final = part.clone()
+    }
+    if is_upper {
+        if parts > 1 && (final == "PASS" || final == "PWD" || final == "AUTH") { return true }
+        return secret && !descriptor(final)
+    }
+    if !is_lower { return false }
+    match final {
+        "token" | "secret" | "password" | "passwd" | "passphrase" | "apikey" => true,
+        "key" => pair && paired_api(name),
+        _ => false,
+    }
+}
+
+priv fn paired_api(name: str) -> bool { name == "api_key" || name.ends_with("_api_key") }
+
+priv fn assignment_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && word(text.byte(i)) { i += 1 }
+    if i + 1 >= text.len() || text.byte(i) != '=' || !assignment_name(text[start..i]) { return 0 }
+    i += 1
+    let opening = text.byte(i)
+    if quote(opening) {
+        i += 1
+        if i >= text.len() || text.byte(i) == opening || text.byte(i) == '$' { return 0 }
+        while i < text.len() {
+            if text.byte(i) == opening { return i + 1 }
+            if opening == '"' && text.byte(i) == '\\' && i + 1 < text.len() { i += 1 }
+            i += std.text.decode_char(text, i).len
+        }
+        return i
+    }
+    let value = i
+    while i < text.len() {
+        let b = text.byte(i)
+        if space_at(text, i) || quote(b) || b == ';' || b == '&' || b == '|' || b == '$' { break }
+        i += std.text.decode_char(text, i).len
+    }
+    if i > value { i } else { 0 }
+}
+
+priv fn url_end(text: str, start: u64) -> u64 {
+    if start > 0 && scheme(text.byte(start-1)) { return 0 }
+    let at = start + 1
+    while at < text.len() && scheme(text.byte(at)) && !upper(text.byte(at)) { at += 1 }
+    if !starts(text, at, "://") { return 0 }
+    at += 3
+    let user = at
+    let password = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        if quote(b) || b == '/' || space_at(text, at) { return 0 }
+        if b == '@' { return if password != 0 && at > password { at + 1 } else { 0 } }
+        if b == ':' && password == 0 {
+            if at == user || at + 1 >= text.len() || text.byte(at+1) == '$' { return 0 }
+            password = at + 1
+        }
+        at += std.text.decode_char(text, at).len
+    }
+    0
+}
+
+priv fn plain_end(text: str, start: u64) -> u64 {
+    if start >= text.len() || text.byte(start) == '$' { return 0 }
+    let i = start
+    while i < text.len() && !quote(text.byte(i)) && !space_at(text, i) {
+        i += std.text.decode_char(text, i).len
+    }
+    if i > start { i } else { 0 }
+}
+
+priv fn header_end(text: str, start: u64) -> u64 {
+    if starts(text, start, "Authorization:") || starts(text, start, "authorization:") {
+        let at = skip_space(text, start + 14)
+        for kind in ["Bearer", "Basic", "token"] {
+            if starts(text, at, kind) && space_at(text, at + kind.len()) {
+                return plain_end(text, skip_space(text, at + kind.len()))
+            }
+        }
+    }
+    let name = "x-api-key:"
+    if start + name.len() <= text.len() {
+        for i in 0..name.len() {
+            if std.text.ascii_lower(text.byte(start+i)) != name.byte(i) { return 0 }
+        }
+        return plain_end(text, skip_space(text, start + name.len()))
+    }
+    0
+}
+
+priv fn flag_end(text: str, start: u64) -> u64 {
+    for flag in ["--password", "--passwd", "--token", "--api-key"] {
+        if !starts(text, start, flag) { continue }
+        let i = start + flag.len()
+        if i >= text.len() || (text.byte(i) != '=' && text.byte(i) != ' ') { continue }
+        i += 1
+        if i < text.len() && quote(text.byte(i)) { i += 1 }
+        if i < text.len() && text.byte(i) != '-' { return plain_end(text, i) }
+    }
+    0
+}
+
+priv fn tool_at(text: str, i: u64, curl: bool) -> u64 {
+    if !before_word(text, i) { return 0 }
+    if curl {
+        if starts(text, i, "curl") && after_word(text, i+4) { return 4 }
+    } else {
+        if starts(text, i, "mysql") && after_word(text, i+5) { return 5 }
+        if starts(text, i, "mysqldump") && after_word(text, i+9) { return 9 }
+    }
+    0
+}
+
+priv fn user_flag(text: str, at: u64) -> u64 {
+    let i = if starts(text, at, "--user") { at + 6 } else if starts(text, at, "-u") { at + 2 } else { return 0 }
+    if i >= text.len() || (text.byte(i) != ' ' && text.byte(i) != '=') { return 0 }
+    i += 1
+    if i < text.len() && quote(text.byte(i)) { i += 1 }
+    let start = i
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ':' && i > start { return plain_end(text, i+1) }
+        if b == '$' || b == ':' || quote(b) || space_at(text, i) { return 0 }
+        i += std.text.decode_char(text, i).len
+    }
+    0
+}
+
+priv fn tool_end(text: str, start: u64, curl: bool) -> u64 {
+    let size = tool_at(text, start, curl)
+    if size == 0 { return 0 }
+    let i = start + size
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '|' || b == ';' || b == '&' || tool_at(text, i, curl) != 0 { break }
+        let p = std.text.decode_char(text, i)
+        i += p.len
+        if ci.ecma_space(p.c) {
+            let end = if curl { user_flag(text, i) }
+                else if starts(text, i, "-p") { plain_end(text, i+2) } else { 0 }
+            if end > 0 { return end }
+        }
+        if b == '\n' { break }
+    }
+    0
+}

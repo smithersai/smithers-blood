@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [Replay diagnostics](packages/ci/REPLAY.md) | Step output, printed failures, replay history and no-progress explanations | Pure Blood projections plus a bounded, offline CLI. Inputs and results remain local. |
 | [CI lifecycle](packages/ci/chain/LIFECYCLE.md) | Four independent Stage 7 tables and a deterministic event scheduler | 356 model observations, six mutations, CLI selections and trace witnesses. |
 | [CI replay timing](packages/ci/report/TIMING.md) | Project observed and comparable timings separately, check coverage and counts on every commit, and recompute cache reuse advice | Evaluates v1 reports. Does not run jobs, disable checks or change CI settings |
 | [Signed CI hosts](packages/ci/execution/host/SIGNING.md) | Apply the configured issuer policy at measurement, replay, projection and audit. Test a real file comparison across process restarts | Stage 7 draft. Trusted host code supplies keys, allowed issuers and engine isolation. The stock CLI uses the legacy policy |

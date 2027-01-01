@@ -1,0 +1,150 @@
+namespace ci.replay.failures;
+
+priv fn digits_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && digit(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn digits(text: str) -> bool { !text.is_empty() && digits_end(text, 0) == text.len() }
+
+priv fn number_end(text: str) -> u64 {
+    let sign = if text.starts_with("-") { 1u64 } else { 0 }
+    let end = digits_end(text, sign)
+    if end == sign { 0 } else { end }
+}
+
+priv fn whole(text: str, i: u64, term: str) -> bool {
+    starts(text, i, term) && after_word(text, i + term.len())
+}
+
+priv fn ends_as_type(token: str, suffix: str) -> bool {
+    token.len() > suffix.len() && token.ends_with(suffix) && alpha(token.byte(token.len()-suffix.len()-1))
+}
+
+priv fn error_word(text: str, start: u64, end: u64) -> bool {
+    let token = text[start..end]
+    match token {
+        "error" | "errors" | "fail" | "fails" | "failed" | "failing" | "failure" | "failures" |
+        "fatal" | "panic" | "panicked" | "exception" | "exceptions" | "refused" | "denied" |
+        "cannot" | "couldnot" | "unable" | "invalid" | "missing" | "abort" | "aborted" => true,
+        "can" => whole(text, start, "can't"),
+        "could" => whole(text, start, "could not") || whole(text, start, "could n't"),
+        "couldn" => whole(text, start, "couldn't"),
+        "not" => whole(text, start, "not found"),
+        "no" => whole(text, start, "no such"),
+        "timed" => whole(text, start, "timed out"),
+        "err" => end < text.len() && text.byte(end) == '!',
+        _ => ends_as_type(token, "error") || ends_as_type(token, "exception") ||
+            (token.starts_with("err_") && token.len() > 4) ||
+            (token.starts_with("e") && (token.len() == 4 || token.len() == 5) && digits(token[1..])),
+    }
+}
+
+// The producer uses ASCII word boundaries, including underscore. Scanning
+// whole words keeps "error_log" and "failedTests" out of the diagnostics.
+priv fn reports_error(line: str) -> bool {
+    let text = std.text.ascii_lower_str(line)
+    let i = 0u64
+    while i < text.len() {
+        if !word(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && word(text.byte(i)) { i += 1 }
+        if error_word(text, start, i) { return true }
+    }
+    false
+}
+
+priv fn echo(line: str) -> bool {
+    line.starts_with("> ") || line.starts_with("$$ ") ||
+        (line.starts_with("yarn run v") && line.len() > 10 && digit(line.byte(10)))
+}
+
+priv fn manager_account(line: str) -> bool {
+    let i = if line.starts_with("[") { 1u64 } else { 0 }
+    for tag in ["ELIFECYCLE", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL"] {
+        if starts(line, i, tag) {
+            let end = i + tag.len()
+            if starts(line, end, "]") { end += 1 }
+            if space_at(line, end) { return true }
+        }
+    }
+    if line.starts_with("info Visit https://yarnpkg.com/") { return true }
+    let yarn = "error Command failed with exit code "
+    if line.starts_with(yarn) {
+        let tail = line[yarn.len()..]
+        let n = number_end(tail)
+        return n > 0 && (n == tail.len() || tail[n..] == ".")
+    }
+    let bun = "error: script \""
+    if line.starts_with(bun) {
+        let at = bun.len()
+        let .Ok(close) = try std.text.find(line[at..], "\"") else { return false }
+        let suffix = "\" exited with code "
+        let end = at + close
+        return starts(line, end, suffix) && number_end(line[end + suffix.len()..]) > 0
+    }
+    false
+}
+
+priv fn stack_frame(line: str) -> bool {
+    if line.starts_with("at") && space_at(line, 2) { return true }
+    if !line.starts_with("File \"") { return false }
+    let .Ok(close) = try std.text.find(line[6..], "\"") else { return false }
+    let prefix = "\", line "
+    let end = 6 + close + prefix.len()
+    starts(line, 6 + close, prefix) && end < line.len() && digit(line.byte(end))
+}
+
+// Strip the manager's level word only for classification. The selected
+// message retains its original spelling and spacing.
+priv fn reports(line: str) -> bool {
+    if echo(line) || manager_account(line) || stack_frame(line) || progress(line) { return false }
+    for prefix in ["npm error", "yarn error", "npm ERR!", "yarn ERR!"] {
+        if !line.starts_with(prefix) { continue }
+        let start = prefix.len()
+        if starts(line, start, " ") {
+            for field in ["Lifecycle script", "code", "path", "workspace", "location", "command", "errno", "signal"] {
+                if whole(line, start+1, field) { return false }
+            }
+            if digits_end(line, start+1) == start+4 { start += 4 }
+        }
+        return reports_error(line[start..])
+    }
+    reports_error(line)
+}
+
+// A child status is actionable by itself but never takes precedence
+// over another diagnostic from the child.
+priv fn child_status(line: str) -> bool {
+    let hook = "===> Hook for "
+    let failed = " failed!"
+    if line.starts_with(hook) && line.ends_with(failed) && line.len() > hook.len() + failed.len() {
+        for b in std.bytes.of_str(line[hook.len()..line.len()-failed.len()]) {
+            if !word(b) && b != '-' { return false }
+        }
+        return true
+    }
+    if line.starts_with("make") {
+        let at = 4u64
+        if starts(line, at, "[") {
+            let end = digits_end(line, at+1)
+            if end == at+1 || !starts(line, end, "]") { return false }
+            at = end+1
+        }
+        let head = ": *** ["
+        if !starts(line, at, head) { return false }
+        let tail = "] Error "
+        let .Ok(end) = try std.text.rfind(line, tail) else { return false }
+        return end > at + head.len() && digits(line[end+tail.len()..])
+    }
+    if line.starts_with("Script ") {
+        let marker = " handling the "
+        let suffix = " event returned with error code "
+        let .Ok(start) = try std.text.rfind(line, marker) else { return false }
+        let .Ok(end) = try std.text.rfind(line, suffix) else { return false }
+        return start > 7 && start + marker.len() < end && !line[start+marker.len()..end].contains(" ") &&
+            digits(line[end+suffix.len()..])
+    }
+    false
+}

@@ -10,6 +10,8 @@ For an isolated recheck, the [runner](execution/runner/README.md) allocates priv
 
 For a recorded Smithers replay, use [`smithers-ci replay timing --text`](report/TIMING.md) to check whether the baseline and normal modes ran comparable work. Incomplete coverage still shows observed times. It cannot justify a speedup claim.
 
+To explain one failure from saved streams or a build transcript, use [`smithers-ci replay reason`](REPLAY.md). It emits one JSON diagnostic without running the recorded command.
+
 ## Follow one check
 
 The [real comparison test](execution/explicit/src/engine_tests.blood) creates two commits in a private fixture. A native tool compares two files at the first commit. The verifier accepts the proof. The next commit changes one file. Its failure opens an incident and leaves the safe head on the original commit. The [speculative test](execution/explicit/src/audit_tests.blood) exercises the same tools without moving a head or starting a repair. The [measurement view](local/README.md#show-actual-attempts) keeps the audit result separate from the proof that established the safe head.
