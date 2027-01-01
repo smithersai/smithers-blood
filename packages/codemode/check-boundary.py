@@ -47,14 +47,18 @@ def main(binary):
         (root / "provider.mjs").write_text(STUB, encoding="utf-8")
         first = {"file": "pkg/雪\n🙂.test.ts", "project": "pkg", "distance": 0, "score": 1, "reason": "edited", "run": True}
         omitted = {"file": "hidden.ts", "project": ".", "distance": -1, "score": 0, "reason": "predicted-skip", "run": False}
-        report = {"commit": "abc", "base": "base", "total": 2, "selected": 1, "decisions": [first, omitted], "extra": "hidden"}
+        report = {"commit": "abc", "base": "base", "total": 2, "selected": 1,
+                  "decisions": [first, {**omitted, "private": "not a row field"}],
+                  "extra": "hidden", "excluded": [{"file": "never exposed"}], "include_excluded": True}
         plan.write_text(json.dumps(report), encoding="utf-8")
 
-        def check(title, code, exit_code, expected=None, error=b"invalid or oversized response"):
+        def check(title, code, exit_code, expected=None, error=b"invalid or oversized response", *, include=False):
             nonlocal cases
             cases += 1
-            p = subprocess.run([cli, "codemode", "--report", plan, "--runtime", root, "--code", code],
-                               cwd=root, capture_output=True, check=False, timeout=15)
+            args = [cli, "codemode", "--report", plan, "--runtime", root, "--code", code]
+            if include:
+                args.append("--include-excluded")
+            p = subprocess.run(args, cwd=root, capture_output=True, check=False, timeout=15)
             if p.returncode != exit_code or (exit_code == 2 and (p.stdout or error not in p.stderr)):
                 failures.append((title, p.returncode, p.stdout[:100], p.stderr[:100]))
             elif exit_code != 2:
@@ -64,6 +68,10 @@ def main(binary):
 
         check("selected fields only", "projection", 0, {"commit": "abc", "base": "base", "total": 2,
               "selected": [{k: v for k, v in first.items() if k != "run"}]})
+        check("explicit projection keeps only permitted decision fields", "projection", 0,
+              {"commit": "abc", "base": "base", "total": 2,
+               "selected": [{k: v for k, v in first.items() if k != "run"}],
+               "excluded": [{k: v for k, v in omitted.items() if k != "run"}]}, include=True)
         check("provider exit wins over stdout", "crash", 2, error=b"unavailable")
         check("chunked utf8", "chunks", 0, "A雪☀️🙂")
         check("invalid provider bytes", "binary", 2)

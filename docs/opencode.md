@@ -38,7 +38,16 @@ The [deterministic utility build](../packages/build-cli) runs one isolated Bun p
 | Deliberate regression | 1 | 7 | 61 passed, 2 failed |
 | Restored | 0 | 8 | 63 passed |
 
-The [Code Mode adapter](../packages/codemode) lets callers inspect CI selection reports through Anomaly’s provider or an injected Blood service. Its projection exposes the summary and selected files only.
+The [Code Mode adapter](../packages/codemode) lets callers inspect CI selection reports through Anomaly’s provider or an injected Blood service. By default the host sends the summary and selected rows. Use `tools.ci.explain({file})` with an exact repository-relative path to inspect the score, reason and decision. Both an excluded path and an unknown path return `null`. To reveal excluded paths for one query, opt in at the CLI.
+
+```sh
+smithers-ci codemode --report plan.json --include-excluded --code '
+  const [row] = await tools.ci.excluded({limit: 1})
+  return row ? await tools.ci.explain({file: row.file}) : null
+'
+```
+
+The answer describes the saved plan. It cannot rescore a file, run tests or issue a factory proof.
 
 ## Read a decision
 

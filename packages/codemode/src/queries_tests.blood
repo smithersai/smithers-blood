@@ -1,0 +1,101 @@
+namespace codemode;
+
+priv const decisions: str = r#"{
+    "commit":"new", "base":"old", "selected":3, "total":5,
+    "include_excluded":true, "excluded":[{"file":"untrusted"}],
+    "decisions":[
+        {"file":"pkg/e\u0301.test.ts","project":"pkg","distance":-1,"score":0.1,"reason":"predicted-skip","run":false,"private":"untrusted"},
+        {"file":"pkg/edited.ts","project":"pkg","distance":0,"score":0.3,"reason":"edited","run":true},
+        {"file":"pkg/雪\n🙂.ts","project":"pkg","distance":2,"score":0.2,"reason":"predicted-skip","run":false},
+        {"file":"pkg/required.ts","project":"pkg","distance":-1,"score":0.1,"reason":"mandatory","run":true},
+        {"file":"flagged.ts","project":".","distance":2,"score":0.8,"reason":"flagged","run":true}
+    ]
+}"#
+
+// A pure alternate provider interprets its input as an exact lookup key.
+// Host projection is decided before dispatch, independently of this layer.
+priv layer Runtime.Lookup: Runtime {
+    fn execute(request: Request) -> str fails { Error } {
+        let report = request.report
+        if std.json.encode(report).contains("untrusted") { fail Error.InvalidReport }
+        let answer = explain(report, request.code)
+        let out = std.json.Writer.new()
+        out.begin_object()
+        out.field_bool("ok", true)
+        out.field("value", answer)
+        out.field_raw("toolCalls", r#"[{"name":"ci.explain"}]"#) catch {
+            std.json.Bad { .. } => fail Error.InvalidResponse,
+        }
+        out.end_object()
+        out.finish()
+    }
+}
+
+test "the host alone grants excluded decisions to the injected runtime" {
+    provide { Runtime.Lookup } {
+        let absent = query(decisions, "unknown")?
+        assert absent.ok && absent.json.contains(r#""value":null"#)
+        for file in ["pkg/e\u{301}.test.ts", "pkg/雪\n🙂.ts", "untrusted"] {
+            assert query(decisions, file)?.json == absent.json
+        }
+        let result = query(decisions, "pkg/e\u{301}.test.ts", true)?
+        assert result.ok && result.json.contains(r#""reason":"predicted-skip","run":false"#)
+        for file in ["pkg/é.test.ts", "pkg/E\u{301}.test.ts", "./pkg/e\u{301}.test.ts", "untrusted"] {
+            assert query(decisions, file, true)?.json == absent.json
+        }
+        for file in ["pkg/edited.ts", "pkg/required.ts", "flagged.ts"] {
+            let normal = query(decisions, file)?
+            assert normal.ok && normal.json.contains(r#""run":true"#)
+            assert query(decisions, file, true)?.json == normal.json
+        }
+    }
+}
+
+test "selection pages preserve order, exact reasons and the distinction between hidden and empty" {
+    let limited = project_plan(decisions, false)?
+    assert !std.json.encode(limited).contains("excluded")
+    assert (try excluded(limited)) is .Err(.ExcludedUnavailable)
+    let report = project_plan(decisions, true)?
+    let visible = selected(report)?
+    assert visible.len() == 3
+    assert visible[0].reason == "edited" && visible[1].reason == "mandatory" && visible[2].reason == "flagged"
+    let hidden = excluded(report)?
+    assert hidden.len() == 2 && hidden[0].file == "pkg/e\u{301}.test.ts" && hidden[1].file == "pkg/雪\n🙂.ts"
+    assert excluded(report, 1, 1)?[0].file == hidden[1].file
+    assert explain(report, hidden[1].file) is .Some(item) && item.distance == 2 && !item.run && item.reason == "predicted-skip"
+    let empty = project_plan(r#"{"commit":"new","base":"old","total":0,"selected":0,"decisions":[]}"#, true)?
+    assert std.json.encode(empty).contains(r#""excluded":[]"#)
+    assert selected(empty)?.is_empty() && excluded(empty)?.is_empty()
+}
+
+test "read-only pages default to fifty and reject unsafe offsets and unbounded limits" {
+    let rows: Vec<Decision> = []
+    for i in 0u64..233 {
+        rows.push(Decision {
+            file: "pkg/$i.ts", project: "pkg", distance: -1, score: 0.1, reason: "predicted-skip", run: false,
+        })
+    }
+    let plan = Plan { commit: "one", base: "zero", total: rows.len(), selected: 0, decisions: move rows }
+    let report = project_plan(std.json.encode(plan), true)?
+    assert excluded(report)?.len() == 50 && selected(report)?.is_empty()
+    for start in [0u64, 1, 99, 100, 200, 231, 233, 9007199254740991] {
+        let rows = excluded(report, start, 100)?
+        let available = if start < 233 { 233 - start } else { 0 }
+        assert rows.len() == std.num.min(available, 100)
+        for index in 0u64..rows.len() {
+            assert rows[index].file == "pkg/${start + index}.ts"
+        }
+    }
+    assert (try excluded(report, 0, 101)) is .Err(.InvalidPage)
+    assert (try selected(report, 0, 0)) is .Err(.InvalidPage)
+    assert (try excluded(report, 9007199254740992)) is .Err(.InvalidPage)
+}
+
+test "only an explicit non-repeated host flag expands the CLI projection" {
+    let normal = parse(["codemode", "--code", "--include-excluded", "--report", "plan"])?
+    assert !normal.include_excluded
+    let expanded = parse(["codemode", "--include-excluded", "--code", "query", "--report", "plan"])?
+    assert expanded.include_excluded
+    let repeated: Vec<str> = ["codemode", "--include-excluded", "--report", "plan", "--code", "q", "--include-excluded"]
+    assert (try parse(repeated)) is .Err(.Usage)
+}

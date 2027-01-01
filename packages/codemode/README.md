@@ -14,7 +14,7 @@ python3 packages/codemode/check-provider.py /absolute/path/to/smithers-ci "$runt
 python3 packages/codemode/check-boundary.py /absolute/path/to/smithers-ci
 ```
 
-The boundary test uses a temporary transport that treats the program as data. It checks exact byte limits, invalid Unicode, projection and error exits. The provider smoke test prints `Code Mode passed 6 provider checks`. It uses a temporary two-test report and checks explicit failure when the provider is missing. No dependencies are installed by the CLI. Run the same test with the combined Smithers Blood binary if using that entry point.
+The boundary test uses a temporary transport that treats the program as data. It checks exact byte limits, invalid Unicode, projection and error exits. The provider smoke test runs the installed interpreter on temporary plans and checks the missing-provider failure. To compare every page and a lookup per page against a real OpenCode report, pass its path as a third argument to `check-provider.py`. No dependencies are installed by the CLI. Run the same test with the combined Smithers Blood binary if using that entry point.
 
 ## Query a plan
 
@@ -28,7 +28,33 @@ smithers-ci codemode --runtime "$runtime" --report plan.json \
   --code 'const rows = await tools.ci.selected({offset: 0, limit: 20}); return rows.map(r => r.file)'
 ```
 
-`summary` returns the commit, base, total test count and selected count. `selected` returns only selected rows with file, project, distance, score and reason. The offset starts at zero and the limit defaults to 50, with a maximum of 100. The guest receives neither the report path nor the skipped rows. It has no filesystem, network, shell or CI mutation tool.
+Look up a repository-relative test path with the exact spelling recorded in the plan.
+
+```sh
+smithers-ci codemode --runtime "$runtime" --report plan.json \
+  --code 'return await tools.ci.explain({file: "packages/core/test/plugin/warming.test.ts"})'
+```
+
+By default the host sends only selected rows to the provider. An unknown path and an excluded path both return `null`. To make excluded paths visible to this invocation, pass `--include-excluded` on the command line.
+
+```sh
+smithers-ci codemode --runtime "$runtime" --report plan.json --include-excluded \
+  --code 'return await tools.ci.explain({file: "packages/ai/test/adapter.test.ts"})'
+
+smithers-ci codemode --runtime "$runtime" --report plan.json --include-excluded \
+  --code 'return await tools.ci.excluded({offset: 0, limit: 20})'
+```
+
+| Tool | Result |
+| --- | --- |
+| `ci.summary({})` | Commit, base, total test count and selected count |
+| `ci.selected({offset, limit})` | Selected rows in report order |
+| `ci.explain({file})` | One visible row with its recorded `run` decision, or `null` |
+| `ci.excluded({offset, limit})` | Excluded rows in report order, available only with the host flag |
+
+Each row includes `file`, `project`, `distance`, `score` and `reason`. The reasons come directly from the plan. Selected rows have `edited`, `mandatory` or `flagged`. Excluded rows have `predicted-skip`. The decision describes selection and says nothing about a test outcome. Lookups preserve case, whitespace and Unicode spelling. Both page tools start at offset zero and default to 50 rows. Supply an integer limit from 1 through 100. An offset past the last row returns an empty array.
+
+A program cannot expand the host projection. The guest receives no report path and has no filesystem, network, shell or CI mutation tool.
 
 The report must be a regular UTF-8 file up to 16 MiB, with unique test file names and consistent counts. File names are relative paths inside the declared project. Keep Unicode, whitespace and line breaks in names as supplied by Git. Repeated plan or decision keys, unpaired surrogates, NUL in paths and inconsistent decisions are rejected before the provider runs. Only edited tests have distance zero. Edited, mandatory and flagged rows must run. Predicted skips must have `run: false`.
 
@@ -38,4 +64,8 @@ Success writes the Code Mode JSON result and exits 0. Guest failures write the d
 
 ## Supply another provider
 
-Implement the Blood `codemode.Runtime` service in a layer and provide it around `codemode.query(report_json, source)`. Its `execute(request)` receives typed `code` and `report` fields. Return a single JSON document with a boolean `ok`, `toolCalls` array and either `value` or a diagnostic `error` containing `kind`. A successful `value` may be JSON null. Tool calls need a nonempty `name`. Optional `logs` and diagnostic `suggestions` contain strings. Each warning is a diagnostic. `truncated` is a boolean. Send valid UTF-8 and unique keys on the envelope, calls, diagnostics and locations. The CLI preserves the original result bytes, including provider extensions, and adds a final newline. Return a typed transport failure if the provider is unavailable. The CLI never switches providers on error. See the injected layer in `src/runtime_tests.blood` for a provider that requires no host effects.
+Implement the Blood `codemode.Runtime` service in a layer and provide it around `codemode.query(report_json, source)`. Its `execute(request)` receives typed `code` and `report` fields. Existing two-argument calls omit excluded rows. A host can call `codemode.query(report_json, source, true)` to supply `report.excluded`. The field is absent on the default wire and an empty array on authorized plans without exclusions.
+
+Use the pure helpers `codemode.selected(report)`, `codemode.excluded(report, offset, limit)` and `codemode.explain(report, file)` for the same lookup and paging behavior. Unavailable exclusions fail with `QueryError.ExcludedUnavailable`. Invalid pages fail with `QueryError.InvalidPage`. See the [injected lookup tests](src/queries_tests.blood).
+
+Return a single JSON document with a boolean `ok`, `toolCalls` array and either `value` or a diagnostic `error` containing `kind`. A successful `value` may be JSON null. Tool calls need a nonempty `name`. Optional `logs` and diagnostic `suggestions` contain strings. Each warning is a diagnostic. `truncated` is a boolean. Send valid UTF-8 and unique keys on the envelope, calls, diagnostics and locations. The CLI preserves the original result bytes, including provider extensions, and adds a final newline. Return a typed transport failure if the provider is unavailable. The CLI never switches providers on error. See the injected layer in `src/runtime_tests.blood` for a provider that requires no host effects.

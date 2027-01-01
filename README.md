@@ -76,6 +76,8 @@ From the OpenCode checkout, inspect the selected paths with a read-only query.
 "$BLOODY_CI" codemode --report ../plan.json --code 'return (await tools.ci.selected({})).map(x => x.file)'
 ```
 
+Use `tools.ci.explain({file})` to look up the recorded reason and score for one test. The host keeps skipped files private by default. Pass [`--include-excluded`](docs/opencode.md) to enable `tools.ci.excluded({offset, limit})` and explanations for skipped files. Refresh `provider.mjs` when upgrading an existing installation.
+
 Applications can provide a different [Blood Runtime layer](packages/codemode/src/runtime_tests.blood). Provider failure is explicit. The existing hyphenated `code-mode` command runs the separate Blood and gVisor protocol.
 
 ## Replay the deterministic build
