@@ -392,15 +392,22 @@ pub fn run(request: RunRequest) -> RunResult
         smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
     let payload = if request.payload.is_empty() { "" } else { canonical_value(request.payload)? }
-    let prepared = prepare_at_depth(request.definition, request.run_id, payload, 0)?
-    let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
-        definition: request.definition.clone(), payload: move payload }
-    let record = if request.resume_existing || request.recovery.is_some() {
+    let prior: Option<smithers.run_store.RunDocument> = if request.resume_existing || request.recovery.is_some() {
         let .Some(existing) = smithers.run_store.RunStore.document(request.run_id)? else {
             fail smithers.run_store.RunStoreError.NotFoundRow
         }
-        existing
-    } else { load_or_create(request.run_id, state, .None)? }
+        if request.resume_existing && request.recovery.is_none() && cancel_before_dispatch(existing.metadata) {
+            return cancel_saved(request, existing, payload)?
+        }
+        .Some(move existing)
+    } else { .None }
+    let prepared = prepare_at_depth(request.definition, request.run_id, payload, 0)?
+    let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
+        definition: request.definition.clone(), payload: move payload }
+    let record = match move prior {
+        .Some(existing) => move existing,
+        .None => load_or_create(request.run_id, state, .None)?,
+    }
     if request.recovery is .Some(expected) &&
         (record.metadata.status != expected.status || record.metadata.owner != expected.owner ||
             record.metadata.heartbeat_at_ms != expected.heartbeat_at_ms) { fail WorkflowError.Busy }
@@ -443,12 +450,17 @@ priv fn drive_owned(request: RunRequest, state: RunState, move prepared: Prepare
         smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait,
         ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    verify_owned(request, original)?
+    drive(request, state, move prepared)?
+}
+
+priv fn verify_owned(request: RunRequest, original: str) needs { smithers.run_store.RunStore }
+    fails { WorkflowError, smithers.run_store.RunStoreError } {
     let .Some(owned) = smithers.run_store.RunStore.document(request.run_id)? else { fail WorkflowError.FenceLost }
     if owned.metadata.owner != .Some(request.owner.clone()) || owned.metadata.status != "running" {
         fail WorkflowError.FenceLost
     }
     if owned.state != original { fail WorkflowError.PlanChanged }
-    drive(request, state, move prepared)?
 }
 
 priv fn release_failed_drive(request: RunRequest, quarantine: bool) needs { smithers.run_store.RunStore }
@@ -520,6 +532,16 @@ priv fn restored_value(id: str, row: smithers.run_store.Attempt, replayable: boo
     .Some(StepValue { id: id.clone(), value: bounded_result(id, row.outcome, remaining)? })
 }
 
+priv fn cancelled_attempt(move id: smithers.run_store.AttemptId, retry: bool) -> Option<smithers.run_store.Attempt>
+    needs { smithers.run_store.AttemptStore } fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    if retry {
+        let .Some(history) = smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? else { return .None }
+        if history.earliest_attempt == 0 { fail WorkflowError.PersistenceFailed }
+        id.attempt = history.latest
+    }
+    smithers.run_store.AttemptStore.get(id)?
+}
+
 /// Cancellation may be the first observation of a new worker. Read the
 /// durable successes the normal dispatcher has not replayed yet. Do not
 /// admit an attempt, invoke an action, or consume a pending wait here.
@@ -532,13 +554,7 @@ priv fn restore_cancelled(request: RunRequest, prepared: Prepared, slots: Vec<Op
         if slots[index].is_some() || system_action(step.action) { continue }
         let declaration = prepared.declarations[index]
         let binding = bind_attempt(request.run_id, request.owner, step, declaration, prepared.key_origins)?
-        let id = binding.id
-        if step.retry.is_some() {
-            let .Some(history) = smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? else { continue }
-            if history.earliest_attempt == 0 { fail WorkflowError.PersistenceFailed }
-            id.attempt = history.latest
-        }
-        let .Some(row) = smithers.run_store.AttemptStore.get(id)? else { continue }
+        let .Some(row) = cancelled_attempt(move binding.id, step.retry.is_some())? else { continue }
         let .Some(artifact) = restored_value(step.node.id, row, declaration.replayable, remaining)? else { continue }
         remaining -= std.json.encode(artifact).len()
         outputs.push(move artifact)
@@ -678,11 +694,9 @@ priv fn attempt_key(origin: str, step: Step, tier: str) -> str needs { smithers.
     } catch { _ => fail WorkflowError.InvalidDefinition }
 }
 
-priv fn bind_attempt(run_id: str, owner: smithers.run_store.Owner, step: Step, declaration: ActionDeclaration,
-    origins: Vec<str>) -> AttemptBinding
+priv fn selected_attempt_key(run_id: str, step: Step, tier: str, origins: Vec<str>) -> str
     needs { smithers.keys.Digest, smithers.run_store.AttemptStore }
     fails { WorkflowError, smithers.run_store.AttemptStoreError } {
-    let tier = if declaration.replayable { "compensable" } else { "irreversible" }
     let key = attempt_key(run_id, step, tier)?
     // Provenance tells us what to probe. Only attempts this run actually
     // holds can select an inherited key. Parent tables are never consulted.
@@ -695,6 +709,15 @@ priv fn bind_attempt(run_id: str, owner: smithers.run_store.Owner, step: Step, d
             }
         }
     }
+    move key
+}
+
+priv fn bind_attempt(run_id: str, owner: smithers.run_store.Owner, step: Step, declaration: ActionDeclaration,
+    origins: Vec<str>) -> AttemptBinding
+    needs { smithers.keys.Digest, smithers.run_store.AttemptStore }
+    fails { WorkflowError, smithers.run_store.AttemptStoreError } {
+    let tier = if declaration.replayable { "compensable" } else { "irreversible" }
+    let key = selected_attempt_key(run_id, step, tier, origins)?
     let id = smithers.run_store.AttemptId { run_id: run_id.clone(), step_key_digest: move key, attempt: 1 }
     let admission = smithers.run_store.AttemptStart { owner: owner.clone(), source_id: "blood-workflow",
         lineage_id: run_id.clone(), cache_key: .None, tier: move tier, effect_kind: declaration.effect_kind.clone() }

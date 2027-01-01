@@ -102,6 +102,35 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-catch-") as scratch:
     ]}
     assert children("success") == [(success_child, "completed")]
 
+    # System actions persist their public typed error directly. A catch
+    # binds that same error as recovery input, even after reopening the DB.
+    for name, tag, protected_step in (
+        ("review-catch", "@smthrs/flow/HumanTaskFailed", step("ask", "system/human-task", {
+            "name": "change", "kind": "confirm", "prompt": "Continue?", "maxAttempts": 1,
+        })),
+        ("timer-catch", "@smthrs/flow/SleepRequestInvalid",
+         step("timer", "system/sleep", {"millis": 9007199254740991})),
+    ):
+        request = plan(name, protected_step, tag=tag)
+        child = call(drive, request)["waitingToken"]
+        if name == "review-catch":
+            pending = run_id(child)
+            reply = call([binary, "human-task", "answer", "--state", db, "--principal", "reviewer", "--json"],
+                         {"token": pending["waitingToken"], "value": "not a boolean"})
+            assert reply["_tag"] == "Completed"
+        failure = run_id(child)
+        assert failure["status"] == "failed" and failure["cause"]["_tag"] == tag, failure
+        assert failure["cause"]["code"] == ("rejected" if name == "review-catch" else "invalid_deadline")
+        next_arm = run_id(name)
+        assert next_arm["status"] == "suspended", next_arm
+        recovery = next_arm["waitingToken"]
+        values = [{"id": "error", "value": failure["cause"]}]
+        assert run_id(recovery) == {"status": "completed", "outputs": values}
+        recovered = {"status": "completed", "outputs": [{"id": "recover", "value": values}]}
+        assert run_id(name) == call(drive, request) == recovered
+        assert run_id(child) == failure
+        assert set(children(name)) == {(child, "failed"), (recovery, "completed")}
+
     mismatched = plan("mismatched", step("wrong", "fail"), tag="OtherFailure")
     unmatched_child = call(drive, mismatched)["waitingToken"]
     assert run_id(unmatched_child)["cause"] == failed_cause

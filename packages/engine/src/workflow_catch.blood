@@ -53,28 +53,61 @@ priv fn prepare_catch(parent: str, step: str, program: CatchProgram, depth: u64)
         depth, version: move version }
 }
 
-priv fn catch_input(status: str, cause: str, filter: Option<str>) -> Option<str> {
-    if status != "failed" { return .None }
-    let decoded: AttemptCause = try {
-        std.json.decode<AttemptCause>(cause)?
-    } catch {
-        std.json.Bad { .. } => return .None,
+// Human-task and timer settlements predate the ordinary attempt envelope.
+// Keep those public bytes and pass their actual error to the same typed
+// catch and race decision. Unknown bare records are never decisive.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DeadlineFailure {
+    @std.Json(rename: "_tag")
+    pub tag: str,
+    pub code: str,
+}
+
+priv fn typed_system_failure(raw: str) -> Option<str> {
+    match workflow_failure_tag(raw) {
+        .Some("@smthrs/flow/SleepRequestInvalid") => {
+            let error = try { std.json.decode<DeadlineFailure>(raw)? } catch { std.json.Bad { .. } => return .None }
+            if error.code != "invalid_deadline" { return .None }
+        },
+        .Some("@smthrs/flow/HumanTaskFailed") => {
+            let error = try { std.json.decode<smithers.human_task.HumanTaskFailed>(raw)? } catch { std.json.Bad { .. } => return .None }
+            if error.task.is_empty() || error.message.is_empty() { return .None }
+            match error.code {
+                "timeout" | "rejected" => { if error.attempts == 0 { return .None } },
+                "request_invalid" => { if error.attempts != 0 { return .None } },
+                _ => return .None,
+            }
+        },
+        _ => return .None,
+    }
+    .Some(raw.clone())
+}
+
+priv fn typed_workflow_failure(cause: str) -> Option<str> {
+    let decoded: AttemptCause = try { std.json.decode<AttemptCause>(cause)? } catch {
+        std.json.Bad { .. } => return typed_system_failure(cause),
     }
     let first: Option<str> = .None
     for reason in decoded.reasons {
         match reason.tag {
             "Fail" => {
                 if reason.error.is_empty() { return .None }
+                let tag = workflow_failure_tag(reason.error)
+                if tag == .Some("ChildCancelled") || tag == .Some("@smthrs/flow/InterpreterError") { return .None }
                 if first.is_none() { first = .Some(reason.error.clone()) }
             },
             "Interrupt" => (),
             _ => return .None,
         }
     }
-    let .Some(error) = move first else { return .None }
-    let tag = workflow_failure_tag(error)
-    if tag == .Some("ChildCancelled") || tag == .Some("@smthrs/flow/InterpreterError") { return .None }
-    if filter.is_some() && tag != filter { return .None }
+    move first
+}
+
+priv fn catch_input(status: str, cause: str, filter: Option<str>) -> Option<str> {
+    if status != "failed" { return .None }
+    let .Some(error) = typed_workflow_failure(cause) else { return .None }
+    if filter.is_some() && workflow_failure_tag(error) != filter { return .None }
     .Some(move error)
 }
 
@@ -118,4 +151,18 @@ test "workflow catch routes only matching typed failures to recovery" (seed: u64
         .Some(errors[reason].clone())
     } else { .None }
     assert catch_input(status_names[status], "{\"reasons\":[${causes[mixture]}]}", filters[filter]) == expected
+}
+
+test "workflow bare failures need a recognized system error and the right catch tag" {
+    let deadline = "{\"code\":\"invalid_deadline\",\"_tag\":\"@smthrs/flow/SleepRequestInvalid\"}"
+    assert catch_input("failed", deadline, .None) == .Some(deadline.clone())
+    assert catch_input("failed", deadline, .Some("@smthrs/flow/HumanTaskFailed")).is_none()
+    for raw in [
+        "{\"_tag\":\"ChildCancelled\",\"runId\":\"x\"}",
+        "{\"_tag\":\"@smthrs/flow/InterpreterError\"}",
+        "{\"_tag\":\"@smthrs/flow/HumanTaskFailed\",\"code\":\"timeout\"}",
+        "{\"_tag\":\"@smthrs/flow/SleepRequestInvalid\",\"code\":\"other\"}",
+        "{\"_tag\":\"@smthrs/flow/SleepRequestInvalid\",\"code\":\"invalid_deadline\",\"defect\":true}",
+        "{\"_tag\":\"Unknown\"}",
+    ] { assert typed_workflow_failure(raw).is_none() }
 }

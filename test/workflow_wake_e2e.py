@@ -1,6 +1,7 @@
 """Enumerate exact durable wake candidates and drive them through the normal host."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -157,5 +158,50 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-wake-") as scratch:
     assert call(drain, {"hostId": host, "after": report["next"]}) == {
         "runs": [{"runId": "zzz-next", "reason": "event", "status": "completed"}], "scanned": 1,
     }
+
+    # Versioned build actions contribute to bloodWorkflow but not the
+    # invocation key. Model a prior binary's admission. Verify the exact
+    # current key before changing only the version in its plan material.
+    def version_key(saved, version):
+        material = {"kind": "blood-workflow/v1", "definition": saved["definition"],
+                    "declarations": [{"version": version, "replayable": True},
+                                     {"version": "1", "replayable": True}]}
+        encoded = json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
+        return "key1_" + hashlib.sha256(encoded).hexdigest()
+
+    versioned = run("zzzz-version", "count-lines", "a\nb")
+    gate = step("gate", "system/wait-for", {"name": "v1"})
+    gate["node"]["dependsOn"] = ["zzzz-version"]
+    versioned["definition"]["steps"].append(gate)
+    before = call(workflow, versioned)
+    assert before["status"] == "suspended" and before["outputs"] == [{"id": "zzzz-version", "value": 2}]
+    with sqlite3.connect(db) as sql:
+        stored = json.loads(sql.execute("SELECT state_json FROM flows_runs WHERE run_id='zzzz-version'").fetchone()[0])
+        assert stored["bloodWorkflow"] == version_key(stored, "1"), stored
+        old_key = version_key(stored, "0")
+        sql.execute("UPDATE flows_runs SET state_json=json_set(state_json,'$.bloodWorkflow',?) WHERE run_id='zzzz-version'",
+                    (old_key,))
+    resume = {"runId": "zzzz-version", "hostId": host}
+    for forbidden in [resume, versioned]:
+        proc = subprocess.run(workflow, input=json.dumps(forbidden).encode(), capture_output=True, timeout=20)
+        assert (proc.returncode, proc.stdout, proc.stderr) == (1, b"", b"plan_changed\n"), proc
+    request = call([binary, "runs", "cancel", "zzzz-version", "--state", db, "--json"])
+    assert request["_tag"] == "CancelRequested"
+    # An explicit submission still requires the registered action versions.
+    proc = subprocess.run(workflow, input=json.dumps(versioned).encode(), capture_output=True, timeout=20)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (1, b"", b"plan_changed\n"), proc
+    page = {"hostId": host, "after": "zzz-next"}
+    result = call(drain, page)
+    assert result == {"runs": [{"runId": "zzzz-version", "reason": "cancel", "status": "cancelled"}],
+                      "scanned": 1}, result
+    assert call(workflow, resume) == {"status": "cancelled", "outputs": before["outputs"]}
+    assert call(drain, page) == {"runs": [], "scanned": 0}
+    with sqlite3.connect(db) as sql:
+        row = sql.execute("""SELECT json_extract(state_json, '$.bloodWorkflow'), status, waiting_reason,
+                              owner_pid, cancel_requested_at_ms FROM flows_runs WHERE run_id = 'zzzz-version'""").fetchone()
+        assert row[:4] == (old_key, "cancelled", None, None) and row[4] is not None, row
+        assert sql.execute("SELECT state,attempt FROM flows_attempts WHERE run_id='zzzz-version'").fetchall() == [
+            ("succeeded", 1),
+        ]
 
 print("Workflow drain handled cursor gaps, concurrent claims, waits, cancellation, and fatal lease cleanup.")

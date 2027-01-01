@@ -127,6 +127,23 @@ with tempfile.TemporaryDirectory(prefix="blood-race-") as scratch:
     assert run("launch-rollback")["outputs"][0]["value"] == [{"id": winner, "value": 1}]
     assert evidence("launch-rollback")["decided"] == [winner]
 
+    # A timeout is a typed loser. It must not quarantine the parent or
+    # close an any race while another member can still succeed.
+    review_any = plan("review-any", [
+        racer("ask", "system/human-task", {"name": "gate", "kind": "confirm", "prompt": "Proceed?", "timeoutMs": 0}),
+        racer("later", "count-lines", "one\ntwo"),
+    ], "any")
+    assert call(drive, review_any)["status"] == "suspended"
+    ids = members("review-any")
+    lost = run(ids["ask"])
+    assert lost["status"] == "failed" and lost["cause"]["_tag"] == "@smthrs/flow/HumanTaskFailed", lost
+    assert lost["cause"]["code"] == "timeout"
+    assert run("review-any")["status"] == "suspended" and evidence("review-any") is None
+    assert run(ids["later"])["status"] == "completed"
+    expected = {"status": "completed", "outputs": [{"id": "join", "value": [{"id": "later", "value": 2}]}]}
+    assert run("review-any") == call(drive, review_any) == expected
+    assert evidence("review-any")["decided"] == ["ask", "later"]
+
     any_ = plan("any", [
         racer("error", "fail", None),
         racer("green", "system/wait-for", {"name": "green"}),
