@@ -7,8 +7,9 @@ import sys
 import unittest
 
 from blood_benchmark import VARIANTS, compare, paired, per_commit, run
+from blood_comparison import augment, matrices
 from blood_history import choose, is_test
-from blood_matrix import COLUMNS, edits, inference, matrix
+from blood_matrix import COLUMNS, DESTINATIONS, TAIL, WHOLE, edits, inference, matrix, scale
 from blood_prepare import partition
 
 ROOT = Path(__file__).resolve().parent / "blood"
@@ -71,6 +72,85 @@ class Benchmark(unittest.TestCase):
             extract(after)
         ambiguous = {**before, "other.blood": before["src.blood"]}
         self.assertFalse(edits(ambiguous, after, ["src.blood"])[0])
+
+    def test_complete_counts_and_destination_control(self):
+        before = {"src.blood": "fn edit() -> bool { true }", "tests.blood": 'test "t" { assert edit() }'}
+        after = {"src.blood": "fn edit() -> bool { false }"}
+        history = [dict(symbol="p:t", kind="Return", block=-1)]
+        trace = dict(
+            target="tests.blood#t",
+            engine="vm",
+            steps=8,
+            events=8,
+            truncated=True,
+            passed=True,
+            stop="Complete",
+            history=history,
+        )
+        row = dict(file="tests.blood", name="t", distance=1, trace=trace)
+        args = ("p", before, after, ["src.blood"], [row])
+        tail = next(matrix(*args))
+        with self.assertRaises(ValueError):
+            next(matrix(*args, WHOLE))
+        trace["coverage"] = [
+            dict(id=0, symbol="p:t", calls=1, events=2, edges=[]),
+            dict(
+                id=1,
+                symbol="p:edit",
+                calls=1,
+                events=6,
+                edges=[
+                    dict(source=0, target=1, hits=1),
+                    dict(source=2, target=1, hits=2),
+                    dict(source=2, target=3, hits=0),
+                ],
+            ),
+            dict(id=2, symbol="p:never", calls=0, events=0, edges=[]),
+        ]
+        whole, dest = (next(matrix(*args, mode)) for mode in (WHOLE, DESTINATIONS))
+        self.assertEqual(next(matrix(*args, TAIL)), tail)
+        self.assertEqual(whole[:10], tail[:10])
+        self.assertEqual(
+            whole[10:14], [0, round(scale(2, 64), 9), round(scale(2, 128), 9), round(scale(2, 128), 9)]
+        )
+        self.assertEqual(dest[13], round(scale(1, 128), 9))
+        self.assertEqual(whole[-4:], [3 / 8, 1, 6 / 8, 1])
+        self.assertEqual(tail[-4:], [0] * 4)
+        counts = [whole[10:] + [dest[13]]]
+        for mode, vector in [(WHOLE, whole), (DESTINATIONS, dest)]:
+            (restored,) = augment([dict(x=tail, y=1)], counts, mode)
+            self.assertEqual(restored, dict(x=vector, y=1))
+        before["package.blood"] = after["package.blood"] = 'Package { name: "p" caps: [] }'
+        change = dict(files=["src.blood"], candidates=[dict(target=trace["target"], graphDistance=1)])
+        evidence = dict(schema="smithers.blood.v1", change=change, traces=[trace])
+        model = dict(schema="smithers.blood.model.v1", featureSet=WHOLE)
+        self.assertEqual(inference(model, before, after, evidence)["rows"], [whole])
+        trace["events"] += 1
+        with self.assertRaises(ValueError):
+            next(matrix(*args, WHOLE))
+        with self.assertRaises(ValueError):
+            next(matrix(*args, "unknown"))
+        with self.assertRaises(ValueError):
+            list(augment([dict(x=tail, y=1)], [], WHOLE))
+
+    @unittest.skipUnless(COMMAND, "supply the installed CLI to verify the whole-run model")
+    def test_whole_refit(self):
+        info, data, _, digest = matrices(ROOT)
+        report = json.loads((ROOT / "comparison.json").read_text())
+        self.assertEqual(report["coverageSha256"], digest)
+        self.assertEqual(report["datasetSha256"], info["datasetSha256"])
+        for mode, inputs in data.items():
+            result = run(COMMAND, "fit", inputs)
+            for prop in ("brier", "logLoss"):
+                for key, arm in (("staticOnly", "staticOnly"), ("withTraces", mode)):
+                    compare([result[key][prop]], [report["blood"][arm][prop]])
+            if mode == WHOLE:
+                model = json.loads((ROOT / "wholeRun.json").read_text())
+                self.assertEqual(model["featureSet"], WHOLE)
+                compare(model["weights"], result["withTraces"]["weights"])
+                compare(
+                    run(COMMAND, "infer", model)["probabilities"], result["withTraces"]["probabilities"][:1]
+                )
 
     def test_improvement_is_positive_for_lower_loss_and_higher_first_hit(self):
         groups = [dict(count=2, failed=1), dict(count=1, failed=0)]

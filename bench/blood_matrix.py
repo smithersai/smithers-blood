@@ -56,7 +56,35 @@ def edits(before, after, changed):
     return names, tokens, churn
 
 
-def vector(package, body, distance, delta, trace):
+TAIL = "tail256"
+WHOLE = "wholeRun"
+DESTINATIONS = "wholeRunDestinations"
+
+
+def counts(trace, mode):
+    """Project either sensor to (symbol, events, calls, branch hits by site)."""
+    if mode == TAIL:
+        for event in trace["history"]:
+            edges = [(event["block"], 1)] if event["kind"] == "Branch" else []
+            yield event["symbol"], 1, int(event["kind"] == "Call"), edges
+        return
+    if mode not in (WHOLE, DESTINATIONS):
+        raise ValueError("unknown feature set")
+    coverage = trace.get("coverage")
+    if not coverage or trace["events"] <= 0 or sum(f["events"] for f in coverage) != trace["events"]:
+        raise ValueError("requires complete VM coverage")
+    for f in coverage:
+        if not f["events"]:
+            continue
+        edges = []
+        for edge in f["edges"]:
+            if edge["hits"]:
+                site = (f["id"], edge["source"], edge["target"]) if mode == WHOLE else edge["target"]
+                edges.append((site, edge["hits"]))
+        yield f["symbol"], f["events"], f["calls"], edges
+
+
+def vector(package, body, distance, delta, trace, mode=TAIL):
     """Use a prior passing observation and a proposed implementation diff only."""
     if not body or not trace["passed"] or trace["stop"] != "Complete" or trace["engine"] != "vm":
         raise ValueError("missing body or passing VM observation")
@@ -77,22 +105,25 @@ def vector(package, body, distance, delta, trace):
     ]
     prefix = package + ":"
     functions_seen, branches = set(), set()
-    calls = decisions = hits = affected_branches = 0
-    for event in trace["history"]:
-        symbol = event["symbol"].split("#")[0]
+    calls = decisions = hits = affected_branches = total = 0
+    for name, events, entries, edges in counts(trace, mode):
+        symbol = name.split("#")[0]
         local = symbol.removeprefix(prefix).removeprefix(package + ".") if symbol.startswith(prefix) else None
         if local:
             functions_seen.add(local)
-        hits += local in names
-        calls += event["kind"] == "Call"
-        if event["kind"] == "Branch":
-            branches.add((symbol, event["block"]))
-            decisions += 1
-            affected_branches += local in names
-    n = max(1, len(trace["history"]))
+        total += events
+        calls += entries
+        if local in names:
+            hits += events
+        for site, count in edges:
+            branches.add((symbol, site))
+            decisions += count
+            if local in names:
+                affected_branches += count
+    n = max(1, total)
     dynamic = [
         scale(trace["steps"], 10_000_000),
-        int(trace["truncated"]),
+        int(mode == TAIL and trace["truncated"]),
         scale(len(functions_seen), 64),
         scale(calls, 128),
         scale(len(branches), 128),
@@ -104,13 +135,13 @@ def vector(package, body, distance, delta, trace):
     return [round(v, 9) for v in static + dynamic]
 
 
-def matrix(package, before, after, changed, observations):
+def matrix(package, before, after, changed, observations, mode=TAIL):
     delta = edits(before, after, changed)
     for row in observations:
         key = (row["file"], row["name"])
         if row["trace"]["target"] != "#".join(key):
             raise ValueError("trace identity mismatch")
-        yield vector(package, test_body(key, before), row["distance"], delta, row["trace"])
+        yield vector(package, test_body(key, before), row["distance"], delta, row["trace"], mode)
 
 
 def inference(model, before, after, evidence):
@@ -134,7 +165,9 @@ def inference(model, before, after, evidence):
         rows.append(dict(file=path, name=name, trace=t, distance=distances[t["target"]]))
     if not rows:
         raise ValueError("collect at least one passing VM trace")
-    return dict(model, rows=list(matrix(package[1], before, after, changed, rows)))
+    return dict(
+        model, rows=list(matrix(package[1], before, after, changed, rows, model.get("featureSet", TAIL)))
+    )
 
 
 if __name__ == "__main__":

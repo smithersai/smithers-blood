@@ -103,14 +103,16 @@ def install(root, files):
         file.write_text(text)
 
 
-def compiler(root, *args):
+def compiler(root, *args, timeout=30):
     env = dict(PATH=os.environ["PATH"], HOME=str(root.parent), BLOOD_JOBS="1", BLOOD_NO_VERDICT_CACHE="1")
+    if timeout > 30 and "--trace" in args:
+        env["BLOOD_TEST_TIMEOUT_MS"] = str((timeout - 30) * 1000)
     p = subprocess.run(
         ["blood", "--json", *args, *(["--offline"] if args[0] == "test" else [])],
         cwd=root,
         env=env,
         capture_output=True,
-        timeout=30,
+        timeout=timeout,
     )
     data = json.loads(p.stdout)
     if p.returncode != data.get("exit_code", 0) or p.returncode not in (0, 1):

@@ -1,11 +1,70 @@
 # Predicting Blood assertion failures
 
 The experiment asks whether a previously passing VM trace helps rank the
-tests that will fail after an implementation edit. It trains two logistic
-classifiers per language. Both see the same tests in the same order. The
-only difference within each pair is access to the last nine columns.
+tests that will fail after an implementation edit. The comparisons fit
+logistic regressions in TypeScript/VibeLang and native Blood on the same
+examples in the same order. Only the nine dynamic features vary.
 
-## Results
+## Whole-run results
+
+Complete function and branch counts reduced holdout log loss by **3.13%
+against static analysis** and **8.15% against the 256-event history**. The
+first choice was a failing test on 9 of 17 failing commits in all three
+arms. The uncertainty intervals include zero. Keep the classifier
+experimental and continue running required checks.
+
+Both [implementations](blood/comparison.json) gave these results on the
+same 110 held-out tests, including 27 failures. The training set contained
+300 tests. The largest discrepancy across the weight, prediction, inference
+and independent loss checks was 1.78e-15.
+
+| Prior evidence | Log loss ↓ | Brier score ↓ | Failing test first ↑ |
+| --- | ---: | ---: | ---: |
+| Static analysis | 0.531959 | 0.173578 | 9/17 |
+| Static plus 256-event history | 0.561055 | 0.179561 | 9/17 |
+| Static plus whole-run function and directed edge counts | **0.515322** | **0.167725** | 9/17 |
+
+Brier score fell 3.37% against static analysis and 6.59% against truncated
+traces. The 95% paired intervals for the absolute reduction in log loss
+were −0.0501 to +0.0700 against static and −0.0266 to +0.1270 against the
+tail. The corresponding Brier intervals were −0.0045 to +0.0169 and
+−0.0062 to +0.0309. These comparisons reuse the earlier holdout and
+measure reversals of known fixes.
+
+**What changed.** Of 410 passing baselines, 409 had truncated histories.
+The [compiler patch](../packages/blood/compiler/blood-0.0.30.patch) counted
+all 1,971,487,984 events before ring eviction. The original tails contained
+104,793 events. All their retained events matched the replay. Edited
+functions appeared in 271 observations with full coverage and 111 with
+history alone.
+
+| Across the 410 baselines | Retained histories | Whole runs |
+| --- | ---: | ---: |
+| Calls | 3,878 | 46,473,752 |
+| Branch transitions | 15,639 | 320,326,649 |
+
+Per-test inventories summed to 34,152 executed functions out of 477,399
+and 398,841 traversed edges out of 6,940,091. Each test has its own
+compiled program including the runtime. These sums count shared code
+more than once. The [coverage guide](../packages/blood/ANALYSIS.md#whole-run-counters)
+explains zero hits and build-local identities.
+
+**Does the extra edge detail matter?** A separate control used all events
+with the original destination-only definition of a branch. It achieved
+0.515121 log loss, 0.167558 Brier and 10/17 first hits. Most of the
+observed loss reduction came from recovering earlier activity. Separating
+predecessors added no measurable gain here. The saved whole-run classifier
+uses directed edges.
+
+**Other slices.** On the 90 holdout tests absent from training, whole-run
+log loss was 0.584210 versus 0.612260 for static. First hits fell from
+11/17 to 9/17 on that subset. Across 246 expanding-window predictions,
+log losses were 0.464745 static, 0.455670 truncated and 0.441694 whole-run.
+The 27 forward holdout tests all passed. Static had lower log loss there
+(0.195196 versus 0.202585 for whole-run), and that sample cannot measure
+failure detection.
+
+## Original 256-event experiment
 
 **Adding VM history did not reliably improve predictions.** Both
 implementations produced the same result to the precision shown. Among
@@ -13,7 +72,7 @@ implementations produced the same result to the precision shown. Among
 The oldest 41 usable fixes supplied 300 training rows with 48 failures.
 The newest 18 supplied 110 holdout rows with 27 failures.
 
-| Holdout measure | Static | Static plus steps and truncation | Static plus full feature set |
+| Holdout measure | Static | Static plus steps and truncation | Static plus 256-event history |
 | --- | ---: | ---: | ---: |
 | Log loss, lower is better | 0.531959 | 0.530700 | 0.561055 |
 | Brier score, lower is better | 0.173578 | 0.173147 | 0.179561 |
@@ -30,8 +89,8 @@ from 50.0% to 46.9%. Its loss interval also includes zero.
 The largest observed discrepancy in the numerical checks was 1.34e-15
 or less. A material limitation is the trace window. Of 410 baseline
 observations, 409 were truncated. The retained histories describe 104,793
-of 1,971,487,984 VM events. These results leave open what complete call
-or branch coverage would contribute.
+of 1,971,487,984 VM events. The whole-run experiment above measures
+what the discarded events contributed.
 
 The unmodified forward audit had **zero failures in 108 observations**,
 including 27 on the holdout side. Failure recall and first-hit rate cannot
@@ -48,7 +107,7 @@ unmodified parents and children.
 ## Reproduce the trained models
 
 Use Blood 0.0.30, Python 3.9 or newer and a working
-[Smithers checkout](https://github.com/smithersai/smithers/tree/2ebc9b46650f2ad6c37c96d233cae7f17acb2c26)
+[Smithers checkout](https://github.com/smithersai/smithers/tree/fe4b8ec8c8189953388043ecd28164f7dd50c56a)
 with its workspace dependencies installed. The benchmark used Node 26.15.1.
 From the root of smithers-blood, set `TS` to the JavaScript entry point
 in that checkout. No upstream source or network access is needed to refit
@@ -60,6 +119,7 @@ blood pkg fetch
 mkdir -p dist
 blood build --dev ci.main -o dist/smithers-ci
 python3 -B bench/blood_benchmark.py bench/blood "$TS" dist/smithers-ci --output dist/comparison
+python3 -B bench/blood_comparison.py bench/blood "$TS" dist/smithers-ci --output dist/coverage-fit
 python3 -B bench/test_blood_benchmark.py dist/smithers-ci
 ```
 
@@ -69,7 +129,18 @@ the native CLI. The [Blood unit tests](../packages/blood/src/learning_tests.bloo
 also cover malformed inputs and the boundary between static and trace
 features.
 
-The driver runs both `fit` commands on the chronological holdout, a
+The [whole-run comparison](blood_comparison.py) binds the
+[additional features](blood/coverage.json) to the exact bytes of the
+dataset and manifest. In each direction, entries follow the manifest
+order. They supply columns 11 through 18 plus a destination-only control
+for column 14. The first ten columns and all labels come from the original
+matrix. Only the forward holdout enters this comparison. Both CLIs refit
+the models. The script checks the previous weights and verifies that each
+CLI can score the other implementation's weights. It writes
+`wholeRunDataset.json`, `wholeRun.json` and `comparison.json` under the
+output directory.
+
+The [original driver](blood_benchmark.py) runs both `fit` commands on the chronological holdout, a
 counter-only ablation and three expanding-window splits. It recomputes both
 losses independently. Each `infer` command then scores the other runtime's
 weights. A discrepancy above 1e-12 fails the run. Compare the resulting
@@ -82,6 +153,8 @@ The checked-in requests include the first holdout vector as an example.
 ```sh
 node "$TS" predict blood fit < bench/blood/dataset.json
 dist/smithers-ci predict blood fit < bench/blood/dataset.json
+node "$TS" predict blood fit < dist/coverage-fit/wholeRunDataset.json
+dist/smithers-ci predict blood fit < dist/coverage-fit/wholeRunDataset.json
 node "$TS" predict blood infer < bench/blood/staticOnly.json
 dist/smithers-ci predict blood infer < bench/blood/withTraces.json
 ```
@@ -107,6 +180,41 @@ python3 -B bench/blood_matrix.py bench/blood/withTraces.json before after prior.
 dist/smithers-ci predict blood infer < dist/request.json
 node "$TS" predict blood infer < dist/request.json
 ```
+
+For whole-run inference, use [wholeRun.json](blood/wholeRun.json) in
+place of `withTraces.json`. The adapter checks the model's `featureSet`.
+Whole-run weights require a validated prior inventory, even if the ordered
+history happens to be short. Older model files select the original window.
+
+## Recapture whole-run coverage
+
+The [coverage compiler](../packages/blood/README.md#collect-whole-run-coverage)
+is needed only to recollect observations. Build it under `dist/coverage`
+using stock Blood 0.0.30. Use the Git repository from the historical replay
+below and the existing manifest. Work in an isolated directory on trusted
+inputs. Each command runs from the repository root.
+
+```sh
+PATH="$PWD/dist/coverage/bin:$PATH" python3 -B bench/blood_coverage.py \
+  dist/source.git dist/smithers-ci bench/blood dist/receipts --workers 5
+python3 -B bench/blood_whole.py dist/source.git bench/blood dist/receipts dist/coverage.json
+```
+
+The first command runs VM tests offline on the original passing baseline of every
+selected case, including the forward holdout. It resolves the exact target
+hashes and requires the native plugin to validate each VM result. The VM
+has 450 seconds per trace and the subprocess has 480 seconds. A failed
+collection leaves the experiment incomplete. Rerunning resumes from saved
+groups. Keep receipts private and separate by compiler build.
+
+The second command requires the same event totals, retained lengths and
+predictor values as the original replay. For this run we also compared
+every retained event and step count with the archived receipts. To repeat
+that check, pass `--original DIR` with the original reversal and forward
+JSON directories at `DIR/run` and `DIR/forward`. Compiler hashes can
+vary by build. To evaluate a fresh capture, copy the original dataset and
+manifest plus both original model files to a new directory, place the
+new `coverage.json` there and pass it to `blood_comparison.py`.
 
 ## Historical sampling
 
@@ -149,7 +257,7 @@ and at least its 2,199 first-parent ancestors. Only regular Blood blobs are
 copied into temporary package roots. Use an isolated build environment for
 historical source. VM test runs are offline. The two receipt directories
 contain test identities and events. Use fresh directories after changing the
-collector or compiler. A rerun resumes existing receipts. Each compiler
+collector or compiler. A rerun resumes existing receipts. In the original cohort selection each compiler
 process has a 30-second timeout, so load and platform can change eligibility.
 The recorded run used five reversal workers and two forward workers on a
 MacBook Pro. Set `--workers` to adjust parallelism. Use the frozen matrix
@@ -185,6 +293,13 @@ log(1 + cap), capped at one. The caps are 1,024, 32, 32, 2,048, 10 million,
 matching and function boundaries are lexical approximations. Names must
 be unique in the baseline to count as edited functions. A VM trace retains
 up to the last 256 events. A missing event cannot establish non-execution.
+
+For the whole-run arm, column 11 is zero because no counts were lost.
+Columns 12–18 use the entire run. Column 14 counts distinct executed
+(function ID, source block, target block) edges. The destination control
+keeps the original (symbol, target) definition while using all events.
+The caps stay fixed across arms. Unvisited functions and untaken edges
+remain in the inventory and contribute zero to the execution counts.
 
 For each arm, initialize the intercept to training log odds and all slopes
 to zero. Run 300 full-batch logistic gradient updates at learning rate 0.8
