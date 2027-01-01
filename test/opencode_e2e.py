@@ -1,4 +1,5 @@
 """Exercise the installed Blood CLI. Only Git, Bun, and Python's standard library are needed."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -137,4 +138,58 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     run("--at-ms", "9007199254740992", code=2)
     run("--audit", code=2)
     run("--base", "nonexistent", code=2)
-print("OpenCode selector passed preview, filters, cache, false green, failure, mandatory, kill switch and invalid requests.")
+
+# Reuse the installed CLI helpers with a separate repository. A deleted
+# module must affect planning without executing any of these imports.
+with TemporaryDirectory(prefix="opencode-deleted-") as temp:
+    repo = Path(temp)
+    home = repo / ".git" / "home"
+    src = repo / "src"
+    src.mkdir()
+    git("init", "--quiet", "--template=")
+    home.mkdir()
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "ci@example.invalid")
+
+    def plan():
+        return run("--threshold", "1", "--at-ms", "1798784243054")
+
+    (repo / "package.json").write_text('{"scripts":{"test":"bun test"}}')
+    source = src / "a.ts"
+    source.write_text("export const value = 1")
+    (src / "b.test.ts").write_text("import './a'")
+    (src / "bridge.ts").write_text("export * from './a.js'")
+    (src / "c.spec.ts").write_text("import './bridge'")
+    (src / "d.test.ts").write_text("import './never-existed'")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    git("rm", "--cached", "-q", "src/a.ts")
+    git("commit", "-qm", "remove module")
+    # A path dropped from the index can still be a regular untracked source.
+    present = plan()
+    assert present["factory"]["status"] == "dirty" and present["changed"] == ["src/a.ts"]
+    assert [r["distance"] for r in present["decisions"]] == [1, 2, -1]
+    assert not any("deletedInput" in r for r in present["decisions"])
+    source.unlink()
+    report = plan()
+    assert report["factory"]["status"] == "speculative" and report["syntaxMisses"] == 0
+    assert report["changed"] == ["src/a.ts"]
+    rows = report["decisions"]
+    assert [(r["distance"], r["reason"], r["run"]) for r in rows] == [
+        (1, "mandatory", True), (2, "mandatory", True), (-1, "predicted-skip", False),
+    ], rows
+    assert [r.get("deletedInput") for r in rows] == ["src/a.ts", "src/a.ts", None]
+    assert report["selected"] == 2 and plan()["decisions"] == rows
+    render(report)
+    for changed in [{"deletedInput": "src/unrelated.ts"}, {"distance": -1},
+                    {"run": False, "reason": "predicted-skip"}, {"deletedInput": None}]:
+        bad = deepcopy(report)
+        bad["decisions"][0].update(changed)
+        render(bad, code=2)
+    # Restore the deleted module with different contents. No stale syntax is read.
+    (src / "a.ts").write_text("export const value = 2")
+    restored = plan()
+    assert restored["syntaxMisses"] == 1 and restored["selected"] == 0
+    assert all("deletedInput" not in row for row in restored["decisions"])
+    render(restored)
+print("OpenCode selector passed preview, filters, cache, false green, failure, mandatory, deletion, kill switch and invalid requests.")

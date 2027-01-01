@@ -3,7 +3,10 @@ namespace ci.graph;
 /// Distance is the shortest number of runtime import edges to a changed file.
 /// An edited test is zero. An unreachable test is -1.
 @derive(std.Json, Eq)
-pub struct Test { pub path: str, pub project: str, pub distance: i64 }
+pub struct Test {
+    pub path: str, pub project: str, pub distance: i64,
+    @std.Json(omit_empty) pub deleted_input: Option<str> = .None,
+}
 
 pub struct Analysis { pub tests: Vec<Test>, pub hits: u64, pub misses: u64 }
 
@@ -14,6 +17,11 @@ priv fn code_file(path: str) -> bool {
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vibe" | "vibex" => true,
         _ => false,
     }
+}
+
+/// Only source modules can be terminal targets of a verified Git deletion.
+pub fn module_path(path: str) -> bool {
+    code_file(path) && !path.starts_with("node_modules/") && !path.contains("/node_modules/")
 }
 
 priv fn test_file(path: str) -> bool {
@@ -39,6 +47,7 @@ priv struct Walk {
     queue: Vec<u64> = [],
     seen: Vec<bool>,
     reverse: Vec<Vec<u64>>,
+    removed: Map<str, u64>,
 }
 
 priv fn link(mut walk: Walk, files: Map<str, str>, parent: u64, target: Option<u64>) {
@@ -50,11 +59,45 @@ priv fn link(mut walk: Walk, files: Map<str, str>, parent: u64, target: Option<u
     }
 }
 
-priv fn distances(files: Map<str, str>, changed: Vec<str>, reverse: Vec<Vec<u64>>) -> Vec<i64> {
-    let depths = Vec.filled<i64>(files.len(), -1)
+// Preserve every current edge. A missing higher-priority file can also
+// change resolution, e.g. deleting x.ts exposes x/index.ts. Re-probe only
+// when Git observed a deleted module. Never parse or enqueue a removed file.
+priv fn link_import(mut walk: Walk, files: Map<str, str>, index: Resolver, parent: u64, file: str, spec: str) {
+    link(mut walk, files, parent, resolve(files, index, file, spec))
+    if walk.removed.is_empty() { return }
+    if resolve(files, index, file, spec, walk.removed) is .Some(id) && id >= files.len() {
+        walk.reverse[id].push(parent)
+    }
+}
+
+// An edited dependency may be nearer than a deleted one. Walk deletions
+// independently so the shortest overall distance cannot mask a forced run.
+priv fn deletion_roots(walk: Walk, live: u64) -> Vec<u64> {
+    if walk.removed.is_empty() { return [] }
+    let root = Vec.filled<u64>(walk.reverse.len(), walk.removed.len())
+    let queue: Vec<u64> = []
+    for id in live..walk.reverse.len() {
+        root[id] = id - live
+        queue.push(id)
+    }
+    let i = 0u64
+    while i < queue.len() {
+        let id = queue[i]
+        for parent in walk.reverse[id] {
+            if root[parent] != walk.removed.len() { continue }
+            root[parent] = root[id]
+            queue.push(parent)
+        }
+        i += 1
+    }
+    move root
+}
+
+priv fn distances(files: Map<str, str>, changed: Vec<str>, walk: Walk) -> Vec<i64> {
+    let depths = Vec.filled<i64>(walk.reverse.len(), -1)
     let queue: Vec<u64> = []
     for path in changed {
-        let .Some(id) = files.index_of_str_opt(path) else { continue }
+        let .Some(id) = locate(files, walk.removed, path) else { continue }
         if depths[id] >= 0 { continue }
         depths[id] = 0
         queue.push(id)
@@ -63,7 +106,7 @@ priv fn distances(files: Map<str, str>, changed: Vec<str>, reverse: Vec<Vec<u64>
     while i < queue.len() {
         let id = queue[i]
         let next = depths[id] + 1
-        for parent in reverse[id] {
+        for parent in walk.reverse[id] {
             if depths[parent] >= 0 { continue }
             depths[parent] = next
             queue.push(parent)
@@ -76,21 +119,34 @@ priv fn distances(files: Map<str, str>, changed: Vec<str>, reverse: Vec<Vec<u64>
 /// Build an advisory graph from a snapshot. Source and setup files are data.
 priv fn discover(files: Map<str, str>, changed: Vec<str>) -> Vec<Test> {
     let cache = Map.new<str, Vec<str>>()
-    let result = analyze(files, changed, mut cache, false)
+    let result = analyze(files, changed, mut cache, false, Set.new())
     move result.tests
 }
 
 /// Cache only syntax by content. Resolve all imports against this revision,
 /// then drop entries no longer reachable from any test.
-pub fn discover_cached(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec<str>>) -> Analysis {
-    analyze(files, changed, mut cache, true)
+/// Supply confirmed deletions separately. Absence alone can mean a partial snapshot.
+pub fn discover_cached(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec<str>>,
+    deleted: Set<str> = Set.new()) -> Analysis {
+    analyze(files, changed, mut cache, true, deleted)
 }
 
-priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec<str>>, reuse: bool) -> Analysis {
+priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec<str>>, reuse: bool,
+    deleted: Set<str>) -> Analysis {
     let resolver = configure(files)
     let paths = files.keys_view()
     let sources = files.values_view()
-    let walk = Walk { seen: Vec.filled(files.len(), false), reverse: Vec.filled<Vec<u64>>(files.len(), []) }
+    let removed = Map.new<str, u64>()
+    if !deleted.is_empty() {
+        for path in changed {
+            if deleted.contains(path) && !files.contains_str(path) && module_path(path) && !removed.contains_str(path) {
+                let id = files.len() + removed.len()
+                removed.insert(path.clone(), id)
+            }
+        }
+    }
+    let walk = Walk { seen: Vec.filled(files.len(), false),
+        reverse: Vec.filled<Vec<u64>>(files.len() + removed.len(), []), removed: move removed }
     for id in 0..paths.len() {
         if test_file(paths[id]) {
             walk.queue.push(id)
@@ -103,7 +159,7 @@ priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec
         let .Some(setup) = nearest(files, paths[id], "bunfig.toml") else { continue }
         link(mut walk, files, id, .Some(setup))
         if resolver.setup.get_view(setup) is .Some(preload) {
-            for target in preload { link(mut walk, files, id, resolve(files, resolver, paths[setup], target)) }
+            for target in preload { link_import(mut walk, files, resolver, id, paths[setup], target) }
         }
     }
     let active = Map.new<str, Vec<str>>()
@@ -125,16 +181,21 @@ priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec
             imports(sources[id])
         }
         for specifier in syntax {
-            link(mut walk, files, id, resolve(files, resolver, paths[id], specifier))
+            link_import(mut walk, files, resolver, id, paths[id], specifier)
         }
         i += 1
     }
     cache = move active
-    let depth = distances(files, changed, walk.reverse)
+    let depth = distances(files, changed, walk)
+    let roots = deletion_roots(walk, files.len())
     let tests: Vec<Test> = []
     for j in 0..count {
         let id = walk.queue[j]
-        tests.push(Test { path: paths[id].clone(), project: project_of(files, paths[id]), distance: depth[id] })
+        let deleted_input: Option<str> = if depth[id] > 0 && !roots.is_empty() && roots[id] < walk.removed.len() {
+            .Some(walk.removed.keys_view()[roots[id]].clone())
+        } else { .None }
+        tests.push(Test { path: paths[id].clone(), project: project_of(files, paths[id]),
+            distance: depth[id], deleted_input: move deleted_input })
     }
     tests.sort_by { a, b =>
         if std.text.is_ascii(a.path) || std.text.is_ascii(b.path) { std.text.cmp(a.path, b.path) }
