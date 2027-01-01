@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [Local store compatibility](packages/ci/local/README.md) | Migrates unstamped factory stores and checks schema versions on open and in transactions | Refuses newer databases before writer access. Incomplete SQLite copies require recovery. |
 | [Replay diagnostics](packages/ci/REPLAY.md) | Step output, printed failures, replay history and no-progress explanations | Pure Blood projections plus a bounded, offline CLI. Inputs and results remain local. |
 | [CI lifecycle](packages/ci/chain/LIFECYCLE.md) | Four independent Stage 7 tables and a deterministic event scheduler | 356 model observations, six mutations, CLI selections and trace witnesses. |
 | [CI replay timing](packages/ci/report/TIMING.md) | Project observed and comparable timings separately, check coverage and counts on every commit, and recompute cache reuse advice | Evaluates v1 reports. Does not run jobs, disable checks or change CI settings |

@@ -1,0 +1,429 @@
+namespace ci.local;
+
+priv fn unchanged_file(path: str, original: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024)?
+    assert original == now.view_of()
+    for suffix in ["-journal", "-wal", "-shm"] { assert !std.sys.Fs.exists("$path$suffix")? }
+}
+
+// Reopen a copy of a fully checkpointed file in a clean directory. Some
+// system SQLite builds retain a shared-memory file on a journal mode change.
+priv fn versioned_file(path: str, version: i64, wal: bool = false, drop_cursor: bool = false) -> std.bytes.Bytes
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, Error, ci.factory.events.Error } {
+    let source = "$path.original"
+    std.sys.Fs.write(source, [])?
+    seed(source)?
+    {
+        let db = smithers.sqlite.open(source, .Writer)?
+        defer smithers.sqlite.close(move db)?
+        if !wal { configure(db, "PRAGMA journal_mode = DELETE", false)? }
+        if drop_cursor { smithers.sqlite.execute(db, "DROP TABLE l2_factory_local_cursor")? }
+        smithers.sqlite.execute(db, "PRAGMA user_version = $version")?
+        if wal { configure(db, "PRAGMA wal_checkpoint(TRUNCATE)", false)? }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(source, 2 * 1024 * 1024)?
+    std.sys.Fs.write_durable(path, bytes.view_of(), .Stable)?
+    move bytes
+}
+
+priv fn new_version_refused(path: str, expected: i64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError, Error } {
+    let refused = try {
+        let db = open_checked(path)?
+        smithers.sqlite.close(move db)?
+        false
+    } catch {
+        LocalStoreVersionError { found, supported } => found == expected && supported == 1,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "P38 refuses a newer factory store before enabling WAL or creating a missing table" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "future-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            let bytes = versioned_file(path, 2147483647, false, true)?
+            unchanged_file(path, bytes.view_of())?
+            for _ in 0..2 {
+                new_version_refused(path, 2147483647)?
+                unchanged_file(path, bytes.view_of())?
+            }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                unchanged_file(path, bytes.view_of())?
+                assert try { initialize_checked(db)?; false }
+                    catch { LocalStoreVersionError { found: 2147483647, supported: 1 } => true, _ => ? }
+                assert try { initialize(db)?; false } catch { Error.Invalid => true, _ => ? }
+                unchanged_file(path, bytes.view_of())?
+            }
+            unchanged_file(path, bytes.view_of())?
+        })?
+    }
+}
+
+test "P38 immutable preflight refuses a clean newer WAL database without materializing sidecars" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "wal-l2", |dir| {
+            let path = "$dir/wal ?# %.sqlite"
+            let bytes = versioned_file(path, 2, true)?
+            // SQLite's read and write versions in the header identify WAL.
+            assert bytes.view_of()[18] == 2 && bytes.view_of()[19] == 2
+            unchanged_file(path, bytes.view_of())?
+            new_version_refused(path, 2)?
+            unchanged_file(path, bytes.view_of())?
+            {
+                let db = smithers.sqlite.open(path, .Snapshot)?
+                defer smithers.sqlite.close(move db)?
+                assert try { let _ = read(db, repo_name, branch, 99)?; false } catch { Error.Invalid => true, _ => ? }
+                assert try { let _ = measurements(db, repo_name, branch)?; false } catch { Error.Invalid => true, _ => ? }
+                unchanged_file(path, bytes.view_of())?
+            }
+            unchanged_file(path, bytes.view_of())?
+        })?
+    }
+}
+
+test "an unversioned reader never stamps or changes a supported file, but the writer migrates without data loss" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "legacy-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            let bytes = versioned_file(path, 0)?
+            for mode in [smithers.sqlite.OpenMode.Live, smithers.sqlite.OpenMode.Snapshot] {
+                let db = smithers.sqlite.open(path, mode)?
+                defer smithers.sqlite.close(move db)?
+                assert supported_version(db)? == 0
+                let old = read(db, repo_name, branch, 60)?
+                assert old.rev == 1 && old.requests.len() == 1 && old.log.seq == 1
+                assert measurements(db, repo_name, branch)?.is_empty()
+                assert supported_version(db)? == 0
+                unchanged_file(path, bytes.view_of())?
+            }
+            unchanged_file(path, bytes.view_of())?
+            for _ in 0..2 {
+                let db = open_checked(path)?
+                defer smithers.sqlite.close(move db)?
+                assert supported_version(db)? == 1
+                let migrated = read(db, repo_name, branch, 60)?
+                assert migrated.rev == 1 && migrated.preferences.cold_hours == 12 && migrated.hint == .Some("private 🔒")
+                assert migrated.attached_at == .Some(50) && migrated.detached_at.is_none()
+                assert migrated.requests.len() == 1 && operation_id(migrated.requests[0])? == "op_1"
+                assert migrated.log.seq == 1 && migrated.log.events[0].at_ms == 50
+                assert migrated.facts.get("updatedAt")?.as_i64() == .Some(50)
+            }
+        })?
+    }
+}
+
+test "an empty file initializes and a version-zero migration recreates the cursor from existing events" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "fresh-l2", |dir| {
+            let blank = "$dir/new.sqlite"
+            std.sys.Fs.write(blank, [])?
+            {
+                let db = open_checked(blank)?
+                defer smithers.sqlite.close(move db)?
+                assert supported_version(db)? == local_store_version
+                assert read(db, repo_name, branch, 50)?.rev == 0
+            }
+            let path = "$dir/legacy.sqlite"
+            let _ = versioned_file(path, 0, false, true)?
+            let db = open_checked(path)?
+            defer smithers.sqlite.close(move db)?
+            let row = read(db, repo_name, branch, 70)?
+            assert row.rev == 1 && row.log.seq == 1 && row.log.floor == 0
+            assert supported_version(db)? == local_store_version
+        })?
+    }
+}
+
+priv layer RejectUnexpectedRead: ci.local.client.Source {
+    fn snapshot() -> Snapshot fails { ci.local.client.SourceError } {
+        assert false
+        fail ci.local.client.SourceError.Unavailable
+    }
+    fn target() -> str fails { ci.local.client.SourceError } {
+        assert false
+        fail ci.local.client.SourceError.Unavailable
+    }
+}
+
+// A host can retain a writer across another process's upgrade or fail to
+// initialize a borrowed connection. Every durable entry point must recheck.
+priv fn reject_operations(db: smithers.sqlite.Connection, operation: str)
+    needs { std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error, ci.factory.time.RangeError } {
+    let item = observation("proof", 7)?
+    let layer = managed()
+    let ready = done_with(operation, item)?
+    let call = verify_call()
+    let status = local_request("status", "{}", "inspect")
+    assert try { let _ = read(db, "repo", "main", 7)?; false } catch { Error.Invalid => true, _ => ? }
+    assert try {
+        let _ = update<bool>(db, "repo", "main", 7) { _ =>
+            assert false
+            Change { record: .None, result: false }
+        }?
+        false
+    } catch { Error.Invalid => true, _ => ? }
+    assert try { let _ = answer(db, layer, call, 7)?; false } catch { Error.Invalid => true, _ => ? }
+    provide { RejectUnexpectedRead } {
+        assert try { let _ = read_answer(db, "repo", "main", status, 7)?; false }
+            catch { Error.Invalid => true, _ => ? }
+    }
+    assert try { advance(db, layer, ready, 7)?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { settle_measured(db, layer, ready, item, 7)?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { measured(db, "repo", "main", item)?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { let _ = measurements(db, "repo", "main")?; false } catch { Error.Invalid => true, _ => ? }
+    // A nested refusal must not commit, roll back or leak a savepoint into
+    // the outer transaction. A second BEGIN confirms the connection is free.
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    assert try { measured(db, "repo", "main", item)?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { let _ = measurements(db, "repo", "main")?; false } catch { Error.Invalid => true, _ => ? }
+    smithers.sqlite.execute(db, "ROLLBACK")?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    smithers.sqlite.execute(db, "ROLLBACK")?
+}
+
+test "direct calls on an uninitialized borrowed writer cannot bypass a future version" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "borrowed-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            let bytes = versioned_file(path, 5)?
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                reject_operations(db, "no-operation")?
+                unchanged_file(path, bytes.view_of())?
+            }
+            unchanged_file(path, bytes.view_of())?
+        })?
+    }
+}
+
+test "an active WAL upgrade is visible to new opens and to already initialized writers before any operation" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "active-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            let writer = open_checked(path)?
+            defer smithers.sqlite.close(move writer)?
+            setup(writer)?
+            let accepted = answer(writer, managed(), verify_call(), 3)?
+            let .Some(job) = accepted.pending else { fail Error.Invalid }
+            advance(writer, managed(), step(job.operation, "running"), 5)?
+            let peer = open_checked(path)?
+            defer smithers.sqlite.close(move peer)?
+            assert read(peer, "repo", "main", 6)?.measurements.is_empty()
+            configure(writer, "PRAGMA wal_autocheckpoint = 0", false)?
+            configure(writer, "PRAGMA wal_checkpoint(TRUNCATE)", false)?
+            let main = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024)?
+            smithers.sqlite.execute(writer, "PRAGMA user_version = 17")?
+            let wal = std.sys.Fs.read_regular_bounded_nofollow("$path-wal", 2 * 1024 * 1024)?
+            assert wal.len() > 32
+            assert std.sys.Fs.exists("$path-shm")?
+            new_version_refused(path, 17)?
+            assert try { initialize_checked(peer)?; false }
+                catch { LocalStoreVersionError { found: 17, supported: 1 } => true, _ => ? }
+            assert try { initialize(peer)?; false } catch { Error.Invalid => true, _ => ? }
+            reject_operations(peer, job.operation)?
+            let after = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024)?
+            let journal = std.sys.Fs.read_regular_bounded_nofollow("$path-wal", 2 * 1024 * 1024)?
+            assert main.view_of() == after.view_of() && wal.view_of() == journal.view_of()
+            assert !std.sys.Fs.exists("$path-journal")?
+        })?
+    }
+}
+
+test "a failed unstamped migration rolls back every table and can be retried" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "migration-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, "CREATE TABLE marker (key INTEGER PRIMARY KEY)")?
+                smithers.sqlite.execute(db, "INSERT INTO marker VALUES (41)")?
+                // A preexisting index blocks creation of the final local table.
+                smithers.sqlite.execute(db, "CREATE INDEX l2_factory_measurement ON marker(key)")?
+                assert try { initialize_checked(db)?; false } catch { smithers.sqlite.Error { .. } => true, _ => ? }
+                assert supported_version(db)? == 0
+            }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                assert supported_version(db)? == 0
+                {
+                    let stmt = smithers.sqlite.prepare(db,
+                        "SELECT (SELECT key FROM marker),count(*) FROM sqlite_schema WHERE type='table' AND name GLOB 'l2_factory_*'")?
+                    defer smithers.sqlite.finalize(move stmt)?
+                    assert smithers.sqlite.next(stmt)?
+                    assert natural(stmt, 0)? == 41 && natural(stmt, 1)? == 0
+                }
+                smithers.sqlite.execute(db, "DROP INDEX l2_factory_measurement")?
+            }
+            let repaired = open_checked(path)?
+            defer smithers.sqlite.close(move repaired)?
+            assert supported_version(repaired)? == 1 && read(repaired, "repo", "main", 7)?.rev == 0
+        })?
+    }
+}
+
+test "a newer stamp in a detached WAL cannot be ignored or cause a missing shared-memory index to be created" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "copy-l2", |dir| {
+            let active = "$dir/active.sqlite"
+            let copy = "$dir/l2.sqlite"
+            std.sys.Fs.write(active, [])?
+            let writer = open_checked(active)?
+            defer smithers.sqlite.close(move writer)?
+            configure(writer, "PRAGMA wal_autocheckpoint = 0", false)?
+            configure(writer, "PRAGMA wal_checkpoint(TRUNCATE)", false)?
+            smithers.sqlite.execute(writer, "PRAGMA user_version = 31")?
+            let main = std.sys.Fs.read_regular_bounded_nofollow(active, 2 * 1024 * 1024)?
+            let wal = std.sys.Fs.read_regular_bounded_nofollow("$active-wal", 2 * 1024 * 1024)?
+            std.sys.Fs.write_durable(copy, main.view_of(), .Stable)?
+            std.sys.Fs.write_durable("$copy-wal", wal.view_of(), .Stable)?
+            assert !std.sys.Fs.exists("$copy-shm")?
+            assert try {
+                let db = open_checked(copy)?
+                smithers.sqlite.close(move db)?
+                false
+            } catch { smithers.sqlite.Error { stage: .Snapshot, .. } => true, _ => ? }
+            assert !std.sys.Fs.exists("$copy-shm")?
+            assert !std.sys.Fs.exists("$copy-journal")?
+            let after = std.sys.Fs.read_regular_bounded_nofollow(copy, 2 * 1024 * 1024)?
+            let journal = std.sys.Fs.read_regular_bounded_nofollow("$copy-wal", 2 * 1024 * 1024)?
+            assert main.view_of() == after.view_of() && wal.view_of() == journal.view_of()
+        })?
+    }
+}
+
+priv fn strict_snapshot_refused(path: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { smithers.sqlite.Error, std.sys.IoError } {
+    assert try {
+        let db = smithers.sqlite.open(path, .Snapshot)?
+        smithers.sqlite.close(move db)?
+        false
+    } catch { smithers.sqlite.Error { stage: .Snapshot, .. } => true, _ => ? }
+}
+
+test "the narrow version probe ignores empty logs and stale indexes without weakening ordinary snapshots" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "stamp-l2", |dir| {
+            for wal in [true, false] {
+                let path = if wal { "$dir/wal.sqlite" } else { "$dir/delete.sqlite" }
+                let main = versioned_file(path, 7, wal)?
+                assert smithers.sqlite.probe_user_version(path)? == 7
+                unchanged_file(path, main.view_of())?
+                let stale: Vec<u8> = [12, 34, 56]
+                std.sys.Fs.write("$path-shm", stale)?
+                strict_snapshot_refused(path)?
+                assert smithers.sqlite.probe_user_version(path)? == 7
+                new_version_refused(path, 7)?
+                assert !std.sys.Fs.exists("$path-wal")?
+                std.sys.Fs.write("$path-wal", [])?
+                std.sys.Fs.write("$path-journal", [])?
+                strict_snapshot_refused(path)?
+                assert smithers.sqlite.probe_user_version(path)? == 7
+                new_version_refused(path, 7)?
+                let shared = std.sys.Fs.read_regular_bounded_nofollow("$path-shm", 64)?
+                let after = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024)?
+                assert shared.view_of() == stale.view_of() && after.view_of() == main.view_of()
+                assert std.sys.Fs.lstat("$path-wal")?.len == 0 && std.sys.Fs.lstat("$path-journal")?.len == 0
+            }
+        })?
+    }
+}
+
+test "rollback journal recovery belongs to the store owner and is never triggered by a version probe" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "recovery-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            let main = versioned_file(path, 1)?
+            let original: Vec<u8> = [123, 89, 5, 7]
+            std.sys.Fs.write("$path-journal", original)?
+            assert try { let _ = smithers.sqlite.probe_user_version(path)?; false }
+                catch { smithers.sqlite.Error { stage: .Snapshot, .. } => true, _ => ? }
+            assert try {
+                let db = open_checked(path)?
+                smithers.sqlite.close(move db)?
+                false
+            } catch { smithers.sqlite.Error { stage: .Snapshot, .. } => true, _ => ? }
+            let after = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024)?
+            let journal = std.sys.Fs.read_regular_bounded_nofollow("$path-journal", 64)?
+            assert main.view_of() == after.view_of() && original.view_of() == journal.view_of()
+            assert !std.sys.Fs.exists("$path-wal")? && !std.sys.Fs.exists("$path-shm")?
+        })?
+    }
+}
+
+test "version errors cannot replace missing-file, busy or invalid-stamp diagnostics" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "error-l2", |dir| {
+            let missing = "$dir/absent.sqlite"
+            assert try {
+                let db = open_checked(missing)?
+                smithers.sqlite.close(move db)?
+                false
+            } catch { std.sys.IoError { kind: .NotFound, .. } => true, _ => ? }
+            assert !std.sys.Fs.exists(missing)?
+            let invalid = "$dir/negative.sqlite"
+            let bytes = versioned_file(invalid, -1)?
+            assert try {
+                let db = open_checked(invalid)?
+                smithers.sqlite.close(move db)?
+                false
+            } catch { smithers.sqlite.Error { stage: .Decode, .. } => true, _ => ? }
+            unchanged_file(invalid, bytes.view_of())?
+            let path = "$dir/locked.sqlite"
+            let before = versioned_file(path, 1)?
+            let owner = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move owner)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            configure(peer, "PRAGMA busy_timeout = 1", false)?
+            smithers.sqlite.execute(owner, "BEGIN EXCLUSIVE")?
+            let busy = try { initialize_checked(peer)?; false }
+                catch { smithers.sqlite.Error { code, .. } => (code & 255) == 5, _ => ? }
+            smithers.sqlite.execute(owner, "ROLLBACK")?
+            assert busy
+            unchanged_file(path, before.view_of())?
+            assert supported_version(peer)? == 1
+        })?
+    }
+}
+
+test "a pinned older read snapshot cannot write a measurement across an independent WAL upgrade" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "pinned-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            let reader = open_checked(path)?
+            defer smithers.sqlite.close(move reader)?
+            let writer = open_checked(path)?
+            defer smithers.sqlite.close(move writer)?
+            smithers.sqlite.execute(reader, "BEGIN")?
+            assert measurements(reader, "repo", "main")?.is_empty()
+            smithers.sqlite.execute(writer, "PRAGMA main.user_version = 2")?
+            assert smithers.sqlite.user_version(reader)? == 1
+            assert smithers.sqlite.user_version(writer)? == 2
+            let item = observation("stale", 7)?
+            let busy = try { measured(reader, "repo", "main", item)?; false }
+                catch { smithers.sqlite.Error { code, .. } => (code & 255) == 5, _ => ? }
+            assert busy
+            smithers.sqlite.execute(reader, "ROLLBACK")?
+            assert try { measured(reader, "repo", "main", item)?; false }
+                catch { Error.Invalid => true, _ => ? }
+            let stmt = smithers.sqlite.prepare(writer, "SELECT count(*) FROM main.l2_factory_measurement")?
+            defer smithers.sqlite.finalize(move stmt)?
+            assert smithers.sqlite.next(stmt)? && natural(stmt, 0)? == 0
+        })?
+    }
+}

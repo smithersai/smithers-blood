@@ -37,6 +37,8 @@ The separate [trusted comparison example](../../../examples/ci/comparison/README
 | Review outstanding work | `queue`, `repairs`, `cache signals`, `cache silences` | The local host has no remote merge queue or repair service. |
 | Stop tracking | `detach` | Keep prior receipts. Reads remain available. Reattach to resume the same line. |
 
+The CLI, stdio MCP and trusted comparison host use the same [database version check](README.md#interrupted-writes-and-copied-databases). A new or unstamped local store upgrades to version 1 on first open. If you see a newer version, keep the database and all sidecars together and switch to a compatible build. A detached write-ahead log may need recovery on a private copy. The [installed command tests](../../../test/local_version_e2e.py) verify that an incompatible store remains intact.
+
 Use `--json` for machine output. Exit 0 means the command succeeded, 1 means failure or conflict, 2 means invalid input, 3 means missing, blocked or unsupported work, and 4 includes stale requests and infrastructure errors. Check the operation state as well as the exit status. Each accepted operation is saved before work starts. Layer-one commits and local projections use separate SQLite transactions. An interrupted process can leave an accepted or running operation. Inspect its ID and the managed head before issuing a new request.
 
 ## Recover an interrupted command

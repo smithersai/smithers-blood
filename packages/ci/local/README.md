@@ -4,13 +4,38 @@
 
 ## Transaction boundary
 
-1. Open a writer and call `initialize`. It runs the [portable factory migration](../factory/src/schema.blood) with local tables for host facts and the event cursor.
+1. Use `let db = ci.local.open_checked(path)?` and `defer smithers.sqlite.close(move db)?`. This runs the [portable factory migration](../factory/src/schema.blood) with local tables for host facts, the event cursor and measurements.
 2. Call `read` for one consistent snapshot. A new line starts with no attachment, no operations, no events and revision zero.
 3. For changes, use `update`. It acquires the writer lock **before** reading. The [local host](src/host.blood) uses `answer` to allocate an operation ID from the repository, line and durable event sequence inside this transaction. A caller using [exchange](src/exchange.blood) directly must supply its own database-wide unique operation ID and manage its own dispatch.
 4. The callback returns an optional replacement row and a result. An absent replacement leaves the database unchanged. Failure rolls back the whole transaction. Dispatch any work only after commit. Run external work outside the callback.
 5. Record progress and terminal outcomes in new transactions. A successful operation lookup after a lost response returns the saved result.
 
 The store keeps public preferences and the hint column separate. Only the public `hasHint` flag belongs in event data. Requests are indexed by principal, repository, line and key. A retry with the original body can recover the same operation for 30 days. The same key with another body conflicts. An operation ID belonging to another line cannot be overwritten. Keep input timestamps in nonnegative JavaScript-safe milliseconds and text columns at or below 16 MiB.
+
+## Opening and upgrading the store
+
+The host supplies an existing regular file in its trusted private directory. For a new line store, create an empty file exclusively. Check ownership, permissions and links before opening it. Keep the directory and files stable during inspection and stop other clients before administrative migrations.
+
+`open_checked` reads `PRAGMA main.user_version` **before opening a writer**. The [version guard](src/store_version.blood) repeats the check on the writer before enabling WAL and inside `BEGIN IMMEDIATE`. Schema changes and the stamp commit together. Changing journal mode is a separate SQLite operation.
+
+| Stamp | Writer behavior |
+| --- | --- |
+| 0 | Migrate an empty or unstamped store, keep existing records and set version 1. A failed migration rolls back its table changes and leaves the stamp at zero. |
+| 1 | Ensure required tables exist without restamping the database. |
+| Greater than 1 | Refuse with `ci.local.LocalStoreVersionError { found, supported }`. Use a compatible binary. Never lower the stamp. |
+| Negative | Refuse with a SQLite decoding error. |
+
+Use `initialize_checked(db)` for an existing writer when the host already controls its compatibility. Opening a raw SQLite writer can itself create sidecars, so use `open_checked(path)` for the first access. The original `initialize` and line and measurement APIs report an unsupported version as `ci.local.Error.Invalid`. Busy and I/O failures retain their original error types. Every line or measurement operation checks the stamp in its transaction. A pinned older WAL snapshot cannot write across an upgrade. End that transaction and reopen with the version check.
+
+`read` and `measurements` never migrate a database. They can read unstamped stores that already have the required tables. For an offline single-file copy, `smithers.sqlite.open(path, .Snapshot)` still rejects every sidecar. Live readers can participate in SQLite shared-memory coordination.
+
+### Interrupted writes and copied databases
+
+The narrow [version probe](../../database/src/user_version.blood) uses an immutable reader when there are no log bytes, including an empty WAL or leftover shared-memory index. With a nonempty WAL and existing index it uses a live read-only connection to see the latest committed stamp. SQLite can update coordination state in that existing index.
+
+A nonempty rollback journal or a nonempty WAL without a populated shared-memory index causes `smithers.sqlite.Error { stage: .Snapshot, code: 20 }` before recovery or index creation. This includes some interrupted stores and incomplete copies. Retry after normal writers finish. If the error persists, preserve the database and all sidecars together. Use compatible SQLite tooling to recover and checkpoint a private copy, or restore a consistent backup. Never delete sidecars to force an open.
+
+The [reopen and concurrency tests](src/store_version_tests.blood) cover Stage 7 P38, migration rollback, live WAL upgrades and borrowed connections.
 
 ## Resume an interrupted inspection
 
