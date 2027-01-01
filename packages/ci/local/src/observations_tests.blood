@@ -1,0 +1,76 @@
+namespace ci.local.records;
+
+priv fn request(method: str, input: str) -> ci.local.Call {
+    ci.local.Call {
+        principal: ci.factory.commands.Principal { id: "owner", scopes: ["attach", "read"] },
+        origin: .Some(hash), request: "request", method: method.clone(), input: input.clone(),
+    }
+}
+
+test "a committed observation survives restart, ages on read and closes without losing the repair" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "records", |dir| {
+            let file = "$dir/l2.sqlite"
+            std.sys.Fs.write(file, [])?
+            let state = example(4)?.state
+            state.seq = 11
+            let layer = ci.local.snapshot_of(state, [])?
+            let operation = {
+                let db = smithers.sqlite.open(file, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.local.initialize(db)?
+                let attach = request("attach", r#"{"rev":0,"key":"records"}"#)
+                attach.target = .Some(oid)
+                let result = ci.local.answer(db, layer, attach, now - 2)?
+                let .Some(job) = result.pending else { fail ci.local.Error.Invalid }
+                let progress = ci.local.Progress { operation: job.operation.clone() }
+                ci.local.advance(db, layer, progress, now)?
+                ci.local.advance(db, layer, progress, now + 20)?
+                move job.operation
+            }
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            let row = ci.local.read(db, "repo", "main", now + 25)?
+            let facts = ci.local.facts_of(row)?
+            assert facts.incidents.len() == 1 && facts.incidents[0].at == now
+            assert facts.signals.len() == 2 && facts.signals[1].at == now
+            assert facts.silences.len() == 1 && facts.silences[0].meta.silenced_at == now
+            let live = ci.local.current(row, layer, now + 25)?
+            assert live.status.get("cacheHealth")?.get("catastrophic24h")?.as_u64() == .Some(1)
+            assert live.repairs.len() == 1 && live.repairs[0].get("held")?.as_u64() == .Some(1)
+            let later = ci.local.current(row, layer, now + ci.factory.time.day_ms)?
+            assert later.status.get("cacheHealth")?.get("catastrophic24h")?.as_u64() == .Some(0)
+            assert later.signals == live.signals
+            for method in ["cacheSignals", "cacheSilences", "repairs"] {
+                let read = ci.local.answer(db, layer, request(method, "{}"), now + 26)?
+                let .Some(body) = read.outcome.value else { fail ci.local.Error.Invalid }
+                assert read.outcome.ok && ci.api.validate_output(method, body.encode()).is_empty()
+                assert body.get("items")?.len() == (if method == "cacheSignals" { 2u64 } else { 1u64 })
+            }
+            state.incident = .None
+            state.closed.push(ci.chain.core.Closed {
+                id: "open/雪", trigger: .CacheCatastrophic, outcome: .Conflict, blamed: [],
+            })
+            state.cache.silences = []
+            state.seq += 1
+            state.chain = hash
+            let closed = ci.local.snapshot_of(state, [])?
+            let end = ci.local.Progress { operation: move operation, patch: .Some(ci.factory.commands.OperationUpdate {
+                state: .Some("failed"),
+            }) }
+            ci.local.advance(db, closed, end, now + 30)?
+            let final_row = ci.local.read(db, "repo", "main", now + 31)?
+            let view = ci.local.current(final_row, closed, now + 31)?
+            assert view.repairs[0].get("phase")?.as_str() == .Some("blocked")
+            assert view.silences[0].get("status")?.as_str() == .Some("invalidated_scope_change")
+            assert (try ci.local.current(final_row, layer, now + 31)) is .Err(.Conflict)
+            state.chain = ci.chain.digest("different history")
+            let fork = ci.local.snapshot_of(state, [])?
+            assert (try ci.local.current(final_row, fork, now + 31)) is .Err(.Conflict)
+            let other = ci.local.snapshot_of(initial()?, [])?
+            other.state.line = "other"
+            assert (try ci.local.current(row, other, now + 32)) is .Err(.Conflict)
+        })?
+    }
+}

@@ -1,0 +1,175 @@
+namespace ci.local.records;
+
+@derive(Copy, Eq)
+pub enum Error { InvalidTime, InvalidSignal, InvalidWire, Encoding }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct IncidentSnapshot { pub incident: ci.chain.core.Incident, pub epoch: u64, pub at: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct SilenceSnapshot { pub rule: ci.chain.cache.CacheSilenceRule, pub meta: ci.factory.cache_control.SilenceMeta }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct SignalStamp { pub id: str, pub at: i64 }
+
+/// The LocalStore.HostFacts subset needed for repair and cache observations.
+/// Keep the stable Layer 1 identifiers here. Presentation ids belong only on
+/// the outward-facing wire.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Facts {
+    pub updated_at: i64,
+    pub incidents: Vec<IncidentSnapshot> = [],
+    pub silences: Vec<SilenceSnapshot> = [],
+    pub signals: Vec<SignalStamp> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Projection {
+    pub repairs: Vec<std.json.Value>,
+    pub signals: Vec<std.json.Value>,
+    pub silences: Vec<std.json.Value>,
+    pub cache_health: ci.factory.cache_control.CacheHealth,
+}
+
+priv fn wire<T: std.Json>(kind: str, item: T) -> std.json.Value fails { Error } {
+    let encoded = std.json.encode(item)
+    if !ci.api.validate_body(kind, encoded).is_empty() { fail Error.InvalidWire }
+    try { std.json.Value.parse(encoded)? } catch { _ => fail Error.InvalidWire }
+}
+
+priv fn iso_time(at: i64) -> str fails { Error } {
+    try { ci.factory.time.iso_time(at)? } catch { _ => fail Error.InvalidTime }
+}
+
+// JS counts UTF-16 code units. Avoid emitting an unpaired surrogate when
+// the cut passes through a supplementary character.
+priv fn clip(text: str, maximum: u64) -> str {
+    if text.len() <= maximum { return text.clone() }
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() <= maximum { return text.clone() }
+    let end = maximum - 1
+    if units[end - 1] >= 0xd800 && units[end - 1] <= 0xdbff { end -= 1 }
+    "${std.utf16.utf16_to_utf8_lossy(units.slice(0, end))}…"
+}
+
+priv fn hashed(domain: str, value: str) -> str fails { Error } {
+    try { ci.chain.canonical_digest((domain.clone(), value.clone()))? } catch { _ => fail Error.Encoding }
+}
+
+pub fn hash_of(value: str) -> str fails { Error } {
+    if value.len() == 64 {
+        for i in 0..64u64 {
+            let c = value.byte(i)
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return hashed("hash", value)? }
+        }
+        return value.clone()
+    }
+    hashed("hash", value)?
+}
+
+priv fn identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > 96 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+        if i == 0 || (c != '-' && c != '_') { return false }
+    }
+    true
+}
+
+pub fn id_of(value: str) -> str fails { Error } {
+    if identifier(value) { return value.clone() }
+    let digest = hashed("id", value)?
+    "i${digest[0..63]}"
+}
+
+pub fn note_incident(facts: Facts, state: ci.chain.core.State, now: i64) -> Vec<IncidentSnapshot> {
+    incident_history(facts, state.incident, state.epoch, now)
+}
+
+priv fn incident_history(facts: Facts, active: Option<ci.chain.core.Incident>, epoch: u64, now: i64)
+    -> Vec<IncidentSnapshot> {
+    let .Some(open) = active else { return facts.incidents.clone() }
+    let next: Vec<IncidentSnapshot> = []
+    for previous in facts.incidents {
+        if previous.incident.id != open.id { next.push(previous.clone()) }
+    }
+    next.push(IncidentSnapshot { incident: open.clone(), epoch, at: now })
+    if next.len() > 100 { return next.slice(next.len() - 100, next.len()) }
+    move next
+}
+
+/// Track first observation times independently of lookup order and
+/// replacement. Only retained stamps are bounded, never the ledger itself.
+priv fn note_signals(facts: Facts, state: Source, now: i64) -> Vec<SignalStamp> {
+    let known = Set.new<str>()
+    for stamp in facts.signals { let _ = known.insert(stamp.id.clone()) }
+    let next = facts.signals.clone()
+    for entry in state.signals {
+        if known.insert(entry.id.clone()) {
+            next.push(SignalStamp { id: entry.id.clone(), at: now })
+        }
+    }
+    if next.len() > 1000 { return next.slice(next.len() - 1000, next.len()) }
+    move next
+}
+
+pub fn note_silences(facts: Facts, state: ci.chain.core.State, now: i64) -> Vec<SilenceSnapshot> fails { Error } {
+    silence_history(facts, state.cache.silences, now)?
+}
+
+priv fn silence_history(facts: Facts, active: Vec<ci.chain.cache.CacheSilenceRule>, now: i64)
+    -> Vec<SilenceSnapshot> fails { Error } {
+    let metas: Vec<ci.factory.cache_control.SilenceMeta> = []
+    let rules = Map.new<str, ci.chain.cache.CacheSilenceRule>()
+    for previous in facts.silences {
+        metas.push(previous.meta.clone())
+        rules.insert(previous.rule.id.clone(), previous.rule.clone())
+    }
+    let updated = try { ci.factory.cache_control.track(active, metas, now)? }
+        catch { _ => fail Error.InvalidTime }
+    for rule in active { rules.insert(rule.id.clone(), rule.clone()) }
+    let next: Vec<SilenceSnapshot> = []
+    for meta in updated {
+        if rules.get_cloned_str(meta.id) is .Some(rule) {
+            next.push(SilenceSnapshot { rule: rule.clone(), meta: meta.clone() })
+        }
+    }
+    move next
+}
+
+pub fn observe(facts: Facts, state: ci.chain.core.State, now: i64) -> Facts fails { Error } {
+    record(facts, capture(state)?, now)?
+}
+
+pub fn record(facts: Facts, state: Source, now: i64) -> Facts fails { Error } {
+    let _ = iso_time(now)?
+    Facts { updated_at: now, incidents: incident_history(facts, state.incident, state.epoch, now),
+        silences: silence_history(facts, state.silences, now)?, signals: note_signals(facts, state, now) }
+}
+
+pub fn silence_metas(facts: Facts, state: ci.chain.core.State, now: i64)
+    -> Vec<ci.factory.cache_control.SilenceMeta> fails { Error } {
+    let result: Vec<ci.factory.cache_control.SilenceMeta> = []
+    for record in note_silences(facts, state, now)? { result.push(record.meta.clone()) }
+    move result
+}
+
+priv fn silence_rows(records: Vec<SilenceSnapshot>) -> Vec<std.json.Value> fails { Error } {
+    let result: Vec<std.json.Value> = []
+    for item in records {
+        let value = try { ci.factory.cache_control.silence_view(item.rule, item.meta)? }
+            catch { _ => fail Error.InvalidTime }
+        result.push(wire("CacheSilence", value)?)
+    }
+    move result
+}
+
+pub fn silences_of(facts: Facts, state: ci.chain.core.State, now: i64) -> Vec<std.json.Value> fails { Error } {
+    silence_rows(note_silences(facts, state, now)?)?
+}

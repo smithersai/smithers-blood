@@ -1,0 +1,157 @@
+namespace ci.local.records;
+
+test "observation retains 100 incident snapshots and 1000 signal stamps without restamping a known signal" {
+    let state = initial()?
+    let facts = Facts { updated_at: now }
+    for i in 0u64..100 {
+        facts.incidents.push(IncidentSnapshot { incident: incident(i, "old-$i"), epoch: i, at: now })
+    }
+    state.incident = .Some(incident(3, "open"))
+    let signal = value(efficiency(0))?
+    for i in 0u64..1005 {
+        state.cache.ledger.push(lookup("lookup-$i", .StrictBazel, .Miss, .Some(signal.clone())))
+    }
+    facts.signals.push(SignalStamp { id: "lookup-1004", at: now - 100 })
+    let observed = observe(facts, state, now)?
+    assert observed.incidents.len() == 100 && observed.incidents[0].incident.id == "old-1"
+    assert observed.incidents[99].incident.id == "open" && observed.incidents[99].at == now
+    assert observed.signals.len() == 1000 && observed.signals[0].id == "lookup-4"
+    assert observed.signals[999].id == "lookup-1003"
+    // The cap discarded the older timestamp. Within the retained window
+    // an already observed lookup keeps its original timestamp.
+    state.cache.ledger = [lookup("lookup-1003", .StrictBazel, .Miss, .Some(signal.clone()))]
+    let repeated = observe(observed, state, now + 1)?
+    assert repeated.signals == observed.signals
+    assert repeated.incidents.len() == 100 && repeated.incidents[99].at == now + 1
+    state.incident = .None
+    assert note_incident(repeated, state, now + 2) == repeated.incidents
+    let decoded = ci.chain.decode_wire<Facts>(std.json.encode(repeated))?
+    assert decoded == repeated
+}
+
+test "a live silence wins over the latest matching case only in its original scope" {
+    let sample = example(0)?
+    let first = observe(sample.facts, sample.state, now)?
+    let active = project(sample.state, first, now)?
+    assert active.cache_health.active_silences == 1 && active.cache_health.agent_fixes24h == 0
+    assert active.signals[1].get("disposition")?.as_str() == .Some("silenced_by_model")
+    assert active.signals[1].get("silenceId")?.as_str() == .Some("silence")
+    sample.state.toolset = "new-toolset"
+    let changed = project(sample.state, first, now + 1)?
+    assert changed.signals[1].get("disposition")?.as_str() == .Some("agent_fix_applied")
+    assert changed.signals[1].get("silenceId")?.is_null()
+    assert changed.cache_health.agent_fixes24h == 1
+    sample.state.cache.silences = []
+    let dropped = observe(first, sample.state, now + 2)?
+    assert dropped.silences[0].meta.status == .InvalidatedScopeChange
+    let rows = silences_of(dropped, sample.state, now + 3)?
+    assert rows[0].get("status")?.as_str() == .Some("invalidated_scope_change")
+    assert rows[0].get("silencedAt")?.as_str() == .Some(ci.factory.time.iso_time(now)?)
+    assert first.silences[0].meta.status == .Active
+}
+
+test "repair and signal commands admit a second page and expose only the last 100 probes" {
+    let state = initial()?
+    let facts = Facts { updated_at: now }
+    for i in 0u64..100 {
+        facts.incidents.push(IncidentSnapshot { incident: incident(i, "saved-$i"), epoch: i, at: now })
+    }
+    let open = incident(1, "live")
+    open.probes = []
+    for i in 0u64..103 {
+        open.probes.push(ci.chain.core.Probe { index: i, oid, role: .Cold, outcome: .Fail, fingerprint: .Some("$i") })
+    }
+    state.incident = .Some(move open)
+    let signal = value(efficiency(1))?
+    for i in 0u64..104 {
+        state.cache.ledger.push(lookup("signal-$i", .StrictBazel, .Miss, .Some(signal.clone())))
+    }
+    state.cache.ledger.push(lookup("breach", .StrictBazel, .Hit, .Some(value(breach())?)))
+    let projection = project(state, facts, now)?
+    assert projection.repairs.len() == 101 && projection.signals.len() == 105
+    let probes = projection.repairs[0].get("probes")?.get("items")?
+    assert probes.len() == 100 && probes.at(0)?.get("failure")?.as_str() == .Some(hash_of("3")?)
+    let view = ci.factory.commands.View { status: .Null, repairs: projection.repairs.clone(), signals: projection.signals.clone() }
+    let store = ci.factory.commands.open_store(ci.factory.initial_settings(), view)
+    let viewer = ci.factory.commands.Principal { id: "test", scopes: ["read"] }
+    let page = std.json.Value.parse(r#"{"after":"o100"}"#)?
+    let repairs = ci.factory.commands.read(store, viewer, "repairs", page, "r")?
+    assert ci.api.validate_output("repairs", std.json.encode(repairs)).is_empty()
+    assert repairs.get("items")?.len() == 1 && repairs.get("items")?.at(0)?.get("id")?.as_str() == .Some("saved-0")
+    let signals = ci.factory.commands.read(store, viewer, "cacheSignals", page, "s")?
+    assert ci.api.validate_output("cacheSignals", std.json.encode(signals)).is_empty()
+    assert signals.get("items")?.len() == 5
+    let efficiency_only = std.json.Value.parse(r#"{"after":"o100","severity":"non_catastrophic"}"#)?
+    let filtered = ci.factory.commands.read(store, viewer, "cacheSignals", efficiency_only, "s2")?
+    assert filtered.get("items")?.len() == 4 && filtered.get("next")?.is_null()
+    let cursor = std.json.Value.parse(r#"{"id":"live","probesAfter":"o98","movesAfter":"o1","limit":5}"#)?
+    let repair = ci.factory.commands.read(store, viewer, "repair", cursor, "detail")?
+    assert ci.api.validate_output("repair", std.json.encode(repair)).is_empty()
+    let last = repair.get("probes")?.get("items")?
+    assert last.len() == 2 && last.at(1)?.get("failure")?.as_str() == .Some(hash_of("102")?)
+    assert repair.get("moves")?.get("items")?.len() == 0
+    assert repair.get("probes")?.get("next")?.is_null()
+}
+
+test "malformed records and invalid observation times never produce a partial projection" {
+    let sample = example(1)?
+    let state = sample.state
+    let facts = sample.facts
+    let late = ci.factory.time.maximum_ms + 1
+    assert (try observe(facts, state, late)) is .Err(.InvalidTime)
+    assert (try project(state, facts, late)) is .Err(.InvalidTime)
+    let invalid = facts.clone()
+    invalid.incidents[0].at = late
+    assert (try repairs_of(state, invalid)) is .Err(.InvalidTime)
+    invalid.signals[0].at = late
+    assert (try signals_of(state, invalid, now)) is .Err(.InvalidTime)
+    invalid.silences[0].meta.silenced_at = late
+    assert (try silences_of(invalid, state, now)) is .Err(.InvalidTime)
+    let malformed = state.clone()
+    malformed.cache.ledger[2].record.signal = .Some(std.json.Value.parse(r#"{"severity":"unknown"}"#)?)
+    assert (try project(malformed, facts, now)) is .Err(.InvalidSignal)
+    let item = breach()
+    item.oid = "invalid-oid"
+    malformed.cache.ledger[2].record.signal = .Some(value(item)?)
+    assert (try project(malformed, facts, now)) is .Err(.InvalidWire)
+    let rule = silence(state)?
+    rule.id = "unsafe/id"
+    malformed.cache.silences = [move rule]
+    assert (try silences_of(facts, malformed, now)) is .Err(.InvalidWire)
+}
+
+test "display identifiers and hashes use separate domains and UTF-16 clipping preserves scalar boundaries" {
+    assert id_of("A-b_9")? == "A-b_9"
+    assert id_of(std.text.repeat("x", 96))? == std.text.repeat("x", 96)
+    assert id_of(std.text.repeat("x", 97))?.len() == 64
+    assert id_of("_not-first")?.starts_with("i")
+    assert id_of("incident/🩸")? != hash_of("incident/🩸")?
+    assert hash_of(hash)? == hash
+    let capitals = std.text.repeat("A", 64)
+    assert hash_of(capitals)? != capitals
+    assert clip("a🩸b", 4) == "a🩸b"
+    assert clip("a🩸b", 3) == "a…"
+}
+
+test "cache silence pagination filters inactive metadata before applying the cursor" {
+    let state = initial()?
+    let rule = silence(state)?
+    let facts = Facts { updated_at: now, silences: [SilenceSnapshot { rule: rule.clone(),
+        meta: ci.factory.cache_control.SilenceMeta { id: "silence", silenced_at: now - 100,
+            last_seen_at: now - 80, expires_at: .None, suppressed: 1, status: .UnsilencedManual } }] }
+    for i in 0u64..101 {
+        let live = rule.clone()
+        live.id = "live-$i"
+        state.cache.silences.push(move live)
+    }
+    let projection = project(state, facts, now)?
+    assert projection.silences.len() == 102 && projection.cache_health.active_silences == 101
+    let view = ci.factory.commands.View { status: .Null, silences: projection.silences.clone() }
+    let store = ci.factory.commands.open_store(ci.factory.initial_settings(), view)
+    let viewer = ci.factory.commands.Principal { id: "viewer", scopes: ["read"] }
+    let query = std.json.Value.parse(r#"{"activeOnly":true,"after":"o100"}"#)?
+    let page = ci.factory.commands.read(store, viewer, "cacheSilences", query, "rules")?
+    assert ci.api.validate_output("cacheSilences", std.json.encode(page)).is_empty()
+    assert page.get("items")?.len() == 1 && page.get("next")?.is_null()
+    assert page.get("items")?.at(0)?.get("id")?.as_str() == .Some("live-100")
+}

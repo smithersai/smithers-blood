@@ -1,0 +1,51 @@
+namespace ci.local;
+
+priv layer LockedSource(peer: smithers.sqlite.Connection, unavailable: bool): ci.local.client.Source
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn snapshot() -> Snapshot fails { ci.local.client.SourceError } {
+        // The other process must not be able to publish new progress in
+        // the gap between loading the source and projecting this call.
+        let blocked = try {
+            smithers.sqlite.execute(peer, "BEGIN IMMEDIATE")?
+            smithers.sqlite.execute(peer, "ROLLBACK")?
+            false
+        } catch {
+            smithers.sqlite.Error { code: 5, .. } => true,
+            _ => fail ci.local.client.SourceError.Unavailable,
+        }
+        assert blocked
+        if unavailable { fail ci.local.client.SourceError.Unavailable }
+        Snapshot { state: view.State { repo: "repo", line: "main", epoch: 0 } }
+    }
+    fn target() -> str fails { ci.local.client.SourceError } { fail ci.local.client.SourceError.Unavailable }
+}
+
+test "live reads freeze progress before loading their source and roll back a failed or mismatched load" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "reading", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            let reader = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move reader)?
+            initialize(reader)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            initialize(peer)?
+            configure(peer, "PRAGMA busy_timeout = 1", false)?
+            let status = local_request("status", "{}", "op")
+            provide { LockedSource(peer, true) } {
+                assert try { let _ = read_answer(reader, "repo", "main", status, 10)?; false } catch { Error.Invalid => true, _ => ? }
+            }
+            provide { LockedSource(peer, false) } {
+                assert try { let _ = read_answer(reader, "repo", "other", status, 11)?; false } catch { Error.Conflict => true, _ => ? }
+                let write = local_request("attach", r#"{"key":"one","rev":0}"#, "op")
+                assert try { let _ = read_answer(reader, "repo", "main", write, 11)?; false } catch { Error.Invalid => true, _ => ? }
+                let answer = read_answer(reader, "repo", "main", status, 12)?
+                assert answer.outcome.error is .Some(issue) && issue.code == "missing"
+            }
+            smithers.sqlite.execute(peer, "BEGIN IMMEDIATE")?
+            smithers.sqlite.execute(peer, "ROLLBACK")?
+            assert read(peer, "repo", "main", 13)?.requests.is_empty()
+        })?
+    }
+}

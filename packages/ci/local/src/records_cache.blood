@@ -1,0 +1,192 @@
+namespace ci.local.records;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Catastrophic {
+    id: str, at: str, epoch: u64, oid: str, decision_id: str, source: ci.chain.cache.Source,
+    target: str, cause_fingerprint: str, detail: str, severity: ci.chain.cache.Catastrophic,
+    kind: ci.chain.cache.Break, repair_id: str, quarantined_keys: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Efficiency {
+    id: str, at: str, epoch: u64, oid: str, decision_id: str, source: ci.chain.cache.Source,
+    target: str, cause_fingerprint: str, detail: str, severity: ci.chain.cache.NonCatastrophic,
+    kind: ci.chain.cache.Efficiency, not_reused_reason: Option<str>,
+    disposition: str, silence_id: Option<str>, fix_summary: Option<str>,
+}
+
+priv struct Disposition {
+    name: str,
+    silence_id: Option<str> = .None,
+    fix_summary: Option<str> = .None,
+}
+
+priv fn case_key(source: ci.chain.cache.Source, kind: ci.chain.cache.Efficiency, target: str, cause: str) -> str {
+    std.json.encode((source, kind, target.clone(), cause.clone()))
+}
+
+priv fn disposition_of(state: ci.chain.core.State, cases: Map<str, ci.chain.core.CaseStatus>,
+    signal: ci.chain.cache.Signal) -> Disposition fails { Error } {
+    if !state.cache.silences.is_empty() {
+        let silence = try { ci.chain.cache_triage.silence_for(state, signal)? } catch { _ => fail Error.Encoding }
+        if silence is .Some(rule) {
+            return Disposition { name: "silenced_by_model", silence_id: .Some(id_of(rule.id)?) }
+        }
+    }
+    let key = case_key(signal.source, signal.kind, signal.target, signal.cause_fingerprint)
+    match cases.get_cloned_str(key) {
+        .Some(.Accepted) => Disposition { name: "agent_fix_applied", fix_summary: .Some("Accepted a validated cache key fix") },
+        .Some(.Rejected) | .Some(.NoFix) => Disposition { name: "agent_fix_rejected" },
+        _ => Disposition { name: "pending_investigation" },
+    }
+}
+
+priv fn latest_repair(state: ci.chain.core.State) -> Option<str> {
+    if state.incident is .Some(open) && open.trigger == .CacheCatastrophic { return .Some(open.id.clone()) }
+    for offset in 0..state.closed.len() {
+        let closed = state.closed[state.closed.len() - 1 - offset]
+        if closed.trigger == .CacheCatastrophic { return .Some(closed.id.clone()) }
+    }
+    .None
+}
+
+priv fn catastrophic_row(id: str, at: i64, signal: ci.chain.cache.Incident, latest: Option<str>)
+    -> std.json.Value fails { Error } {
+    let keys: Vec<str> = []
+    for i in 0..std.num.min(signal.quarantined_keys.len(), 32u64) {
+        keys.push(hash_of(signal.quarantined_keys[i])?)
+    }
+    let repair = latest ?? "quarantine-$id"
+    wire("CacheSignal", Catastrophic {
+        id: id_of(id)?, at: iso_time(at)?, epoch: signal.epoch, oid: signal.oid.clone(),
+        decision_id: id_of(signal.decision_id)?, source: signal.source, target: clip(signal.target, 256),
+        cause_fingerprint: hash_of(signal.cause_fingerprint)?, detail: clip(signal.detail, 512),
+        severity: signal.severity, kind: signal.kind, repair_id: id_of(repair)?, quarantined_keys: move keys,
+    })?
+}
+
+priv fn efficiency_row(id: str, at: i64, signal: ci.chain.cache.Signal, disposition: Disposition)
+    -> std.json.Value fails { Error } {
+    let reason: Option<str> = if signal.not_reused_reason is .Some(message) { .Some(clip(message, 512)) } else { .None }
+    wire("CacheSignal", Efficiency {
+        id: id_of(id)?, at: iso_time(at)?, epoch: signal.epoch, oid: signal.oid.clone(),
+        decision_id: id_of(signal.decision_id)?, source: signal.source, target: clip(signal.target, 256),
+        cause_fingerprint: hash_of(signal.cause_fingerprint)?, detail: clip(signal.detail, 512),
+        severity: signal.severity, kind: signal.kind, not_reused_reason: move reason,
+        disposition: disposition.name.clone(), silence_id: disposition.silence_id.clone(),
+        fix_summary: disposition.fix_summary.clone(),
+    })?
+}
+
+priv struct Signals {
+    items: Vec<std.json.Value> = [],
+    catastrophic: u64 = 0,
+    applied: u64 = 0,
+}
+
+priv enum Signal {
+    Catastrophic { event: ci.chain.cache.Incident },
+    Efficiency { event: ci.chain.cache.Signal, disposition: Disposition },
+}
+
+priv struct RecordedSignal { id: str, signal: Signal }
+
+/// Only the information needed for observation and wall-clock projection.
+/// Compute silence decisions against the full committed graph once. Do not
+/// retain a second copy of the spine, model, decisions or graph.
+pub struct Source {
+    pub repo: str, pub line: str, pub lineage: str, pub seq: u64, pub chain: str,
+    pub epoch: u64, pub held: u64,
+    incident: Option<ci.chain.core.Incident>, closed: Vec<ci.chain.core.Closed>,
+    silences: Vec<ci.chain.cache.CacheSilenceRule>, repair: Option<str>,
+    pending: u64 = 0, hits: u64 = 0, misses: u64 = 0,
+    signals: Vec<RecordedSignal> = [],
+}
+
+pub fn capture(state: ci.chain.core.State) -> Source fails { Error } {
+    let source = Source {
+        repo: state.repo.clone(), line: state.line.clone(), epoch: state.epoch, lineage: state.lineage.clone(),
+        seq: state.seq, chain: state.chain.clone(), incident: state.incident.clone(), closed: state.closed.clone(),
+        silences: state.cache.silences.clone(), repair: latest_repair(state), held: state.held.len(),
+    }
+    for item in state.cache.recurrences { if item.judging && item.verdict.is_none() { source.pending += 1 } }
+    let cases = Map.new<str, ci.chain.core.CaseStatus>()
+    for item in state.cache.cases {
+        if item.status == .Open { source.pending += 1 }
+        cases.insert(case_key(item.source, item.kind, item.target, item.cause_fingerprint), item.status)
+    }
+    for lookup in state.cache.ledger {
+        let record = lookup.record
+        if record.source == .StrictBazel {
+            match record.actual_outcome {
+                .Hit | .MemoHit => source.hits += 1,
+                .Miss => source.misses += 1,
+                _ => {},
+            }
+        }
+        let .Some(raw) = record.signal else { continue }
+        let .Ok(signal) = try ci.chain.cache.decode_signal(std.json.encode(raw)) else { fail Error.InvalidSignal }
+        let data: Signal = match signal {
+            .Catastrophic { event } => .Catastrophic { event: event.clone() },
+            .Efficiency { event } => .Efficiency { event: event.clone(), disposition: disposition_of(state, cases, event)? },
+        }
+        source.signals.push(RecordedSignal { id: lookup.id.clone(), signal: move data })
+    }
+    move source
+}
+
+priv fn signal_rows(state: Source, facts: Facts, now: i64) -> Signals fails { Error } {
+    let times = Map.new<str, i64>()
+    for stamp in facts.signals { times.insert(stamp.id.clone(), stamp.at) }
+    let rows = Signals {}
+    for lookup in state.signals {
+        let at = times.get_cloned_str(lookup.id) ?? now
+        let recent = at <= now && (now < std.i64.MIN + ci.factory.time.day_ms || at > now - ci.factory.time.day_ms)
+        match lookup.signal {
+            .Catastrophic { event } => {
+                rows.items.push(catastrophic_row(lookup.id, at, event, state.repair)?)
+                if recent { rows.catastrophic += 1 }
+            },
+            .Efficiency { event, disposition } => {
+                rows.items.push(efficiency_row(lookup.id, at, event, disposition)?)
+                if recent && disposition.name == "agent_fix_applied" { rows.applied += 1 }
+            },
+        }
+    }
+    rows.items.reverse()
+    move rows
+}
+
+pub fn signals_of(state: ci.chain.core.State, facts: Facts, now: i64) -> Vec<std.json.Value> fails { Error } {
+    let rows = signal_rows(capture(state)?, facts, now)?
+    move rows.items
+}
+
+// CacheControl.health over the authoritative v4 records. Conversion to the
+// earlier cache Ledger would lose the independent case and recurrence rows.
+priv fn health(state: Source, silences: Vec<SilenceSnapshot>, signals: Signals)
+    -> ci.factory.cache_control.CacheHealth {
+    let lookups = state.hits + state.misses
+    let rate: Option<u64> = if lookups == 0 { .None } else { .Some(state.hits * 10000 / lookups) }
+    let active = 0u64
+    for entry in silences { if entry.meta.status == .Active { active += 1 } }
+    ci.factory.cache_control.CacheHealth { bazel_hit_rate_bps: rate, catastrophic24h: signals.catastrophic,
+        agent_fixes24h: signals.applied, active_silences: active, pending_investigations: state.pending }
+}
+
+/// Validate each public record before exposing it. Return the complete
+/// arrays so the command layer can filter and page the snapshot.
+pub fn project(state: ci.chain.core.State, facts: Facts, now: i64) -> Projection fails { Error } {
+    present(capture(state)?, facts, now)?
+}
+
+pub fn present(state: Source, facts: Facts, now: i64) -> Projection fails { Error } {
+    let _ = iso_time(now)?
+    let silences = silence_history(facts, state.silences, now)?
+    let signals = signal_rows(state, facts, now)?
+    let cache_health = health(state, silences, signals)
+    Projection { repairs: repair_rows(state, facts)?, signals: move signals.items,
+        silences: silence_rows(silences)?, cache_health }
+}

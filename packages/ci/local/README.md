@@ -70,3 +70,9 @@ The projection checks the current epoch and revocations. It never promotes a rev
 Check attempts follow the proof's row order and are limited to 32 per check. Missing rows leave a check pending or blocked. A fresh result without a passing try displays as reused. Failure messages are clipped at 512 UTF-16 units and remain valid UTF-8. The [reference cases](src/measurements_tests.blood) cover all 25 pairs of unit statuses across five retry histories. To regenerate the digest, run `bun --no-install packages/ci/local/test/measurements_reference.ts /path/to/smithers/packages/ci` against `ab9230be`.
 
 The projection keeps all checks for cursor-based inspection. A check beyond the first hundred can block the revision and remains individually readable. [View tests](src/view_tests.blood) exercise the second page, invalid times, proof mismatches, missing signals, history and an aggregate proof with no attempt records.
+
+## Keep repair history and cache health across restarts
+
+Use [journal snapshots with local observations](RECORDS.md) when driving `advance`. The line transaction records first-seen signal times, silence changes and the latest open incident. Reads retain a closed incident's probes and recalculate the rolling 24-hour counts at the time of the request.
+
+When a worker can advance the line concurrently, use `read_answer` with a read-only journal source. The reader reserves the local transaction first, then reads the committed journal state and decisions in one snapshot. The source must finish its journal transaction before returning and must never reenter the local database. Writers release the journal transaction before committing their local progress. [Two-connection tests](src/read_answer_tests.blood) verify that a concurrent writer cannot publish during that read and that source failure releases the lock.
