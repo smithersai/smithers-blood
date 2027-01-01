@@ -84,3 +84,7 @@ For a cache investigation use `toolset_scope_of(state, target)`. It includes the
 A durable host calls [`reconcile.next_held(state)`](src/derive_v4_reconcile.blood) to peek at the oldest arrival. An incident or a head lock pauses this queue. Derive the returned commit against the same state. Successful derivation removes that OID in the checkpoint containing its decision. Persist the entire transition before reading the next arrival.
 
 For a definitive refusal, record the reason with `reconcile.dispose_held(state, oid)` against the original digest. Leave transient failures queued. Repeating a disposition leaves the other arrivals in order. Reserve `drain` for an in-memory caller that takes the whole batch atomically. [Decision cases](src/derive_v4_held_tests.blood) compare the queue and state identities with the TypeScript implementation.
+
+## Evaluate a campaign snapshot
+
+[`smithers-ci factory evaluate`](CAMPAIGN.md) compares one supplied set of 1,000 terminal receipts to a frozen 10,000-row roster, bound reports and 14 mandatory floors. Missing or inconsistent evidence returns no score. A complete snapshot reports separate totals for all pins and the sealed subset. The host authenticates the inputs and owns any release decision.

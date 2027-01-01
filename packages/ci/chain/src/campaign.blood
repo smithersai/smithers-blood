@@ -1,0 +1,235 @@
+namespace ci.chain.campaign;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Incomplete, Failed, FloorsMet }
+
+@derive(Eq, std.Json)
+pub struct Floor { pub floor: str, pub value: str, pub required: str, pub held: bool }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tally {
+    pub pins: u64 = 0, pub baseline_runnable: u64 = 0, pub clean_attach: u64 = 0,
+    pub terminal: Map<str, u64>, pub exclusions: Map<str, u64>,
+    pub internal_errors: u64 = 0, pub false_greens: u64 = 0, pub dirty: u64 = 0, pub outside: u64 = 0,
+}
+
+@derive(Eq, std.Json)
+pub struct Funnel { pub all: Tally, pub sealed: Tally }
+
+/// FloorsMet describes the arithmetic of a supplied snapshot. No outcome
+/// attests execution, the origin of these documents or release authority.
+@derive(Eq, std.Json)
+pub struct Verdict {
+    pub outcome: Outcome, pub exit: u64, pub missing: Vec<str>, pub failed: Vec<str>,
+    pub passed: u64, pub floors: Vec<Floor>, pub funnel: Option<Funnel>,
+}
+
+/// Missing source documents or an unreadable transport yield no partial score.
+pub fn incomplete(move missing: Vec<str>) -> Verdict {
+    Verdict { outcome: .Incomplete, exit: 2, missing: move missing, failed: [], passed: 0, floors: [], funnel: .None }
+}
+
+priv fn empty_tally() -> Tally { Tally { terminal: Map.new(), exclusions: Map.new() } }
+
+priv fn increment(mut counts: Map<str, u64>, key: str) {
+    let count = counts.get_cloned_str(key) ?? 0
+    counts.insert(key.clone(), count + 1)
+}
+
+priv fn tally(mut t: Tally, r: Receipt) {
+    t.pins += 1
+    increment(mut t.terminal, r.terminal)
+    if r.exclusion.value is .Some(reason) { increment(mut t.exclusions, reason) }
+    else {
+        increment(mut t.exclusions, "baseline-runnable")
+        t.baseline_runnable += 1
+    }
+    if r.clean_attach { t.clean_attach += 1 }
+    if r.internal_error { t.internal_errors += 1 }
+    if r.checkout_writes > 0 { t.dirty += 1 }
+    if r.sandbox.provider != "cloudflare" { t.outside += 1 }
+    t.false_greens += r.false_greens
+}
+
+// Only canonical snapshot keys are accepted. Aliases must never supply
+// two different bodies for one file, particularly the two review receipts.
+priv fn valid_path(path: str) -> bool {
+    if !nonempty(path) || path.contains("\\") || path.ends_with("/") || path.contains("//") { return false }
+    for part in path.split("/") { if part is "." | ".." { return false } }
+    true
+}
+
+priv fn index_files(files: Vec<Document>, m: Manifest) -> Map<str, u64> fails { Gap } {
+    if m.reviews.len() != 2 { fail Gap { message: "two independent review receipts are required" } }
+    let fixed = [m.frozen.roster.path.clone(), m.frozen.groups.path.clone(), m.sandbox_receipt.clone(),
+        m.audit.clone(), m.performance.clone(), m.recovery.clone(), m.reviews[0].clone(), m.reviews[1].clone()]
+    let names = Set.new<str>()
+    if !valid_path(m.evidence) { fail Gap { message: "invalid evidence directory" } }
+    let prefix = "${m.evidence}/"
+    for path in fixed {
+        if !valid_path(path) || path == m.evidence || path.starts_with(prefix) || !names.insert(path.clone()) {
+            fail Gap { message: "the manifest must name eight distinct files outside the evidence directory" }
+        }
+    }
+    if files.len() != rows + fixed.len() {
+        fail Gap { message: "received ${files.len()}/1008 documents, including the required 1000 terminal receipts" }
+    }
+    let paths = Map.new<str, u64>()
+    for i in 0..files.len() {
+        let path = files[i].path
+        if paths.get_cloned_str(path).is_some() { fail Gap { message: "duplicate document at position $i" } }
+        paths.insert(path.clone(), i)
+    }
+    move paths
+}
+
+priv fn valid_row(row: RosterRow) -> bool {
+    if row.index == 0 || row.index > roster_rows || row.sha.len() != 40 { return false }
+    for i in 0..row.sha.len() {
+        let c = row.sha.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    let repo = row.repo
+    if repo.starts_with("/") || repo.ends_with("/") { return false }
+    let slashes = 0u64
+    let i = 0u64
+    while i < repo.len() {
+        let point = std.text.decode_char(repo, i)
+        if point.c == 0 || space(point.c) { return false }
+        if point.c == '/' { slashes += 1 }
+        i += point.len
+    }
+    slashes == 1
+}
+
+priv fn frozen_index(file: FrozenFile, files: Vec<Document>, paths: Map<str, u64>, label: str) -> u64 fails { Gap } {
+    let .Some(i) = paths.get_cloned_str(file.path) else { fail Gap { message: "missing frozen $label" } }
+    if ci.chain.digest(files[i].body) != file.sha256 { fail Gap { message: "frozen $label digest mismatch" } }
+    i
+}
+
+priv fn validate_pins(m: Manifest, files: Vec<Document>, paths: Map<str, u64>) fails { Gap } {
+    let _ = frozen_index(m.frozen.groups, files, paths, "groups")?
+    let at = frozen_index(m.frozen.roster, files, paths, "roster")?
+    let roster = decode<Vec<RosterRow>>(files[at].body, "roster")?
+    if roster.len() != roster_rows { fail Gap { message: "expected exactly 10000 roster rows" } }
+    let positions = Vec.filled(roster_rows + 1, roster_rows)
+    let repos = Set.new<str>()
+    for i in 0..roster.len() {
+        let row = roster[i]
+        if !valid_row(row) || positions[row.index] != roster_rows || !repos.insert(identity(row.repo)) {
+            fail Gap { message: "invalid or repeated roster index or repository at row ${i + 1}" }
+        }
+        positions[row.index] = i
+    }
+    let previous = 0u64
+    let original = 0u64
+    for pin in m.pins {
+        if pin.index <= previous || pin.index > roster_rows {
+            fail Gap { message: "pin ${pin.index} repeats, is out of order or lies outside the roster" }
+        }
+        previous = pin.index
+        let row = roster[positions[pin.index]]
+        if row.repo != pin.repo || row.sha != pin.sha {
+            fail Gap { message: "pin ${pin.index} does not match the frozen roster" }
+        }
+        let stratum = if pin.index <= 1000 { "original" } else { "extension" }
+        if pin.stratum != stratum { fail Gap { message: "pin ${pin.index} belongs to the $stratum stratum" } }
+        if stratum == "original" { original += 1 }
+    }
+    if original != 100 { fail Gap { message: "$original/100 original pins, ${rows - original}/900 extension pins" } }
+}
+
+// Exact JSON.stringify array of tuples used by chain-eval.mjs. The sealed
+// flag is part of the binding. Sorting or reassigning the holdout changes it.
+priv fn pins_digest(pins: Vec<Pin>) -> str {
+    let body = std.json.Writer.new()
+    body.begin_array()
+    for pin in pins {
+        body.begin_array()
+        body.u64(pin.index)
+        body.str(pin.repo)
+        body.str(pin.sha)
+        body.str(pin.stratum)
+        body.bool(pin.sealed)
+        body.end_array()
+    }
+    body.end_array()
+    ci.chain.digest(body.finish())
+}
+
+priv fn terminal_receipt(files: Vec<Document>, paths: Map<str, u64>, dir: str, pin: Pin) -> Receipt fails { Gap } {
+    let label = "receipt ${pin.index}"
+    let r = read<Receipt>(files, paths, "$dir/${pin.index}.json", label)?
+    if r.v != 1 || r.index != pin.index || r.repo != pin.repo || r.sha != pin.sha {
+        fail Gap { message: "$label does not match its version, index, repository or commit" }
+    }
+    if !nonempty(r.sandbox.provider) || !nonempty(r.sandbox.container) ||
+        r.false_greens > max_count || r.checkout_writes > max_count {
+        fail Gap { message: "$label needs a named sandbox and safe integer counts" }
+    }
+    let attached = r.terminal is "completed" | "slower"
+    if !attached && !(r.terminal is "refused" | "blocked" | "timed-out" | "crashed" | "incomplete" | "excluded") {
+        fail Gap { message: "$label has an unknown terminal disposition" }
+    }
+    if r.exclusion.value is .Some(reason) && !(reason is "private-secrets" | "paid-saas" | "non-linux") {
+        fail Gap { message: "$label has an unknown exclusion" }
+    }
+    let excluded = r.exclusion.value.is_some()
+    if r.baseline_runnable == excluded || (r.terminal == "excluded") != excluded {
+        fail Gap { message: "$label contradicts its baseline eligibility or exclusion" }
+    }
+    if r.clean_attach && !attached {
+        fail Gap { message: "$label claims a clean attach with terminal ${r.terminal}" }
+    }
+    if r.internal_error && (attached || excluded) {
+        fail Gap { message: "$label claims an internal error with terminal ${r.terminal}" }
+    }
+    move r
+}
+
+priv fn collect(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, reports: Reports) -> Verdict {
+    let funnel = Funnel { all: empty_tally(), sealed: empty_tally() }
+    let gaps: Vec<str> = []
+    let count = 0u64
+    for pin in m.pins {
+        match try terminal_receipt(files, paths, m.evidence, pin) {
+            .Ok(r) => {
+                tally(mut funnel.all, r)
+                if pin.sealed { tally(mut funnel.sealed, r) }
+            },
+            .Err(Gap { message }) => {
+                count += 1
+                if gaps.len() < 20 { gaps.push(message.clone()) }
+            },
+        }
+    }
+    if count > 0 {
+        let missing: Vec<str> = ["$count/1000 pin receipts missing or undecodable"]
+        for gap in gaps { missing.push(gap.clone()) }
+        return incomplete(move missing)
+    }
+    score(m.frozen.seed, move funnel, reports)
+}
+
+priv fn campaign(raw: str, files: Vec<Document>) -> Verdict fails { Gap } {
+    let m = decode<Manifest>(raw, "manifest")?
+    if m.v != 1 || m.campaign != "rrg-1000" || m.frozen.seed > max_count ||
+        !nonempty(m.frozen.candidate) || !nonempty(m.frozen.bundle) ||
+        !nonempty(m.frozen.sampler) || !nonempty(m.frozen.hardware_class) {
+        fail Gap { message: "invalid rrg-1000 manifest version or frozen configuration" }
+    }
+    if m.pins.len() != rows { fail Gap { message: "${m.pins.len()}/1000 terminal rows" } }
+    let paths = index_files(files, m)?
+    validate_pins(m, files, paths)?
+    let bound = reports(m, files, paths, pins_digest(m.pins))?
+    collect(m, files, paths, bound)
+}
+
+/// Supply the exact manifest bytes and every named document, including
+/// every entry of the evidence directory. Never prefilter failed rows.
+pub fn evaluate(manifest: str, files: Vec<Document>) -> Verdict {
+    try { campaign(manifest, files)? } catch { Gap { message } => incomplete([message.clone()]) }
+}
