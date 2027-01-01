@@ -1,0 +1,129 @@
+namespace ci.journal;
+
+test "an original twelve-table database upgrades without inferring legacy acknowledgements" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "ack-migrate", |dir| {
+            let path = ready_database(dir)?
+            let step = Committed { before: initial_digest, state: fresh_state()?, facts: ["legacy"] }
+            step.state.seq = 1
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                // Only the DDL shared with the original State adapter.
+                ensure_directory("$dir/blobs")?
+                ensure_directory("$dir/blobs/tmp")?
+                for ddl in l1_ddl { smithers.sqlite.execute(db, ddl)? }
+                assert number(db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [])? == 12
+                commit(db, dir, first_step()?)?
+                acknowledge(db, lineage_id, "z")?
+                commit(db, dir, step)?
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            initialize(db, dir)?
+            assert number(db, "SELECT COUNT(*) FROM l1_ack", [])? == 0
+            assert try { commit_ack(db, dir, step, "z")?; false } catch { Error.Conflict => true, _ => ? }
+            assert strict_outbox(db, lineage_id)? == [pending("a")]
+            let next = Committed {
+                before: ci.chain.core.state_digest(step.state)?, state: step.state.clone(), facts: ["upgraded"],
+            }
+            commit_ack(db, dir, next, "a")?
+            // Reopening with the shared DDL leaves the extension intact.
+            for ddl in l1_ddl { smithers.sqlite.execute(db, ddl)? }
+            initialize(db, dir)?
+            commit_ack(db, dir, next, "a")?
+            assert number(db, "SELECT seq FROM l1_ack WHERE key = 'a'", [])? == 3
+            assert decisions(db, lineage_id)?.len() == 1
+            assert strict_outbox(db, lineage_id)?.is_empty()
+        })?
+    }
+}
+
+test "the receipt rolls back with the step and an old consumed key cannot be rearmed" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "ack-rollback", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let step = Committed { before: initial_digest, state: fresh_state()?, requests: [pending("b")] }
+            step.state.seq = 1
+            smithers.sqlite.execute(db, "CREATE TEMP TRIGGER abort_receipt BEFORE INSERT ON l1_ack
+                BEGIN SELECT RAISE(ABORT, 'injected failure after step'); END")?
+            assert try { commit_ack(db, dir, step, "a")?; false } catch { smithers.sqlite.Error { .. } => true, _ => ? }
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_ack", [])? == 0
+            assert strict_outbox(db, lineage_id)? == [pending("a")]
+            assert load(db, dir, lineage_id)? is .Some(before) && before.seq == 0
+            smithers.sqlite.execute(db, "DROP TRIGGER abort_receipt")?
+            commit_ack(db, dir, step, "a")?
+            let next = Committed { before: ci.chain.core.state_digest(step.state)?, state: fresh_state()? }
+            next.state.seq = 2
+            smithers.sqlite.execute(db, "UPDATE l1_outbox SET acked = 0 WHERE key = 'a'")?
+            assert try { commit_ack(db, dir, next, "a")?; false } catch { Error.Conflict => true, _ => ? }
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 2
+            acknowledge(db, lineage_id, "a")?
+            commit_ack(db, dir, step, "a")?
+            assert strict_outbox(db, lineage_id)? == [pending("b")]
+        })?
+    }
+}
+
+test "replay refuses inconsistent journal, receipt and request rows" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let cases = [
+            "UPDATE l1_step SET facts = '[]' WHERE seq = 2",
+            "UPDATE l1_ack SET fingerprint = printf('%064d', 0)",
+            "UPDATE l1_ack SET seq = 1",
+            "UPDATE l1_line SET seq = 1",
+            "UPDATE l1_line SET blob = 'wrong'",
+            "DELETE FROM l1_blob",
+            "DELETE FROM l1_ack",
+            "DELETE FROM l1_step WHERE seq = 1",
+            "DELETE FROM l1_step WHERE seq = 2",
+            "UPDATE l1_outbox SET ordinal = 99 WHERE key = 'a'",
+            "UPDATE l1_outbox SET acked = 2 WHERE key = 'a'",
+            "UPDATE l1_outbox SET demand = (SELECT demand FROM l1_outbox WHERE key = 'z') || ' ' WHERE key = 'a'",
+            "DELETE FROM l1_outbox WHERE key = 'a'",
+        ]
+        for sql in cases {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "ack-rows", |dir| {
+                seed(dir)?
+                let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                initialize(db, dir)?
+                let step = Committed { before: initial_digest, state: fresh_state()?, facts: ["done"] }
+                commit_ack(db, dir, step, "a")?
+                smithers.sqlite.execute(db, sql)?
+                assert try { commit_ack(db, dir, step, "a")?; false } catch { Error.Conflict => true, _ => ? }
+            })?
+        }
+    }
+}
+
+test "a retry refuses a malformed source and cannot recreate a missing checkpoint" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "ack-corrupt", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let step = Committed { before: initial_digest, state: fresh_state()?, facts: ["done"] }
+            commit_ack(db, dir, step, "a")?
+            smithers.sqlite.execute(db, "UPDATE l1_blob SET bytes = bytes + 1")?
+            assert try { commit_ack(db, dir, step, "a")?; false } catch { Error.Corrupt => true, _ => ? }
+            smithers.sqlite.execute(db, "UPDATE l1_blob SET bytes = bytes - 1")?
+            smithers.sqlite.execute(db, "UPDATE l1_outbox SET demand = '{}' WHERE key = 'a'")?
+            assert try { commit_ack(db, dir, step, "a")?; false } catch { Error.Corrupt => true, _ => ? }
+            run(db, "UPDATE l1_outbox SET demand = ? WHERE key = 'a'", [.Text(encode(pending("a").demand)?)])?
+            let prefix = initial_digest[..2]
+            remove_file("$dir/blobs/$prefix/$initial_digest")?
+            assert try { commit_ack(db, dir, step, "a")?; false } catch { Error.Corrupt => true, _ => ? }
+            assert recover(db, dir)?.dropped == [initial_digest]
+            assert try { commit_ack(db, dir, step, "a")?; false } catch { Error.Conflict => true, _ => ? }
+            assert get_blob(dir, initial_digest)?.is_none()
+            assert number(db, "SELECT COUNT(*) FROM l1_ack", [])? == 1
+        })?
+    }
+}

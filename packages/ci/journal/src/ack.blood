@@ -1,0 +1,110 @@
+namespace ci.journal;
+
+priv struct AckSource { seq: u64, head: str, consumed: bool, request: str }
+
+// The request must belong to a real earlier publication on this line.
+// A missing or malformed row must never turn into a new acknowledgement.
+priv fn ack_source(db: smithers.sqlite.Connection, directory: str, lineage: str, key: str) -> AckSource
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT l.seq, l.digest, b.bytes, o.seq, o.ordinal, o.demand, o.acked
+         FROM l1_line l
+         JOIN l1_blob b ON b.digest = l.blob AND l.blob = l.digest
+         JOIN l1_step s ON s.lineage = l.lineage AND s.seq = l.seq AND s.after = l.digest
+         JOIN l1_outbox o ON o.lineage = l.lineage
+         JOIN l1_step origin ON origin.lineage = l.lineage AND origin.seq = o.seq
+         WHERE l.lineage = ? AND o.key = ? AND o.acked IN (0, 1)
+           AND o.seq > 0 AND o.seq <= l.seq AND o.ordinal >= 0
+           AND l.seq = (SELECT MAX(seq) FROM l1_step WHERE lineage = l.lineage)")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(lineage.clone()), .Text(key.clone())])?
+    if !smithers.sqlite.next(stmt)? { fail Error.Conflict }
+    let .Some(seq) = smithers.sqlite.natural(stmt, 0)? else { fail Error.Corrupt }
+    let head = text(stmt, 1)?
+    let .Some(length) = smithers.sqlite.natural(stmt, 2)? else { fail Error.Corrupt }
+    let .Some(origin) = smithers.sqlite.natural(stmt, 3)? else { fail Error.Corrupt }
+    let .Some(ordinal) = smithers.sqlite.natural(stmt, 4)? else { fail Error.Corrupt }
+    let demand = text(stmt, 5)?
+    let .Some(acked) = smithers.sqlite.natural(stmt, 6)? else { fail Error.Corrupt }
+    if smithers.sqlite.next(stmt)? || (try ci.chain.core.decode_demand(demand)) is .Err(_) { fail Error.Corrupt }
+    let .Some(data) = get_blob(directory, head)? else { fail Error.Corrupt }
+    if data.len() != length { fail Error.Corrupt }
+    let request = ci.chain.digest(encode((ci.chain.digest(key), origin, ordinal, ci.chain.digest(demand)))?)
+    AckSource { seq, head: move head, consumed: acked == 1, request: move request }
+}
+
+// The checkpoint can exceed the generic JSON budget. Use its exact
+// content address and hash each independently bounded field. Preserve
+// duplicate requests and their order even when the outbox coalesces them.
+priv fn fingerprint(step: Committed, after: str, request: str, seq: u64) -> str fails { Error } {
+    let requests = ci.chain.digest("ci/journal/requests/v1")
+    for row in step.requests {
+        requests = ci.chain.digest(encode((move requests, ci.chain.digest(row.key), ci.chain.digest(encode(row.demand)?)))?)
+    }
+    let fields: Vec<str> = [
+        "ci/journal/ack/v1", step.state.lineage.clone(), request.clone(), "$seq",
+        ci.chain.digest(step.before), after.clone(), ci.chain.digest(encode(step.verdict)?),
+        ci.chain.digest(encode(step.decision)?), ci.chain.digest(encode(step.facts)?), move requests,
+    ]
+    ci.chain.digest(encode(fields)?)
+}
+
+priv fn replay_ack(db: smithers.sqlite.Connection, step: Committed, key: str, source: AckSource, after: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if source.head != after { fail Error.Conflict }
+    let id = fingerprint(step, after, source.request, source.seq)?
+    if number(db,
+        "SELECT EXISTS(SELECT 1 FROM l1_ack a JOIN l1_step s ON s.lineage = a.lineage AND s.seq = a.seq
+         WHERE a.lineage = ? AND a.key = ? AND a.seq = ? AND a.fingerprint = ?
+           AND s.before = ? AND s.after = ? AND s.verdict IS ? AND s.decision IS ? AND s.facts = ?)",
+        [.Text(step.state.lineage.clone()), .Text(key.clone()), .Natural(source.seq), .Text(move id),
+         .Text(step.before.clone()), .Text(after.clone()), .Nullable(optional_text(step.verdict)?),
+         .Nullable(optional_text(step.decision)?), .Text(encode(step.facts)?)])? != 1 { fail Error.Conflict }
+}
+
+priv fn append_ack(db: smithers.sqlite.Connection, directory: str, step: Committed, key: str,
+    source: AckSource, after: str, bytes: [u8])
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    let lineage = step.state.lineage
+    if source.head != step.before || number(db,
+        "SELECT EXISTS(SELECT 1 FROM l1_ack WHERE lineage = ? AND key = ?)",
+        [.Text(lineage.clone()), .Text(key.clone())])? != 0 { fail Error.Conflict }
+    if source.seq >= 9007199254740991 { fail Error.Limit }
+    let seq = source.seq + 1
+    let id = fingerprint(step, after, source.request, seq)?
+    if after != source.head {
+        put_locked(db, directory, bytes, after)?
+        if number(db, "SELECT bytes FROM l1_blob WHERE digest = ?", [.Text(after.clone())])? != bytes.len() {
+            fail Error.Corrupt
+        }
+    }
+    acknowledge(db, lineage, key)?
+    if number(db, "SELECT changes()", [])? != 1 { fail Error.Conflict }
+    insert_step(db, step, after)?
+    run(db, "INSERT INTO l1_ack (lineage, key, seq, fingerprint)
+        SELECT s.lineage, ?, s.seq, ? FROM l1_step s
+        JOIN l1_line l ON l.lineage = s.lineage AND l.seq = s.seq AND l.digest = s.after
+        WHERE s.lineage = ? AND s.seq = ? AND s.after = ?",
+        [.Text(key.clone()), .Text(move id), .Text(lineage.clone()), .Natural(seq), .Text(after.clone())])?
+    if number(db, "SELECT changes()", [])? != 1 { fail Error.Corrupt }
+}
+
+/// Consume a pending request and record exactly which step consumed it.
+/// Only an exact retry at that same journal position is a no-op.
+pub fn commit_ack(db: smithers.sqlite.Connection, directory: str, step: Committed, key: str)
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    if key.is_empty() || !valid_state(step.state, step.requests) { fail Error.Invalid }
+    let data = encode_state(step.state)?
+    let after = ci.chain.digest(data)
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let source = ack_source(db, directory, step.state.lineage, key)?
+    if source.consumed { replay_ack(db, step, key, source, after)? }
+    else { append_ack(db, directory, step, key, source, after, std.bytes.of_str(data))? }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
