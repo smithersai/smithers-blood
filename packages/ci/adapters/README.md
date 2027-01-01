@@ -30,7 +30,7 @@ The [build adapter](src/build.blood) accepts a private synthesized workspace onl
 
 1. Call [observe_checkout](src/build_checkout.blood) with the private repository, the detached checkout created by `git.materialize` and the full requested commit ID. The adapter verifies the linked worktree, clean index, working files and commit before reading effective inputs from the tree. A dirty or unrelated checkout stops measurement.
 2. Run the measured action through an authenticated engine. Pass the observation and decoded result to `measure_checkout`. A stale graph, tree, commit or epoch returns `Error.Lost`. Save the returned lookup records before delivering the answer.
-3. Pass the proof to the independent chain checker. A reused row must name the newest unrevoked producer available in the same trust scope for the exact unit, key and output digest. A failed run and a reconciliation probe identify the same sorted set of failing units.
+3. Pass the proof to the independent chain checker. A reused row must name the newest unrevoked producer available in the same trust scope for the exact unit, observed input digest, action key and output digest. A failed run and a reconciliation probe identify the same sorted set of failing units.
 
 Hosts providing their own trusted observations may call [measure_observed](src/build_replies.blood). Without an observation, `measurement` preserves the engine's input digest. It never copies a planned input into the evidence. Missing outputs and missing witnesses have distinct constant digests. `lookup_records` is a pure projection and no longer declares an encoding failure.
 
@@ -39,3 +39,13 @@ The [recorder](src/recorder.blood) interprets a transcript from a trusted sensor
 The host must authenticate the evidence and supply the authoritative line state. The adapters do not launch a sensor or turn on CLI promotion. [Proof migration](../journal/README.md) explains how to handle older stored proofs.
 
 See [private checkouts](src/git_checkout_tests.blood), [reuse and input provenance](src/build_provenance_tests.blood), [proof and lookup tests](src/build_tests.blood), [evidence validation](src/build_validation_tests.blood) and [recorder fixtures](src/recorder_tests.blood). The tests cover both complete and mixed evidence, invalid cache receipts and unobserved reads.
+
+## Probe a failure in isolation
+
+Provide a trusted [ProbeEngine](src/build_probe.blood) layer. Call `run_probe` with the accepted state, the exact outstanding request from the journal, an authorized issuer, the private mirror and a fresh sibling directory. It reconstructs the pending key, predicate, commit and ordered tree edits before materialization. It also checks the current graph against the accepted tip.
+
+A normal probe reads a clean detached checkout. A [counterfactual](src/git_probe.blood) starts at the named base, applies each requested change, then reverts each requested change. A merge uses its first parent as the mainline. The engine receives the resulting tree ID, directory, graph and every target. It must use the trusted synthesized workspace, run cold, authenticate the response and return `.None` if any of these guarantees is unavailable.
+
+A conflicting tree, missing engine result, warm hit, skipped or missing target, or contradictory verdict yields `infra`. It assigns no blame. Dispose of the private directory after each call, including failures. These adapters never edit the original checkout or publish refs.
+
+[Git regressions](src/git_probe_tests.blood) compare resulting trees to real commit trees. [Probe regressions](src/build_probe_tests.blood) exercise the entire request, private checkout, test interpreter and incident reducer. The interpreter inspects fixture files and never evaluates repository code.

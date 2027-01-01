@@ -1,0 +1,73 @@
+namespace ci.adapters.build;
+
+/// A host supplies an authenticated, isolated engine. Its response belongs
+/// to this call's private checkout and graph. None means no trustworthy
+/// execution evidence was obtained. Never evaluate repository declarations.
+pub service ProbeEngine {
+    fn cold_run(job: ColdProbe) -> Option<ExecutionEvidence>;
+}
+
+pub struct ColdProbe {
+    pub key: str,
+    pub checkout: str,
+    pub tree: str,
+    pub graph: ci.chain.graph.Graph,
+    pub targets: Vec<str>,
+}
+
+priv fn decisive_run(run: ExecutionEvidence, targets: Vec<str>) -> bool {
+    if !valid_evidence(run) || !run.cold || run.patterns != targets ||
+        targets.is_empty() || run.targets.len() != targets.len() { return false }
+    let labels = Set.new<str>()
+    for target in targets { if !labels.insert(target.clone()) { return false } }
+    let failed = false
+    for row in run.targets {
+        if !labels.contains_str(row.label) { return false }
+        match row.status {
+            .Failed => { failed = true },
+            .PassedFresh => {},
+            _ => return false,
+        }
+    }
+    run.ok != failed
+}
+
+priv fn probe_tree(repo: ci.adapters.git.Repository, directory: str, oid: str,
+    counterfactual: Option<ci.chain.core.Counterfactual>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { ci.adapters.git.Error, std.sys.IoError } {
+    if counterfactual is .Some(plan) { return ci.adapters.git.counterfactual(repo, plan, directory)? }
+    ci.adapters.git.materialize(repo, oid, directory)?
+    ci.adapters.git.clean_checkout(repo, directory, oid)?.tree.clone()
+}
+
+/// Rebuild the pending request before touching any checkout. A conflict,
+/// an unavailable engine or an incomplete cold run yields infrastructure
+/// evidence, never a pass or a reason to blame a particular commit.
+pub fn run_probe(state: ci.chain.core.State, request: ci.chain.core.Requested, issuer: str,
+    repo: ci.adapters.git.Repository, directory: str) -> ci.chain.core.Answer
+    needs { ProbeEngine, std.sys.Fs, std.sys.Process } fails { Error, ci.chain.EncodingError } {
+    let .Some(pending) = ci.chain.reconcile.pending_probe(state)? else { fail Error.Demand }
+    if pending != request || !ci.chain.evidence.authorized(state, issuer, .Probe) { fail Error.Demand }
+    let .Probe { bracket, oid, counterfactual, .. } = pending.demand else { fail Error.Demand }
+    let .Some(graph) = state.graph else { fail Error.Lost }
+    let .Some(tip) = state.cursor else { fail Error.Lost }
+    let index = ci.chain.commit.spine_index(state, tip)
+    if index < 0 || state.spine[index.to_u64()].subject.graph != ci.chain.graph.graph_digest(graph)? {
+        fail Error.Lost
+    }
+    let targets: Vec<str> = []
+    for unit in graph.units { targets.push("//:${unit.id}") }
+    if targets.is_empty() { fail Error.Lost }
+    let built: Option<str> = try probe_tree(repo, directory, oid, counterfactual)
+    let .Some(tree) = move built else {
+        return probe_reply(request.key, bracket, issuer, .None)?
+    }
+    let evidence = ProbeEngine.cold_run(ColdProbe {
+        key: request.key.clone(), checkout: directory.clone(), tree: move tree,
+        graph: graph.clone(), targets: targets.clone(),
+    })
+    if evidence is .Some(run) && decisive_run(run, targets) {
+        return probe_reply(request.key, bracket, issuer, evidence)?
+    }
+    probe_reply(request.key, bracket, issuer, .None)?
+}

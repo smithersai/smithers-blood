@@ -1,0 +1,104 @@
+namespace ci.adapters.build;
+
+priv fn red_run() -> ExecutionEvidence {
+    let run = example_run()
+    run.ok = false
+    run.targets[0].fresh = false
+    run.targets[0].run_status = .Failed
+    run.targets[0].status = .Failed
+    move run
+}
+
+test "a cold observation needs every unique target and a matching verdict" {
+    let targets: Vec<str> = ["//:u"]
+    assert decisive_run(example_run(), targets)
+    assert decisive_run(red_run(), targets)
+    assert !decisive_run(example_run(), ["//:u", "//:v"])
+    for index in 0u64..8 {
+        let run = example_run()
+        match index {
+            0 => run.ok = false,
+            1 => run.cold = false,
+            2 => run.patterns = ["//:other"],
+            3 => { run.targets.clear(); run.lookups.clear() },
+            4 => { run = red_run(); run.ok = true },
+            5 => { run.targets[0].label = "//:other"; run.lookups[0].label = "//:other" },
+            6 => run = replay(),
+            _ => {
+                run.targets[0].status = .Skipped
+                run.targets[0].run_status = .Skipped
+                run.targets[0].fresh = false
+                run.ok = false
+            },
+        }
+        assert !decisive_run(run, targets)
+    }
+}
+
+priv layer Files: ProbeEngine needs { std.sys.Fs } {
+    fn cold_run(job: ColdProbe) -> Option<ExecutionEvidence> {
+        assert job.targets == ["//:u"] && job.graph.units.len() == 1 && !job.key.is_empty()
+        let files: Option<str> = try std.sys.Fs.read_text("${job.checkout}/start")
+        if files == .Some("regression\n") { return .Some(red_run()) }
+        if files == .Some("initial\n") && (try std.sys.Fs.exists("${job.checkout}/later")) is .Ok(true) {
+            return .Some(example_run())
+        }
+        .None
+    }
+}
+
+test "an admitted probe request reads only its own experimental tree and a substituted plan never runs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Files } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cold", |dir| {
+            let (source, root, candidate, tip) = ci.adapters.git.probe_fixture(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/test.git", source, "line")?
+            let repo = snapshot.repo
+            let state = line_state()?
+            state.issuers[0].capabilities.push(.Probe)
+            let template = state.spine[0].clone()
+            state.spine.clear()
+            for oid in [root.clone(), candidate.clone(), tip.clone()] {
+                let info = ci.adapters.git.commit_info(repo, oid)?
+                let entry = template.clone()
+                entry.order = state.spine.len()
+                entry.oid = oid.clone()
+                entry.subject.oid = oid.clone()
+                entry.parents = info.parents.clone()
+                entry.tree = info.tree.clone()
+                entry.subject.tree = info.tree.clone()
+                state.spine.push(move entry)
+            }
+            state.cursor = .Some(tip.clone())
+            state.unsafe_head = .Some(tip.clone())
+            let fingerprint = ci.chain.derive.failure_fingerprint(["u"])?
+            let step = ci.chain.reconcile.open(state, .Failure, .Some(root.clone()), tip, .Some(fingerprint))?
+            for at in 0u64..2 {
+                let request = step.requests[0]
+                let reply = run_probe(step.state, request, "host", repo, "$dir/check-$at")?
+                step = ci.chain.reconcile.observe_probe(step.state, reply)?
+            }
+            let pending = step.requests[0].clone()
+            let .Probe { bracket, oid, predicate, counterfactual } = pending.demand else { fail Error.Demand }
+            assert counterfactual is .Some(plan) && plan.base == tip && plan.revert == [candidate.clone()]
+            let forgery = pending.clone()
+            forgery.demand = .Probe { bracket: bracket.clone(), oid: oid.clone(), predicate: predicate.clone() }
+            let refused: Option<ci.chain.core.Answer> = try run_probe(step.state, forgery, "host", repo, "$dir/wrong")
+            let denied: Option<ci.chain.core.Answer> = try run_probe(step.state, pending, "stranger", repo, "$dir/unknown")
+            assert refused.is_none() && denied.is_none()
+            assert !std.sys.Fs.exists("$dir/wrong")? && !std.sys.Fs.exists("$dir/unknown")?
+            let stale = step.state.clone()
+            let .Some(graph) = stale.graph.clone() else { fail Error.Lost }
+            graph.units[0].attrs = "stale"
+            stale.graph = .Some(move graph)
+            let wrong: Option<ci.chain.core.Answer> = try run_probe(stale, pending, "host", repo, "$dir/stale")
+            assert wrong.is_none() && !std.sys.Fs.exists("$dir/stale")?
+            let infra = run_probe(step.state, pending, "host", repo, "$dir/check-0")?
+            assert infra.value == probe_reply(pending.key, bracket, "host", .None)?.value
+            let reply = run_probe(step.state, pending, "host", repo, "$dir/control")?
+            let decision = ci.chain.reconcile.observe_probe(step.state, reply)?
+            assert decision.facts == ["blame:$candidate"]
+            assert std.sys.Fs.read_text("$source/start")? == "regression\n" && std.sys.Fs.exists("$source/later")?
+            ci.adapters.git.cleanup(repo)?
+        })?
+    }
+}
