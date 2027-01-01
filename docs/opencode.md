@@ -53,6 +53,27 @@ At `2ecef5d1`, the profile checked 62 source files and all 465 tests passed unde
 
 To exercise the CLI with a small local fixture, run `python3 -B test/opencode_ai_e2e.py dist/smithers-ci` from this repository. The test commits a regression, checks that the failing test is named, and verifies checkout preservation, policy refusal and cleanup.
 
+### Explore the tests offline
+
+Save the JSON even when a test fails. This example preserves the original exit code and renders only complete results.
+
+```sh
+status=0
+smithers-ci opencode blood --base HEAD^1 --run > native.json || status=$?
+if [ "$status" -le 1 ]; then
+  smithers-ci opencode blood render < native.json > report.html || exit 2
+fi
+exit "$status"
+```
+
+Open `report.html` locally. Each square represents one test in ranking order. For suites over 1,200 tests the chart shows proportions. Click a legend entry to filter by impact, press `/` to search by name or source path, and open a test to see its exact ID, graph distance, ranking score and a [Code Mode query](../packages/codemode/README.md#inspect-an-opencode-blood-run). A preview shows unrun tests and leaves execution counts blank. A red run links directly to the failures.
+
+**Export view** writes all matching tests across pages as a JSON extract. Keep the original result for Code Mode and future renders. The offline page embeds every test name, the input paths, and commit IDs, including rows hidden by filters. Review that information before sharing.
+
+The renderer reads up to 16 MiB from standard input and needs no checkout, provider, compiler or network. It checks the same fields as Code Mode, drops raw diagnostics and trace data, and exits 2 on a malformed plan. It cannot authenticate a report. Optional `--pr N` and `--title TEXT` set display labels only.
+
+At [OpenCode #77922](https://github.com/anomalyco/opencode/pull/77922), comparing `773da677` to its first parent `36d27782` gave 20 tests in the edited file, one related provider test at distance one, and 444 retained tests. The native guard ran all 465 and each passed. The profile included two changed Blood inputs. The documentation change was outside its scope.
+
 ## Independent cache experiment
 
 The [deterministic utility build](../packages/build-cli) runs one isolated Bun process per uncached pair. The four original source snapshots produced these receipts. A failed execution never populated the cache.

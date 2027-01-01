@@ -89,6 +89,8 @@ A test status is `unrun`, `passed` or `failed`. The reason is `full-package` whe
 
 The host matches candidates to decisions, checks their order, checks failure identities against the same list and verifies the counts. It exposes no compiler outline, trace history or test output to the guest. Consistency checks cannot authenticate an external report. Treat scores as rankings and keep the original run evidence.
 
+Use `codemode.project_plan(json)` for the validated projection without executing any guest code. The [offline report](../../docs/opencode.md#explore-the-tests-offline) uses this same function and provides a ready-to-copy `tools.ci.test` query for each test. Run it against the original JSON.
+
 For an alternate provider, check `request.report.suite` first. Use its optional `base` and native counts, `codemode.tests(report, offset, limit)` and `codemode.test_for(report, target)`. The file-only `selected` helper returns `WrongReport` for these inputs.
 
 ## Supply another provider

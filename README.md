@@ -36,8 +36,11 @@ In a trusted OpenCode repository, preview the impact on the pure `ai` library. A
 
 ```sh
 "$BLOODY_CI" opencode blood --base HEAD^1
-"$BLOODY_CI" opencode blood --base HEAD^1 --run
+"$BLOODY_CI" opencode blood --base HEAD^1 --run > native.json
+"$BLOODY_CI" opencode blood render < native.json > report.html
 ```
+
+Open [the offline report](docs/opencode.md#explore-the-tests-offline) in a browser to see every test, inspect its relationship to the change, or export filtered results.
 
 The [Blood profile](docs/opencode.md#check-the-pure-ai-package) reads committed files and creates its own workspace. It needs Blood 0.0.30 on PATH. This path is independent of Bun and the trained OpenCode selector.
 
