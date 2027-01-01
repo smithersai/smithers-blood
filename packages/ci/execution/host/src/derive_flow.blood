@@ -1,0 +1,127 @@
+namespace ci.execution.derive;
+
+pub const flow_tag: str = "ci/l1/derive"
+pub const action_tag: str = "ci/l1/DeriveStep"
+pub const model_invocable: bool = false
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Tag { Accepted, Refused }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Derived { pub tag: Tag, pub reason: Option<str>, pub verdict: Option<ci.chain.core.Verdict> }
+
+@derive(Eq)
+pub struct ObservationError { pub reason: str }
+
+/// Both calls are read-only. The reducer authenticates the returned envelope
+/// against the frozen state and the outstanding request before continuing.
+pub service Observation {
+    fn inspect(key: str, demand: ci.chain.core.Demand) -> ci.chain.core.Answer fails { ObservationError };
+    fn analyze(key: str, demand: ci.chain.core.Demand, commit: ci.chain.classifier.Commit)
+        -> ci.chain.core.Answer fails { ObservationError };
+}
+
+pub fn error_text(error: ci.execution.line.LineError) -> str {
+    let tag = match error.reason { .Port => "port", .Conflict => "conflict", .UnknownLine => "unknown_line" }
+    "$tag:${error.detail}"
+}
+
+priv fn observe(key: str, demand: ci.chain.core.Demand, frame: ci.chain.core.Frame)
+    -> ci.chain.core.Answer needs { Observation } fails { ObservationError } {
+    match demand {
+        .Inspect { .. } => Observation.inspect(key, demand)?,
+        .Analyze { .. } => Observation.analyze(key, demand, frame.commit)?,
+        _ => fail ObservationError { reason: "unexpected_request" },
+    }
+}
+
+priv fn resolve(state: ci.chain.core.State, commit: ci.chain.classifier.Commit)
+    -> ci.chain.core.Result needs { Observation } fails { ObservationError, ci.chain.EncodingError } {
+    let result = ci.chain.derive.derive(state, commit)?
+    for _ in 0..2 {
+        let .Need { key, demand, resume: frame } = result else { break }
+        let answer = observe(key, demand, frame)?
+        result = ci.chain.derive.resume(state, frame, answer)?
+    }
+    if result is .Need { .. } { fail ObservationError { reason: "unexpected_request" } }
+    move result
+}
+
+priv fn load_or_initialize(db: smithers.sqlite.Connection, directory: str, init: ci.chain.core.LineInit)
+    -> ci.chain.core.State needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.execution.line.LineError } {
+    let initial = try { ci.chain.core.initial_state(init)? } catch {
+        _ => fail ci.execution.line.port("", "reducer:invalid_line"),
+    }
+    let loaded = try { ci.execution.line.load_line(db, directory, initial.lineage)? } catch {
+        err => {
+            if err.reason == .UnknownLine { return move initial }
+            fail move err
+        },
+    }
+    move loaded
+}
+
+/// The first accepted or refused step establishes a line. Reopening it never
+/// reassigns trust from a later caller's initialization parameters.
+pub fn derive_commit(db: smithers.sqlite.Connection, directory: str, init: ci.chain.core.LineInit,
+    commit: ci.chain.classifier.Commit) -> Derived
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Observation }
+    fails { ci.execution.line.LineError } {
+    let state = load_or_initialize(db, directory, init)?
+    let before = try { ci.chain.core.state_digest(state)? } catch {
+        _ => fail ci.execution.line.port(state.lineage, "reducer:encoding"),
+    }
+    publish(db, directory, state, commit, move before)?
+}
+
+/// Only the exact front entry seen by the repair worker may drain. Check
+/// the snapshot before observation and compare it again when publishing.
+pub fn derive_held(db: smithers.sqlite.Connection, directory: str, init: ci.chain.core.LineInit,
+    commit: ci.chain.classifier.Commit, expected_digest: str) -> Derived
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Observation }
+    fails { ci.execution.line.LineError } {
+    let lineage = try { ci.chain.core.lineage_of(init.tenant, init.repo, init.line)? } catch {
+        _ => fail ci.execution.line.port("", "reducer:invalid_line"),
+    }
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let conflict = ci.execution.line.LineError { reason: .Conflict, lineage: lineage.clone(), detail: "held:changed" }
+    let .Some(front) = ci.chain.reconcile.next_held(state) else { fail move conflict }
+    let digest = try { ci.chain.core.state_digest(state)? } catch {
+        _ => fail ci.execution.line.port(lineage, "reducer:encoding"),
+    }
+    if digest != expected_digest || std.json.encode(front) != std.json.encode(commit) { fail move conflict }
+    publish(db, directory, state, front, move digest)?
+}
+
+priv fn publish(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State,
+    commit: ci.chain.classifier.Commit, move digest: str) -> Derived
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Observation }
+    fails { ci.execution.line.LineError } {
+    let lineage = state.lineage
+    let result = try { resolve(state, commit)? } catch {
+        ObservationError { reason } => fail ci.execution.line.port(lineage, "observation:$reason"),
+        _ => fail ci.execution.line.port(lineage, "reducer:encoding"),
+    }
+    let item = match move result {
+        .Refused { reason, unchanged } => {
+            if unchanged != digest { fail ci.execution.line.port(lineage, "reducer:state_mismatch") }
+            let step = ci.chain.core.Transition { state: state.clone(), requests: [], facts: ["refused:$reason"] }
+            ci.execution.line.commit_step(db, directory, state, step)?
+            return Derived { tag: .Refused, reason: .Some(move reason), verdict: .None }
+        },
+        .Done { state: next, verdict, decision } => ci.journal.Committed {
+            before: move digest, state: move next, verdict: .Some(move verdict),
+            decision: move decision, facts: ["accepted:${commit.oid}"],
+        },
+        .Need { .. } => fail ci.execution.line.port(lineage, "reducer:incomplete"),
+    }
+    try { ci.journal.commit(db, directory, item)? } catch {
+        std.sys.IoError { .. } => fail ci.execution.line.port(lineage, "journal:io"),
+        smithers.sqlite.Error { .. } => fail ci.execution.line.port(lineage, "journal:database"),
+        err => fail ci.execution.line.from_journal(lineage, err),
+    }
+    Derived { tag: .Accepted, reason: .None, verdict: move item.verdict }
+}

@@ -1,0 +1,199 @@
+namespace ci.execution.derive;
+
+priv fn init() -> ci.chain.core.LineInit {
+    ci.chain.core.LineInit {
+        tenant: "tenant", repo: "repo", line: "main",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Inspect, .Analyze] }],
+    }
+}
+
+priv fn incoming(i: u64) -> ci.chain.classifier.Commit {
+    let oid = if i == 0 { "c" } else { "c$i" }
+    let parent = if i == 0 { "base" } else if i == 1 { "c" } else { "c${i - 1}" }
+    ci.chain.classifier.Commit { oid: move oid, tree: "t", parents: [move parent], order: 7 + i, diff: .None }
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Key, Issuer, Tree, Graph, Analysis, Valid, Never, Blind, Outage }
+
+priv fn inspection_value() -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(r#"{"inventory":"inv","labels":"labels","platform":"x","env":"e","declarations":[],"units":[{"id":"u","rule":"test","attrs":"at","deps":[],"inputs":"in","outputs":"out","boundary":"hard","capabilities":"c"}],"workflows":[{"origin":{"source":"ci","job":"test","event":"push","matrixTyped":"m","step":"s","machine":"linux","requiredBy":["main"]},"condition":"yes","conditionProof":null,"units":["u"],"equivalence":null,"blocker":null}],"removals":[]}"#)?
+}
+
+priv fn analysis_value() -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(r#"{"diffKnown":true,"changedFiles":["src/c.ts"],"units":[{"unit":"u","durationMs":1010,"values":[null]}],"assumptions":[]}"#)?
+}
+
+priv layer Fixture(mode: Mode): Observation {
+    fn inspect(key: str, demand: ci.chain.core.Demand) -> ci.chain.core.Answer fails { ObservationError } {
+        assert mode != .Never
+        if mode == .Blind { fail ObservationError { reason: "unsupported" } }
+        let .Inspect { tree, .. } = demand else { fail ObservationError { reason: "invalid" } }
+        try {
+            ci.chain.evidence.answer(if mode == .Key { "stale" } else { key },
+                if mode == .Tree { "other" } else { tree }, if mode == .Issuer { "other" } else { "host" },
+                inspection_value()?)?
+        } catch { _ => fail ObservationError { reason: "encoding" } }
+    }
+    fn analyze(key: str, demand: ci.chain.core.Demand, commit: ci.chain.classifier.Commit)
+        -> ci.chain.core.Answer fails { ObservationError } {
+        assert mode == .Valid || mode == .Graph || mode == .Analysis || mode == .Outage
+        assert commit.tree == "t" && commit.order >= 7
+        if mode == .Outage { fail ObservationError { reason: "unavailable" } }
+        let .Analyze { graph, .. } = demand else { fail ObservationError { reason: "invalid" } }
+        try {
+            let body = if mode == .Analysis { std.json.Value.Null } else { analysis_value()? }
+            ci.chain.evidence.answer(key, if mode == .Graph { "other" } else { graph }, "host", body)?
+        } catch { _ => fail ObservationError { reason: "encoding" } }
+    }
+}
+
+priv fn step_facts(db: smithers.sqlite.Connection) -> Vec<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.chain.EncodingError } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT facts FROM l1_step ORDER BY seq DESC LIMIT 1")?
+    defer smithers.sqlite.finalize(move stmt)?
+    assert smithers.sqlite.next(stmt)?
+    let .Some(text) = smithers.sqlite.text(stmt, 0, 1024)? else { fail ci.chain.EncodingError.Invalid }
+    ci.chain.decode_wire<Vec<str>>(text)?
+}
+
+// Smithers ab9230be5db1, DeriveFlow.deriveCommit. The oracle accumulates
+// [reply, stateDigest, canonicalDigest(all decisions), last step facts] in
+// invocation order. Close and reopen the SQLite writer after every seven.
+test "durable derivation agrees with the TypeScript host across five sessions and 35 attempts" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "derive-oracle", |dir| {
+            let lineage = ci.chain.core.initial_state(init())?.lineage
+            let transcript: Vec<(Derived, str, str, Vec<str>)> = []
+            let expected = [
+                "b551455a9f3ea7f2ba9322c206e427739910557554dd7fafa7d9f44e7a704fc4",
+                "93260366c548cfafee2e548f2dd7a20ed3be5ea1779f5fdb4d70da08a6f0c444",
+                "39ccc682a123cace00531afe00bbd46781eb6bdce63f0a50183333a82c19ce4d",
+                "07b91ffe4d2e440960e96a657ecfd0471d030c3b8b9fbf96e479ae604947d70c",
+                "25361ff6ddc04006c5be84c0348fc54b3363bbe791e7a0532f2393946eb97bfb",
+            ]
+            for i in 0u64..expected.len() {
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.journal.initialize(db, dir)?
+                let modes: Vec<Mode> = [.Key, .Issuer, .Tree, .Graph, .Analysis, .Valid, .Never]
+                for mode in modes {
+                    provide { Fixture(mode) } {
+                        let result = derive_commit(db, dir, init(), incoming(i))?
+                        let state = ci.execution.line.load_line(db, dir, lineage)?
+                        assert state.safe_head.is_none()
+                        let decisions = ci.journal.decisions(db, lineage)?
+                        assert decisions.len() == state.spine.len()
+                        assert (result.tag == .Accepted) == (mode == .Valid)
+                        if mode == .Never { assert result.reason == .Some("duplicate_commit") }
+                        transcript.push((move result, ci.chain.core.state_digest(state)?,
+                            ci.chain.canonical_digest(decisions)?, step_facts(db)?))
+                    }
+                }
+                assert ci.chain.canonical_digest(transcript)? == expected[i]
+                assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+            }
+        })?
+    }
+}
+
+test "observation and storage failures publish no fact, decision or head" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "derive-storage", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            let lineage = ci.chain.core.initial_state(init())?.lineage
+            provide { Fixture(.Blind) } {
+                assert (try derive_commit(db, dir, init(), incoming(0))) is .Err(e) &&
+                    e.lineage == lineage && error_text(e) == "port:observation:unsupported"
+            }
+            provide { Fixture(.Outage) } {
+                assert (try derive_commit(db, dir, init(), incoming(0))) is .Err(e) &&
+                    error_text(e) == "port:observation:unavailable"
+            }
+            assert ci.journal.load(db, dir, lineage)?.is_none()
+            smithers.sqlite.execute(db, "CREATE TEMP TRIGGER abort_derive AFTER INSERT ON l1_line
+                BEGIN SELECT RAISE(ABORT, 'after step'); END")?
+            provide { Fixture(.Valid) } {
+                assert (try derive_commit(db, dir, init(), incoming(0))) is .Err(e) &&
+                    error_text(e) == "port:journal:database"
+                assert ci.journal.load(db, dir, lineage)?.is_none()
+                assert ci.journal.decisions(db, lineage)?.is_empty()
+                smithers.sqlite.execute(db, "DROP TRIGGER abort_derive")?
+                assert derive_commit(db, dir, init(), incoming(0))?.tag == .Accepted
+            }
+            let existing = ci.execution.line.load_line(db, dir, lineage)?
+            let changed = init()
+            changed.issuers = [ci.chain.proof.Issuer { id: "other", capabilities: [.Inspect, .Analyze] }]
+            changed.trust = .Some("changed")
+            provide { Fixture(.Issuer) } {
+                assert derive_commit(db, dir, changed, incoming(1))?.reason == .Some("untrusted_issuer")
+            }
+            let current = ci.execution.line.load_line(db, dir, lineage)?
+            assert ci.chain.core.state_digest(current)? == ci.chain.core.state_digest(existing)?
+            assert ci.journal.decisions(db, lineage)?.len() == 1
+            assert step_facts(db)? == ["refused:untrusted_issuer"]
+        })?
+    }
+}
+
+test "a head lock records arrivals without observing or scoring them" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, Fixture(.Never) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "derive-held", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            let state = ci.chain.core.initial_state(init())?
+            let digest = ci.chain.core.state_digest(state)?
+            state.head_lock = .Some(ci.chain.core.Lock {
+                id: "lock", owner: "worker", fence: 1, expected: "base", epoch: 0, base_proof: .None,
+                generation: 0, lease: "lease", incident: "repair",
+            })
+            ci.journal.commit(db, dir, ci.journal.Committed { before: move digest, state: state.clone() })?
+            for n in [0u64, 0u64, 1u64] {
+                let held = derive_commit(db, dir, init(), incoming(n))?
+                assert held.tag == .Accepted && held.reason.is_none()
+                assert held.verdict is .Some(v) && v.readiness == .Blocked && v.needs == ["held"]
+            }
+            let recorded = ci.execution.line.load_line(db, dir, state.lineage)?
+            assert recorded.held.len() == 2 && recorded.held[0].oid == "c" && recorded.held[1].oid == "c1"
+            assert recorded.unsafe_head.is_none() && recorded.safe_head.is_none()
+            assert ci.journal.decisions(db, state.lineage)?.is_empty()
+        })?
+    }
+}
+
+test "held derivation fences the exact snapshot and the entire front commit before observation" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "derive-fence", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            let state = ci.chain.core.initial_state(init())?
+            let empty = ci.chain.core.state_digest(state)?
+            state.held = [incoming(0), incoming(1)]
+            let digest = ci.chain.core.state_digest(state)?
+            ci.journal.commit(db, dir, ci.journal.Committed { before: empty.clone(), state: state.clone() })?
+            provide { Fixture(.Never) } {
+                let replacement = incoming(0)
+                replacement.diff = .Some("unobserved")
+                assert (try derive_held(db, dir, init(), replacement, digest)) is .Err(e) && e.reason == .Conflict
+                assert (try derive_held(db, dir, init(), incoming(1), digest)) is .Err(e) && e.detail == "held:changed"
+                assert (try derive_held(db, dir, init(), incoming(0), empty)) is .Err(e) && e.reason == .Conflict
+                assert ci.journal.decisions(db, state.lineage)?.is_empty()
+            }
+            provide { Fixture(.Valid) } {
+                assert derive_held(db, dir, init(), incoming(0), digest)?.tag == .Accepted
+            }
+            let current = ci.execution.line.load_line(db, dir, state.lineage)?
+            assert current.held.len() == 1 && current.held[0].oid == "c1"
+            assert current.unsafe_head == .Some("c") && current.safe_head.is_none()
+            provide { Fixture(.Never) } {
+                assert (try derive_held(db, dir, init(), incoming(1), digest)) is .Err(e) && e.reason == .Conflict
+            }
+            assert ci.journal.decisions(db, state.lineage)?.len() == 1
+        })?
+    }
+}
