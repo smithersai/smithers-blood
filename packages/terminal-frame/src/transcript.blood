@@ -1,0 +1,173 @@
+namespace smithers.terminal_frame;
+
+pub const max_output_bytes: u64 = 4194304;
+pub const max_cells: u64 = 262144;
+pub const max_scrollback: u64 = 1000;
+
+@derive(Copy, Eq)
+priv enum Mode { Text, Escape, CharacterSet, Csi, IgnoreCsi, Osc, IgnoreString, StringEscape, OscEscape }
+
+@derive(Copy)
+priv struct Decoder {
+    point: u32 = 0,
+    left: u64 = 0,
+    low: u8 = 128,
+    high: u8 = 191,
+}
+
+/// A bounded transcript, without a process or terminal device. The active
+/// row and recent scrollback are retained. Old rows are dropped in batches.
+pub struct Transcript {
+    priv columns: u64,
+    priv keep: u64,
+    priv first: u64 = 0,
+    priv rows: Vec<Row>,
+    priv cursor: u64 = 0,
+    priv bytes: u64 = 0,
+    priv decoder: Decoder = Decoder {},
+    priv mode: Mode = .Text,
+    priv control: str = "",
+    priv style: Style = Style {},
+    priv anchors: Vec<str> = [],
+    priv anchor: Option<u64> = .None,
+    priv finished: bool = false,
+}
+
+pub fn transcript(columns: u64 = 80, scrollback: u64 = max_scrollback) -> Transcript fails { Error } {
+    if columns < 2 || columns > 4096 || scrollback > max_scrollback { fail Error.InvalidGrid }
+    let keep = std.num.min(scrollback + 1, max_cells / columns)
+    Transcript { columns, keep, rows: [Row {}] }
+}
+
+pub fn Transcript.bytes_read(viewer: Transcript) -> u64 { viewer.bytes }
+pub fn Transcript.is_finished(viewer: Transcript) -> bool { viewer.finished }
+
+pub fn Transcript.rows(viewer: Transcript) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for at in viewer.first..viewer.rows.len() { out.push(viewer.rows[at].clone()) }
+    out[0].wrapped = false
+    move out
+}
+
+pub fn Transcript.destination(viewer: Transcript, cell: Cell) -> Option<str> {
+    let i = cell.anchor?
+    if i >= viewer.anchors.len() { return .None }
+    .Some(viewer.anchors[i].clone())
+}
+
+priv fn advance(mut viewer: Transcript, wrapped: bool) {
+    viewer.cursor = 0
+    if viewer.rows.len() - viewer.first == viewer.keep {
+        viewer.first += 1
+        if viewer.first == viewer.keep {
+            viewer.rows.drop_front(viewer.first)
+            viewer.first = 0
+        }
+    }
+    viewer.rows.push(Row { wrapped })
+}
+
+// Approximate the stock xterm Unicode 6 column rules. Exact buffer cells
+// supplied by a host can also be consumed directly by links_at().
+priv fn width(point: u32) -> u64 {
+    if (point >= 0x300 && point <= 0x36f) || (point >= 0x1ab0 && point <= 0x1aff) ||
+        (point >= 0x1dc0 && point <= 0x1dff) || (point >= 0x200b && point <= 0x200d) ||
+        (point >= 0x20d0 && point <= 0x20ff) || (point >= 0xfe00 && point <= 0xfe0f) ||
+        (point >= 0xfe20 && point <= 0xfe2f) || (point >= 0xe0100 && point <= 0xe01ef) { return 0 }
+    if (point >= 0x1100 && point <= 0x115f) || point == 0x2329 || point == 0x232a ||
+        (point >= 0x2e80 && point <= 0xa4cf && point != 0x303f) ||
+        (point >= 0xac00 && point <= 0xd7a3) || (point >= 0xf900 && point <= 0xfaff) ||
+        (point >= 0xfe10 && point <= 0xfe19) || (point >= 0xfe30 && point <= 0xfe6f) ||
+        (point >= 0xff01 && point <= 0xff60) || (point >= 0xffe0 && point <= 0xffe6) ||
+        (point >= 0x20000 && point <= 0x2fffd) || (point >= 0x30000 && point <= 0x3fffd) { return 2 }
+    1
+}
+
+priv fn combine(mut row: Row, cursor: u64, point: u32) {
+    if cursor == 0 || cursor > row.cells.len() { return }
+    let x = cursor - 1
+    if row.cells[x].width == 0 && x > 0 { x -= 1 }
+    if row.cells[x].chars.is_empty() { return }
+    std.text.push_scalar(mut row.cells[x].chars, point)
+}
+
+// Overwriting either half of a wide character removes its other half.
+priv fn clear_wide(mut row: Row, at: u64) {
+    if at >= row.cells.len() { return }
+    if row.cells[at].width == 0 && at > 0 { row.cells[at-1] = Cell {} }
+    if row.cells[at].width == 2 && at+1 < row.cells.len() { row.cells[at+1] = Cell {} }
+}
+
+priv fn place(mut row: Row, cursor: u64, size: u64, point: u32, style: Style, anchor: Option<u64>) {
+    let need = cursor + size
+    if row.cells.len() < need {
+        row.cells.reserve(need - row.cells.len())
+        while row.cells.len() < need { row.cells.push(Cell {}) }
+    }
+    clear_wide(mut row, cursor)
+    if size == 2 { clear_wide(mut row, cursor+1) }
+    let chars = ""
+    std.text.push_scalar(mut chars, point)
+    row.cells[cursor] = Cell { chars: move chars, width: size, style, anchor }
+    if size == 2 { row.cells[cursor+1] = Cell { width: 0 } }
+}
+
+priv fn put(mut viewer: Transcript, point: u32) {
+    let size = width(point)
+    let at = viewer.rows.len()-1
+    if size == 0 {
+        combine(mut viewer.rows[at], viewer.cursor, point)
+        return
+    }
+    if viewer.cursor + size > viewer.columns {
+        if viewer.cursor < viewer.columns {
+            while viewer.rows[at].cells.len() < viewer.columns { viewer.rows[at].cells.push(Cell {}) }
+        }
+        advance(mut viewer, true)
+    }
+    let current = viewer.rows.len()-1
+    place(mut viewer.rows[current], viewer.cursor, size, point, viewer.style, viewer.anchor)
+    viewer.cursor += size
+}
+
+priv fn erase(mut row: Row, cursor: u64, mode: u64) {
+    if mode == 0 {
+        if cursor < row.cells.len() {
+            clear_wide(mut row, cursor)
+            row.cells.truncate(cursor)
+        }
+    } else if mode == 1 {
+        clear_wide(mut row, cursor)
+        for i in 0..std.num.min(row.cells.len(), cursor + 1) { row.cells[i] = Cell {} }
+    } else if mode == 2 { row.cells.clear() }
+}
+
+pub fn Transcript.write(mut viewer: Transcript, data: [u8]) fails { Error } {
+    if viewer.finished { fail Error.Finished }
+    if data.len() > max_output_bytes - viewer.bytes { fail Error.Limit }
+    viewer.bytes += data.len()
+    for byte in data { decode_byte(mut viewer, byte) }
+}
+
+pub fn Transcript.finish(mut viewer: Transcript) {
+    if viewer.finished { return }
+    if viewer.decoder.left > 0 { process(mut viewer, 0xfffd) }
+    viewer.control = ""
+    viewer.finished = true
+}
+
+pub fn Transcript.text(viewer: Transcript) -> str {
+    let out = ""
+    for i in viewer.first..viewer.rows.len() {
+        if i > viewer.first && !viewer.rows[i].wrapped { out.push("\n") }
+        let last = i+1 == viewer.rows.len() || !viewer.rows[i+1].wrapped
+        let wide = !last && !viewer.rows[i+1].cells.is_empty() && viewer.rows[i+1].cells[0].width == 2
+        let n = row_length(viewer.rows[i], last, wide)
+        for x in 0..n {
+            let cell = viewer.rows[i].cells[x]
+            if cell.width == 0 { continue }
+            if cell.chars.is_empty() { out.push(" ") } else { out.push(cell.chars) }
+        }
+    }
+    move out
+}

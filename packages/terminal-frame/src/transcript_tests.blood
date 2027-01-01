@@ -1,0 +1,113 @@
+namespace smithers.terminal_frame;
+
+priv fn play(text: str, cols: u64 = 80, history: u64 = 1000) -> Transcript fails { Error } {
+    let viewer = transcript(cols, history)?
+    viewer.write(std.bytes.of_str(text))?
+    viewer.finish()
+    move viewer
+}
+
+test "generated boundaries preserve binary UTF-8, CSI and OSC state across arbitrary chunk splits"
+    (seed: u64, mut tape: std.Tape) {
+    let source = "phase 001\rphase \u{1b}[1;38;5;155m002\u{1b}[0m\r\n🧭界e\u{301} \u{1b}]8;;https://example.test/\u{1b}\\demo\u{1b}]8;;\u{7}\ntrail"
+    let bytes = std.bytes.of_str(source)
+    let viewer = transcript(16)?
+    let at = 0u64
+    while at < bytes.len() {
+        let last = std.num.min(bytes.len(), at + 1 + tape.pick(8))
+        viewer.write(bytes[at..last])?
+        viewer.write([])?
+        at = last
+    }
+    viewer.finish()
+    assert viewer.text() == "phase 002\n🧭界e\u{301} demo\ntrail"
+    assert viewer.bytes_read() == source.len() && viewer.is_finished()
+    let rows = viewer.rows()
+    assert rows[0].cells[7].style.bold && rows[0].cells[8].style.foreground == .Some(.Indexed { index:155 })
+    assert rows[1].cells[3].chars == "e\u{301}" && rows[1].cells[2].width == 0
+    assert viewer.destination(rows[1].cells[5]) == .Some("https://example.test/")
+    assert viewer.destination(rows[2].cells[0]).is_none()
+}
+
+test "split invalid UTF-8 recovery preserves the following ASCII and incomplete final glyph" {
+    let bytes: Vec<u8> = [0xe2,0x86,65,0xc0,0xed,0xa0,0x80,66,0xf4,0x90,0x80,0x80,67,0xf0,0x9f]
+    for cut in 0..bytes.len()+1 {
+        let viewer = transcript()?
+        viewer.write(bytes[..cut])?
+        viewer.write(bytes[cut..])?
+        assert viewer.text().ends_with("C")
+        viewer.finish()
+        viewer.finish()
+        assert viewer.text() == "�A����B����C�"
+        assert (try viewer.write([65])) is .Err(.Finished)
+    }
+}
+
+test "carriage returns, erases, tabs and backspaces update existing cells without emitting controls" {
+    let row = play("123456\rxy\u{1b}[K\tA\u{8}B")?
+    assert row.text() == "xy      B"
+    assert play("界界\rx")?.text() == "x 界"
+    assert play("界界\r\u{1b}[2Gx")?.text() == " x界"
+    assert play("abcd\r\u{1b}[2C!\u{1b}[2D?")?.text() == "a?!d"
+    assert play("abcd\r\u{1b}[2Kok")?.text() == "ok"
+    assert play("abcd\r\u{1b}[1K")?.text() == " bcd"
+}
+
+test "unsupported control strings, discarded clipboard payloads and bidi overrides are inert" {
+    let text = "a\u{1b}]52;ignored;SECRET\u{7}b\u{1b}Pdata\u{1b}\\c\u{9d}2;hidden\u{9c}d\u{202e}z\u{1b}]ignored"
+    let viewer = play(text)?
+    assert viewer.text() == "abcd�z"
+    let long = std.text.repeat("x", 8200)
+    let swallowed = play("a\u{1b}]8;;${long}\u{7}b\u{1b}[9999999999mZ")?
+    assert swallowed.text() == "abZ" && swallowed.destination(swallowed.rows()[0].cells[1]).is_none()
+}
+
+test "the row budget evicts old rows and never exposes a stale continuation" {
+    let viewer = play("abcdefghijklmnopqrstuvwxyz", 3, 2)?
+    assert viewer.rows().len() == 3 && !viewer.rows()[0].wrapped
+    assert viewer.text() == "stuvwxyz"
+    assert play("1\n2\n3\n4\n", 80, 0)?.text().is_empty()
+    assert (try transcript(1)) is .Err(.InvalidGrid)
+    assert (try transcript(4097)) is .Err(.InvalidGrid)
+    assert (try transcript(80,1001)) is .Err(.InvalidGrid)
+}
+
+test "the byte budget rejects the entire over-limit write before changing the transcript" {
+    let viewer = transcript(10)?
+    viewer.write(std.bytes.of_str("text"))?
+    let extra = std.text.repeat("x",max_output_bytes)
+    assert (try viewer.write(std.bytes.of_str(extra))) is .Err(.Limit)
+    assert viewer.bytes_read() == 4 && viewer.text() == "text"
+    viewer.write(std.bytes.of_str("!"))?
+    assert viewer.text() == "text!"
+}
+
+test "an early wide wrap omits only the empty last cell, preserving a typed space" {
+    let prefix = "https://example.test/"
+    let tail = std.text.repeat("a",18)
+    let url = "${prefix}${tail}界/tail"
+    let rows = play(url,40)?.rows()
+    assert rows.len() == 2 && rows[0].cells[39].chars == ""
+    let range = Range { start:Position { x:1,y:1 }, end:Position { x:7,y:2 } }
+    for y in [1u64,2] {
+        let hit = links_at(rows,y)?
+        assert hit.len() == 1 && hit[0].text == url && hit[0].range == range
+    }
+    let separated = play("${prefix}${tail} 界/tail",40)?.rows()
+    assert links_at(separated,1)?[0].text == "${prefix}${tail}"
+    assert links_at(separated,2)?.is_empty()
+}
+
+test "link ranges span combining marks and wide cells but exclude other rows" {
+    let fill = std.text.repeat("a",20)
+    let link = "https://example.test/${fill}界e\u{301}😀"
+    let rows = play("界 ${link} http://x.test/界", 40)?.rows()
+    let first = links_at(rows,1)?
+    assert first.len() == 1 && first[0].text == link
+    assert first[0].range == Range { start:Position { x:4,y:1 },end:Position { x:8,y:2 } }
+    let second = links_at(rows,2)?
+    assert second.len() == 2 && second[0] == first[0]
+    assert second[1].range == Range { start:Position { x:10,y:2 },end:Position { x:25,y:2 } }
+    assert (try links_at(rows,0)) is .Err(.InvalidRange)
+    assert (try links_at([Row { cells: [Cell { width: 2, chars: "界" }] }],1)) is .Err(.InvalidGrid)
+}

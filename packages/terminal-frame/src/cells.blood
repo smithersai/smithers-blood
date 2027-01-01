@@ -1,0 +1,221 @@
+namespace smithers.terminal_frame;
+
+@derive(Copy, Eq)
+pub enum Ink { Indexed { index: u8 }, Rgb { red: u8, green: u8, blue: u8 } }
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub foreground: Option<Ink> = .None,
+    pub background: Option<Ink> = .None,
+    pub bold: bool = false,
+    pub faint: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub inverse: bool = false,
+    pub strike: bool = false,
+}
+
+/// The second column of a two-column glyph has width zero. An empty
+/// width-one cell represents padding, distinct from a typed blank.
+pub struct Cell {
+    pub chars: str = "",
+    pub width: u64 = 1,
+    pub style: Style = Style {},
+    pub anchor: Option<u64> = .None,
+}
+
+pub struct Row { pub cells: Vec<Cell> = [], pub wrapped: bool = false }
+
+@derive(Copy, Eq, std.Json)
+pub struct Position { pub x: u64, pub y: u64 }
+
+@derive(Copy, Eq, std.Json)
+pub struct Range { pub start: Position, pub end: Position }
+
+@derive(Eq, std.Json)
+pub struct LocatedLink { pub text: str, pub range: Range }
+
+@derive(Copy, Eq)
+pub enum Error { InvalidGrid, InvalidRange, Limit, Finished, InvalidMount }
+
+@derive(Copy)
+priv struct Occupied { end: u64, x: u64, y: u64, width: u64 }
+
+priv struct Logical { text: str = "", occupied: Vec<Occupied> = [], units: u64 = 0 }
+
+priv fn row_length(row: Row, last: bool, wide_next: bool) -> u64 {
+    let count = row.cells.len()
+    if last {
+        while count > 0 && row.cells[count-1].width == 1 && row.cells[count-1].chars.is_empty() { count -= 1 }
+    } else if wide_next && count > 0 && row.cells[count-1].width == 1 && row.cells[count-1].chars.is_empty() {
+        count -= 1
+    }
+    count
+}
+
+priv fn append_row(mut line: Logical, row: Row, y: u64, count: u64) fails { Error } {
+    let x = 0u64
+    while x < count {
+        let cell = row.cells[x]
+        if cell.width == 0 || cell.width > 2 || (cell.width == 2 &&
+            (x+1 >= count || row.cells[x+1].width != 0 || !row.cells[x+1].chars.is_empty())) {
+            fail Error.InvalidGrid
+        }
+        if cell.chars.len() > max_output_bytes - line.text.len() || line.text.len() == max_output_bytes ||
+            line.occupied.len() >= max_cells { fail Error.Limit }
+        if cell.chars.is_empty() {
+            line.text.push(" ")
+            line.units += 1
+        } else {
+            line.text.push(cell.chars)
+            line.units += utf16_length(cell.chars)
+        }
+        line.occupied.push(Occupied { end: line.units, x: x+1, y, width: cell.width })
+        x += cell.width
+    }
+}
+
+priv fn logical(rows: Vec<Row>, target: u64) -> Logical fails { Error } {
+    if target == 0 || target > rows.len() { fail Error.InvalidRange }
+    let first = target - 1
+    while first > 0 && rows[first].wrapped { first -= 1 }
+    let line = Logical {}
+    let at = first
+    loop {
+        let last = at + 1 == rows.len() || !rows[at+1].wrapped
+        let wide = !last && !rows[at+1].cells.is_empty() && rows[at+1].cells[0].width == 2
+        let count = row_length(rows[at], last, wide)
+        append_row(mut line, rows[at], at+1, count)?
+        if last { break }
+        at += 1
+    }
+    move line
+}
+
+/// Coordinates are one-based, including the trailing column of a wide
+/// glyph. A single cursor serves all matches in this logical line.
+pub fn links_at(rows: Vec<Row>, target: u64) -> Vec<LocatedLink> fails { Error } {
+    let line = logical(rows, target)?
+    let links: Vec<LocatedLink> = []
+    let at = 0u64
+    for item in links_in(line.text) {
+        while at < line.occupied.len() && line.occupied[at].end <= item.start { at += 1 }
+        if at == line.occupied.len() { fail Error.InvalidGrid }
+        let start = line.occupied[at]
+        let until = item.start + utf16_length(item.url)
+        while at < line.occupied.len() && line.occupied[at].end < until { at += 1 }
+        if at == line.occupied.len() { fail Error.InvalidGrid }
+        let end = line.occupied[at]
+        if start.y <= target && target <= end.y {
+            let range = Range { start: Position { x: start.x, y: start.y },
+                end: Position { x: end.x + end.width - 1, y: end.y } }
+            links.push(LocatedLink { text: item.url.clone(), range })
+        }
+    }
+    move links
+}
+
+priv fn offsets(line: Logical, range: Range) -> (u64, u64) fails { Error } {
+    let first: Option<u64> = .None
+    let before = 0u64
+    for cell in line.occupied {
+        if cell.y == range.start.y && cell.x <= range.start.x && range.start.x < cell.x + cell.width {
+            first = .Some(before)
+        }
+        if cell.y == range.end.y && cell.x <= range.end.x && range.end.x < cell.x + cell.width {
+            if first is .Some(begin) { return (begin, cell.end) }
+            fail Error.InvalidRange
+        }
+        before = cell.end
+    }
+    fail Error.InvalidRange
+}
+
+priv fn misleading(rows: Vec<Row>, range: Range, url: str) -> bool fails { Error } {
+    let line = logical(rows, range.start.y)?
+    let (from, to) = offsets(line, range)?
+    let destination = host(url)
+    // Long visible labels can cover a short, valid OSC 8 destination.
+    for item in scan_labels(line.text, max_output_bytes, true) {
+        if item.start < to && item.start + utf16_length(item.url) > from && host(item.url) != destination { return true }
+    }
+    false
+}
+
+/// A trusted host may inspect these decisions. None of them navigates.
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+pub enum LinkAction { Ignore, Preview { url: str }, Confirm { url: str }, Request { url: str } }
+
+pub struct LinkPrompt { priv pending: Option<str> = .None, priv preview: Option<str> = .None }
+
+pub fn LinkPrompt.new() -> LinkPrompt { LinkPrompt {} }
+
+pub fn LinkPrompt.dismiss(mut prompt: LinkPrompt) {
+    prompt.pending = .None
+    prompt.preview = .None
+}
+
+pub fn LinkPrompt.current(prompt: LinkPrompt) -> LinkAction {
+    if prompt.pending is .Some(url) { return .Confirm { url: url.clone() } }
+    if prompt.preview is .Some(url) { return .Preview { url: url.clone() } }
+    .Ignore
+}
+
+pub fn LinkPrompt.hover(mut prompt: LinkPrompt, url: str) {
+    if prompt.pending is .Some(active) && active == url { return }
+    prompt.dismiss()
+    if is_web_url(url) { prompt.preview = .Some(url.clone()) }
+}
+
+pub fn LinkPrompt.leave(mut prompt: LinkPrompt) {
+    if prompt.pending.is_none() { prompt.dismiss() }
+}
+
+pub fn LinkPrompt.activate(mut prompt: LinkPrompt, rows: Vec<Row>, range: Range, url: str, trusted: bool)
+    -> LinkAction fails { Error } {
+    if !trusted || !is_web_url(url) { return .Ignore }
+    prompt.dismiss()
+    if misleading(rows, range, url)? {
+        prompt.pending = .Some(url.clone())
+        return .Confirm { url: url.clone() }
+    }
+    .Request { url: url.clone() }
+}
+
+pub fn LinkPrompt.confirm(mut prompt: LinkPrompt, trusted: bool, detail: u64) -> LinkAction {
+    if !trusted || detail > 1 { return .Ignore }
+    let .Some(url) = prompt.pending else { return .Ignore }
+    let request = LinkAction.Request { url: url.clone() }
+    prompt.dismiss()
+    move request
+}
+
+/// Bind a hit to the destination recorded on the clicked cell. This keeps
+/// OSC 8 metadata separate from the visible label and never opens the URL.
+pub fn Transcript.activate(viewer: Transcript, mut prompt: LinkPrompt, position: Position, trusted: bool)
+    -> LinkAction fails { Error } {
+    if !trusted { return .Ignore }
+    if position.y == 0 || position.y > viewer.rows.len() - viewer.first || position.x == 0 {
+        fail Error.InvalidRange
+    }
+    let row = viewer.rows[viewer.first + position.y - 1]
+    if position.x > row.cells.len() { return .Ignore }
+    let cell = row.cells[position.x-1]
+    if cell.anchor.is_some() {
+        let .Some(url) = viewer.destination(cell) else { fail Error.InvalidRange }
+        let first = position.x - 1
+        let end = position.x
+        while first > 0 && row.cells[first-1].anchor == cell.anchor { first -= 1 }
+        while end < row.cells.len() && row.cells[end].anchor == cell.anchor { end += 1 }
+        let range = Range { start: Position { x: first+1, y: position.y }, end: Position { x: end, y: position.y } }
+        return prompt.activate(viewer.rows(), range, url, true)?
+    }
+    for link in links_at(viewer.rows(), position.y)? {
+        if link.range.start.y == position.y && position.x < link.range.start.x { continue }
+        if link.range.end.y == position.y && position.x > link.range.end.x { continue }
+        prompt.dismiss()
+        return .Request { url: link.text.clone() }
+    }
+    .Ignore
+}
