@@ -35,6 +35,12 @@ The local classifier leaves unmeasured inputs missing. An abstention keeps all r
 
 Use `--json` for machine output. Exit 0 means the command succeeded, 1 means failure or conflict, 2 means invalid input, 3 means missing, blocked or unsupported work, and 4 includes stale requests and infrastructure errors. Check the operation state as well as the exit status. Each accepted operation is saved before work starts. Layer-one commits and local projections use separate SQLite transactions. An interrupted process can leave an accepted or running operation. Inspect its ID and the managed head before issuing a new request.
 
+## Recover an interrupted command
+
+Use a stable key for a retryable inspection, for example `smithers-ci attach --history 3 --key review-one`. After an interruption, read `smithers-ci op --key review-one` and repeat the original command from the same checkout and line. The host checks the request and your current authorization before resuming the saved Git tip. A newer tip needs a separate `sync`. Reads never start a worker.
+
+A live writer holds the line lock until it finishes. Leave the lock file in place. A process exit releases it automatically. [Recovery details](README.md#resume-an-interrupted-inspection) explain expiry, older operations and rewritten history. The [process tests](../../../test/local_recovery_e2e.py) cover interruption across database writes.
+
 ## MCP stdio
 
 ```sh

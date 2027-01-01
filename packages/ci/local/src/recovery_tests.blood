@@ -1,0 +1,105 @@
+namespace ci.local;
+
+priv const accepted_tip: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const later_tip: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn attachment() -> Call {
+    Call {
+        principal: ci.factory.commands.Principal { id: "owner", scopes: ["attach", "read"] },
+        input: r#"{"key":"work","rev":0,"history":3}"#, method: "attach", request: "req",
+        origin: .Some(ci.chain.digest("checkout")), target: .Some(accepted_tip),
+    }
+}
+
+priv fn empty_layer(line: str) -> Snapshot {
+    Snapshot { state: view.State { repo: "repo", line: line.clone(), epoch: 0 } }
+}
+
+priv fn fresh_row() -> LineRecord fails { Error } {
+    LineRecord {
+        preferences: ci.factory.Preferences {}, rev: 0, hint: .None, attached_at: .None, detached_at: .None,
+        requests: [], log: ci.factory.events.empty_log(), facts: empty_facts(1)?,
+    }
+}
+
+test "recovery needs the original principal, current grant, checkout, body and an unexpired request" {
+    let layer = empty_layer("main")
+    let first = prepare(fresh_row()?, layer, attachment(), 1)?
+    let .Some(job) = first.result.pending else { fail Error.Invalid }
+    let .Some(row) = first.record else { fail Error.Invalid }
+    let call = attachment()
+    call.target = .Some(later_tip)
+    let retry = prepare(row, layer, call, idempotency_ttl_ms)?
+    assert retry.record.is_none() && retry.result.outcome.replayed == .Some(true)
+    assert retry.result.pending is .Some(saved) && saved.target == accepted_tip &&
+        saved.operation == job.operation && saved.history == .Some(3)
+    let origin = ci.chain.digest("checkout")
+    assert pending_key(row, origin, "owner", "attach", 2)? == .Some("work")
+    assert pending_key(row, origin, "other", "attach", 2)?.is_none()
+    assert pending_key(row, origin, "owner", "sync", 2)?.is_none()
+    let restricted = call.clone()
+    restricted.principal.scopes = ["read"]
+    let denied = prepare(row, layer, restricted, 2)?
+    assert denied.result.outcome.error is .Some(error) && error.code == "denied"
+    assert denied.result.dispatch.is_none() && denied.record.is_none()
+    let stranger = call.clone()
+    stranger.principal.id = "other"
+    let other: Option<Change<Response>> = try prepare(row, layer, stranger, 2)
+    assert other.is_none()
+    let moved = call.clone()
+    moved.origin = .Some(ci.chain.digest("different checkout"))
+    let alias: Option<Change<Response>> = try prepare(row, layer, moved, 2)
+    assert alias.is_none()
+    let changed = call.clone()
+    changed.input = r#"{"key":"work","rev":0,"history":4}"#
+    let conflict = prepare(row, layer, changed, 2)?
+    assert conflict.result.outcome.error is .Some(error) && error.code == "conflict"
+    assert conflict.result.dispatch.is_none() && conflict.record.is_none()
+    let expired = prepare(row, layer, call, idempotency_ttl_ms + 1)?
+    assert expired.result.pending is .Some(new) && new.operation != job.operation && new.target == later_tip
+}
+
+test "pending history cannot settle before its projected decisions or skip a checkpoint" {
+    let layer = empty_layer("main")
+    let first = prepare(fresh_row()?, layer, attachment(), 1)?
+    let .Some(job) = first.result.pending else { fail Error.Invalid }
+    let .Some(row) = first.record else { fail Error.Invalid }
+    let other = prepare(fresh_row()?, empty_layer("other"), attachment(), 1)?
+    assert other.result.pending is .Some(foreign) && foreign.operation != job.operation
+    let finished = Progress { operation: job.operation.clone(), patch: .Some(ci.factory.commands.OperationUpdate {
+        state: .Some("done"), oid: .Some(.Some(accepted_tip)),
+    }) }
+    let missing: Option<LineRecord> = try advance_row(row, layer, finished, 2)
+    assert missing.is_none()
+    let ahead = layer.clone()
+    ahead.cursor = .Some(accepted_tip)
+    ahead.decisions.insert(accepted_tip.clone(), ci.factory.projection.CoreDecision {
+        id: "recorded", step_id: "step", epoch: 0, generation: "model", scores: [], abstain: .None, missing: [],
+    })
+    let unprojected: Option<LineRecord> = try advance_row(row, ahead, finished, 2)
+    assert unprojected.is_none()
+    let stamp = DecisionTime { oid: accepted_tip, at: 2, history: true }
+    let sync = ci.factory.projection.Sync { done: 2, total: .Some(2), boundary: .None, gap: 0 }
+    let skip = derived(job.operation, stamp, sync)?
+    let skipped: Option<LineRecord> = try advance_row(row, ahead, skip, 2)
+    assert skipped.is_none()
+    let failed = Progress { operation: job.operation.clone(), patch: .Some(ci.factory.commands.OperationUpdate {
+        state: .Some("failed"),
+    }) }
+    let settled = advance_row(row, layer, failed, 2)?
+    assert facts_of(settled)?.pending.is_none()
+    let duplicate = prepare(settled, layer, attachment(), 3)?
+    assert duplicate.result.outcome.replayed == .Some(true) && duplicate.result.dispatch.is_none()
+    assert duplicate.record.is_none() && std.json.encode(duplicate.result.outcome).contains(r#""state":"failed""#)
+}
+
+test "a missing or malformed target can never become a recovery instruction" {
+    let layer = empty_layer("main")
+    let call = attachment()
+    call.target = .None
+    let missing: Option<Change<Response>> = try prepare(fresh_row()?, layer, call, 1)
+    assert missing.is_none()
+    call.target = .Some("refs/heads/secret")
+    let invalid: Option<Change<Response>> = try prepare(fresh_row()?, layer, call, 1)
+    assert invalid.is_none()
+}

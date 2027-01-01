@@ -1,0 +1,188 @@
+namespace ci.local;
+
+/// The accepted history window is pinned before the first Git snapshot.
+/// Never persist a raw command, checkout path, grants, or credential here.
+/// The request row already owns the principal, key and canonical body digest.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Pending {
+    pub operation: str,
+    pub method: str,
+    pub target: str,
+    pub base: Option<str>,
+    pub history: Option<u64>,
+    pub done: u64 = 0,
+    @std.Json(omit_empty) pub next: Option<ExpectedStep> = .None,
+}
+
+/// The sole commit allowed to be durable in L1 but absent from L2. Keep
+/// enough information to project it even if the checkout has disappeared.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ExpectedStep {
+    pub oid: str,
+    pub total: u64,
+    pub boundary: Option<str>,
+}
+
+priv fn hex(value: str, length: u64) -> bool {
+    if value.len() != length { return false }
+    for ch in std.bytes.of_str(value) {
+        if !std.text.is_ascii_hexdigit(ch) || std.text.is_ascii_upper(ch) { return false }
+    }
+    true
+}
+
+priv fn valid_oid(value: str) -> bool { hex(value, 40) || hex(value, 64) }
+
+priv fn valid_step(pending: Pending, step: ExpectedStep) -> bool {
+    if pending.done >= step.total || step.total > 100000 || !valid_oid(step.oid) { return false }
+    if step.boundary is .Some(base) && !valid_oid(base) { return false }
+    (pending.done + 1 == step.total) == (step.oid == pending.target)
+}
+
+priv fn history_of(job: ci.factory.commands.Dispatch) -> Option<u64> fails { Error } {
+    if job.method == "sync" { return .None }
+    let .Some(value) = job.input.get_view("history") else { return .Some(ci.factory.default_history) }
+    if value.as_str_view() == .Some("all") { return .None }
+    let .Some(n) = value.as_f64() else { fail Error.Invalid }
+    if n < 1.0 || n > 10000.0 || n.to_u64().to_f64() != n { fail Error.Invalid }
+    .Some(n.to_u64())
+}
+
+// The line cursor survives event pruning and request expiry. Allocate inside
+// the same BEGIN IMMEDIATE transaction as the event which advances it.
+priv fn scoped_id(layer: Snapshot, seq: u64) -> str {
+    let parts: Vec<str> = [layer.state.repo.clone(), layer.state.line.clone(), "$seq"]
+    "op_${ci.chain.digest(std.json.encode(parts))}"
+}
+
+priv fn live_request(row: LineRecord, pending: Pending, now: i64) -> Option<RequestRow> fails { Error } {
+    for entry in row.requests {
+        if operation_id(entry)? != pending.operation { continue }
+        if entry.at <= now - idempotency_ttl_ms { return .None }
+        return .Some(entry.clone())
+    }
+    fail Error.Invalid
+}
+
+/// Reconstruct the revision implicitly supplied by the CLI. A settings
+/// mutation records the resulting revision, while the canonical request
+/// used the previous one. An explicit --rev always takes precedence.
+pub fn request_rev(row: LineRecord, principal: str, method: str, key: str, now: i64)
+    -> u64 fails { Error } {
+    for entry in row.requests {
+        if entry.principal != principal || entry.key != key || entry.at <= now - idempotency_ttl_ms { continue }
+        let op = decode<ci.factory.commands.Operation>(entry.operation.encode())?
+        if (method is "configure" | "hint") && op.rev > 0 { return op.rev - 1 }
+        return op.rev
+    }
+    row.rev
+}
+
+/// Recover a lost auto-generated key only for this principal and method.
+/// The command still checks the grant, revision and exact body on replay.
+pub fn pending_key(row: LineRecord, origin: str, principal: str, method: str, now: i64)
+    -> Option<str> fails { Error } {
+    let facts = facts_of(row)?
+    let .Some(job) = facts.pending else { return .None }
+    if facts.origin != .Some(origin.clone()) || job.method != method { return .None }
+    let .Some(entry) = live_request(row, job, now)? else { return .None }
+    if entry.principal != principal { return .None }
+    .Some(entry.key.clone())
+}
+
+priv fn resume(facts: Facts, call: Call, mut result: Response) fails { Error } {
+    let .Some(value) = result.outcome.value else { fail Error.Invalid }
+    let op = decode<ci.factory.commands.Operation>(value.encode())?
+    if !(op.state is "accepted" | "running") { return }
+    let job = ci.factory.commands.Dispatch {
+        operation: op.id.clone(), method: call.method.clone(), input: decode<std.json.Value>(call.input)?,
+    }
+    if job.method is "attach" | "sync" {
+        let .Some(saved) = facts.pending else { fail Error.Conflict }
+        if saved.operation != op.id || saved.method != job.method || saved.history != history_of(job)? {
+            fail Error.Conflict
+        }
+        if !valid_oid(saved.target) { fail Error.Invalid }
+        if saved.next is .Some(step) && !valid_step(saved, step) { fail Error.Invalid }
+        if saved.done > 0 && saved.done != facts.sync.done { fail Error.Invalid }
+        result.pending = .Some(saved.clone())
+    } else if facts.pending.is_some() { fail Error.Conflict }
+    result.dispatch = .Some(move job)
+    result.running = op.state == "running"
+}
+
+// Called only under the line transaction. Run ordinary validation and
+// authorization even for retries. A read or terminal replay never dispatches.
+priv fn prepare(row: LineRecord, layer: Snapshot, call: Call, now: i64) -> Change<Response> fails { Error } {
+    let facts = facts_of(row)?
+    if facts.origin.is_some() && facts.origin != call.origin { fail Error.Conflict }
+    if call.origin is .Some(origin) && !hex(origin, 64) { fail Error.Invalid }
+    if !facts.decided.is_empty() {
+        if layer.cursor.is_none() { fail Error.Invalid }
+        let previous = facts.decided[facts.decided.len() - 1].oid
+        if facts.pending.is_none() && layer.cursor != .Some(previous.clone()) { fail Error.Invalid }
+    }
+    let accepted = call.clone()
+    if accepted.operation_id.is_none() { accepted.operation_id = .Some(scoped_id(layer, row.log.seq)) }
+    let change = exchange(row, current(row, layer, now)?, accepted, now)?
+    if !change.result.outcome.ok || ci.api.method_scope(call.method) == .Some("read") { return move change }
+    if change.result.outcome.replayed == .Some(true) {
+        resume(facts, call, mut change.result)?
+        return move change
+    }
+    if facts.pending is .Some(prior) && live_request(row, prior, now)?.is_some() { fail Error.Conflict }
+    facts.pending = .None
+    facts.origin = call.origin.clone()
+    if change.result.dispatch is .Some(job) && (job.method is "attach" | "sync") {
+        let .Some(target) = call.target else { fail Error.Invalid }
+        if call.origin.is_none() || !valid_oid(target) { fail Error.Invalid }
+        let pending = Pending {
+            operation: job.operation.clone(), method: job.method.clone(), target: target.clone(),
+            base: layer.cursor.clone(), history: history_of(job)?,
+        }
+        facts.pending = .Some(pending.clone())
+        change.result.pending = .Some(move pending)
+    }
+    let .Some(record) = change.record else { fail Error.Invalid }
+    let next = record.clone()
+    next.facts = decode<std.json.Value>(std.json.encode(facts))?
+    change.record = .Some(move next)
+    move change
+}
+
+// The checkpoint moves with its progress events, and is removed only in
+// the transaction that settles the original operation.
+priv fn checkpoint(mut facts: Facts, layer: Snapshot, progress: Progress) fails { Error } {
+    let .Some(prior) = facts.pending else { return }
+    if prior.operation != progress.operation { fail Error.Conflict }
+    let pending = prior.clone()
+    if progress.sync.is_some() || progress.decided.is_some() {
+        let .Some(sync) = progress.sync else { fail Error.Invalid }
+        let .Some(stamp) = progress.decided else { fail Error.Invalid }
+        let .Some(total) = sync.total else { fail Error.Invalid }
+        let .Some(step) = pending.next else { fail Error.Invalid }
+        if !valid_step(pending, step) || step.oid != stamp.oid || step.total != total || step.boundary != sync.boundary ||
+            sync.done != pending.done + 1 || sync.gap != total - sync.done || layer.cursor != .Some(stamp.oid.clone()) ||
+            !layer.decisions.contains_str(stamp.oid) { fail Error.Invalid }
+        pending.done = sync.done
+        pending.next = .None
+    }
+    if progress.next is .Some(step) {
+        if pending.next.is_some() || !valid_step(pending, step) { fail Error.Invalid }
+        pending.next = .Some(step.clone())
+    }
+    if progress.patch is .Some(patch) && patch.state != .Some("running") {
+        let .Some(state) = patch.state else { fail Error.Invalid }
+        if !(state is "done" | "blocked" | "failed" | "unknown") { fail Error.Invalid }
+        if state == "done" {
+            let target: Option<str> = .Some(pending.target.clone())
+            if pending.next.is_some() || patch.oid != .Some(target.clone()) || layer.cursor != target ||
+                !layer.decisions.contains_str(pending.target) { fail Error.Invalid }
+            if pending.base != target && (pending.done == 0 || facts.sync.done != pending.done ||
+                facts.sync.total != .Some(pending.done) || facts.sync.gap != 0) { fail Error.Invalid }
+        }
+        facts.pending = .None
+    } else { facts.pending = .Some(move pending) }
+}

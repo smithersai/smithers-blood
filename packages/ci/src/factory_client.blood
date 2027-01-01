@@ -22,16 +22,22 @@ priv fn issue_patch(code: str, message: str, remedy: str) -> ci.factory.commands
     ci.factory.commands.OperationUpdate { state: .Some("blocked"), issue: .Some(.Some(move value)) }
 }
 
-priv fn handle_job(db: smithers.sqlite.Connection, client: Client, job: ci.factory.commands.Dispatch)
+priv fn handle_job(db: smithers.sqlite.Connection, client: Client, job: ci.factory.commands.Dispatch,
+    pending: Option<ci.local.Pending>, running: bool)
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { ci.local.Error, smithers.sqlite.Error } {
-    let layer = current_snapshot(client.location)?
-    let running = ci.factory.commands.OperationUpdate { state: .Some("running") }
-    ci.local.advance(db, layer, ci.local.Progress {
-        operation: job.operation.clone(), patch: .Some(move running),
-    }, wall_ms())?
+    if !running {
+        let layer = current_snapshot(client.location)?
+        let update = ci.factory.commands.OperationUpdate { state: .Some("running") }
+        ci.local.advance(db, layer, ci.local.Progress {
+            operation: job.operation.clone(), patch: .Some(move update),
+        }, wall_ms())?
+    }
     let update = match job.method {
         "detach" => ci.factory.commands.OperationUpdate { state: .Some("done") },
-        "attach" | "sync" => sync_job(db, client.location, job)?,
+        "attach" | "sync" => {
+            let .Some(work) = pending else { fail ci.local.Error.Invalid }
+            sync_job(db, client.location, work)?
+        },
         "verify" => issue_patch("build_unavailable", "A trusted verification runner is not configured.", "Inspect the revision and run its required checks on a trusted host.")?,
         _ => issue_patch("unsupported_locally", "The local host has no merge queue or repair retry.", "Use Smithers Cloud.")?,
     }
@@ -40,19 +46,51 @@ priv fn handle_job(db: smithers.sqlite.Connection, client: Client, job: ci.facto
     }, wall_ms())?
 }
 
-// The acceptance transaction finishes before dispatch. A retry at that
-// boundary retrieves the saved operation without starting the job twice.
+// One writer owns acceptance through settlement. The kernel releases the
+// lock on process exit. Never unlink it or use a PID as the ownership test.
+priv fn write_request(db: smithers.sqlite.Connection, client: Client, call: ci.local.Call)
+    -> ci.factory.commands.Outcome needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError } {
+    let loc = client.location
+    let parts: Vec<str> = [loc.repo.clone(), loc.line.clone()]
+    let lock = std.path.join(loc.directory, "worker-${ci.chain.digest(std.json.encode(parts))}.lock")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreateNoFollow, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 { fail ci.local.Error.Invalid }
+    // Settings and hints settle entirely inside BEGIN IMMEDIATE. Let those
+    // peers reach the revision and replay checks while excluding a worker.
+    if call.method is "configure" | "hint" {
+        std.sys.Fs.lock(fd, .SharedNonBlocking)?
+    } else {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    }
+    let attempt = call.clone()
+    if call.method is "attach" | "sync" {
+        let head: Option<str> = try revision("HEAD")
+        attempt.target = move head
+    }
+    let result = ci.local.answer(db, current_snapshot(loc)?, attempt, wall_ms())?
+    if result.dispatch is .Some(job) { handle_job(db, client, job, result.pending, result.running)? }
+    move result.outcome
+}
+
 priv fn request(db: smithers.sqlite.Connection, mut client: Client, method: str, input: str)
     -> ci.factory.commands.Outcome needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
     fails { ci.local.Error, smithers.sqlite.Error } {
     client.requests += 1
     let call = ci.local.Call {
         principal: client.principal.clone(), method: method.clone(), input: input.clone(),
-        request: "req_${client.requests}",
+        request: "req_${client.requests}", origin: .Some(client.location.origin.clone()),
     }
-    let result = ci.local.answer(db, current_snapshot(client.location)?, call, wall_ms())?
-    if result.dispatch is .Some(job) { handle_job(db, client, job)? }
-    move result.outcome
+    if ci.api.method_scope(method) == .Some("read") {
+        return ci.local.answer(db, current_snapshot(client.location)?, call, wall_ms())?.outcome
+    }
+    try { write_request(db, client, call)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail ci.local.Error.Conflict,
+        std.sys.IoError { .. } => fail ci.local.Error.Invalid,
+        _ => ?,
+    }
 }
 
 priv fn value_of(reply: ci.factory.commands.Outcome) -> std.json.Value
@@ -68,10 +106,17 @@ priv fn factory_context(db: smithers.sqlite.Connection, client: Client, parsed: 
     let loc = client.location
     let row = ci.local.read(db, loc.repo, loc.line, wall_ms())?
     let context = factory_args.Context { current_rev: row.rev, current_seq: row.log.seq }
+    if parsed.write && parsed.rev.is_none() && parsed.key is .Some(key) {
+        context.current_rev = ci.local.request_rev(row, client.principal.id, parsed.method, key, wall_ms())?
+    }
     if parsed.write && parsed.key.is_none() {
-        let uuid: Option<std.Uuid> = try std.Uuid.v4()
-        let .Some(id) = uuid else { fail ci.local.Error.Invalid }
-        context.random_key = id.text()
+        if ci.local.pending_key(row, loc.origin, client.principal.id, parsed.method, wall_ms())? is .Some(key) {
+            context.random_key = key.clone()
+        } else {
+            let uuid: Option<std.Uuid> = try std.Uuid.v4()
+            let .Some(id) = uuid else { fail ci.local.Error.Invalid }
+            context.random_key = id.text()
+        }
     }
     if parsed.requires_stdin {
         let hint = try { std.sys.Stdio.read_all_bytes(65536)?.to_str()? } catch {

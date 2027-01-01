@@ -11,6 +11,14 @@ priv fn read_state(db: smithers.sqlite.Connection, directory: str, location: Loc
     ci.chain.core.initial_state(init)?
 }
 
+priv fn read_decisions(db: smithers.sqlite.Connection, lineage: str) -> Vec<ci.chain.classifier.Decision>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.local.Error, ci.journal.Error, smithers.sqlite.Error } {
+    let rows = ci.journal.decisions(db, lineage)?
+    ci.local.verify_decisions(rows)?
+    move rows
+}
+
 priv fn current_snapshot(location: Location) -> ci.local.Snapshot
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { ci.local.Error, smithers.sqlite.Error } {
     try {
@@ -20,22 +28,13 @@ priv fn current_snapshot(location: Location) -> ci.local.Snapshot
         defer smithers.sqlite.close(move db)?
         ci.journal.initialize(db, dir)?
         let state = read_state(db, dir, location)?
-        ci.local.snapshot_of(state, ci.journal.decisions(db, state.lineage)?)?
+        ci.local.snapshot_of(state, read_decisions(db, state.lineage)?)?
     } catch {
         ci.journal.Error.Conflict => fail ci.local.Error.Conflict,
         ci.local.Error.Conflict => fail ci.local.Error.Conflict,
         smithers.sqlite.Error { stage, code } => fail smithers.sqlite.Error { stage, code },
         _ => fail ci.local.Error.Invalid,
     }
-}
-
-priv fn history_of(job: ci.factory.commands.Dispatch) -> Option<u64> fails { ci.local.Error } {
-    if job.method == "sync" { return .None }
-    let .Some(value) = job.input.get_view("history") else { return .Some(ci.factory.default_history) }
-    if value.as_str_view() == .Some("all") { return .None }
-    let .Some(n) = value.as_f64() else { fail ci.local.Error.Invalid }
-    if n < 1.0 || n > 10000.0 || n.to_u64().to_f64() != n { fail ci.local.Error.Invalid }
-    .Some(n.to_u64())
 }
 
 priv fn sync_window(chain: Vec<str>, cursor: Option<str>, history: Option<u64>)
@@ -63,7 +62,29 @@ priv fn blockers_of(state: ci.chain.core.State) -> Vec<ci.factory.projection.Iss
     move issues
 }
 
-priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.factory.commands.Dispatch)
+priv fn expected_step(window: ci.factory.HistoryWindow, index: u64) -> Option<ci.local.ExpectedStep> {
+    if index >= window.commits.len() { return .None }
+    .Some(ci.local.ExpectedStep {
+        oid: window.commits[index].clone(), total: window.commits.len(), boundary: window.boundary.clone(),
+    })
+}
+
+priv fn publish_step(db: smithers.sqlite.Connection, layer: ci.local.Snapshot, job: ci.local.Pending,
+    step: ci.local.ExpectedStep, done: u64, next: Option<ci.local.ExpectedStep>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock }
+    fails { ci.local.Error, smithers.sqlite.Error } {
+    if done == 0 || done > step.total { fail ci.local.Error.Invalid }
+    let at = wall_ms()
+    let time = ci.local.DecisionTime { oid: step.oid.clone(), at, history: job.method == "attach" }
+    let sync = ci.factory.projection.Sync {
+        done, total: .Some(step.total), boundary: step.boundary.clone(), gap: step.total - done,
+    }
+    let progress = ci.local.derived(job.operation, time, sync)?
+    progress.next = next.clone()
+    ci.local.advance(db, layer, progress, at)?
+}
+
+priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.local.Pending)
     -> ci.factory.commands.OperationUpdate
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
     fails { ci.local.Error, smithers.sqlite.Error, ci.journal.Error, ci.chain.EncodingError, std.sys.IoError, ci.adapters.git.Error,
@@ -74,23 +95,57 @@ priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.
     defer smithers.sqlite.close(move journal)?
     ci.journal.initialize(journal, dir)?
     let state = read_state(journal, dir, location)?
-    let rows = ci.journal.decisions(journal, state.lineage)?
+    let rows = read_decisions(journal, state.lineage)?
+    // L1 commits first. Restore exactly one missing projection before looking
+    // at Git, including when a branch rewrite has made further work unsafe.
+    let done = job.done
+    if job.next is .Some(step) && state.cursor == .Some(step.oid.clone()) {
+        done += 1
+        publish_step(db, ci.local.snapshot_of(state, rows)?, job, step, done, .None)?
+    }
     let uuid: Option<std.Uuid> = try std.Uuid.v4()
     let .Some(id) = uuid else { fail ci.local.Error.Invalid }
     let git = ci.adapters.git.isolate(std.path.join(location.directory, "git-${id.text()}"), location.checkout, "local")?
     defer ci.adapters.git.cleanup(git.repo)?
-    let chain = ci.adapters.git.first_parents(git.repo, .None, git.head, 100000)?
-    if chain.len() == 100000 {
+    let current = ci.adapters.git.first_parents(git.repo, .None, git.head, 100000)?
+    if current.len() == 100000 {
         return issue_patch("history_limit", "The first-parent history reached the local limit.", "Choose a bounded checkout.")?
     }
-    let .Some(window) = sync_window(chain, state.cursor, history_of(job)?) else {
+    // A retry can observe newer commits but cannot substitute a newer tip or
+    // infer progress from the current checkout. Anchor the original window.
+    let end = current.len()
+    while end > 0 && current[end - 1] != job.target { end -= 1 }
+    if end == 0 {
+        return issue_patch("history_rewritten", "The accepted tip left first-parent history.", "Check the branch and retry with a fresh key.")?
+    }
+    let chain = current.slice(0, end)
+    let .Some(window) = sync_window(chain, job.base, job.history) else {
         return issue_patch("history_rewritten", "The checkout no longer contains the line's tip.", "Reattach the line.")?
     }
     let total = window.commits.len()
-    for index in 0..total {
-        let oid = window.commits[index]
+    if done > total { fail ci.local.Error.Invalid }
+    let expected: Option<str> = if done == 0 { job.base.clone() } else { .Some(window.commits[done - 1].clone()) }
+    if state.cursor != expected { fail ci.local.Error.Invalid }
+    let next = expected_step(window, done)
+    if done == job.done && job.next.is_some() {
+        if next != job.next { fail ci.local.Error.Invalid }
+    } else if next.is_some() {
+        // Stage the first step before its L1 commit. Each progress transaction
+        // stages its successor, so there is no extra write per commit.
+        ci.local.advance(db, ci.local.snapshot_of(state, rows)?, ci.local.Progress {
+            operation: job.operation.clone(), next: move next,
+        }, wall_ms())?
+    }
+    for index in done..total {
+        let .Some(planned) = expected_step(window, index) else { fail ci.local.Error.Invalid }
+        let oid = planned.oid
         let before = ci.chain.core.state_digest(state)?
         let result = ci.execution.derive_commit(state, git.repo, oid, chain.len() - total + index)?
+        let .Some(decision) = result.decision else { fail ci.local.Error.Invalid }
+        if result.state.cursor != .Some(oid.clone()) || result.state.unsafe_head != result.state.cursor ||
+            result.verdict.oid != oid || decision.oid != oid || result.verdict.step_id != decision.step_id {
+            fail ci.local.Error.Invalid
+        }
         let step = ci.journal.Committed {
             before: move before, state: move result.state, verdict: .Some(move result.verdict),
             decision: move result.decision, facts: ["accepted:$oid"],
@@ -98,34 +153,35 @@ priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.
         ci.journal.commit(journal, dir, step)?
         if step.decision is .Some(row) { rows.push(row.clone()) }
         state = move step.state
-        let at = wall_ms()
-        let time = ci.local.DecisionTime { oid: oid.clone(), at, history: job.method == "attach" }
-        let sync = ci.factory.projection.Sync {
-            done: index + 1, total: .Some(total), boundary: window.boundary.clone(), gap: total - index - 1,
-        }
-        let progress = ci.local.derived(job.operation, time, sync)?
-        ci.local.advance(db, ci.local.snapshot_of(state, rows)?, progress, at)?
+        publish_step(db, ci.local.snapshot_of(state, rows)?, job, planned, index + 1, expected_step(window, index + 1))?
     }
-    ci.local.advance(db, ci.local.snapshot_of(state, rows)?, ci.local.Progress {
-        operation: job.operation.clone(), blockers: .Some(blockers_of(state)),
+    // A no-op sync must prove the same durable cursor and decision as a
+    // newly derived one. Git HEAD alone is not an acceptance witness.
+    let saved = read_state(journal, dir, location)?
+    if saved.cursor != .Some(job.target.clone()) || ci.chain.core.state_digest(saved)? != ci.chain.core.state_digest(state)? {
+        fail ci.local.Error.Invalid
+    }
+    let verified = ci.local.snapshot_of(saved, read_decisions(journal, saved.lineage)?)?
+    ci.local.advance(db, verified, ci.local.Progress {
+        operation: job.operation.clone(), blockers: .Some(blockers_of(saved)),
     }, wall_ms())?
-    ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(git.head.clone())) }
+    ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(job.target.clone())) }
 }
 
-priv fn sync_job(db: smithers.sqlite.Connection, location: Location, job: ci.factory.commands.Dispatch)
+priv fn sync_job(db: smithers.sqlite.Connection, location: Location, job: ci.local.Pending)
     -> ci.factory.commands.OperationUpdate
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
-    fails { ci.local.Error } {
+    fails { ci.local.Error, smithers.sqlite.Error } {
     let reason = try { return synchronize(db, location, job)? } catch {
-        ci.adapters.git.Error { message } => message,
-        ci.adapters.observation.Error { message } => message,
-        ci.execution.Error { message } => message,
+        ci.adapters.git.Error { .. } => "Cannot inspect the accepted Git history.",
+        ci.adapters.observation.Error { .. } => "Cannot inspect this revision's checks.",
+        ci.execution.Error { .. } => "Cannot derive this revision.",
         ci.chain.EncodingError.ResourceLimit => "A snapshot exceeded its canonical encoding limit.",
         ci.chain.EncodingError.Invalid => "An observation was invalid.",
         ci.journal.Error.Conflict => "Another worker advanced this line.",
         ci.journal.Error.Limit => "A journal entry exceeded the local limit.",
         std.sys.IoError { .. } => "Cannot read the checkout or save its state.",
-        smithers.sqlite.Error { .. } => "Cannot commit to SQLite.",
+        smithers.sqlite.Error { stage, code } => fail smithers.sqlite.Error { stage, code },
         ci.journal.Error.Corrupt | ci.journal.Error.CorruptWrite => "The journal failed its integrity check.",
         ci.journal.Error.UnsafePath => "Choose a private state directory outside the checkout.",
         ci.journal.Error.NotWal | ci.local.Error.NotWal => "The state directory needs SQLite WAL support.",

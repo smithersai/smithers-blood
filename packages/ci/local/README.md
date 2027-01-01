@@ -6,15 +6,44 @@
 
 1. Open a writer and call `initialize`. It runs the [portable factory migration](../factory/src/schema.blood) with local tables for host facts and the event cursor.
 2. Call `read` for one consistent snapshot. A new line starts with no attachment, no operations, no events and revision zero.
-3. For changes, use `update`. It acquires the writer lock **before** reading. Call [exchange](src/exchange.blood) with that row, caller grants, a trusted view and an operation ID unique across the database.
+3. For changes, use `update`. It acquires the writer lock **before** reading. The [local host](src/host.blood) uses `answer` to allocate an operation ID from the repository, line and durable event sequence inside this transaction. A caller using [exchange](src/exchange.blood) directly must supply its own database-wide unique operation ID and manage its own dispatch.
 4. The callback returns an optional replacement row and a result. An absent replacement leaves the database unchanged. Failure rolls back the whole transaction. Dispatch any work only after commit. Run external work outside the callback.
 5. Record progress and terminal outcomes in new transactions. A successful operation lookup after a lost response returns the saved result.
 
 The store keeps public preferences and the hint column separate. Only the public `hasHint` flag belongs in event data. Requests are indexed by principal, repository, line and key. A retry with the original body can recover the same operation for 30 days. The same key with another body conflicts. An operation ID belonging to another line cannot be overwritten. Keep input timestamps in nonnegative JavaScript-safe milliseconds and text columns at or below 16 MiB.
 
+## Resume an interrupted inspection
+
+Repeat the original command in the same checkout, with the same line, key and options. For example, if the first attach was interrupted, these commands inspect its state and resume it.
+
+```sh
+smithers-ci op --key first-inspection --line main --json
+smithers-ci attach --history 3 --key first-inspection --line main --json
+```
+
+The same procedure works for `sync`. If you omitted the key, repeating the method while work remains pending recovers the key for that principal. The command still checks the current grant and the entire request body. Use an explicit key if you also need exact replay after completion. The CLI recovers an implicit revision from the original operation, including for settings and hint changes. An explicit `--rev` is always honored. Reads never dispatch work. A conflicting write must wait for the pending operation to finish or expire.
+
+The CLI holds a per-line OS lock from acceptance through settlement. A worker holds the lock exclusively. Settings and hints share it with each other so SQLite can serialize their revision checks and return an exact replay or a stale revision. Process exit releases the lock, including after a kill. Keep the lock file in place. Each attempt uses a fresh private Git directory. A forced kill can leave the previous directory behind. Recovery never adopts it.
+
+The [recovery record](src/recovery.blood) stores a digest of the checkout and exact repository and line names. This prevents another checkout or a name with the same display slug from taking over a bound line. An existing unbound line acquires this digest on its first new write. The record pins the accepted Git tip, starting cursor, history limit and progress. It carries the next expected commit, window size and boundary while a journal write is outstanding. It contains no path, credentials, raw request, grants or hint. The separate private settings column still holds the user's hint.
+
+The journal commits a decision first. The event transaction records its projection, advances progress and stages the following commit. If the process stops in between, the next writer checks the journal and projects exactly that missing step. A newer checkout tip is left for a later sync. If the pinned tip left first-parent history, the operation reports `history_rewritten`. A retry of an older unfinished operation without a saved target cannot safely resume it.
+
+A successful sync requires the saved cursor and unsafe head to match the accepted tip, matching decisions for the active spine and a complete projection. This includes a sync with no new commits. A storage failure surfaces to the caller. No repository test command runs, and successful inspection gives no verification proof.
+
+Run the restart suite against a native CLI from the workspace root.
+
+```sh
+mkdir -p dist
+blood build ci.main -o dist/smithers-ci
+python3 test/local_recovery_e2e.py dist/smithers-ci
+```
+
+The suite uses temporary repositories, real process termination and SQLite triggers to interrupt specific writes. It also checks expiry, lost responses, rewritten history, damaged decisions and separation between checkouts.
+
 ## Compatibility
 
-The first portable migration uses the same eight table names and SQL statements as Smithers. `l2_factory_local_cursor` preserves the last sequence when pruning removes the final event. Legacy readers derive their cursor from the remaining events and cannot recover an empty log's former position. Historical data already lost by such a reader cannot be reconstructed here.
+The first portable migration preserves the eight tables and SQL statements of the pinned Smithers schema. This version retains its database-wide unique operation ID constraint. Existing numeric IDs remain readable. `l2_factory_local_cursor` preserves the last sequence when pruning removes the final event. Legacy readers derive their cursor from the remaining events and cannot recover an empty log's former position. Historical data already lost by such a reader cannot be reconstructed here.
 
 Run the native tests with `blood test --guard --engine native --all-reaching packages/ci/local/src/`. The [SQLite cases](src/store_tests.blood) exercise reopen, two concurrent connections, rollback, stale writes, expiry, malformed storage and cursor retention. [The exchange test](src/exchange_tests.blood) recovers a settled operation after reopening, checks redaction and clears private guidance. [Schema tests](../factory/src/schema_tests.blood) compare the portable SQL to the reference digest.
 
