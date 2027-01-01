@@ -1,0 +1,267 @@
+namespace consumer;
+
+// Stage 7 Latency.test.ts P41. The shared frame fixtures supply the seeded
+// generator, graph, real reply flow and Verified warmup reducer.
+priv const targets: u64 = 100
+priv const warmups: u64 = 20
+priv const samples: u64 = 1000
+priv const day0: i64 = 1798588800000
+
+@derive(Copy, Eq, std.Json)
+priv enum Mode {
+    @std.Json(rename: "prioritize-only") PrioritizeOnly,
+    @std.Json(rename: "candidate") Candidate,
+    @std.Json(rename: "baseline") Baseline,
+}
+
+priv fn eligibility_for(mode: Mode) -> ci.factory.Eligibility {
+    let frontier: Vec<ci.factory.FailingChange> = []
+    let calibration: Vec<ci.factory.CalibrationSample> = []
+    for i in 0..300 {
+        frontier.push(ci.factory.FailingChange { change: "f$i", failed_unit_risk_ppm: [500] })
+    }
+    for i in 0..100 {
+        calibration.push(ci.factory.CalibrationSample {
+            risk_ppm: if i < 10 { 700000.0 } else { 20000.0 }, failed: i < 10,
+        })
+    }
+    ci.factory.eligibility(ci.factory.EligibilityInput {
+        preferences: ci.factory.Preferences { confidence_bps: if mode == .PrioritizeOnly { 10000 } else { 9900 } },
+        stage: .Unsafe, frontier: move frontier, calibration: move calibration, psi: 0.0, model_valid: true,
+        model_stale: false, active_incident: false, kill_switch: mode == .Baseline, stratum_certified: true,
+    })
+}
+
+priv fn core_decision(decision: ci.chain.classifier.Decision) -> ci.factory.projection.CoreDecision {
+    ci.factory.projection.CoreDecision {
+        id: decision.id.clone(), step_id: decision.step_id.clone(), epoch: decision.epoch,
+        generation: decision.generation.clone(), abstain: decision.abstain.clone(), missing: decision.missing.clone(),
+        scores: Vec.filled(decision.scores.len(), ci.factory.projection.Record {}),
+    }
+}
+
+priv struct ProjectionResult {
+    view: ci.factory.projection.Decision, status: ci.factory.projection.Status,
+    selected: u64, counts: ci.factory.projection.Counts,
+}
+
+priv fn project(state: ci.chain.core.State, decision: ci.chain.classifier.Decision, input: Change, at: i64,
+    mode: Mode, eligible: ci.factory.Eligibility) -> ProjectionResult fails { ci.chain.EncodingError } {
+    // This fixture has no cache reads, locks or incidents. Do not project
+    // an empty ledger or absent anchor if that precondition stops holding.
+    if !state.cache.ledger.is_empty() || !state.cache.cases.is_empty() || !state.cache.silences.is_empty() ||
+        state.safe_head.is_some() || state.head_lock.is_some() || state.incident.is_some() || !state.held.is_empty() {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let count = state.spine.len()
+    let selected = if mode == .Candidate { input.touched.len() } else { decision.scores.len() }
+    try {
+        let ledger = ci.chain.cache.empty(state.tenant, state.repo, state.line, state.epoch)?
+        let view = ci.factory.projection.decision_view(ci.factory.projection.DecisionFacts {
+            decision: core_decision(decision), at, selected: selected.to_i64(), eligibility: eligible.clone(),
+            blocked: false, held: false, history: false,
+        })?
+        let core = ci.factory.projection.CoreState {
+            repo: state.repo.clone(), line: state.line.clone(), epoch: state.epoch,
+            spine: Vec.filled(count, ci.factory.projection.Record {}), unsafe_head: state.unsafe_head.clone(),
+            safe_head: .None, head_lock: .None, incident: .None, held: [],
+        }
+        let facts = ci.factory.projection.StatusFacts {
+            rev: 1, seq: state.seq, scopes: [.Read], detached: false, offline: false,
+            sync: ci.factory.projection.Sync { done: count, total: .Some(count), boundary: .None, gap: 0 },
+            safe_proof: .None, lock_since: .None, blockers: [], updated_at: at,
+            github: ci.factory.projection.provider_view(ci.factory.settlement.local_settlement(), .None)?,
+            cache_health: ci.factory.cache_control.health(ledger, [], [], at),
+            pace: ci.factory.projection.pace_view(ci.factory.projection.PaceInput {
+                mode: ci.factory.schedule.Mode {
+                    state: ci.factory.schedule.ModeState { active: false, since: .None },
+                    pace: .Idle, reason: "Idle", max_width: 1,
+                },
+                usage: ci.factory.budget.usage(ci.factory.budget.empty_ledger(), at, .None)?,
+                eligibility: eligible.clone(), ready: 0, model: .Some(decision.generation.clone()),
+                budget_minutes: .None, next_audit: .None,
+            })?,
+        }
+        let status = ci.factory.projection.status_view(core, facts)?
+        let rows: Vec<ci.factory.projection.Row> = []
+        for score in decision.scores {
+            let value = if mode == .Candidate && score.rank >= selected { "skipped" }
+                else if score.unit == input.touched[0] { "failed" }
+                else { "passed_fresh" }
+            rows.push(ci.factory.projection.Row { status: value })
+        }
+        ProjectionResult { view: move view, status: move status, selected, counts: ci.factory.projection.counts_of(rows) }
+    } catch { _ => fail ci.chain.EncodingError.Invalid }
+}
+
+// These fields form the exact comparison with the independent TypeScript
+// generator, online learner and scorer. The scores digest includes each
+// target's ID, rank, risk, upper risk bound, duration and signal digest.
+@derive(std.Json)
+priv struct Identity {
+    oid: str, touched: Vec<str>, features: str, scores: str,
+}
+
+priv fn identity(input: Change, decision: ci.chain.classifier.Decision) -> Identity fails { ci.chain.EncodingError } {
+    if decision.oid != input.commit.oid || decision.scores.len() != targets { fail ci.chain.EncodingError.Invalid }
+    Identity {
+        oid: decision.oid.clone(), touched: input.touched.clone(),
+        features: decision.features.clone(), scores: ci.chain.canonical_digest(decision.scores)?,
+    }
+}
+
+@derive(std.Json)
+priv struct Sample {
+    identity: Identity, mode: Mode, kind: str, selected: u64, counts: ci.factory.projection.Counts,
+    scoring_ns: u64, projection_ns: u64,
+}
+
+@derive(std.Json)
+priv struct Timings {
+    warm: Vec<Identity> = [], scored: Vec<Sample> = [],
+    positives: u64 = 0, final_depth: u64 = 0, final_cursor: Option<str> = .None,
+}
+
+priv fn warm(world: ci.chain.graph.Inspection, mut seed: u32, mut timings: Timings)
+    -> ci.chain.derive.Line fails { ci.chain.EncodingError, std.json.Bad } {
+    let issuer = ci.chain.proof.Issuer {
+        id: "host", capabilities: [.Inspect, .ProposeTools, .Analyze, .Measure, .Probe, .QuarantineCache,
+            .ProposeCacheFix, .JudgeBenignRecurrence, .Acquire, .Replace, .Release, .Proof],
+    }
+    let line = ci.chain.derive.Line.open(ci.chain.core.initial_state(ci.chain.core.LineInit {
+        tenant: "acme", repo: "repo", line: "main", issuers: [move issuer],
+    })?)?
+    for i in 0..warmups {
+        let input = change(world, line.state(), "c$i", mut seed)?
+        // Warmups are harness.commitAt(i), not successor(..., "c" + i).
+        input.commit.tree = "t$i"
+        input.commit.diff = .Some(ci.chain.canonical_digest(("diff", i))?)
+        let inventory = world.clone()
+        inventory.inventory = ci.chain.canonical_digest(("inventory", input.commit.tree.clone()))?
+        input.inspection = std.json.decode<std.json.Value>(std.json.encode(inventory))?
+        let accepted = fold(mut line, input)?
+        timings.warm.push(identity(input, accepted.decision)?)
+        line = teach(line, accepted.decision, input)?
+    }
+    timings.positives = line.state().classifier.positives
+    if timings.positives < ci.chain.classifier.min_positive_support ||
+        line.state().classifier.labels.len() != warmups * targets ||
+        line.state().spine.len() != warmups || line.state().cursor != .Some("c19") {
+        fail ci.chain.EncodingError.Invalid
+    }
+    move line
+}
+
+// Build actual JSON evidence on the timed path. The generated signals and
+// static graph are available to the fixture host before either timer starts.
+priv fn commit_visible(mut line: ci.chain.derive.Line, world: ci.chain.graph.Inspection, input: Change,
+    analysis: ci.chain.classifier.Analysis, mode: Mode, eligible: ci.factory.Eligibility, at: i64)
+    -> (ci.chain.classifier.Decision, ProjectionResult) fails { ci.chain.EncodingError, std.json.Bad } {
+    let inspection = world.clone()
+    inspection.inventory = ci.chain.canonical_digest(("inventory", input.commit.tree.clone()))?
+    let prepared = Change {
+        commit: input.commit.clone(), touched: input.touched.clone(),
+        inspection: std.json.decode<std.json.Value>(std.json.encode(inspection))?,
+        analysis: std.json.decode<std.json.Value>(std.json.encode(analysis))?,
+    }
+    let done = fold(mut line, prepared)?
+    let result = project(line.state(), done.decision, input, at, mode, eligible)?
+    (move done.decision, move result)
+}
+
+priv fn checked_kind(value: ProjectionResult, mode: Mode, oid: str) -> str fails { ci.chain.EncodingError } {
+    let counts = value.counts
+    if value.status.phase != .Live || value.status.unsafe_head != .Some(oid.clone()) ||
+        value.status.sync.done != warmups + 1 || value.status.sync.total != .Some(warmups + 1) ||
+        counts.required != targets || counts.reused != 0 || counts.passed_fresh + counts.failed != value.selected ||
+        counts.incomplete != targets - value.selected { fail ci.chain.EncodingError.Invalid }
+    if mode == .Candidate && value.view is .EarlyDispatched { selected, total, .. } &&
+        selected == value.selected && total == targets && counts.incomplete > 0 { return "early_dispatched" }
+    if mode != .Candidate && value.view is .FullOnly { .. } && counts.incomplete == 0 { return "full_only" }
+    fail ci.chain.EncodingError.Invalid
+}
+
+priv fn check_unrun(decision: ci.chain.classifier.Decision, eligible: ci.factory.Eligibility)
+    fails { ci.chain.EncodingError } {
+    let skipped = Vec.filled(targets, ci.factory.projection.Row { status: "skipped" })
+    let counts = ci.factory.projection.counts_of(skipped)
+    if counts.required != targets || counts.incomplete != targets || counts.failed != 0 ||
+        counts.passed_fresh != 0 || counts.reused != 0 { fail ci.chain.EncodingError.Invalid }
+    let tip = std.text.repeat("1", 40)
+    let group = ci.factory.schedule.GroupRecord {
+        id: "g_p41", review_key: ci.chain.canonical_digest(("hash", "k"))?, tip: tip.clone(),
+        members: [ci.factory.schedule.GroupMember { pr: 41, source: std.text.repeat("2", 40), oid: move tip }],
+        at: day0.to_u64(), depth: 1, upper_risk_ppm: 600, saved_ms: 60000,
+        reason: "Independent leaf packages", model: ci.chain.canonical_digest(("hash", "generation"))?,
+    }
+    let .Ok(view) = try ci.factory.projection.decision_view(ci.factory.projection.DecisionFacts {
+        decision: core_decision(decision), at: day0, selected: 5, eligibility: eligible.clone(),
+        unrun: .Some(ci.factory.schedule.UnrunView { group: move group, pr: 41 }),
+        blocked: false, held: false, history: false,
+    }) else { fail ci.chain.EncodingError.Invalid }
+    if view is .UnrunUltra { why, .. } && why.starts_with("UNRUN") { return }
+    fail ci.chain.EncodingError.Invalid
+}
+
+priv fn latency() -> Timings needs { std.sys.Stdio } fails { ci.chain.EncodingError, std.json.Bad } {
+    let modes: Vec<Mode> = [.PrioritizeOnly, .Candidate, .Baseline]
+    let eligible: Vec<ci.factory.Eligibility> = []
+    for mode in modes { eligible.push(eligibility_for(mode)) }
+    if eligible[0].reason != .FullByPreference || !eligible[1].omit || eligible[1].reason != .Eligible ||
+        eligible[2].reason != .KillSwitch { fail ci.chain.EncodingError.Invalid }
+    let world = inspect(targets)?
+    let units: Vec<str> = []
+    for unit in world.units { units.push(unit.id.clone()) }
+    let timings = Timings {}
+    let seed = 6301u32
+    let line = warm(world, mut seed, mut timings)?
+    let state = line.state()
+    for i in 0..samples {
+        let slot = i % modes.len()
+        let mode = modes[slot]
+        let input = change(world, state, "s$i", mut seed)?
+        let analysis = std.json.decode<ci.chain.classifier.Analysis>(std.json.encode(input.analysis))?
+        let start = std.perf.now_ns()
+        let scored = ci.chain.classifier.decide(ci.chain.classifier.ScoreInput {
+            classifier: state.classifier.clone(), enrichment: state.enrichment.clone(), commit: input.commit.clone(),
+            analysis: analysis.clone(), units: units.clone(), step_id: ci.chain.canonical_digest(("bench", i))?,
+            epoch: state.epoch, graph: ci.chain.canonical_digest(("graph", i))?, assumptions: [],
+        })?
+        let scoring_ns = std.perf.now_ns() - start
+        if scored.decision.scores.len() != targets || scored.decision.abstain.is_some() {
+            fail ci.chain.EncodingError.Invalid
+        }
+        // Like the TypeScript benchmark, all successors start at the same tip.
+        // Branch creation is separate from the measured accept/projection path.
+        let branch = line.clone()
+        let begin = std.perf.now_ns()
+        let (decision, result) = commit_visible(mut branch, world, input, analysis, mode, eligible[slot],
+            day0 + i.to_i64() * 1000)?
+        let projection_ns = std.perf.now_ns() - begin
+        if branch.state().spine.len() != warmups + 1 || branch.state().cursor != .Some(input.commit.oid.clone()) ||
+            decision.abstain.is_some() || scored.decision.features != decision.features ||
+            std.json.encode(scored.decision.scores) != std.json.encode(decision.scores) {
+            fail ci.chain.EncodingError.Invalid
+        }
+        let kind = checked_kind(result, mode, input.commit.oid)?
+        timings.scored.push(Sample {
+            identity: identity(input, decision)?, mode, kind: move kind, selected: result.selected,
+            counts: result.counts, scoring_ns, projection_ns,
+        })
+        if i + 1 == samples {
+            timings.final_depth = branch.state().spine.len()
+            timings.final_cursor = branch.state().cursor.clone()
+            check_unrun(decision, eligible[1])?
+        }
+        if (i + 1) % 200 == 0 { std.sys.Stdio.eprintln("P41 successors checked ${i + 1}/$samples") }
+    }
+    move timings
+}
+
+pub fn latency_main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let timing = latency()?
+        std.sys.Stdio.write_out_no_sigpipe(std.json.encode(timing))?
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("P41 refused a fixture or failed an invariant"); 1 } }
+}

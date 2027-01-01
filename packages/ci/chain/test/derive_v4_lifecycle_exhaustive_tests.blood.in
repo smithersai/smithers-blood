@@ -1,0 +1,148 @@
+namespace ci.chain.derive;
+
+// Opt-in P40 EXHAUSTIVE. In a disposable workspace, copy this file to
+// packages/ci/chain/src/derive_v4_lifecycle_exhaustive_tests.blood and run
+// BLOOD_JOBS=1 blood test --engine native --release --timeout 1800 packages/ci/chain/src -k "P40 exhaustive"
+// Default CI runs the smaller deterministic samples in the same namespace.
+
+// These are the fields of Invariants.test.ts sysOf. Zero is the absent
+// reference. The fence budget is always zero. Neither depth nor the number
+// of preceding deliveries is part of the reachable-state equivalence.
+@derive(std.Json)
+priv struct ExhaustiveClass {
+    state: u64, before: u64, last: u64, writer_a: u64,
+    commits: u64, traps: u64, moves: u64, acquires: u64,
+    crashed: bool, duplicated: bool,
+}
+
+priv struct ExhaustivePool {
+    states: Map<str, u64>,
+    writers: Map<str, u64>,
+    deliveries: Map<str, u64>,
+    payloads: Vec<LifecycleDelivery> = [],
+}
+
+// Compare complete JSON records for equality. The append-only maps
+// assign IDs in insertion order.
+priv fn exhaustive_id(mut ids: Map<str, u64>, move text: str) -> u64 {
+    if ids.get_cloned_str(text) is .Some(id) { return id }
+    let id = ids.len() + 1
+    ids.insert(move text, id)
+    id
+}
+
+priv fn exhaustive_read<T: std.Json>(ids: Map<str, u64>, id: u64) -> T fails { std.json.Bad } {
+    assert id > 0 && id <= ids.len() && ids.values_view()[id - 1] == id
+    std.json.decode<T>(ids.keys_view()[id - 1])?
+}
+
+priv fn exhaustive_delivery(mut pool: ExhaustivePool, delivery: LifecycleDelivery) -> u64 {
+    let identity = match delivery {
+        .Promote { proof } => proof.id.clone(),
+        .Event { event } => std.json.encode(event),
+    }
+    let id = exhaustive_id(mut pool.deliveries, move identity)
+    if id > pool.payloads.len() { pool.payloads.push(delivery.clone()) }
+    id
+}
+
+priv fn exhaustive_class(mut pool: ExhaustivePool, walk: LifecycleWalk) -> ExhaustiveClass {
+    assert walk.fences == 0 && walk.traps <= 1 && walk.moves <= 2 && walk.commits <= 4 && walk.acquires <= 2
+    let state = exhaustive_id(mut pool.states, std.json.encode(walk.state))
+    let before = if !walk.crashed && walk.before is .Some(snapshot) {
+        exhaustive_id(mut pool.states, std.json.encode(snapshot))
+    } else { 0u64 }
+    let last = if !walk.duplicated && walk.last is .Some(delivery) {
+        exhaustive_delivery(mut pool, delivery)
+    } else { 0u64 }
+    let writer_a = if walk.state.incident.is_some() && walk.writer_a is .Some(captured) {
+        exhaustive_id(mut pool.writers, std.json.encode(captured))
+    } else { 0u64 }
+    ExhaustiveClass {
+        state, before, last, writer_a, commits: walk.commits, traps: walk.traps, moves: walk.moves,
+        acquires: walk.acquires, crashed: walk.crashed, duplicated: walk.duplicated,
+    }
+}
+
+priv fn exhaustive_restore(pool: ExhaustivePool, item: ExhaustiveClass) -> LifecycleWalk fails { std.json.Bad } {
+    let walk = LifecycleWalk {
+        state: exhaustive_read<ci.chain.core.State>(pool.states, item.state)?,
+        commits: item.commits, traps: item.traps, moves: item.moves, acquires: item.acquires,
+        crashed: item.crashed, duplicated: item.duplicated,
+    }
+    if item.before != 0 { walk.before = .Some(exhaustive_read<ci.chain.core.State>(pool.states, item.before)?) }
+    if item.writer_a != 0 { walk.writer_a = .Some(exhaustive_read<ci.chain.core.Lock>(pool.writers, item.writer_a)?) }
+    if item.last != 0 { walk.last = .Some(pool.payloads[item.last - 1].clone()) }
+    move walk
+}
+
+// An idle, forward tip must promote after at most one fence and a good
+// proof. This extra fence is a progress probe, never an exploration edge.
+priv fn exhaustive_progress(walk: LifecycleWalk) -> bool fails { ci.chain.EncodingError, std.json.Bad } {
+    if walk.state.incident.is_some() || walk.state.head_lock.is_some() { return false }
+    let .Some(tip) = walk.state.unsafe_head else { return false }
+    if ci.chain.commit.spine_index(walk.state, tip) <= lifecycle_position(walk.state) { return false }
+    let probe = LifecycleWalk { state: walk.state.clone() }
+    if !probe.state.open_traps.is_empty() { lifecycle_draw(mut probe, "fence")? }
+    lifecycle_draw(mut probe, "prove")?
+    assert probe.state.safe_head is .Some(safe) && safe.oid == tip
+    true
+}
+
+priv fn exhaustive_edge(mut pool: ExhaustivePool, walk: LifecycleWalk, name: str)
+    -> Option<ExhaustiveClass> fails { ci.chain.EncodingError, std.json.Bad } {
+    if name == "fence" || (name == "trap" && walk.traps != 0) { return .None }
+    let next = walk.clone()
+    lifecycle_draw(mut next, name)?
+    if next.steps == 0 { return .None }
+    assert next.steps == 1
+    if name != "crash" { assert next.state.epoch >= walk.state.epoch }
+    .Some(exhaustive_class(mut pool, next))
+}
+
+test "P40 exhaustive reachable classes, enabled transitions and progress" {
+    let names = ["derive", "prove", "prove_stale_epoch", "prove_missing_label", "prove_reused_cold",
+        "trap", "fence", "queue", "acquire_a", "acquire_b", "lose", "replace", "conflict", "release",
+        "move", "crash", "duplicate"]
+    let pool = ExhaustivePool { states: Map.new(), writers: Map.new(), deliveries: Map.new() }
+    let root = exhaustive_class(mut pool, LifecycleWalk { state: lifecycle_history(0)? })
+    let seen = Set.new<str>()
+    let _ = seen.insert(std.json.encode(root))
+    let enabled: Vec<u64> = []
+    for _ in names { enabled.push(0) }
+    let layers: Vec<u64> = []
+    let frontier: Vec<ExhaustiveClass> = [move root]
+    let transitions = 0u64
+    let idle = 0u64
+    while !frontier.is_empty() {
+        layers.push(frontier.len())
+        let next: Vec<ExhaustiveClass> = []
+        for item in frontier {
+            let walk = exhaustive_restore(pool, item)?
+            if exhaustive_progress(walk)? { idle += 1 }
+            for i in 0..names.len() {
+                let name = names[i]
+                let edge = exhaustive_edge(mut pool, walk, name)?
+                if name.starts_with("prove_") { assert edge.is_none() }
+                if move edge is .Some(child) {
+                    transitions += 1
+                    enabled[i] += 1
+                    if seen.insert(std.json.encode(child)) { next.push(move child) }
+                }
+            }
+        }
+        frontier = move next
+    }
+    assert seen.len() == 27287
+    assert transitions == 41145
+    // The pinned stepOf(real, sys, name, EXHAUSTIVE) oracle also counts
+    // the forward idle tips, full states, enabled edges in EVENTS order,
+    // and the frontier size at every minimum distance from root.
+    assert idle == 7694
+    assert pool.states.len() == 7322
+    assert enabled == [5972, 5387, 0, 0, 0, 5494, 0, 1504, 252, 1144, 5272, 1664, 1928, 5272, 1700, 5556, 0]
+    assert layers == [
+        1, 2, 3, 6, 14, 32, 74, 161, 319, 589, 1017, 1540, 2044, 2485, 2849, 3105,
+        3250, 3223, 2793, 1934, 1061, 504, 210, 62, 9,
+    ]
+}

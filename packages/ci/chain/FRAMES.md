@@ -65,3 +65,16 @@ python3 packages/ci/chain/test/frame_reference.py --benchmark
 The release benchmark mirrors the P41 depth probe in `test/stage7/Latency.test.ts`. Its synthetic four-way dependency tree has 100 targets and 62 host signals per target. It uses seeds 6301 and 6302, 20 warmups with verified outcomes and 80 additional accepted commits. At each depth it samples nine distinct candidate successors of the same tip and times three matching legacy folds for comparison. The timed interval includes evidence construction, derivation, both resumes, the next index, and the real factory decision, status and count projections. Skipped targets remain incomplete. Fixture generation, independent branch cloning and cross-checking checkpoint digests are outside that interval.
 
 The upstream growth threshold is a depth-100 median at most **1.5 times** the depth-20 median. The script prints every sample, both medians and whether this threshold was met. Scheduling and compiler load affect measurements. This probe covers the growth comparison only. The 1,000-change latency gates and first-attach measurement require separate runs.
+
+### Measure scoring, visibility and first progress
+
+The [latency probe](test/frame_latency.py) builds a separate release consumer with no repository or network access in the measured operations. It checks 1,000 successors of the same warmed line, each with 100 targets. Each branch ends at depth 21. It rotates through prioritize-only, candidate and baseline modes. The [reference calculation](test/frame_latency_oracle.ts) uses digest-checked excerpts from [Smithers 1737ced2](https://github.com/smithersai/smithers/tree/1737ced2cff41827520e37a5a20c4cef7bb518ce/packages/ci). Omit `--reference` to compare directly with the saved digest.
+
+```sh
+BLOOD_JOBS=1 python3 packages/ci/chain/test/frame_latency.py --samples --reference "$SMITHERS/packages/ci"
+python3 packages/ci/chain/test/frame_attach.py "$PWD/dist/smithers-ci"
+```
+
+The first probe checks ordered inputs, feature and score digests, selected counts and outcomes for the 20 warmups and 1,000 measured successors. It rejects abstentions and requires skipped targets to remain incomplete. Input generation and branch cloning finish before the timers start. Scoring measures the classifier alone. The independent commit timer covers acceptance and projection into factory status. The respective 95th percentile limits are 200 and 500 ms.
+
+The [CLI probe](test/frame_attach.py) uses a private three-commit Git repository and 30 fresh SQLite stores. It starts the timer before launching synchronous `attach` and stops after decoding the first progress event from a second process running `watch --after 0 --once`. That includes all three commits and both process starts. The upstream asynchronous client can observe progress earlier. The CLI probe checks a two-second limit at the 95th percentile. Both probes use nearest rank and print the maximum separately.

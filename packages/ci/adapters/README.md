@@ -6,6 +6,8 @@
 
 Isolation uses a full local bare clone without hardlinks, alternates, remote access or inherited credentials. It needs disk space for a second copy of the local object database. A partial clone must already have the objects needed for analysis. Uncommitted edits and untracked files stay out of the snapshot. Each subsequent sync gets a new snapshot.
 
+A [shallow source](src/git_shallow_tests.blood) stays shallow. The isolated copy preserves the boundary commit and tree IDs, even when its original parent object is unavailable. Traversal sees the boundary as the oldest visible commit. A missing link to an existing line cannot be used to advance it. Deepen the source until the recorded tip becomes reachable and sync again.
+
 * [first_parents](src/git_objects.blood) takes the newest requested suffix and returns it oldest first. Ask for one extra commit to identify the boundary. The maximum is 100,000. Merge patches compare with the first parent explicitly.
 * [list_tree](src/git_objects.blood) preserves tabs and newlines in paths. [read_blobs](src/git_blobs.blood) reads a bounded batch with strict UTF-8, 256 KiB per object and 64 MiB total by default. Use `read_blob_bytes` for binary data.
 * [materialize](src/git_isolate.blood) creates a separate detached worktree. The caller owns that directory. A tracked symlink becomes an ordinary file. Materialization grants no permission to execute repository code.
