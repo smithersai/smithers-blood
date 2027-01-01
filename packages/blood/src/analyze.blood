@@ -1,0 +1,227 @@
+namespace blood;
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Impact {
+    direct_input_match: bool,
+    affected_input_ratio: u64,
+    conservative_selection: bool,
+    import_reachable: bool,
+    import_distance: i64,
+    symbol_overlap_ratio: f64,
+    affected_test_files: u64,
+    affected_test_file_ratio: u64,
+    exported_signature_change: bool = false,
+    runtime_body_change: bool = false,
+    type_only_change: bool = false,
+    comment_only_change: bool = false,
+    has_open_import: bool,
+    unit_granularity: bool = true,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Candidate {
+    target: str,
+    project: str = ".",
+    rule: str = "blood:test",
+    graph_distance: i64,
+    test_count: u64 = 1,
+    mandatory: bool,
+    impact: Impact,
+}
+
+@derive(std.Json)
+priv struct PendingChange {
+    commit: str,
+    at: u64,
+    files: Vec<str>,
+    candidates: Vec<Candidate>,
+}
+
+@derive(std.Json)
+priv struct Definition {
+    @std.Json(flatten) metrics: Metrics,
+    @std.Json(rename: "needs") has_needs: bool,
+    @std.Json(rename: "fails") has_fails: bool,
+    mutates: bool,
+    moves: bool,
+    views: bool,
+    @std.Json(rename: "ensures") has_ensures: bool,
+    @std.Json(rename: "requires") has_requires: bool,
+}
+
+@derive(std.Json)
+priv struct Event {
+    step: u64,
+    kind: str,
+    symbol: str,
+    block: i64,
+}
+
+@derive(std.Json)
+priv struct Trace {
+    target: str,
+    cone: str,
+    tier: str,
+    engine: str,
+    stop: str,
+    passed: bool,
+    steps: u64,
+    events: u64,
+    truncated: bool,
+    history: Vec<Event>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Analysis {
+    schema: str,
+    head: str,
+    compiler_hash: str,
+    triple: str,
+    change: PendingChange,
+    definitions: Vec<Definition>,
+    traces: Vec<Trace>,
+    profile: Option<Profile>,
+}
+
+priv fn definition(entry: OutlineEntry) -> Definition fails { InvalidEvidence } {
+    validate_metrics(entry.metrics)?
+    Definition {
+        metrics: entry.metrics.clone(),
+        has_needs: entry.sig.contains(" needs "),
+        has_fails: entry.sig.contains(" fails "),
+        mutates: entry.sig.contains("mut "),
+        moves: entry.sig.contains("move "),
+        views: entry.sig.contains("view "),
+        has_ensures: entry.sig.contains(" ensures "),
+        has_requires: entry.sig.contains(" requires "),
+    }
+}
+
+priv fn candidate(choice: TestChoice, distance: i64, open: bool, ratios: Map<str, f64>) -> Candidate {
+    let direct = distance == 0
+    let affected: u64 = if distance >= 0 { 1 } else { 0 }
+    let target = test_target(choice)
+    let ratio = ratios.get_cloned(target) ?? 0.0
+    Candidate {
+        target: move target, graph_distance: distance, mandatory: open || direct,
+        impact: Impact {
+            symbol_overlap_ratio: ratio, direct_input_match: direct, affected_input_ratio: if direct { 1 } else { 0 },
+            conservative_selection: open, import_reachable: distance >= 0, import_distance: distance,
+            affected_test_files: affected, affected_test_file_ratio: affected, has_open_import: open,
+        },
+    }
+}
+
+priv fn trace_event(entry: HistoryEntry) -> Event fails { InvalidEvidence } {
+    if entry.step > max_safe_count { fail InvalidEvidence {} }
+    let block: i64 = -1
+    let kind = if entry.kind.as_str() is .Some(name) {
+        match name {
+            "Step" | "Call" | "Return" | "Branch" => name.clone(),
+            _ => "Other",
+        }
+    } else if entry.kind.get_view("Branch") is .Some(branch) {
+        if branch.get_view("to_bb") is .Some(value) {
+            let .Some(target) = value.as_u64() else { fail InvalidEvidence {} }
+            if target > max_safe_count { fail InvalidEvidence {} }
+            block = target.to_i64()
+        }
+        "Branch"
+    } else if entry.kind.is_object() { "Other" } else { fail InvalidEvidence {} }
+    Event { step: entry.step, kind: move kind, symbol: entry.symbol.clone(), block }
+}
+
+priv fn summarize_trace(report: TestReport) -> Trace fails { InvalidEvidence } {
+    validate_report(report)?
+    if !report.trace || report.listing || report.scope != "Reaching" || report.exit_code > 1 ||
+        report.ok != (report.exit_code == 0) || report.listed != 0 || report.executed != 1 ||
+        report.choices.len() != 1 {
+        fail InvalidEvidence {}
+    }
+    let choice = report.choices[0]
+    let .Some(obs) = choice.observation else { fail InvalidEvidence {} }
+    if choice.cone.is_empty() || choice.tier.is_empty() || choice.engine.is_empty() || obs.engine != choice.engine ||
+        obs.stop.is_empty() || obs.events < obs.history.len() || obs.events > max_safe_count || obs.steps > max_safe_count {
+        fail InvalidEvidence {}
+    }
+    let history: Vec<Event> = []
+    for entry in obs.history { history.push(trace_event(entry)?) }
+    Trace {
+        target: test_target(choice), cone: choice.cone.clone(), tier: choice.tier.clone(),
+        engine: choice.engine.clone(), stop: obs.stop.clone(), passed: report.ok,
+        steps: obs.steps, events: obs.events, truncated: obs.events > history.len(), history: move history,
+    }
+}
+
+// Current traces contain outcomes. Only earlier, completed runs can supply
+// observed calls to the classifier, independently of static reachability.
+priv fn pending_change(input: Evidence, index: Map<str, u64>, definitions: Vec<Definition>) -> PendingChange fails { InvalidEvidence } {
+    let changed = std.Set.new<str>()
+    let open = !input.changed.is_empty() && input.reaching.is_none()
+    for path in input.changed {
+        if !valid_changed_path(path) { fail InvalidEvidence {} }
+        if !source_path(path) { open = true }
+        changed.insert(path.clone())
+    }
+    let depths = Map.new<str, i64>()
+    if input.reaching is .Some(report) {
+        validate_listing(report, "Reaching")?
+        validate_subset(report, input.listing, index)?
+        if !open {
+            for choice in report.choices { depths.insert(choice.id.clone(), choice.depth.to_i64()) }
+        }
+    }
+    let ratios = if input.baseline is .Some(baseline) {
+        prior_overlaps(baseline, input, definitions, changed)?
+    } else { Map.new<str, f64>() }
+    let candidates: Vec<Candidate> = []
+    for choice in input.listing.choices {
+        let distance: i64 = if changed.contains(choice.path) { 0 } else { depths.get_cloned(choice.id) ?? -1 }
+        candidates.push(candidate(choice, distance, open, ratios))
+    }
+    PendingChange {
+        commit: input.commit.clone(), at: input.at, files: input.changed.clone(), candidates: move candidates,
+    }
+}
+
+priv fn analyze_reports(json: str) -> Analysis fails { InvalidEvidence } {
+    let input = std.json.decode<Evidence>(json) catch { std.json.Bad { .. } => fail InvalidEvidence {} }
+    if input.commit.is_empty() || input.at > max_safe_count || !input.check.ok || input.map.skipped != 0 ||
+        input.check.head != input.listing.head || input.check.evaluated != input.listing.head {
+        fail InvalidEvidence {}
+    }
+    validate_listing(input.listing)?
+    if input.profile is .Some(profile) {
+        validate_profile(profile, input.listing.head, input.listing.compiler_hash, input.listing.target)?
+    }
+    let index = Map.new<str, u64>()
+    for i in 0..input.listing.choices.len() { index.insert(input.listing.choices[i].id.clone(), i) }
+    let definitions: Vec<Definition> = []
+    for entry in input.map.outline {
+        // Package-cache entries use absolute host paths and cannot be changed by a workspace edit.
+        if !entry.source_module.starts_with(".blood/pkgs/") { definitions.push(definition(entry)?) }
+    }
+    let change = pending_change(input, index, definitions)?
+    let traces: Vec<Trace> = []
+    let traced = std.Set.new<str>()
+    for report in input.traces {
+        validate_subset(report, input.listing, index)?
+        let trace = summarize_trace(report)?
+        if !traced.insert(trace.target.clone()) { fail InvalidEvidence {} }
+        traces.push(move trace)
+    }
+    Analysis {
+        schema: "smithers.blood.v1", head: input.listing.head.clone(), compiler_hash: input.listing.compiler_hash.clone(),
+        triple: input.listing.target.clone(), change: move change, definitions: move definitions,
+        traces: move traces, profile: move input.profile,
+    }
+}
+
+/// Validate one compiler snapshot and return a smithers.blood.v1 JSON report.
+/// No filesystem, compiler invocation or execution of supplied tests is involved.
+pub fn analyze(json: str) -> str fails { InvalidEvidence } {
+    std.json.encode(analyze_reports(json)?)
+}

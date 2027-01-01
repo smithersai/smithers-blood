@@ -4,6 +4,8 @@
 
 On [OpenCode #77775](https://github.com/anomalyco/opencode/pull/77775), the Blood selector agreed with the original Smithers plan on all 1,320 files. Bun ran five files, including four unedited tests. **210 passed, 7 skipped, 0 failed.** These results cover the selection. Keep the project's required full checks.
 
+For Blood projects, [rank tests with compiler and VM evidence](packages/blood/README.md). The plugin uses the native classifier and can send the same evidence to TypeScript Smithers CI.
+
 ## Try the OpenCode selector
 
 Use macOS arm64 or Linux x86-64 with [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang, Git, Python 3 and Bun 1.4.5. Install the SQLite development library for the durable runtime. From this checkout, build and run the self-contained regression fixture.

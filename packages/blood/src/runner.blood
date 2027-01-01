@@ -1,0 +1,192 @@
+namespace blood;
+
+priv const envelope_limit: u64 = 64 * 1024 * 1024
+priv const capture_limit: u64 = 16 * 1024 * 1024
+
+priv struct CollectRequest {
+    commit: str,
+    at: u64,
+    changed: Vec<str>,
+    traces: Vec<str>,
+    baseline: Option<str>,
+    profile: Option<str>,
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+@derive(Copy)
+priv struct CompilerError {}
+
+priv fn collect_request(args: Vec<str>) -> CollectRequest fails { Usage } {
+    if args.len() < 4 || args[0] != "collect" || args[1].is_empty() || args[2].starts_with("+") {
+        fail Usage {}
+    }
+    let at = try { std.num.parse_u64(args[2])? } catch { _ => fail Usage {} }
+    if at > 9007199254740991 { fail Usage {} }
+    let traces: Vec<str> = []
+    let baseline: Option<str> = .None
+    let profile: Option<str> = .None
+    let i: u64 = 3
+    while i < args.len() && args[i] != "--" {
+        if i + 1 == args.len() { fail Usage {} }
+        let name = args[i + 1]
+        if args[i] == "--baseline" || args[i] == "--profile" {
+            if name.is_empty() || name.starts_with("-") { fail Usage {} }
+            if args[i] == "--profile" {
+                if profile.is_some() { fail Usage {} }
+                profile = .Some(name.clone())
+            } else {
+                if baseline.is_some() { fail Usage {} }
+                baseline = .Some(name.clone())
+            }
+            i += 2
+            continue
+        }
+        if args[i] != "--trace" { fail Usage {} }
+        // Blood accepts flags, file targets and bt1_ replay tokens in this position.
+        if !valid_changed_path(name) || name.contains("/") || name.ends_with(".blood") ||
+            name.starts_with("bt1_") || traces.contains(name) {
+            fail Usage {}
+        }
+        traces.push(name.clone())
+        i += 2
+    }
+    if i == args.len() { fail Usage {} }
+    let changed = args.slice(i + 1, args.len())
+    for path in changed {
+        if !valid_changed_path(path) { fail Usage {} }
+    }
+    CollectRequest {
+        commit: args[1].clone(), at, changed: move changed, traces: move traces,
+        baseline: move baseline, profile: move profile,
+    }
+}
+
+priv fn reaching_args(changed: Vec<str>) -> Option<Vec<str>> {
+    if changed.is_empty() { return .None }
+    let args: Vec<str> = ["test", "--list", "--all-reaching"]
+    for path in changed {
+        if !source_path(path) { return .None }
+        args.push(path.clone())
+    }
+    .Some(move args)
+}
+
+// Never forward raw diagnostics, test stdout, stderr, or partial JSON to the caller.
+priv fn command_output(move result: std.sys.BytesOutput, trace: bool) -> str fails { CompilerError } {
+    if result.truncated || result.timed_out || result.spawn.is_some() { fail CompilerError {} }
+    let .Code { code } = result.status else { fail CompilerError {} }
+    if trace {
+        let status = try { std.json.Cursor.new(result.stdout).field("exit_code")?.as_u64()? } catch {
+            std.json.Bad { .. } => fail CompilerError {},
+        }
+        if code > 1 || code.to_u64() != status { fail CompilerError {} }
+    } else if code != 0 { fail CompilerError {} }
+    try { result.stdout.into_str()? } catch { std.Malformed { .. } => fail CompilerError {} }
+}
+
+priv fn run_blood(move args: Vec<str>, trace: bool = false) -> str
+    needs { std.sys.Process } fails { CompilerError } {
+    let command = std.sys.command("blood")
+    args.push("--json")
+    command.args = move args
+    command.timeout_ns = 120000000000
+    let result = try { std.sys.run_bytes(command, capture_limit)? } catch {
+        std.sys.IoError { .. } => fail CompilerError {},
+    }
+    command_output(move result, trace)?
+}
+
+// --trace cannot be combined with -k/--exact. Resolve every request before executing any test.
+priv fn resolve_traces(names: Vec<str>, listing: TestReport) -> Vec<u64> fails { InvalidEvidence } {
+    validate_listing(listing)?
+    let indexes: Vec<u64> = []
+    for name in names {
+        let found: Option<u64> = .None
+        for i in 0..listing.choices.len() {
+            if listing.choices[i].name == name {
+                if found.is_some() { fail InvalidEvidence {} }
+                found = .Some(i)
+            }
+        }
+        let .Some(index) = found else { fail InvalidEvidence {} }
+        indexes.push(index)
+    }
+    indexes
+}
+
+priv fn verify_trace(json: str, expected: TestChoice) fails { InvalidEvidence, std.json.Bad } {
+    let choices = std.json.Cursor.new(json).field("choices")?
+    let .Some(choice) = choices.next_elem()? else { fail InvalidEvidence {} }
+    if choices.next_elem()?.is_some() || choice.field("name")?.as_str()? != expected.name ||
+        choice.field("path")?.as_str()? != expected.path || choice.field("id")?.as_str()? != expected.id {
+        fail InvalidEvidence {}
+    }
+}
+
+// Explicit imports must be objects. JSON null would silently disable the requested evidence.
+priv fn read_report(path: str) -> str
+    needs { std.sys.Fs } fails { InvalidEvidence, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let json = std.sys.Fs.read_regular_bounded(path, envelope_limit)?.to_str()?
+    if !(std.json.Cursor.new(json).kind()? is .Object) { fail InvalidEvidence {} }
+    move json
+}
+
+priv fn collect(request: CollectRequest) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { CompilerError, InvalidEvidence, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("commit", request.commit)
+    out.field_u64("at", request.at)
+    out.field("changed", request.changed)
+    if request.baseline is .Some(path) {
+        out.field_raw("baseline", read_report(path)?)?
+    }
+    if request.profile is .Some(path) {
+        out.field_raw("profile", read_report(path)?)?
+    }
+    out.field_raw("check", run_blood(["check"])?)?
+    out.field_raw("map", run_blood(["map", "--outline", "--sig", "--all"])?)?
+    let tests = run_blood(["test", "--list"])?
+    out.field_raw("listing", tests)?
+    let listing = std.json.decode<TestReport>(tests)?
+    let indexes = resolve_traces(request.traces, listing)?
+    if reaching_args(request.changed) is .Some(args) {
+        // Deleted files and unsupported targets can make Blood refuse a reaching query.
+        out.field_raw("reaching", run_blood(move args) ?? "null")?
+    } else {
+        out.field_null("reaching")
+    }
+    out.key("traces")
+    out.begin_array()
+    for index in indexes {
+        if out.len() >= envelope_limit { fail CompilerError {} }
+        let expected = listing.choices[index]
+        let json = run_blood(["test", "--trace", expected.name.clone()], true)?
+        verify_trace(json, expected)?
+        out.raw(json)?
+    }
+    out.end_array()
+    out.end_object()
+    if out.len() > envelope_limit { fail CompilerError {} }
+    out.finish()
+}
+
+priv fn report(args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { Usage, CompilerError, InvalidEvidence, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let json = if args.len() == 1 && args[0] == "analyze" {
+        std.sys.Stdio.read_all_bytes(envelope_limit)?.to_str()?
+    } else {
+        collect(collect_request(args)?)?
+    }
+    analyze(json)?
+}
+
+/// Collect compiler evidence or replay a JSON request from standard input.
+pub fn evidence(args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { InvalidEvidence } {
+    try { report(args)? } catch { _ => fail InvalidEvidence {} }
+}
