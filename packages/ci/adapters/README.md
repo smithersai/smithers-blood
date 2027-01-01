@@ -42,6 +42,25 @@ The inventory treats `actions/cache/save` and `actions/download-artifact` as set
 
 See [setup and dependency cases](src/observation_setup_tests.blood), [workflow applicability](src/observation_workflow_tests.blood), [inspection](src/observation_tests.blood), [tree](src/observation_git_tests.blood) and [language](src/languages_tests.blood) tests. A check declaration is data. No repository script runs during inspection.
 
+### Opt in to local version probes
+
+The distributed CLI runs no probes. To opt in, compile a trusted installation with [TOOLS.config.blood](../src/TOOLS.config.blood) returning `.Some(["/opt/ci/toolchain/bin"])` in place of `.None`. An explicit empty list means the host has no available tools. This policy belongs to the installed binary. The target repository, CLI arguments and environment cannot select programs. Attach and sync probe once before deriving a nonempty window. A read, a no-op sync or a replay of a completed operation needs no new measurements.
+
+[Host discovery](src/host_tools.blood) uses the ten tool names and version arguments in Smithers `766c75b6`. It reads Java's stderr as well as stdout. Deno and uv can be supplied through the library map only. An installed compiler is evidence about its own version only. For example, seeing Rust or Python does not show that Cargo or pytest ran.
+
+This host uses up to 32 explicit canonical directories and sequential probes instead of searching the inherited path in parallel. Use stable, administrator-controlled installations outside the checkout. Both the directories and executables must reject writes by group and other users. Each executable must be a regular, singly linked file with execute permission and no set-ID bits. The first present name controls resolution. A linked or otherwise ineligible file prevents fallback to a later directory. A missing program, failure, timeout (five seconds per program), truncated capture (16 KiB bound) or malformed output supplies no version.
+
+Each probe starts with a fresh private working directory and home, a fixed argument and a replacement environment with the configured search path. Common package-manager downloads and update checks are disabled. This does not confine a malicious executable. Supply only trusted offline tools and enforce process and network isolation outside the adapter. A host using `ci.adapters.host_tools.detect(checkout, scratch, trusted)` directly must supply a fresh absolute scratch path under a private parent, outside the checkout.
+
+A verifier must independently measure the execution toolchain. Pass that map to `observe_checkout_on`, `run_probe_on` or `ci.execution.runner.Options.host_tools`. Only the host can ensure that the engine actually uses those installations. A different measured version fails the frozen environment check even if both versions satisfy the declared range. The fixed comparison engine supplies no version map and cannot confirm a tool-bound plan.
+
+Run the [installation test](test/host_tools.py) with a default binary and cached dependencies. It builds the configured variant in a private source copy and uses only synthetic version programs.
+
+```sh
+blood build --frozen --dev ci.main -o dist/smithers-ci
+python3 packages/ci/adapters/test/host_tools.py dist/smithers-ci
+```
+
 ## Convert authenticated measurement evidence
 
 The [build adapter](src/build.blood) accepts a private synthesized workspace only when the engine explicitly confirms isolated discovery and returns no repository package files. Validate the engine's evidence with [decode_evidence](src/build_evidence.blood). Keep the private checkout under the host's control through dispatch.

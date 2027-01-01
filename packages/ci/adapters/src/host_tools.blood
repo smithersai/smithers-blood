@@ -1,0 +1,109 @@
+namespace ci.adapters.host_tools;
+
+// Version probes are a separate, opt-in host capability. None of the
+// programs, arguments, environment or paths come from the observed tree.
+pub const timeout_ns: u64 = 5000000000
+pub const output_limit: u64 = 16384
+
+priv fn invalid() -> ci.adapters.observation.Error {
+    ci.adapters.observation.Error { message: "Expected trusted tool directories and fresh private scratch outside the checkout." }
+}
+
+priv fn overlaps(a: str, b: str) -> bool { a == b || a.starts_with("$b/") || b.starts_with("$a/") }
+
+priv fn directory(path: str, forbidden_mode: u16)
+    needs { std.sys.Fs } fails { std.sys.IoError, ci.adapters.observation.Error } {
+    if !path.starts_with("/") || path == "/" || path.contains("\0") || std.sys.Fs.resolve(path)? != path {
+        fail invalid()
+    }
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .Dir) || info.mode & forbidden_mode != 0 { fail invalid() }
+}
+
+priv fn cleanup(path: str, identity: std.sys.FileId)
+    needs { std.sys.Fs } fails { std.sys.IoError, ci.adapters.observation.Error } {
+    directory(path, 0o077)?
+    if std.sys.Fs.lstat(path)?.file_id() != .Some(identity) { fail invalid() }
+    std.sys.Fs.remove_tree(path)?
+}
+
+// The first present file wins. A symlink, writable or ambiguous installation
+// cannot silently select a different binary from later in the search path.
+priv fn executable(directories: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for directory in directories {
+        let path = "$directory/$name"
+        let info = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => return .None,
+        }
+        if !(info.kind is .File) || info.nlink != 1 || info.mode & 0o111u16 == 0 ||
+            info.mode & 0o6022u16 != 0 || std.sys.Fs.resolve(path)? != path { return .None }
+        return .Some(move path)
+    }
+    .None
+}
+
+priv struct Probe { program: str, flag: str, cwd: str, path: str }
+
+priv fn probe(config: Probe) -> Option<str> needs { std.sys.Process } {
+    let cwd = config.cwd
+    let path = config.path
+    let cmd = std.sys.command(config.program)
+    cmd.args = [config.flag.clone()]
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout_ns
+    cmd.env = .Some([
+        "PATH=$path", "LANG=C", "LC_ALL=C", "CI=1", "HOME=$cwd", "TMPDIR=$cwd",
+        "XDG_CONFIG_HOME=$cwd", "XDG_CACHE_HOME=$cwd", "XDG_DATA_HOME=$cwd", "GIT_CEILING_DIRECTORIES=$cwd",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ALLOW_PROTOCOL=",
+        "GOTOOLCHAIN=local", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off",
+        "COREPACK_ENABLE_NETWORK=0", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "npm_config_offline=true",
+        "NO_UPDATE_NOTIFIER=1", "BUN_INSTALL_CACHE_DIR=$cwd", "DO_NOT_TRACK=1",
+        "DOTNET_CLI_HOME=$cwd", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1",
+    ])
+    let .Ok(exit) = try std.sys.run_bytes(cmd, output_limit) else { return .None }
+    if exit.truncated || exit.timed_out || !(exit.status is .Code(0)) { return .None }
+    let .Ok(output) = try std.text.from_utf8_slice(exit.stdout.view_of()) else { return .None }
+    let .Ok(errors) = try std.text.from_utf8_slice(exit.stderr.view_of()) else { return .None }
+    ci.adapters.observation.version_in("$output\n$errors")
+}
+
+/// Probe the ten fixed HostTools.ts commands only under a trusted host
+/// policy. None does no I/O. An explicit empty path attests an empty map.
+/// The caller owns the private scratch parent and the tool installations.
+pub fn detect(checkout: str, scratch: str, trusted: Option<Vec<str>> = .None)
+    -> Option<Map<str, str>> needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, ci.adapters.observation.Error } {
+    let .Some(directories) = trusted else { return .None }
+    let versions = Map.new<str, str>()
+    if directories.is_empty() { return .Some(move versions) }
+    if directories.len() > 32 || overlaps(checkout, scratch) { fail invalid() }
+    directory(checkout, 0)?
+    let .Ok(parent) = try std.path.parent(scratch) else { fail invalid() }
+    directory(parent, 0o077)?
+    if !scratch.starts_with("/") || scratch.contains("\0") || std.sys.Fs.resolve(scratch)? != scratch {
+        fail invalid()
+    }
+    for dir in directories {
+        if dir.contains(":") || dir.contains("\r") || dir.contains("\n") ||
+            overlaps(checkout, dir) || overlaps(scratch, dir) { fail invalid() }
+        directory(dir, 0o022)?
+    }
+    let path = std.text.join(directories, ":")
+    std.sys.Fs.create_dir_mode(scratch, 0o700)?
+    let .Some(identity) = std.sys.Fs.lstat(scratch)?.file_id() else { fail invalid() }
+    defer cleanup(scratch, identity)?
+    for (tool, command, flag) in [
+        ("node", "node", "--version"), ("pnpm", "pnpm", "--version"), ("bun", "bun", "--version"),
+        ("go", "go", "version"), ("python", "python3", "--version"), ("rust", "rustc", "--version"),
+        ("java", "java", "-version"), ("zig", "zig", "version"), ("ruby", "ruby", "--version"),
+        ("dotnet", "dotnet", "--version"),
+    ] {
+        let .Some(binary) = executable(directories, command)? else { continue }
+        let cwd = "$scratch/$tool"
+        std.sys.Fs.create_dir_mode(cwd, 0o700)?
+        let config = Probe { program: move binary, flag: flag.clone(), cwd: move cwd, path: path.clone() }
+        if probe(config) is .Some(version) { versions.insert(tool.clone(), version.clone()) }
+    }
+    .Some(move versions)
+}
