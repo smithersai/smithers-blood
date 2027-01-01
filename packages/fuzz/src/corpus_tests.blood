@@ -1,0 +1,127 @@
+namespace smithers.fuzz;
+
+priv fn page_target(codec: bool) -> Target {
+    Target { id: "page-count", revision: "v1", arbitrary: integer(0, 30), json_codec: codec }
+}
+
+priv fn original_entries(codec: bool) -> Vec<StoredEntry> fails { FuzzError } {
+    provide { Arithmetic(7), Corpus.Memory } {
+        let _ = run_target(page_target(codec))?
+        Corpus.load("page-count")?
+    }
+}
+
+test "typed JSON cases survive generator revision changes without asserting a stale replay token" {
+    let saved = original_entries(true)?
+    assert !saved.is_empty()
+    provide { Arithmetic(7), Corpus.Memory } {
+        for row in saved {
+            Corpus.save("page-count", row)?
+            Corpus.save("page-count", row)?
+        }
+        assert Corpus.load("page-count")?.len() == saved.len()
+        assert Corpus.load("unrelated")?.is_empty()
+        let changed = page_target(true)
+        changed.revision = "v2"
+        let result = run_target(changed, Options { executions: 0 })?
+        let .Falsified { findings, stats, .. } = result else { assert false; return }
+        assert findings.len() == 1 && stats.regressions == 1 && stats.executions == 0 && stats.stale == 0
+        assert findings[0].input.as_i64() == .Some(7) && findings[0].replay.is_none() && findings[0].saved == .Value
+        changed.arbitrary = integer(0, 3)
+        assert (try run_target(changed)) is .Err(error) && error.reason == .Codec
+        assert (try run_target(page_target(false))) is .Err(error) && error.reason == .Codec
+    }
+}
+
+test "saved choice paths require the same revision and run before exploratory cases" {
+    let saved = original_entries(false)?
+    let target = page_target(false)
+    provide { Arithmetic(7), Corpus.Memory } {
+        for row in saved { Corpus.save(target.id, row)? }
+        let result = run_target(target)?
+        let .Falsified { findings, stats, .. } = result else { assert false; return }
+        assert stats.executions == 0 && stats.regressions == 1 && stats.stopped_by == .Findings
+        assert findings[0].execution == 0 && findings[0].saved == .Tape && findings[0].replay.is_some()
+        assert (format_report(result) ?? "").contains("Saved as a generator tape")
+        let revised = target.clone()
+        revised.revision = "v2"
+        let stale = run_target(revised, Options { executions: 0 })?
+        assert stale is .Passed { stats: after } && after.stale == 1 && after.regressions == 0
+    }
+    provide { Arithmetic(31), Corpus.Memory } {
+        for row in saved { Corpus.save(target.id, row)? }
+        let fixed = run_target(target, Options { executions: 0 })?
+        assert fixed is .Passed { stats } && stats.regressions == 1
+    }
+}
+
+test "corpus decoding accepts legacy CRLF records and rejects malformed and duplicated fields" {
+    let text = "effect-fuzz 1\r\nkind input\r\nrevision v1\r\nsize 3\r\nbias 2\r\nnull-prototype false\r\n"
+    text.push("key 5\r\ntape \r\nschedule-key 4\r\nschedule \r\npath \r\n# comment\r\n")
+    let .Some(item) = decode_entry(text) else { assert false; return }
+    assert item.revision == "v1" && item.kind == .Input && item.input.words.is_empty()
+    for invalid in ["", "$text\nsize 1\n", text.replace("tape ", "tape AQ"), text.replace("bias 2", "bias 7"),
+        text.replace("kind input", "kind failure"), text.replace("key 5", "key -1"), text.replace("path ", "path 1..2")] {
+        assert decode_entry(invalid).is_none()
+    }
+}
+
+test "corrupt stored data fails before any new examples, isolated replay bypasses storage" {
+    let entry = StoredEntry { kind: .Input, key: "broken", text: "garbled" }
+    let target = page_target(true)
+    let good = provide { Arithmetic(7) } { run(target.arbitrary)? }
+    let .Falsified { findings, .. } = good else { assert false; return }
+    provide { Arithmetic(7), Corpus.Memory } {
+        Corpus.save(target.id, entry)?
+        assert (try run_target(target)) is .Err(error) && error.reason == .Corpus
+        let again = run_target(target, Options { replay: findings[0].replay.clone() })?
+        assert again is .Falsified { stats, .. } && stats.stopped_by == .Replay
+        assert Corpus.load(target.id)?.len() == 1
+    }
+}
+
+priv layer ReadOnly: Corpus {
+    fn load(target_id: str) -> Vec<StoredEntry> { [] }
+    fn save(target_id: str, entry: StoredEntry) fails { FuzzError } {
+        fail problem(.Corpus, "read only")
+    }
+}
+
+test "host errors stop the run without producing a passing report" {
+    provide { Arithmetic(40), ReadOnly } {
+        assert (try run_target(page_target(true))) is .Err(error) && error.reason == .Corpus && error.message == "read only"
+    }
+}
+
+test "integer choice words and text tags round-trip through replay and versioned records" (seed: u64, mut tape: std.Tape) {
+    let input = Input { size: tape.pick(32768), bias: tape.pick(5) + 2, null_prototype: tape.pick(2) == 1,
+        key: tape.pick(width), schedule_key: tape.pick(width) }
+    for _ in 0..tape.pick(91) { input.words.push(tape.pick(width)) }
+    let path: Vec<u64> = [tape.pick(100), tape.pick(11), tape.pick(8)]
+    let tag = "PropertyError:雪#\nunit-$seed"
+    let token = replay_token(input, path, tag)
+    let .Some(again) = decode_replay(token) else { assert false; return }
+    assert again.input.words == input.words && again.signature == tag && again.path == path
+    assert replay_token(again.input, again.path, again.signature) == token
+    let revision = "v2\n# case-🌙"
+    let text = entry_text("input", revision, input)
+    text.push("path \n")
+    let .Some(record) = decode_entry(text) else { assert false; return }
+    assert record.revision == revision && record.input.words == input.words
+}
+
+test "malformed replay tokens never start the property" {
+    let valid = r#"[1,2,false,3,"",4,"",[],"ReturnedFalse"]"#
+    let data: Vec<str> = [
+        "[]", valid.replace("1,2", "1,9"), valid.replace("false", "0"), valid.replace("ReturnedFalse", "Passed"),
+        valid.replace("[]", "[-1]"), valid.replace("3,", "-1,"), valid.replace("4,", "9007199254740992,"),
+        valid.replace("4,\"\"", "4,\"AAAAAA\""), valid.replace("3,\"\"", "3,\"AQ\""),
+    ]
+    provide { Arithmetic(1) } {
+        for raw in data {
+            let token = "fuzz1:${base64(std.bytes.of_str(raw))}"
+            assert (try run(.Int {}, Options { replay: .Some(move token) })) is .Err(e) && e.reason == .Configuration
+        }
+        assert (try run(.Int {}, Options { replay: .Some("unversioned") })) is .Err(e) && e.reason == .Configuration
+    }
+}

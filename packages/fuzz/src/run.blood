@@ -1,0 +1,181 @@
+namespace smithers.fuzz;
+
+priv struct Progress {
+    stats: Stats,
+    findings: Vec<Finding> = [],
+    flaky: Vec<Finding> = [],
+    since: u64 = 0,
+}
+
+priv fn finish(move state: Progress) -> Report {
+    if !state.findings.is_empty() {
+        return .Falsified { findings: move state.findings, flaky: move state.flaky, stats: move state.stats }
+    }
+    if !state.flaky.is_empty() { return .Flaky { flaky: move state.flaky, stats: move state.stats } }
+    if state.stats.executions > 0 && state.stats.discards == state.stats.executions {
+        return .Exhausted { stats: move state.stats }
+    }
+    .Passed { stats: move state.stats }
+}
+
+priv fn seen(rows: Vec<Finding>, signature: str) -> bool {
+    for row in rows { if row.signature == signature { return true } }
+    false
+}
+
+priv fn record(mut state: Progress, move item: Finding) {
+    if item.recheck.is_some() {
+        if seen(state.flaky, item.signature) { return }
+        state.flaky.push(move item)
+    } else {
+        for i in 0..state.findings.len() {
+            if state.findings[i].signature == item.signature {
+                state.findings[i] = move item
+                state.since = 0
+                return
+            }
+        }
+        state.findings.push(move item)
+    }
+    state.since = 0
+}
+
+priv fn replay(domain: Arbitrary, token: str) -> Report needs { Property } fails { FuzzError } {
+    let .Some(data) = decode_replay(token) else {
+        fail problem(.Configuration, "invalid replay token: expected a bounded fuzz1 integer case without a schedule")
+    }
+    let input = data.input.clone()
+    let initial = generate(domain, mut input)?
+    let stats = Stats { seed: .Str { value: "replay" }, executions: 1, stopped_by: .Replay }
+    let .Some(values) = follow(domain, initial, data.path) else {
+        stats.stale = 1
+        return .ReplayMismatch { stats: move stats }
+    }
+    let failure = perform(values)?
+    if failure is .Passed { return .Passed { stats: move stats } }
+    if failure is .Limited { fail problem(.Execution, "the unit execution reached its step limit during replay") }
+    let signature = failure.signature()
+    let recheck = confirm(values, signature)?
+    let item = Finding { signature: move signature, failure: move failure, input: encode_values(domain, values)?,
+        initial_input: encode_values(domain, initial.values)?, shrinks: data.path.len(), execution: 1,
+        replay: .Some(token.clone()), saved: .None, recheck: move recheck }
+    let state = Progress { stats: move stats }
+    record(mut state, move item)
+    finish(move state)
+}
+
+priv fn saved_case(target: Target, entry: Entry) -> Option<Vec<i64>> fails { FuzzError } {
+    if entry.codec is .Some(codec) {
+        if codec != "json" || !target.json_codec {
+            let provided = if target.json_codec { "json" } else { "none" }
+            fail problem(.Codec, "a saved failure uses the $codec codec, but the target has $provided")
+        }
+        let .Some(values) = decode_values(target.arbitrary, entry.value.clone() ?? "") else {
+            fail problem(.Codec, "the json codec cannot decode a saved integer case")
+        }
+        return .Some(values.clone())
+    }
+    if entry.revision != target.revision { return .None }
+    let input = entry.input.clone()
+    let initial = generate(target.arbitrary, mut input)?
+    follow(target.arbitrary, initial, entry.path)
+}
+
+priv fn load_regressions(mut state: Progress, target: Target, include_inputs: bool)
+    -> Vec<Input> needs { Corpus, Property } fails { FuzzError } {
+    let pending: Vec<Input> = []
+    let failures: Vec<Entry> = []
+    // Validate the complete collection before invoking any property.
+    for stored in Corpus.load(target.id)? {
+        let .Some(entry) = decode_entry(stored.text) else { fail problem(.Corpus, "cannot read stored entry ${stored.key}") }
+        if entry.kind != stored.kind { fail problem(.Corpus, "stored entry kind disagrees with its contents") }
+        if entry.kind == .Failure { failures.push(entry.clone()) }
+        else if include_inputs {
+            if entry.revision == target.revision { pending.push(entry.input.clone()) } else { state.stats.stale += 1 }
+        }
+    }
+    for entry in failures {
+        let .Some(values) = saved_case(target, entry)? else { state.stats.stale += 1; continue }
+        state.stats.regressions += 1
+        let failure = perform(values)?
+        if failure is .Passed { continue }
+        if failure is .Limited { fail problem(.Execution, "the unit execution reached its step limit while replaying a saved failure") }
+        let signature = failure.signature()
+        let recheck = confirm(values, signature)?
+        let token: Option<str> = if entry.revision == target.revision { .Some(replay_token(entry.input, entry.path, signature)) } else { .None }
+        let sample = encode_values(target.arbitrary, values)?
+        let item = Finding { signature: move signature, failure: move failure, initial_input: sample.clone(),
+            input: move sample, shrinks: 0, execution: 0, saved: if entry.codec.is_some() { .Value } else { .Tape },
+            replay: move token, recheck: move recheck }
+        record(mut state, move item)
+    }
+    move pending
+}
+
+priv fn on_failure(mut state: Progress, target: Target, input: Input, initial: Sample, outcome: Outcome,
+    max_shrinks: u64, persist: bool) needs { Property, Corpus } fails { FuzzError } {
+    let signature = outcome.signature()
+    if seen(state.findings, signature) { return }
+    let shrunk = shrink(target.arbitrary, initial, outcome, max_shrinks)?
+    let recheck = confirm(shrunk.values, signature)?
+    let token = replay_token(input, shrunk.path, signature)
+    let sample = encode_values(target.arbitrary, shrunk.values)?
+    let saved = if persist && recheck.is_none() {
+        save_failure(target, input, shrunk.path, signature, token, sample)?
+    } else { Saved.None }
+    let finding = Finding { signature: move signature, failure: move shrunk.failure, input: move sample,
+        initial_input: encode_values(target.arbitrary, initial.values)?, shrinks: shrunk.path.len(),
+        execution: state.stats.executions, replay: .Some(move token), saved, recheck: move recheck }
+    record(mut state, move finding)
+}
+
+priv fn execute(target: Target, options: Options, persist: bool) -> Report needs { Property, Corpus } fails { FuzzError } {
+    validate(target.arbitrary, options)?
+    if options.replay is .Some(token) { return replay(target.arbitrary, token)? }
+    if persist && (target.id.is_empty() || target.revision.is_empty() || target.revision.len() > 4096) {
+        fail problem(.Configuration, "a corpus store needs a target with an id and a revision")
+    }
+    let seed = match options.seed {
+        .Number { value } => std.json.Value.from_i64(value),
+        .Text { value } => std.json.Value.Str { value: value.clone() },
+    }
+    let draw = coordinator(options.seed)
+    let state = Progress { stats: Stats { seed: move seed } }
+    let pending = load_regressions(mut state, target, options.executions > 0)?
+    let examples = Examples {}
+    while true {
+        if state.findings.len() >= options.max_findings { state.stats.stopped_by = .Findings; break }
+        if state.stats.executions >= options.executions { break }
+        if options.plateau is .Some(plateau) && state.since >= plateau && state.stats.executions >= options.min_executions {
+            state.stats.stopped_by = .Plateau
+            break
+        }
+        let index = state.stats.executions
+        state.stats.executions += 1
+        state.since += 1
+        let input = if index < pending.len() { pending[index].clone() }
+            else { choose(examples, mut draw, state.stats.executions, options.size) }
+        let sample = generate(target.arbitrary, mut input)?
+        let probe = Probe {}
+        let outcome = evaluate(sample.values, mut probe)?
+        if outcome is .Limited { state.stats.discards += 1; continue }
+        structural(mut probe, input, outcome)
+        if admit(mut examples, mut state.stats, input, probe) {
+            state.since = 0
+            if persist { save_input(target, input)? }
+        }
+        if !(outcome is .Passed) {
+            on_failure(mut state, target, input, sample, outcome, options.max_shrinks, persist)?
+        }
+    }
+    finish(move state)
+}
+
+pub fn run(domain: Arbitrary, options: Options = Options {}) -> Report needs { Property } fails { FuzzError } {
+    let target = Target { id: "", revision: "", arbitrary: domain.clone() }
+    provide { Transient } { execute(target, options, false)? }
+}
+
+pub fn run_target(target: Target, options: Options = Options {}) -> Report needs { Property, Corpus } fails { FuzzError } {
+    execute(target, options, true)?
+}

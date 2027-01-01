@@ -1,0 +1,227 @@
+namespace smithers.fuzz;
+
+// Match Effect 4.1.1's integer Arbitrary. The coordinator selects a case,
+// then a separate stream supplies only the words this case actually reads.
+priv const mask: u64 = 4294967295;
+priv const width: u64 = 4294967296;
+priv const safe_integer: u64 = 9007199254740991;
+priv const word_limit: u64 = 4096;
+
+priv fn mix(x: u64) -> u64 {
+    let a = ((x ^ (x >> 16)) * 0x85ebca6b) & mask
+    let b = ((a ^ (a >> 13)) * 0xc2b2ae35) & mask
+    b ^ (b >> 16)
+}
+
+priv fn label_id(text: str, salt: u64) -> u64 {
+    let units = std.utf16.utf8_to_utf16(text)
+    let id = 0x811c9dc5u64 ^ salt
+    for i in 0..units.len() { id = ((id ^ units[i].to_u64()) * 0x01000193) & mask }
+    mix(id ^ units.len())
+}
+
+priv fn entry_key(text: str) -> str {
+    let key = ""
+    let digits = "0123456789abcdef"
+    for salt in 1u64..3 {
+        let part = label_id(text, salt)
+        for i in 0u64..8 { key.push_byte(digits.byte((part >> (28 - i * 4)) & 15) & 127) }
+    }
+    move key
+}
+
+@derive(Copy)
+priv struct Draw { a: u64, b: u64, c: u64, d: u64 }
+
+priv fn coordinator(seed: Seed) -> Draw {
+    let name = match seed { .Number { value } => "number:$value", .Text { value } => "string:$value" }
+    Draw { a: label_id(name, 3) | 1, b: label_id(name, 4), c: label_id(name, 5), d: label_id(name, 6) }
+}
+
+priv fn rotate(x: u64, k: u64) -> u64 { ((x << k) & mask) | (x >> (32 - k)) }
+
+priv fn next_choice(mut draw: Draw) -> u64 {
+    let result = (rotate((draw.b * 5) & mask, 7) * 9) & mask
+    let shifted = (draw.b << 9) & mask
+    draw.c = draw.c ^ draw.a
+    draw.d = draw.d ^ draw.b
+    draw.b = draw.b ^ draw.c
+    draw.a = draw.a ^ draw.d
+    draw.c = draw.c ^ shifted
+    draw.d = rotate(draw.d, 11)
+    result
+}
+
+priv fn below(mut draw: Draw, n: u64) -> u64 { (next_choice(mut draw) * n) >> 32 }
+
+priv struct Input {
+    size: u64,
+    bias: u64,
+    null_prototype: bool,
+    key: u64,
+    words: Vec<u64> = [],
+    schedule_key: u64,
+}
+
+priv fn fresh(mut draw: Draw, execution: u64, size: u64) -> Input {
+    let scale = if execution <= 32 { ((execution - 1) * size + 15) / 31 } else { below(mut draw, size + 1) }
+    let bias = 2 + below(mut draw, 5)
+    let plain = below(mut draw, 8) == 0
+    let key = next_choice(mut draw)
+    Input { size: scale, bias, null_prototype: plain, key, schedule_key: next_choice(mut draw) }
+}
+
+priv fn log_floor(n: u64) -> u64 {
+    let bits = 0u64
+    let left = n
+    while left > 1 { bits += 1; left = left >> 1 }
+    bits
+}
+
+priv fn sample_below(mut input: Input, mut at: u64, count: u64) -> u64 fails { FuzzError } {
+    if count == 1 { return 0 }
+    if count == 0 || count > width { fail problem(.Generation, "integer range is too wide") }
+    let capacity = width / count
+    while at < word_limit {
+        if at == input.words.len() { input.words.push(mix((input.key & mask) ^ (((at + 1) * 0x9e3779b9) & mask))) }
+        let word = input.words[at]
+        at += 1
+        if word < capacity * count { return word / capacity }
+    }
+    fail problem(.Generation, "integer sample exceeded the word limit")
+}
+
+priv fn endpoints(bounds: Bounds, size: u64) -> (i64, i64) {
+    let gap = std.num.max(1u64, size * size).to_i64()
+    let center = if bounds.minimum is .Some(n) && n > 0 { n } else if bounds.maximum is .Some(n) && n < 0 { n } else { 0i64 }
+    (bounds.minimum ?? (center - gap), bounds.maximum ?? (center + gap))
+}
+
+priv fn sample_integer(mut input: Input, mut at: u64, bounds: Bounds) -> i64 fails { FuzzError } {
+    let (lo, hi) = endpoints(bounds, input.size)
+    let bias = input.bias
+    if sample_below(mut input, mut at, bias)? == 0 && lo != hi {
+        if lo < 0 && hi > 0 {
+            let lower = log_floor((-lo).to_u64()).to_i64()
+            let upper = log_floor(hi.to_u64()).to_i64()
+            match sample_below(mut input, mut at, 6)? {
+                4 => lo = hi - upper,
+                5 => hi = lo + lower,
+                _ => { lo = -lower; hi = upper },
+            }
+        } else {
+            let gap = log_floor((hi - lo).to_u64()).to_i64()
+            let near = sample_below(mut input, mut at, 3)? < 2
+            if near == (lo >= 0) { hi = lo + gap } else { lo = hi - gap }
+        }
+    }
+    lo + sample_below(mut input, mut at, (hi - lo + 1).to_u64())?.to_i64()
+}
+
+priv fn components(domain: Arbitrary) -> Vec<Bounds> {
+    match domain { .Int { bounds } => [bounds], .Tuple { members } => members.clone() }
+}
+
+priv fn encode_values(domain: Arbitrary, values: Vec<i64>) -> std.json.Value fails { FuzzError } {
+    if domain is .Int { .. } { return std.json.Value.from_i64(values[0]) }
+    try { std.json.Value.parse(std.json.encode(values))? }
+    catch { _ => fail problem(.Codec, "cannot encode a tuple of integers") }
+}
+
+priv struct Sample {
+    values: Vec<i64> = [],
+    contexts: Vec<Option<i64>> = [],
+    first: u64 = 0,
+}
+
+priv fn generate(domain: Arbitrary, mut input: Input) -> Sample fails { FuzzError } {
+    let bounds = components(domain)
+    let order: Vec<u64> = []
+    let point = Sample {}
+    for i in 0..bounds.len() {
+        order.push(i)
+        point.values.push(0)
+        point.contexts.push(.None)
+    }
+    let at = 0u64
+    let count = order.len()
+    while count > 1 {
+        let other = sample_below(mut input, mut at, count)?
+        let last = order[count - 1]
+        order[count - 1] = order[other]
+        order[other] = last
+        count -= 1
+    }
+    for i in order { point.values[i] = sample_integer(mut input, mut at, bounds[i])? }
+    if input.words.len() > at { input.words.truncate(at) }
+    move point
+}
+
+// After the 32-step size ramp, reuse choices from previously retained
+// integer cases. The units here are generator decisions, never user bytes.
+priv fn replace_words(source: Vec<u64>, at: u64, remove: u64, insert: Vec<u64>) -> Vec<u64> {
+    let next: Vec<u64> = []
+    for i in 0..at { next.push(source[i]) }
+    for word in insert { next.push(word) }
+    for i in std.num.min(at + remove, source.len())..source.len() { next.push(source[i]) }
+    move next
+}
+
+priv fn choose(examples: Examples, mut draw: Draw, execution: u64, limit: u64) -> Input {
+    if examples.items.is_empty() || execution <= 32 || below(mut draw, 8) == 0 { return fresh(mut draw, execution, limit) }
+    let parent = choose_parent(examples, mut draw)
+    let input = examples.items[parent].clone()
+    let steps = 1u64
+    while steps < 8 && below(mut draw, 2) == 0 { steps += 1 }
+    for _ in 0..steps {
+        let n = input.words.len()
+        let at = below(mut draw, n + 1)
+        let length = 1 + below(mut draw, std.num.min(16, n + 1))
+        let other = below(mut draw, examples.items.len())
+        let end = std.num.min(n, at + length)
+        let op = below(mut draw, if n == 0 { 1u64 } else { 14u64 })
+        match op {
+            0 | 7 | 8 | 9 => {
+                let added: Vec<u64> = []
+                let remove = 0u64
+                if op == 0 { for _ in 0..length { added.push(next_choice(mut draw)) } }
+                if op == 7 { remove = length }
+                if op == 8 { for i in at..end { added.push(input.words[i]) } }
+                if op == 9 {
+                    let from = examples.items[other].words
+                    if at < from.len() { for i in at..from.len() { added.push(from[i]) } }
+                    remove = n - at
+                }
+                input.words = replace_words(input.words, at, remove, added)
+            },
+            1 | 2 | 3 | 4 | 5 => {
+                let prior = if at < n { input.words[at] } else { 0u64 }
+                let edges: Vec<u64> = [0, 1, 2147483647, 2147483648, mask]
+                let word = match op {
+                    1 => next_choice(mut draw),
+                    2 => edges[below(mut draw, 5)],
+                    3 => (prior + 1 + below(mut draw, 16)) & mask,
+                    4 => (width + prior - 1 - below(mut draw, 16)) & mask,
+                    _ => prior ^ (1u64 << below(mut draw, 32)),
+                }
+                if at < n { input.words[at] = word }
+                else { input.words.push(if op == 3 || op == 4 { 0u64 } else { word }) }
+            },
+            6 => for i in at..end { input.words[i] = 0 },
+            10 => {
+                let down = below(mut draw, 2) == 0
+                let by = 1 + below(mut draw, 1 + input.size / 2)
+                let size = if down { input.size - std.num.min(input.size, by) } else { input.size + by }
+                input.size = std.num.min(limit, size)
+            },
+            11 => input.null_prototype = !input.null_prototype,
+            12 => {
+                if below(mut draw, 2) == 0 { input.bias = std.num.max(2u64, input.bias - 1) }
+                else { input.bias = std.num.min(6u64, input.bias + 1) }
+            },
+            _ => input.key = next_choice(mut draw),
+        }
+        if input.words.len() > word_limit { input.words.truncate(word_limit) }
+    }
+    move input
+}

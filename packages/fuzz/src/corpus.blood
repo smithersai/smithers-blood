@@ -1,0 +1,169 @@
+namespace smithers.fuzz;
+
+@derive(Copy, Eq, std.Json)
+pub enum Kind { Input, Failure }
+
+@derive(std.Json)
+pub struct StoredEntry { pub kind: Kind, pub key: str, pub text: str }
+
+pub service Corpus {
+    fn load(target_id: str) -> Vec<StoredEntry> fails { FuzzError };
+    fn save(target_id: str, entry: StoredEntry) fails { FuzzError };
+}
+
+priv struct Collection {
+    rows: Vec<StoredEntry> = [],
+    positions: Map<str, u64> = Map.new(),
+}
+
+pub layer Corpus.Memory: Corpus {
+    let collections: std.sync.Mutex<Map<str, Collection>> =
+        std.sync.Mutex.new<Map<str, Collection>>(Map.new())
+    fn load(target_id: str) -> Vec<StoredEntry> {
+        collections.with { mut entries =>
+            if entries.lookup(target_id) is .Some(items) { items.rows.clone() } else { [] }
+        }
+    }
+    fn save(target_id: str, entry: StoredEntry) {
+        collections.with { mut entries =>
+            if !entries.contains(target_id) { entries.insert(target_id.clone(), Collection {}) }
+            if entries.index_of_opt(target_id) is .Some(index) {
+                entries.with_value_mut(index) { mut items =>
+                    let key = if entry.kind == .Input { "Input/${entry.key}" } else { "Failure/${entry.key}" }
+                    if items.positions.lookup(key) is .Some(i) { items.rows[i] = entry.clone() }
+                    else {
+                        items.positions.insert(move key, items.rows.len())
+                        items.rows.push(entry.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv layer Transient: Corpus {
+    fn load(target_id: str) -> Vec<StoredEntry> { [] }
+    fn save(target_id: str, entry: StoredEntry) {}
+}
+
+priv struct Entry {
+    kind: Kind,
+    revision: str,
+    input: Input,
+    signature: Option<str> = .None,
+    path: Vec<u64> = [],
+    codec: Option<str> = .None,
+    value: Option<str> = .None,
+}
+
+priv fn natural(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    if value is .Some(n) && n <= safe_integer { return .Some(n) }
+    .None
+}
+
+priv fn quoted(fields: Map<str, str>, name: str, legacy: bool) -> Option<str> {
+    let raw = fields.get_cloned_str(name)?
+    if legacy { return .Some(move raw) }
+    let value: Option<str> = try std.json.decode<str>(raw)
+    move value
+}
+
+priv fn decode_entry(text: str) -> Option<Entry> {
+    if text.is_empty() || text.len() > max_text { return .None }
+    let fields = Map.new<str, str>()
+    let pos = 0u64
+    let first = std.bytes.next_line(text, mut pos)
+    let legacy = text[..first] == "effect-fuzz 1"
+    if !legacy && text[..first] != "effect-fuzz 2" { return .None }
+    while pos < text.len() {
+        let start = pos
+        let end = std.bytes.next_line(text, mut pos)
+        if end == start || text.byte(start) == '#' { continue }
+        let split = std.text.find_byte_in(text, start, end, ' ')
+        let key = text[start..split]
+        if fields.contains(key) { return .None }
+        fields.insert(key.clone(), if split < end { text[split + 1..end].clone() } else { "" })
+    }
+    let kind = match fields.get_cloned_str("kind")? {
+        "input" => Kind.Input, "failure" => Kind.Failure, _ => return .None,
+    }
+    let revision = quoted(fields, "revision", legacy)?
+    let plain = match fields.get_cloned_str("null-prototype")? {
+        "true" => true, "false" => false, _ => return .None,
+    }
+    let input = header(natural(fields.get_cloned_str("size")?)?, natural(fields.get_cloned_str("bias")?)?, plain,
+        natural(fields.get_cloned_str("key")?)?, fields.get_cloned_str("tape")?,
+        natural(fields.get_cloned_str("schedule-key")?)?, fields.get_cloned_str("schedule")?)?
+    let item = Entry { kind, revision: move revision, input: move input }
+    if fields.contains("signature") || kind == .Failure {
+        let signature = quoted(fields, "signature", legacy)?
+        if kind == .Failure && !valid_signature(signature) { return .None }
+        item.signature = .Some(move signature)
+    }
+    let path = fields.get_cloned_str("path")?
+    if !path.is_empty() {
+        for part in path.split(".") {
+            if item.path.len() >= 10000 { return .None }
+            item.path.push(natural(part)?)
+        }
+    }
+    if fields.contains("codec") {
+        item.codec = .Some(quoted(fields, "codec", legacy)?)
+        item.value = .Some(quoted(fields, "value", legacy)?)
+    }
+    .Some(move item)
+}
+
+priv fn entry_text(kind: str, revision: str, input: Input) -> str {
+    let lines: Vec<str> = [
+        "effect-fuzz 2", "kind $kind", "revision ${std.json.encode(revision)}", "size ${input.size}", "bias ${input.bias}",
+        "null-prototype ${input.null_prototype}", "key ${input.key}", "tape ${encode_words(input.words)}",
+        "schedule-key ${input.schedule_key}", "schedule ",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn save_input(target: Target, input: Input) needs { Corpus } fails { FuzzError } {
+    let text = entry_text("input", target.revision, input)
+    text.push("path \n")
+    let key = entry_key(text)
+    Corpus.save(target.id, StoredEntry { kind: .Input, key: move key, text: move text })?
+}
+
+priv fn save_failure(target: Target, input: Input, path: Vec<u64>, signature: str, token: str, value: std.json.Value)
+    -> Saved needs { Corpus } fails { FuzzError } {
+    let text = entry_text("failure", target.revision, input)
+    let steps: Vec<str> = []
+    for index in path { steps.push("$index") }
+    text.push("signature ${std.json.encode(signature)}\npath ${std.text.join(steps, ".")}\n")
+    let json = std.json.encode(value)
+    let content = if target.json_codec { "json\0$json" } else { "${target.revision}\0$token" }
+    if target.json_codec { text.push("codec \"json\"\nvalue ${std.json.encode(json)}\n") }
+    for line in signature.split("\n") { text.push("# $line\n") }
+    text.push("# $json\n")
+    let key = entry_key("failure\0$signature\0$content")
+    Corpus.save(target.id, StoredEntry { kind: .Failure, key: move key, text: move text })?
+    if target.json_codec { .Value } else { .Tape }
+}
+
+priv fn decode_values(domain: Arbitrary, raw: str) -> Option<Vec<i64>> {
+    let values: Vec<i64> = []
+    if domain is .Int { .. } {
+        let value: Option<i64> = try std.json.decode<i64>(raw)
+        values.push(value?)
+    } else {
+        let tuple: Option<Vec<i64>> = try std.json.decode<Vec<i64>>(raw)
+        values = tuple?
+    }
+    let parts = components(domain)
+    if values.len() != parts.len() { return .None }
+    for i in 0..values.len() {
+        let lo = parts[i].minimum ?? -9007199254740991i64
+        let hi = parts[i].maximum ?? 9007199254740991i64
+        if values[i] < lo || values[i] > hi { return .None }
+    }
+    .Some(move values)
+}

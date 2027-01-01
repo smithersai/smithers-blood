@@ -1,0 +1,182 @@
+namespace smithers.fuzz;
+
+priv layer Arithmetic(bound: i64): Property {
+    fn check(values: Vec<i64>, mut probe: Probe) -> Outcome {
+        let n = values[0]
+        if n > 0 { probe.observe("positive") }
+        expect(n < bound)
+    }
+}
+
+test "a counterexample shrinks to the first failing integer and replays independently of the seed" {
+    provide { Arithmetic(7) } {
+        let domain = integer(0, 100)
+        let report = run(domain, Options { executions: 64 })?
+        let .Falsified { findings, .. } = report else { assert false; return }
+        let item = findings[0]
+        assert item.signature == "ReturnedFalse" && item.input.as_i64() == .Some(7)
+        assert item.replay.is_some() && item.saved == .None
+        let replay = run(domain, Options { seed: .Number { value: -23 }, replay: item.replay.clone() })?
+        let .Falsified { findings: again, stats, .. } = replay else { assert false; return }
+        assert stats.stopped_by == .Replay && stats.executions == 1
+        assert again[0].input.as_i64() == .Some(7) && again[0].replay == item.replay
+    }
+}
+
+priv fn additive_identity(value: i64) -> bool { value + 0 == value }
+
+test "a scalar law accepts one integer and refuses an accidental product" {
+    provide { Property.Scalar(additive_identity) } {
+        let passed = run(.Int {}, Options { executions: 64 })?
+        assert passed is .Passed { .. } && format_report(passed).is_none()
+        let both = Arbitrary.Tuple { members: [Bounds {}, Bounds {}] }
+        assert (try run(both)) is .Err(error) && error.reason == .Configuration
+    }
+}
+
+priv layer Signed: Property {
+    fn check(values: Vec<i64>, mut probe: Probe) -> Outcome {
+        if values[0] < -7 { return property_error("Low") }
+        if values[0] > 4 { return property_error("High") }
+        .Passed
+    }
+}
+
+priv layer Unstable: Property {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn check(values: Vec<i64>, mut probe: Probe) -> Outcome {
+        calls.with { mut n => n += 1; expect(n % 2 == 0) }
+    }
+}
+
+priv layer Limited: Property {
+    fn check(values: Vec<i64>, mut probe: Probe) -> Outcome { .Limited }
+}
+
+test "different tags shrink independently and replay reports the current signature" {
+    let domain = integer(-100, 100)
+    let result = provide { Signed } {
+        run(domain, Options { seed: .Number { value: 4 }, executions: 30, max_findings: 2 })?
+    }
+    let .Falsified { findings, flaky, stats } = result else { assert false; return }
+    assert stats.executions == 2 && stats.stopped_by == .Findings && flaky.is_empty()
+    assert findings.len() == 2 && findings[0].signature == "PropertyError:High"
+    assert findings[0].input.as_i64() == .Some(5) && findings[0].shrinks == 1
+    assert findings[1].signature == "PropertyError:Low"
+    assert findings[1].input.as_i64() == .Some(-8) && findings[1].shrinks == 6
+    let options = Options { replay: findings[0].replay.clone() }
+    provide { Arithmetic(4) } {
+        let changed = run(domain, options)?
+        assert (format_report(changed) ?? "").contains("Replay expected PropertyError:High, got ReturnedFalse")
+    }
+    provide { Arithmetic(6) } { assert run(domain, options)? is .Passed { .. } }
+    provide { Limited } { assert (try run(domain, options)) is .Err(error) && error.reason == .Execution }
+}
+
+test "a missing shrink path is stale, never a successful check" {
+    // This token was emitted by @smthrs/fuzz for the high bound in the preceding example.
+    let token = "fuzz1:WzAsMixmYWxzZSwxNTMwODcyMjksIkphVjhidS1qeW1BMXlhejkiLDg1MTg2NjU5MywiIixbMl0sIlByb3BlcnR5RXJyb3I6SGlnaCJd"
+    let options = Options { replay: .Some(move token) }
+    provide { Signed } {
+        assert run(integer(-100, 100), options)? is .Falsified { findings, .. } && findings[0].input.as_i64() == .Some(5)
+        let stale = run(integer(0, 0), options)?
+        assert stale is .ReplayMismatch { stats } && stats.stale == 1 && stats.executions == 1
+    }
+}
+
+test "unconfirmed failures stay flaky and are never saved as regressions" {
+    provide { Unstable, Corpus.Memory } {
+        let target = Target { id: "unstable", revision: "1", arbitrary: integer(1, 1) }
+        let result = run_target(target, Options { executions: 4, max_shrinks: 0 })?
+        let .Flaky { flaky, stats } = result else { assert false; return }
+        assert flaky.len() == 1 && flaky[0].recheck is .Some(.Passed)
+        assert stats.executions == 4 && stats.stopped_by == .Executions
+        for item in Corpus.load("unstable")? { assert item.kind == .Input }
+    }
+}
+
+test "discard, floor, hard budget and plateau have different stopping semantics" {
+    provide { Limited } {
+        let result = run(.Int {}, Options { executions: 50, plateau: .Some(3), min_executions: 9 })?
+        assert result is .Exhausted { stats } && stats.stopped_by == .Plateau && stats.discards == 9
+        let hard = run(.Int {}, Options { executions: 2, min_executions: 9 })?
+        assert hard is .Exhausted { stats } && stats.stopped_by == .Executions && stats.discards == 2
+        assert run(.Int {}, Options { executions: 0 })? is .Passed { .. }
+    }
+}
+
+test "the same generated interval and seed reproduce every report field" (seed: u64, mut tape: std.Tape) {
+    let lo = tape.pick(300).to_i64() - 150
+    let hi = lo + tape.pick(40).to_i64()
+    let threshold = lo + tape.pick(41).to_i64()
+    let options = Options { executions: 12, seed: .Text { value: "unit🌙$seed" }, max_shrinks: tape.pick(10) }
+    provide { Arithmetic(threshold) } {
+        let domain = integer(lo, hi)
+        let report = run(domain, options)?
+        assert std.json.encode(report) == std.json.encode(run(domain, options)?)
+        if report is .Falsified { findings, .. } {
+            let found = findings[0]
+            let value = found.input.as_i64() ?? (hi + 1)
+            assert value >= threshold && value <= hi && found.shrinks <= options.max_shrinks
+            let replayed = run(domain, Options { replay: found.replay.clone() })?
+            assert replayed is .Falsified { findings: repeated, .. } && repeated[0].input.as_i64() == .Some(value)
+        }
+    }
+}
+
+priv layer PageSelection: Property {
+    fn check(values: Vec<i64>, mut probe: Probe) -> Outcome {
+        let page = values[0]
+        let pages = values[1]
+        let enabled = values[2] > 0
+        if enabled { probe.observe("enabled") }
+        if page >= pages { probe.observe("last") }
+        expect(!enabled || page < pages)
+    }
+}
+
+test "a three-component page selection reproduces a reduced inconsistent UI state" {
+    let range = Bounds { minimum: .Some(0), maximum: .Some(14) }
+    let domain = Arbitrary.Tuple { members: [range, range, range] }
+    provide { PageSelection } {
+        let result = run(domain, Options { executions: 60, seed: .Number { value: 23 } })?
+        let .Falsified { findings, stats, .. } = result else { assert false; return }
+        let minimum = std.json.encode(findings[0].input)
+        let selected = std.json.decode<Vec<i64>>(minimum)?
+        assert selected[0] >= selected[1] && selected[2] == 1
+        assert stats.features.contains("observations")
+        let restored = run(domain, Options { replay: findings[0].replay.clone() })?
+        assert restored is .Falsified { findings: replayed, .. } && std.json.encode(replayed[0].input) == minimum
+    }
+}
+
+test "configuration errors are distinct from failed properties" {
+    provide { Arithmetic(50) } {
+        let bad: Vec<Options> = [
+            Options { size: 32768 }, Options { plateau: .Some(0) }, Options { max_findings: 0 },
+            Options { executions: 100001 }, Options { max_shrinks: 10001 },
+            Options { seed: .Number { value: 9007199254740992 } },
+        ]
+        for options in bad { assert (try run(.Int {}, options)) is .Err(e) && e.reason == .Configuration }
+        assert (try run(integer(45, 2))) is .Err(e) && e.reason == .Configuration
+        assert (try run(.Tuple { members: [] })) is .Err(e) && e.reason == .Configuration
+    }
+}
+
+test "discarded lower-bound candidates spend shrink budget without consuming a replay index" {
+    let domain = Arbitrary.Int { bounds: Bounds { minimum: .Some(5) } }
+    let options = Options { seed: .Number { value: 57 }, executions: 80, max_shrinks: 1 }
+    provide { Arithmetic(7) } {
+        let first = run(domain, options)?
+        assert first is .Falsified { findings, .. } &&
+            findings[0].input.as_i64() == .Some(13) && findings[0].shrinks == 0
+        options.max_shrinks = 2
+        let second = run(domain, options)?
+        let .Falsified { findings, .. } = second else { assert false; return }
+        let token = findings[0].replay.clone() ?? ""
+        assert findings[0].input.as_i64() == .Some(7) && findings[0].shrinks == 1
+        assert decode_replay(token) is .Some(decoded) && decoded.path == [0u64]
+        let replayed = run(domain, Options { replay: .Some(move token) })?
+        assert replayed is .Falsified { findings: again, .. } && again[0].input.as_i64() == .Some(7)
+    }
+}
