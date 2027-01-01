@@ -10,6 +10,8 @@ The Blood package `ci.chain` has no host capabilities. A host owns identity chec
 
 [Executable cases](src/heads_tests.blood) cover replay, stale frames, proof rejection, leapfrogging, rollback and blocking. Separate modules implement [cache triage](src/cache.blood) and [repair decisions](REPAIR.md). The host must persist its state and coordinate those modules. This package cannot authenticate a remote service, publish Git refs, or decide that a locally selected subset satisfies the full build.
 
+See the [lifecycle tests](LIFECYCLE.md) for promotion, lease recovery, cache quarantine and the limits on omitting work.
+
 ## Derive a decision
 
 1. Decode a `graph.Inspection`, then call [`obligations.freeze`](src/obligations.blood) with its parent obligations. Keep the result even when the condition is unknown. An unproved removal remains a blocker. A negative condition needs an explicit witness before it can discharge work.

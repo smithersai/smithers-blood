@@ -1,0 +1,149 @@
+namespace ci.chain.derive;
+
+priv fn lifecycle_signal(source: ci.chain.cache.Source, oid: str, catastrophic: bool)
+    -> ci.chain.cache.CacheSignalEvent fails { ci.chain.EncodingError } {
+    if catastrophic {
+        return .Catastrophic(ci.chain.cache.Incident {
+            severity: .Catastrophic, kind: .FalseHitSoundnessBreak, source, decision_id: "dec", epoch: 0,
+            oid: oid.clone(), target: "app", cause_fingerprint: "poison",
+            quarantined_keys: [ci.chain.canonical_digest("poisoned key")?], detail: "cold check disagreed",
+        })
+    }
+    .Efficiency(ci.chain.cache.Signal {
+        severity: .NonCatastrophic, source, decision_id: "dec", epoch: 0, oid: oid.clone(),
+        kind: if source == .StrictBazel { .RecurringBenignMiss } else { .ClassifierOverExecution },
+        target: "app", cause_fingerprint: "poison", not_reused_reason: .Some("version stamp"), detail: "intentional",
+    })
+}
+
+// Answer the exact recurrence request, including the scope digest. The
+// model's inherent bit chooses a reply, never the resulting silence.
+priv fn lifecycle_judge(step: ci.chain.core.Transition, inherent: bool)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError, std.json.Bad } {
+    for request in step.requests {
+        if request.demand is .JudgeBenignRecurrence { fingerprint, scope_digest, .. } {
+            let result = ci.chain.core.JudgeReply {
+                judgment: if inherent { .Inherent } else { .Actionable },
+                rationale: ci.chain.graph.Nullable { value: if inherent { .Some("intentional version stamp") } else { .None } },
+                model_digest: ci.chain.graph.Nullable {
+                    value: if inherent { .Some(ci.chain.canonical_digest("model")?) } else { .None },
+                },
+            }
+            let reply = ci.chain.evidence.answer(request.key, scope_digest, "host", lifecycle_value(result)?)?
+            let judged = ci.chain.cache_triage.recurrence_judged(step.state, fingerprint, reply)?
+            if !inherent { assert judged.facts == ["pending:$fingerprint:actionable"] }
+            return move judged
+        }
+    }
+    fail ci.chain.EncodingError.Invalid
+}
+
+priv fn lifecycle_silenced(recurring: ci.chain.core.State, source: ci.chain.cache.Source)
+    -> ci.chain.core.State fails { ci.chain.EncodingError, std.json.Bad } {
+    let second = ci.chain.cache_triage.triage(recurring, lifecycle_signal(source, "c2", false)?)?
+    let judged = lifecycle_judge(second, true)?
+    assert judged.state.cache.silences.len() == 1 && judged.state.cache.silences[0].distinct_commits_at_silence == 2
+    move judged.state
+}
+
+// Observe the action mask from real demands, facts, counters and final
+// coverage. In particular, emitting quarantine and denying reuse are two
+// independent observations, as are suppression and continued silence.
+priv fn lifecycle_actions(before: ci.chain.core.State, signal: ci.chain.cache.CacheSignalEvent,
+    source: ci.chain.cache.Source, inherent: bool) -> u64 fails { ci.chain.EncodingError, std.json.Bad } {
+    let step = ci.chain.cache_triage.triage(before, signal)?
+    let mask = 0u64
+    if (step.requests.any { r => r.demand is .QuarantineCache { .. } }) {
+        assert step.requests[0].demand is .QuarantineCache { .. }
+        mask += 1
+    }
+    if (step.facts.any { f => f.starts_with("unsilenced:") }) { mask += 2 }
+    if (step.facts.any { f => f.starts_with("incident:cache_catastrophic") }) { mask += 4 }
+    if (step.facts.any { f => f.starts_with("suppressed:") }) { mask += 8 }
+    if step.state.cache.passive + step.state.cache.catastrophic > before.cache.passive + before.cache.catastrophic {
+        mask += 16
+    }
+    if (step.requests.any { r => r.demand is .ProposeCacheFix { .. } }) { mask += 32 }
+    if (step.requests.any { r => r.demand is .JudgeBenignRecurrence { .. } }) {
+        mask += 64
+        step = lifecycle_judge(step, inherent)?
+        if (step.facts.any { f => f.starts_with("silenced:") }) { mask += 128 }
+    }
+    if !step.state.cache.quarantined.contains(ci.chain.canonical_digest("poisoned key")?) { mask += 256 }
+    if (step.state.cache.silences.any { rule =>
+        rule.source == source && ci.chain.classifier.matches_glob(rule.target_pattern, "app")
+    }) { mask += 512 }
+    mask
+}
+
+priv fn lifecycle_cache_rows(fresh: ci.chain.core.State, silence_breaks: bool)
+    -> Vec<u64> fails { ci.chain.EncodingError, std.json.Bad } {
+    let rows: Vec<u64> = []
+    for source in [ci.chain.cache.Source.StrictBazel, ci.chain.cache.Source.Classifier] {
+        let first = ci.chain.cache_triage.triage(fresh, lifecycle_signal(source, "c1", false)?)?
+        let silenced = lifecycle_silenced(first.state, source)?
+        let histories = [fresh.clone(), move first.state, move silenced]
+        // Catastrophic, silenced, recurring, inherent. A silenced line
+        // already includes the recurrence that established its rule.
+        for flags in 0u64..16 {
+            let index = if (flags & 4) != 0 { 2u64 } else if (flags & 2) != 0 { 1u64 } else { 0u64 }
+            let state = histories[index]
+            let catastrophic = (flags & 8) != 0
+            // The mutant routes a covered break down the passive path.
+            if silence_breaks && (state.cache.silences.any { rule =>
+                rule.source == source && ci.chain.classifier.matches_glob(rule.target_pattern, "app") &&
+                    rule.cause_fingerprint == "poison"
+            }) { catastrophic = false }
+            let signal = lifecycle_signal(source, "c3", catastrophic)?
+            rows.push(lifecycle_actions(state, signal, source, (flags & 1) != 0)?)
+        }
+    }
+    move rows
+}
+
+test "P40 CacheTriage compares 32 masks across both sources and detects silencing a catastrophic signal" {
+    let fresh = lifecycle_history(4, true)?
+    assert lifecycle_differences(lifecycle_cachetriage, 32, lifecycle_cache_rows(fresh, false)?) == []
+    let mutant = lifecycle_cache_rows(fresh, true)?
+    assert lifecycle_differences(lifecycle_cachetriage, 32, mutant) == [12, 13, 14, 15, 28, 29, 30, 31]
+}
+
+priv fn lifecycle_measurement(state: ci.chain.core.State, proof: ci.chain.proof.Proof)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError, std.json.Bad } {
+    let .Some(v) = state.verifying else { fail ci.chain.EncodingError.Invalid }
+    let reply = ci.chain.evidence.answer(v.key, v.subject, "host", lifecycle_value(proof)?)?
+    reduce(state, .Observed { reply: move reply })?
+}
+
+test "P40 catastrophe lifts the silence before a cold probe and only fresh evidence repairs the captured tip" {
+    let source = ci.chain.cache.Source.StrictBazel
+    let fresh = lifecycle_history(4, true)?
+    let first = ci.chain.cache_triage.triage(fresh, lifecycle_signal(source, "c1", false)?)?
+    let line = lifecycle_anchor(lifecycle_silenced(first.state, source)?, 1)?
+    let poisoned = ci.chain.canonical_digest("poisoned key")?
+    let signal = ci.chain.cache.encode_signal(lifecycle_signal(source, "c3", true)?)
+    let lookup = ci.chain.core.CacheLookupRecord {
+        lineage: line.lineage.clone(), epoch: line.epoch, oid: "c3", decision_id: "dec", source,
+        obligation: line.obligations[0].id.clone(), target: "app", key_class: "action",
+        input_fingerprint: ci.chain.canonical_digest("in")?, expected_reuse: true, actual_outcome: .Hit,
+        not_reused_reason: .None, witness_digest: ci.chain.canonical_digest("w")?, attempt: "a1",
+        signal: .Some(std.json.decode<std.json.Value>(signal)?),
+    }
+    let opened = reduce(line, .CacheLookupRecorded { lookup: move lookup })?
+    assert opened.state.cache.silences.is_empty() && opened.state.cache.quarantined == [poisoned.clone()]
+    assert opened.state.incident is .Some(incident) && incident.trigger == .CacheCatastrophic && incident.captured == "c3"
+    assert opened.requests.len() == 2 && opened.requests[0].demand is .QuarantineCache { keys, .. } && keys == [poisoned.clone()]
+    let probe = opened.requests[1]
+    let .Probe { bracket, .. } = probe.demand else { fail ci.chain.EncodingError.Invalid }
+    let passed = ci.chain.core.ProbeReply { outcome: .Pass, fingerprint: ci.chain.graph.Nullable { value: .None } }
+    let answer = ci.chain.evidence.answer(probe.key, bracket, "host", lifecycle_value(passed)?)?
+    let cold = reduce(opened.state, .Observed { reply: move answer })?
+    assert cold.facts == ["reverify:c3"] && cold.state.epoch == line.epoch + 1
+    assert cold.requests.len() == 1 && cold.requests[0].demand is .Measure { fresh: true, .. }
+    let rejected = lifecycle_measurement(cold.state, lifecycle_reuse(cold.state, 3)?)?
+    assert rejected.facts.contains("conflict:reverify") && rejected.state.safe_head == line.safe_head
+    let repaired = lifecycle_measurement(cold.state, lifecycle_proof(cold.state, 3)?)?
+    assert repaired.facts == ["repaired_same_oid:c3", "promoted:c3"]
+    assert repaired.state.safe_head is .Some(head) && head.oid == "c3" && head.epoch == line.epoch + 1
+    assert repaired.state.incident.is_none() && repaired.state.cache.quarantined == [poisoned]
+}

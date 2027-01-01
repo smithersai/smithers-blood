@@ -1,0 +1,426 @@
+namespace ci.chain.derive;
+
+priv fn lifecycle_queue() -> ci.chain.core.State fails { ci.chain.EncodingError, std.json.Bad } {
+    let base = lifecycle_anchor(lifecycle_history(5)?, 0)?
+    let opening = reduce(base, .Diverged {
+        base: "c0", proposed: "c4", predicate: ci.chain.canonical_digest("q")?,
+        trigger: .Queue, withdrawn: .Some(["c2"]),
+    })?
+    assert opening.state.incident is .Some(i) && i.phase == .AwaitingLock && i.intent.is_some()
+    move opening.state
+}
+
+priv fn lifecycle_capture(state: ci.chain.core.State, owner: str = "writerA")
+    -> ci.chain.core.Lock fails { ci.chain.EncodingError } {
+    let .Some(incident) = state.incident else { fail ci.chain.EncodingError.Invalid }
+    let .Some(tip) = state.unsafe_head else { fail ci.chain.EncodingError.Invalid }
+    let base_proof: Option<str> = if state.safe_head is .Some(safe) { .Some(safe.proof.clone()) } else { .None }
+    let fence = state.last_fence + 1
+    ci.chain.core.Lock {
+        id: if owner == "writerA" { "L$fence" } else { "B$fence" }, owner: owner.clone(), fence,
+        expected: tip.clone(), epoch: state.epoch, base_proof: move base_proof, generation: state.generation,
+        lease: "lease", incident: incident.id.clone(),
+    }
+}
+
+// Replay the survivors above a single queue withdrawal, preserving the
+// original order and binding the replacement parent chain.
+priv fn lifecycle_replacement(state: ci.chain.core.State, fence: u64)
+    -> ci.chain.core.CoreEvent fails { ci.chain.EncodingError } {
+    let .Some(incident) = state.incident else { fail ci.chain.EncodingError.Invalid }
+    let .Some(intent) = incident.intent else { fail ci.chain.EncodingError.Invalid }
+    let dropped = ci.chain.reconcile.drops_of(incident)
+    assert dropped.len() == 1
+    let index = ci.chain.commit.spine_index(state, dropped[0])
+    if index < 1 { fail ci.chain.EncodingError.Invalid }
+    let parent = state.spine[index.to_u64() - 1].oid.clone()
+    let survivors: Vec<ci.chain.classifier.Commit> = []
+    for i in (index.to_u64() + 1)..state.spine.len() {
+        let entry = state.spine[i]
+        let oid = entry.oid
+        let tree = entry.tree
+        survivors.push(ci.chain.classifier.Commit {
+            oid: "${oid}r", tree: "${tree}r", order: entry.order, parents: [move parent],
+            diff: .Some(ci.chain.canonical_digest(("diff", oid.clone()))?),
+        })
+        parent = "${oid}r"
+    }
+    .Replaced {
+        fence, intent: intent.clone(), receipt: ci.chain.canonical_digest(("receipt", intent.clone()))?,
+        survivors: move survivors, dropped: move dropped,
+    }
+}
+
+priv fn lifecycle_published(step: ci.chain.core.Transition) -> u64 {
+    if (step.facts.any { fact => fact.starts_with("replaced:") }) { 1 } else { 0 }
+}
+
+priv fn lifecycle_publications(queued: ci.chain.core.State, forget_outbox: bool)
+    -> Vec<u64> fails { ci.chain.EncodingError } {
+    let rows: Vec<u64> = []
+    let .Some(incident) = queued.incident else { fail ci.chain.EncodingError.Invalid }
+    let .Some(intent) = incident.intent else { fail ci.chain.EncodingError.Invalid }
+    // holder, live, generation, current fence, prior publication.
+    for flags in 0u64..32 {
+        let state = queued.clone()
+        if (flags & 1) != 0 { state.replaced = [intent.clone()] }
+        let lock = lifecycle_capture(state)?
+        if (flags & 16) == 0 { lock.incident = ci.chain.canonical_digest("another holder")? }
+        if (flags & 4) == 0 { lock.generation -= 1 }
+        let step = reduce(state, .Lease { op: .Acquired, lock: lock.clone() })?
+        if (flags & 8) == 0 && step.state.head_lock is .Some(active) {
+            step = reduce(step.state, .Lease { op: .Lost, lock: active.clone() })?
+        }
+        let fence = if step.state.head_lock is .Some(active) { active.fence } else { lock.fence }
+        if (flags & 2) == 0 { fence -= 1 }
+        let replace = lifecycle_replacement(step.state, fence)?
+        // The mutant alone forgets prior publication at delivery time.
+        if forget_outbox { step.state.replaced.clear() }
+        rows.push(lifecycle_published(reduce(step.state, replace)?))
+    }
+    // Capture once, then move away and back to the same tip. Even moves
+    // distinguish a generation check from an oid-only comparison.
+    let captured = lifecycle_capture(queued)?
+    let state = queued.clone()
+    for moves in 0u64..4 {
+        if moves > 0 {
+            let tip = if moves % 2 == 1 { "c3" } else { "c4" }
+            state = ci.chain.heads.advance_unsafe(state, tip)?
+        }
+        let step = reduce(state, .Lease { op: .Acquired, lock: captured.clone() })?
+        if moves == 2 { assert step.facts == ["stale_lease:generation"] }
+        let replace = lifecycle_replacement(step.state, captured.fence)?
+        rows.push(lifecycle_published(reduce(step.state, replace)?))
+    }
+    move rows
+}
+
+test "P40 Lock compares 32 authority rows and four captured generations and detects missing outbox dedupe" {
+    let queued = lifecycle_queue()?
+    assert lifecycle_differences(lifecycle_lock, 36, lifecycle_publications(queued, false)?) == []
+    assert lifecycle_differences(lifecycle_lock, 36, lifecycle_publications(queued, true)?) == [31]
+}
+
+test "P40 a lost lease, second writer, duplicate delivery and restored snapshot publish the intent only once" {
+    let queued = lifecycle_queue()?
+    let a = lifecycle_capture(queued)?
+    let first = reduce(queued, .Lease { op: .Acquired, lock: a.clone() })?
+    let stale = lifecycle_replacement(first.state, a.fence)?
+    let lost = reduce(first.state, .Lease { op: .Lost, lock: a.clone() })?
+    assert lost.facts == ["lease_lost"] && lost.state.head_lock.is_none()
+    assert reduce(lost.state, .Lease { op: .Acquired, lock: a.clone() })?.facts == ["stale_lease:fence"]
+    let b = lifecycle_capture(lost.state, "writerB")?
+    let second = reduce(lost.state, .Lease { op: .Acquired, lock: b.clone() })?
+    assert b.fence > a.fence && second.state.head_lock == .Some(b.clone())
+    assert reduce(second.state, stale)?.facts == ["stale_replace:fence"]
+    assert reduce(second.state, .Lease { op: .Released, lock: a.clone() })?.state.head_lock == second.state.head_lock
+    let event = lifecycle_replacement(second.state, b.fence)?
+    let applied = reduce(second.state, event)?
+    assert lifecycle_published(applied) == 1 && applied.state.replaced.len() == 1
+    assert applied.state.epoch == queued.epoch + 1 && applied.state.generation == queued.generation + 1
+    let restored = move second.state
+    restored.replaced = applied.state.replaced.clone()
+    for state in [move restored, applied.state.clone()] {
+        let duplicate = reduce(state, event)?
+        assert lifecycle_published(duplicate) == 0 && duplicate.requests.is_empty()
+        assert ci.chain.core.state_digest(duplicate.state)? == ci.chain.core.state_digest(state)?
+    }
+    let released = reduce(applied.state, .Lease { op: .Released, lock: move b })?
+    assert released.state.incident.is_none() && released.state.head_lock.is_none()
+    assert released.state.held.len() == 2 && released.state.held[0].oid == "c3r" && released.state.held[1].oid == "c4r"
+}
+
+// Invariants.test.ts RANDOM walks. A crash rolls back one delivery, while
+// the durable set of replaced intents survives. Only accepted deliveries
+// consume the lease and duplicate budgets.
+priv enum LifecycleDelivery {
+    Promote { proof: ci.chain.proof.Proof },
+    Event { event: ci.chain.core.CoreEvent },
+}
+
+priv struct LifecycleWalk {
+    state: ci.chain.core.State,
+    before: Option<ci.chain.core.State> = .None,
+    last: Option<LifecycleDelivery> = .None,
+    writer_a: Option<ci.chain.core.Lock> = .None,
+    commits: u64 = 0, traps: u64 = 0, fences: u64 = 0, moves: u64 = 0, acquires: u64 = 0,
+    crashed: bool = false, duplicated: bool = false, steps: u64 = 0,
+}
+
+priv fn lifecycle_position(state: ci.chain.core.State) -> i64 {
+    if state.safe_head is .Some(safe) { ci.chain.commit.spine_index(state, safe.oid) } else { -1 }
+}
+
+// Check the model's predicates independently of proof.denials. A failed
+// promotion cannot change the anchor or publish any proof record.
+priv fn lifecycle_offer(state: ci.chain.core.State, proof: ci.chain.proof.Proof)
+    -> Option<ci.chain.core.State> fails { ci.chain.EncodingError } {
+    let result = ci.chain.heads.promote(state, proof)?
+    if !result.refused.is_empty() {
+        assert result.state.safe_head == state.safe_head && result.state.proofs == state.proofs
+        return .None
+    }
+    let index = ci.chain.commit.spine_index(state, proof.subject.oid)
+    assert index >= 0 && index >= lifecycle_position(state)
+    assert proof.subject.epoch == state.epoch && state.open_traps.is_empty()
+    assert state.head_lock.is_none() && state.incident.is_none()
+    let ids: Vec<str> = []
+    for item in state.spine[index.to_u64()].obligations {
+        if !(item.condition == .No && item.condition_proof.value.is_some()) { ids.push(item.id.clone()) }
+    }
+    assert !ids.is_empty() && proof.required.len() == ids.len() && (ids.all { id => proof.required.contains(id) })
+    assert !proof.fresh || (proof.rows.all { row => row.status == .PassedFresh })
+    assert result.state.safe_head is .Some(safe) && safe.oid == proof.subject.oid && safe.proof == proof.id
+    .Some(move result.state)
+}
+
+priv fn lifecycle_event(state: ci.chain.core.State, event: ci.chain.core.CoreEvent)
+    -> Option<ci.chain.core.State> fails { ci.chain.EncodingError } {
+    let result = reduce(state, event)?
+    let post = result.state
+    assert post.anchors.len() == state.anchors.len()
+    assert post.epoch >= state.epoch && post.last_fence >= state.last_fence
+    assert post.safe_head.is_none() || lifecycle_position(post) >= 0
+    assert ci.chain.sorted_unique(post.replaced).len() == post.replaced.len()
+    if (result.facts.any { f => f.starts_with("locked:") }) {
+        let .Lease { op: .Acquired, lock } = event else { fail ci.chain.EncodingError.Invalid }
+        assert state.head_lock.is_none() && lock.generation == state.generation && lock.epoch == state.epoch
+        assert state.unsafe_head == .Some(lock.expected.clone()) && lock.fence == state.last_fence + 1
+    }
+    if lifecycle_published(result) != 0 {
+        let .Replaced { fence, intent, .. } = event else { fail ci.chain.EncodingError.Invalid }
+        assert state.head_lock is .Some(lock) && lock.fence == fence
+        assert !state.replaced.contains(intent) && post.replaced.len() == state.replaced.len() + 1
+        assert post.replaced.contains(intent)
+    }
+    // Every state-changing event in this alphabet modifies the incident
+    // or its lease. Refused deliveries leave the crash snapshot intact.
+    if post.incident == state.incident && post.head_lock == state.head_lock {
+        assert post.replaced == state.replaced && result.requests.is_empty()
+        return .None
+    }
+    .Some(move result.state)
+}
+
+priv fn lifecycle_send(mut walk: LifecycleWalk, move delivery: LifecycleDelivery) -> bool fails { ci.chain.EncodingError } {
+    let result = match delivery {
+        .Promote { proof } => lifecycle_offer(walk.state, proof)?,
+        .Event { event } => lifecycle_event(walk.state, event)?,
+    }
+    let .Some(next) = result else { return false }
+    walk.steps += 1
+    if !walk.crashed { walk.before = .Some(walk.state.clone()) }
+    if !walk.duplicated { walk.last = .Some(move delivery) }
+    walk.state = next.clone()
+    if walk.state.incident.is_none() { walk.writer_a = .None }
+    if walk.writer_a.is_none() && walk.state.incident is .Some(incident) && incident.phase == .AwaitingLock {
+        walk.writer_a = .Some(lifecycle_capture(walk.state)?)
+    }
+    true
+}
+
+priv fn lifecycle_arrival(mut walk: LifecycleWalk) fails { ci.chain.EncodingError, std.json.Bad } {
+    let held = ci.chain.reconcile.next_held(walk.state)
+    let commit = if held is .Some(arrival) {
+        let item = arrival.clone()
+        if item.parents.is_empty() || ci.chain.commit.spine_index(walk.state, item.parents[0]) < 0 {
+            let .Some(cursor) = walk.state.cursor else { fail ci.chain.EncodingError.Invalid }
+            item.parents = [cursor.clone()]
+        }
+        move item
+    } else {
+        if walk.state.incident.is_some() || walk.state.head_lock.is_some() || walk.commits >= 4 { return }
+        let fresh = lifecycle_commit(walk.state, walk.commits)?
+        walk.commits += 1
+        move fresh
+    }
+    walk.steps += 1
+    if lifecycle_fold(walk.state, commit, false)? is .Some(next) { walk.state = next.clone() }
+    else if held.is_some() { walk.state = ci.chain.reconcile.dispose_held(walk.state, commit.oid) }
+}
+
+priv fn lifecycle_draw(mut walk: LifecycleWalk, name: str) fails { ci.chain.EncodingError, std.json.Bad } {
+    match name {
+        "derive" => lifecycle_arrival(mut walk)?,
+        "trap" => {
+            if walk.traps >= 2 || walk.state.incident.is_some() { return }
+            let number = walk.traps
+            walk.state.open_traps.push("trap$number")
+            walk.traps += 1
+            walk.steps += 1
+        },
+        "fence" => {
+            if walk.fences >= 2 || walk.state.incident.is_some() { return }
+            walk.state.epoch += 1
+            walk.state.generation += 1
+            walk.state.open_traps.clear()
+            walk.fences += 1
+            walk.steps += 1
+        },
+        "crash" => {
+            if walk.crashed { return }
+            let .Some(before) = walk.before else { return }
+            let restored = before.clone()
+            for intent in walk.state.replaced {
+                if !restored.replaced.contains(intent) { restored.replaced.push(intent.clone()) }
+            }
+            walk.state = move restored
+            walk.before = .None
+            walk.last = .None
+            if walk.state.incident.is_none() { walk.writer_a = .None }
+            walk.crashed = true
+            walk.steps += 1
+        },
+        "duplicate" => {
+            if walk.duplicated { return }
+            let .Some(prior) = walk.last else { return }
+            let copy = prior.clone()
+            if lifecycle_send(mut walk, move copy)? { walk.duplicated = true; walk.last = .None }
+        },
+        _ => {
+            let .Some(tip) = walk.state.unsafe_head else { return }
+            let index = ci.chain.commit.spine_index(walk.state, tip)
+            if index < 0 { return }
+            let delivery = lifecycle_delivery(walk, name, index.to_u64())?
+            if delivery is .Some(item) {
+                let changed = lifecycle_send(mut walk, item.clone())?
+                if changed && (name == "acquire_a" || name == "acquire_b") { walk.acquires += 1 }
+            } else if name == "move" && walk.moves < 2 &&
+                walk.state.incident is .Some(incident) && incident.phase == .AwaitingLock {
+                let end = walk.state.spine.len() - 1
+                let to = if index.to_u64() == end { end - 1 } else { end }
+                walk.state = ci.chain.heads.advance_unsafe(walk.state, walk.state.spine[to].oid)?
+                walk.moves += 1
+                walk.steps += 1
+            }
+        },
+    }
+}
+
+priv fn lifecycle_delivery(walk: LifecycleWalk, name: str, tip: u64)
+    -> Option<LifecycleDelivery> fails { ci.chain.EncodingError, std.json.Bad } {
+    let state = walk.state
+    let oid = state.spine[tip].oid
+    if name.starts_with("prove") {
+        if name == "prove_reused_cold" && state.safe_head.is_none() { return .None }
+        let proof = if name == "prove_reused_cold" { lifecycle_reuse(state, tip)? } else { lifecycle_proof(state, tip)? }
+        if name == "prove_stale_epoch" { proof.subject.epoch = state.epoch + 1 }
+        if name == "prove_missing_label" { proof.required.drop_front(1) }
+        proof.id = ci.chain.proof.proof_id(proof)?
+        return .Some(.Promote { proof: move proof })
+    }
+    let event: ci.chain.core.CoreEvent = match name {
+        "queue" => {
+            if state.incident.is_some() || state.spine.len() < 3 { return .None }
+            let position = lifecycle_position(state)
+            let from = if position < 0 { 0u64 } else { position.to_u64() }
+            if from + 1 >= tip { return .None }
+            .Diverged { base: state.spine[from].oid.clone(), proposed: oid.clone(), predicate: ci.chain.canonical_digest("queue")?,
+                trigger: .Queue, withdrawn: .Some([state.spine[from + 1].oid.clone()]) }
+        },
+        "acquire_a" | "acquire_b" => {
+            if walk.acquires >= 2 || state.incident.is_none() { return .None }
+            let lock = if name == "acquire_a" {
+                let .Some(captured) = walk.writer_a else { return .None }
+                captured.clone()
+            } else { lifecycle_capture(state, "writerB")? }
+            .Lease { op: .Acquired, lock: move lock }
+        },
+        "lose" | "release" => {
+            let .Some(lock) = state.head_lock else { return .None }
+            .Lease { op: if name == "lose" { .Lost } else { .Released }, lock: lock.clone() }
+        },
+        "replace" => {
+            let .Some(lock) = state.head_lock else { return .None }
+            if !(state.incident is .Some(i) && i.phase == .Locked) { return .None }
+            lifecycle_replacement(state, lock.fence)?
+        },
+        "conflict" => {
+            let .Some(key) = ci.chain.reconcile.replace_key(state)? else { return .None }
+            let .Some(i) = state.incident else { return .None }
+            let conflict = ci.chain.core.ReplaceConflict { conflict: [oid.clone()] }
+            .Observed { reply: ci.chain.evidence.answer(key, i.id, "host", lifecycle_value(conflict)?)? }
+        },
+        _ => return .None,
+    }
+    .Some(.Event { event: move event })
+}
+
+// Mulberry32, Invariants.test.ts event order. Blood seeds 0..7 correspond
+// to TS traces 1..8. Use --seeds 0:64 for a larger deterministic sample.
+priv fn lifecycle_walk(seed: u64) -> (str, u64) fails { ci.chain.EncodingError, std.json.Bad } {
+    let names = ["derive", "prove", "prove_stale_epoch", "prove_missing_label", "prove_reused_cold",
+        "trap", "fence", "queue", "acquire_a", "acquire_b", "lose", "replace", "conflict", "release",
+        "move", "crash", "duplicate"]
+    let walk = LifecycleWalk { state: lifecycle_history(0)? }
+    let random = (seed & 0xffffffff) + 1
+    let enabled = ""
+    let lost = false
+    let witnesses = 0u64
+    for i in 0u64..100 {
+        random = (random + 0x6d2b79f5) & 0xffffffff
+        let a = ((random ^ (random >> 15)) * (1 | random)) & 0xffffffff
+        let b = ((a ^ (a >> 7)) * (61 | a)) & 0xffffffff
+        let c = ((a + b) ^ a) & 0xffffffff
+        let pick = ((c ^ (c >> 14)) * names.len()) >> 32
+        let name = names[pick]
+        let before = walk.steps
+        lifecycle_draw(mut walk, name)?
+        if before == walk.steps { continue }
+        if !enabled.is_empty() { enabled.push(" ") }
+        enabled.push("$i")
+        if name == "prove" { witnesses = witnesses | 1 }
+        if name == "trap" {
+            if walk.state.unsafe_head is .Some(tip) {
+                let at = ci.chain.commit.spine_index(walk.state, tip)
+                assert at >= 0 && lifecycle_offer(walk.state, lifecycle_proof(walk.state, at.to_u64())?)?.is_none()
+            }
+            witnesses = witnesses | 2
+        }
+        if name == "lose" && walk.state.incident is .Some(incident) && incident.phase == .AwaitingLock { lost = true }
+        if lost && name == "replace" { witnesses = witnesses | 4 }
+        if name == "conflict" {
+            assert walk.state.incident is .Some(blocked) && blocked.phase == .Blocked
+            witnesses = witnesses | 8
+        }
+    }
+    if walk.state.safe_head.is_some() && walk.state.incident.is_none() { witnesses = witnesses | 16 }
+    // One fence (modeled as answered traps) and a valid proof suffice
+    // whenever there is an idle tip strictly beyond the safe head.
+    if walk.state.incident.is_none() && walk.state.head_lock.is_none() && walk.state.unsafe_head is .Some(tip) {
+        let target = ci.chain.commit.spine_index(walk.state, tip)
+        if target > lifecycle_position(walk.state) {
+            if !walk.state.open_traps.is_empty() {
+                walk.state.epoch += 1
+                walk.state.generation += 1
+                walk.state.open_traps.clear()
+            }
+            let proof = lifecycle_proof(walk.state, target.to_u64())?
+            assert lifecycle_offer(walk.state, proof)?.is_some()
+        }
+    }
+    (move enabled, witnesses)
+}
+
+// Enabled draw offsets from P40 stepOf(real, ..., RANDOM), using the
+// ab9230be5 TypeScript reducer. Witness bits in WITNESSES order are
+// promotion, trap, expired lock recovery, failed rebase, settlement.
+test "P40 seeded 100-draw schedules preserve promotion, publication and recovery invariants" (seed: u64) {
+    let expected = [
+        ("1 13 17 18 22 26 39 47 57 62 63 77", 19u64),
+        ("1 7 17 19 21 24 25 31 32 35 49 54 58 60 70", 3u64),
+        ("1 3 16 23 25 26 31 33 34 42 43 64", 19u64),
+        ("1 11 22 29 35 38 45 50 53 64 69 88 89", 19u64),
+        ("13 15 21 31 32 35 49 59 64 69 81", 19u64),
+        ("1 5 6 7 11 12 13 14 17 26 46 49 51 52 55", 3u64),
+        ("0 1 5 15 18 29 37 41 42 50 59", 19u64),
+        ("2 19 24 26 28 45 46 47 51 53 64 77 79 84 91", 10u64),
+    ]
+    let actual = lifecycle_walk(seed)?
+    if seed < expected.len() { assert actual == expected[seed] }
+}
+
+test "P40 reference trace 63 recovers a lost lease before publishing the replacement" {
+    let actual = lifecycle_walk(62)?
+    assert actual == ("3 4 10 11 12 14 16 17 27 30 32 36 40 45 49 52 60 82 83 84 92", 6u64)
+}
