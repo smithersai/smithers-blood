@@ -1,0 +1,165 @@
+namespace smithers.eval_swebench;
+
+// These known test strings stand in for independently supplied pins.
+priv fn policy(before: str, after: str) -> Policy {
+    Policy {
+        baseline: Pin { subject: "old", sha256: smithers.crypto.digest_sync(before) },
+        rerun: Pin { subject: "new", sha256: smithers.crypto.digest_sync(after) },
+        population: ["alpha", "beta"], targets: Targets { resolved: 1 },
+    }
+}
+
+priv fn initial() -> str { "${header("old")}${grade("beta", "empty patch")}${grade("alpha")}" }
+
+priv fn final_rows() -> str { "${grade("alpha")}${grade("beta")}" }
+
+priv fn review(after: str) -> Assessment fails { Error } {
+    let before = initial()
+    assess(policy(before, after), read_ledger(before)?, read_ledger(after)?)?
+}
+
+test "independent population pins block a short baseline from defining a smaller successful experiment" {
+    let after = "${header("new")}${final_rows()}"
+    let short = "${header("old")}${grade("alpha")}"
+    let result = assess(policy(short, after), read_ledger(short)?, read_ledger(after)?)?
+    assert result.comparison.criteria.complete && result.comparison.criteria.resolved.answer() == .Met
+    assert result.decision == .Refused && result.issues.len() == 1 && result.issues[0].reason == .IncompleteBaseline
+    assert result.issues[0].side == .Baseline && result.issues[0].id == .Some("beta")
+    let extra = review("$after${row("extra", "pulled")}")?
+    assert extra.decision == .Refused && extra.issues[0].reason == .UnexpectedInstance
+}
+
+test "unmodified evidence permits a review and an invisible byte change invalidates the pin" {
+    let before = initial()
+    let after = "${header("new")}${final_rows()}"
+    let declared = policy(before, after)
+    let result = assess(declared, read_ledger(before)?, read_ledger(after)?)?
+    assert result.decision == .Met && result.issues.is_empty() && result.comparison.gained[0] == "beta"
+    assert result.policy_sha256 == declared.identity()?
+    let changed = assess(declared, read_ledger(before)?, read_ledger("$after\n")?)?
+    assert changed.decision == .Refused && changed.issues[0].reason == .BytesMismatch
+    assert changed.issues[0].side == .Rerun && changed.policy_sha256 == result.policy_sha256
+    assert changed.rerun.sha256 != result.rerun.sha256
+}
+
+test "one subject per session and before every instance, with damage reported even when grades look complete" {
+    let rows = final_rows()
+    let start = header("new")
+    for (source, reason) in [
+        (rows.clone(), Reason.MissingSubject),
+        ("$rows$start", .MissingSubject),
+        ("$start${header("different")}$rows", .SubjectMismatch),
+        ("$start!broken\n$rows", .DamagedLedger),
+        ("$start$rows{", .DamagedLedger),
+    ] {
+        let result = review(source)?
+        assert result.comparison.criteria.complete && result.decision == .Refused
+        assert (result.issues.any { issue => issue.reason == reason })
+    }
+}
+
+test "an instance stamp that contradicts its session cannot be hidden by the next successful grade" {
+    let pulled = row("alpha", "pulled", r#","subject":"different""#)
+    let result = review("${header("new")}$pulled${final_rows()}")?
+    assert result.decision == .Refused && result.issues[0].reason == .SubjectMismatch
+}
+
+test "unfinished, unknown, failed and ineligible outcomes stay distinct" {
+    let start = header("new")
+    let pending = review("$start${grade("alpha")}")?
+    assert pending.decision == .Pending && pending.issues[0].reason == .AwaitingGrade
+    let lost = review("$start${grade("alpha", "empty patch")}")?
+    assert lost.decision == .Failed && !lost.comparison.criteria.complete
+    let unknown = review("$start${grade("alpha", "resolved", "null")}${grade("beta")}")?
+    assert unknown.decision == .Unknown && unknown.issues[0].reason == .UnknownCost
+    let fault = review("$start${grade("alpha", "eval error")}${grade("beta")}")?
+    assert fault.decision == .Refused && fault.issues[0].reason == .EvaluatorError
+    let invalid = review("$start${grade("alpha", "unknown")}${grade("beta")}")?
+    assert invalid.decision == .Refused && invalid.issues[0].reason == .InvalidGrade
+}
+
+test "zero defaults in diagnostic reports never certify missing time or frame counters" {
+    let unmeasured = row("alpha", "graded", r#","cost":{"usd":0},"verdict":"resolved""#)
+    let result = review("${header("new")}$unmeasured${grade("beta")}")?
+    assert result.decision == .Unknown && result.issues.len() == 2
+    assert result.issues[0].reason == .MissingFrames && result.issues[1].reason == .MissingWall
+    assert result.comparison.criteria.per_instance_frames.answer() == .Met
+    assert result.comparison.criteria.wall_minutes.answer() == .Met
+}
+
+test "overwriting the latest measurements or inheriting a previous grade cannot authorize stale results" {
+    let start = "${header("new")}${final_rows()}"
+    for row_tail in [
+        "${row("alpha", "ran", r#","cost":{"usd":0,"frames":1}"#)}${row("alpha", "cleaned")}",
+        row("alpha", "cleaned", r#","cost":{"usd":0,"frames":1}"#),
+        row("alpha", "cleaned", r#","wallSeconds":0"#),
+        row("alpha", "graded"),
+    ] {
+        let result = review("$start$row_tail")?
+        assert result.comparison.criteria.complete && result.decision == .Refused
+        assert result.issues[0].reason == .AmbiguousAttempt
+    }
+    let clean = review("$start${row("alpha", "cleaned")}")?
+    assert clean.decision == .Met
+}
+
+test "policy binding canonicalizes declaration order and includes the threshold and exclusion reason" {
+    let before = initial()
+    let after = "${header("new")}${final_rows()}"
+    let plan = policy(before, after)
+    let expected = plan.identity()?
+    plan.population = ["beta", "alpha"]
+    assert plan.identity()? == expected
+    plan.targets.instance_frames = 17
+    assert plan.identity()? != expected
+    plan.exclusions = [omitted("beta")]
+    let with_policy = plan.identity()?
+    plan.exclusions[0].cause = "different"
+    assert plan.identity()? != with_policy
+    plan.exclusions.push(omitted("beta"))
+    assert (try plan.identity()) is .Err(Error { code: .InvalidPolicy, .. })
+    plan.exclusions = [omitted("outside")]
+    assert (try plan.identity()) is .Err(_)
+    plan.exclusions = [omitted("alpha"), omitted("beta")]
+    assert (try plan.identity()) is .Err(_)
+    plan.exclusions = []
+    plan.population = ["alpha", "alpha"]
+    assert (try plan.identity()) is .Err(_)
+    plan.population = []
+    assert (try plan.identity()) is .Err(_)
+    plan.population = ["alpha", "beta"]
+    plan.rerun.sha256 = "unbound"
+    assert (try plan.identity()) is .Err(_)
+}
+
+test "excluded failures still require the declared population and are disclosed in raw totals" {
+    let before = initial()
+    let after = "${header("new")}${grade("alpha")}${grade("beta", "eval error", "null")}"
+    let declared = policy(before, after)
+    declared.exclusions = [omitted("beta")]
+    let result = assess(declared, read_ledger(before)?, read_ledger(after)?)?
+    assert result.decision == .Met && result.comparison.excluded[0].id == "beta"
+    assert result.comparison.totals.compared.rerun.usd.is_none() && result.comparison.totals.scored.rerun.usd == .Some(0.5)
+    let short = "${header("new")}${grade("alpha")}"
+    declared.rerun.sha256 = smithers.crypto.digest_sync(short)
+    assert assess(declared, read_ledger(before)?, read_ledger(short)?)?.decision == .Pending
+}
+
+test "receipts replay only against the exact ordered evidence and bound review policy" {
+    let before = initial()
+    let after = "${header("new")}${final_rows()}"
+    let old = read_ledger(before)?
+    let fresh = read_ledger(after)?
+    let declared = policy(before, after)
+    let receipt = std.json.encode(assess(declared, old, fresh)?)
+    assert verify_assessment(declared, old, fresh, receipt)? == .Met
+    let altered = receipt.replace(r#""decision":"met""#, r#""decision":"failed""#)
+    assert receipt != altered && (try verify_assessment(declared, old, fresh, altered)) is .Err(Error { code: .ReceiptMismatch, .. })
+    assert (try verify_assessment(declared, fresh, old, receipt)) is .Err(_)
+    declared.targets.instance_frames = 6
+    assert (try verify_assessment(declared, old, fresh, receipt)) is .Err(_)
+    let failed = std.json.encode(assess(declared, old, fresh)?)
+    assert verify_assessment(declared, old, fresh, failed)? == .Failed
+    let forged = failed.replace(r#""decision":"failed""#, r#""decision":"met""#)
+    assert (try verify_assessment(declared, old, fresh, forged)) is .Err(_)
+}

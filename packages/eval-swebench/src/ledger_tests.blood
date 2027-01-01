@@ -1,0 +1,115 @@
+namespace smithers.eval_swebench;
+
+priv fn header(stamp: str) -> str { "{\"kind\":\"header\",\"subject\":\"$stamp\"}\n" }
+
+priv fn row(id: str, state: str, fields: str = "") -> str {
+    "{\"kind\":\"instance\",\"id\":\"$id\",\"state\":\"$state\"$fields}\n"
+}
+
+priv fn grade(id: str, verdict: str = "resolved", usd: str = "0.5", frames: u64 = 9, wall: u64 = 42) -> str {
+    row(id, "graded", ",\"verdict\":\"$verdict\",\"wallSeconds\":$wall,\"cost\":{\"usd\":$usd,\"frames\":$frames,\"spanMillis\":2500}")
+}
+
+priv fn omitted(id: str) -> Exclusion { Exclusion { id: id.clone(), cause: "synthetic rig failure", reported_in: "fixture" } }
+
+test "a pull resets the surviving state without removing a crashed attempt's cost" {
+    let first = row("x", "ran", r#","cost":{"usd":0.31,"usage":{"inputTokens":7}},"wallSeconds":33"#)
+    let second = row("x", "ran", r#","cost":{"usd":5,"usage":{"inputTokens":99}},"wallSeconds":12"#)
+    let update = row("x", "graded", r#","verdict":"resolved","cost":{"totalUsd":0.27,"usd":7,"frames":4,"usage":{"inputTokens":3,"outputTokens":2}}"#)
+    let cleaned = row("x", "cleaned")
+    let prefix = "$first${row("x", "pulled")}"
+    let interrupted = read_ledger(prefix)?
+    assert interrupted.state("x") is .Some(state) && state.wall_seconds.is_none() && state.verdict.is_none()
+    assert interrupted.spend_by_instance("x") == .Some(0.31)
+    let complete = read_ledger("$prefix$second$update$cleaned")?
+    let attempts = complete.attempts()
+    assert attempts.len() == 2 && attempts[0].cost.usd == .Some(0.31) && attempts[1].cost.usd == .Some(0.27)
+    assert complete.state("x") is .Some(state) && state.is_done() && state.wall_seconds == .Some(12.0)
+    let report = summarise(complete, 1)?
+    assert report.attempts == 2 && report.retried == 1 && report.spent_usd == .Some(0.58)
+    assert report.tokens.input_tokens == 10 && report.tokens.output_tokens == 2
+    assert report.wall_total_seconds == 12.0 && report.graded == 1 && report.resolved == 1
+    let fresh = read_ledger("$prefix$second$update$cleaned${row("x", "pulled")}")?
+    assert fresh.facts_of("x").is_none() && fresh.attempts().len() == 2
+    assert fresh.state("x") is .Some(state) && state.verdict.is_none() && state.cost.frames.is_none()
+}
+
+test "cost precedence, explicit null replacement and legacy grade-only work" {
+    for invalid in ["null", "false", "[]", "{}", r#"{"usd":-1}"#, r#"{"usd":"0.5"}"#,
+        r#"{"unknown":true,"usd":1}"#, r#"{"totalUsd":null,"usd":2}"#] {
+        let raw = row("x", "graded", ",\"verdict\":\"resolved\",\"cost\":$invalid")
+        let work = read_ledger(raw)?
+        assert work.attempt_spend("x") is .Some(spend) && spend.unknown_attempts == 1 && spend.usd == 0.0
+        assert work.spend_by_instance("x").is_none()
+        let report = summarise(work, 1)?
+        assert report.spent_usd.is_none() && report.mean_usd.is_none() && report.projected_usd.is_none()
+    }
+    let first = grade("x", "unresolved", "0.7")
+    let corrected = row("x", "graded", r#","verdict":"resolved","regrade":"second opinion""#)
+    let ledger = read_ledger("$first$corrected")?
+    assert ledger.attempts().len() == 1 && ledger.spend_by_instance("x") == .Some(0.7)
+    assert ledger.facts_of("x") is .Some(facts) && facts.resolved && facts.regrade == .Some("second opinion")
+    let removed = row("x", "graded", r#","cost":null,"verdict":"resolved""#)
+    let unpriced = read_ledger("$first$removed")?
+    assert unpriced.attempts().len() == 1 && unpriced.spend().unknown_attempts == 1
+}
+
+test "unpriced earlier attempts survive recovery and independent bills accrue in append order" {
+    let a = row("a", "ran")
+    let b = grade("b", "unresolved", "0.35")
+    let source = "$a$b${row("a", "pulled")}${grade("a")}${grade("b", "resolved", "0.40")}"
+    let ledger = read_ledger(source)?
+    assert ledger.spend_by_instance("a").is_none() && ledger.spend_by_instance("b") == .Some(0.4)
+    assert ledger.spend().unknown_attempts == 1 && ledger.spend().usd == 0.9
+    let attempts = ledger.attempts()
+    assert attempts.len() == 3 && attempts[0].id == "a" && attempts[1].id == "b" && attempts[2].id == "a"
+    assert ledger.states().len() == 2 && ledger.attempt_spend("unknown").is_none()
+}
+
+test "a valid unterminated row survives while a torn tail and interior syntax faults remain distinguishable" {
+    let valid = grade("final").trim_end()
+    let first = header("synthetic")
+    let saw = read_ledger("$first\nbroken-interior\n$valid")?
+    let origin = saw.identity()
+    assert origin.torn == 0 && origin.row_count == 2 && origin.malformed.len() == 1 && origin.malformed[0] == 3
+    assert saw.facts_of("final").is_some() && !std.json.encode(origin).contains("broken-interior")
+    let both = read_ledger("$first\nbroken-interior\n$valid\n{\"kind\":")?
+    assert both.identity().torn == 1 && both.identity().malformed.len() == 1
+    let simple = read_ledger("$first$valid")?
+    let newline = read_ledger("$first$valid\n")?
+    assert simple.identity().sha256 != newline.identity().sha256
+    assert std.json.encode(simple.states()) == std.json.encode(newline.states())
+}
+
+test "refuse ambiguous JSON, invalid counts, absent IDs and excess resource use" {
+    let ambiguous = row("x", "graded", r#","cost":{"usd":1,"\u0075sd":2}"#)
+    assert (try read_ledger(ambiguous)) is .Err(Error { code: .AmbiguousRow, line: 1 })
+    for raw in ["[]", "null", r#"{"kind":"invalid"}"#, r#"{"kind":"instance"}"#, row("", "ran")] {
+        assert (try read_ledger(raw)) is .Err(Error { code: .InvalidRow, .. })
+    }
+    for raw in [r#","cost":{"frames":-1}"#, r#","cost":{"frames":0.5}"#, r#","wallSeconds":"5""#,
+        r#","cost":{"unknown":"true","usd":0}"#, r#","cost":{"usage":{"inputTokens":-1}}"#] {
+        let source = "${header("one")}${row("x", "ran", raw)}"
+        assert (try read_ledger(source)) is .Err(Error { code: .InvalidMeasurement, line: 2 })
+    }
+    assert (try read_ledger(std.text.repeat("a", max_line_bytes + 1))) is .Err(Error { code: .ResourceLimit, .. })
+}
+
+test "raw and scored Wilson intervals, rig faults and incomplete attempts use distinct populations" {
+    let source = "${grade("x")}${grade("y", "eval error")}${grade("z", "empty patch")}${row("f", "failed")}${row("q", "pulled")}"
+    let report = summarise(read_ledger(source)?, 7, [omitted("y"), omitted("outside")])?
+    assert report.graded == 3 && report.scored_graded == 2 && report.remaining == 4
+    assert report.failed == 1 && report.in_flight == 1 && report.excluded.len() == 1
+    assert report.rate.point == 1.0 / 3.0 && report.scored_rate.point == 0.5
+    assert report.rate_excluding_rig_faults is .Some(sensitivity) && sensitivity.point == 0.5
+    assert report.eval_errors == 1 && report.empty_patch == 1 && report.scored_resolved == 1
+    assert wilson(0, 0)?.high == 1.0 && wilson(0, 0)?.low == 0.0
+    assert std.f64.abs(wilson(1, 2)?.low - 0.09453120573423074) < 0.00000000000001
+    assert (try wilson(2, 1)) is .Err(_)
+}
+
+test "round cents once after summing every sub-cent attempt" {
+    let source = "${grade("x", "resolved", "0.004")}${grade("y", "resolved", "0.004")}"
+    let report = summarise(read_ledger(source)?, 5)?
+    assert report.spent_usd == .Some(0.01) && report.mean_usd == .Some(0.005) && report.projected_usd == .Some(0.025)
+}

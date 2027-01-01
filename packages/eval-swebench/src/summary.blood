@@ -1,0 +1,137 @@
+namespace smithers.eval_swebench;
+
+priv fn order(a: str, b: str) -> Ordering {
+    if std.text.is_ascii(a) || std.text.is_ascii(b) { return std.text.cmp(a, b) }
+    std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a), std.utf16.utf8_to_utf16(b))
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Exclusion { pub id: str, pub cause: str, pub reported_in: str }
+
+priv fn exclusion_ids(rows: Vec<Exclusion>) -> Set<str> fails { Error } {
+    if rows.len() > max_instances { fail Error { code: .ResourceLimit } }
+    let ids = Set.new<str>()
+    for row in rows {
+        if !valid_label(row.id) || !valid_label(row.cause) || !valid_label(row.reported_in) || !ids.insert(row.id.clone()) {
+            fail Error { code: .InvalidPolicy }
+        }
+    }
+    move ids
+}
+
+priv fn present(rows: Vec<Exclusion>, population: Set<str>) -> Vec<Exclusion> {
+    let result: Vec<Exclusion> = []
+    for row in rows { if population.contains(row.id) { result.push(row.clone()) } }
+    result.sort_by { a, b => order(a.id, b.id) }
+    move result
+}
+
+@derive(Copy, std.Json)
+pub struct Interval { pub point: f64, pub low: f64, pub high: f64 }
+
+pub fn wilson(successes: u64, total: u64) -> Interval fails { Error } {
+    if successes > total || total > 9007199254740991 { fail Error { code: .InvalidSample } }
+    if total == 0 { return Interval { point: 0.0, low: 0.0, high: 1.0 } }
+    let z = 1.959963984540054
+    let n = total.to_f64()
+    let p = successes.to_f64() / n
+    let scale = 1.0 + z * z / n
+    let centre = (p + z * z / (2.0 * n)) / scale
+    let half = z * std.f64.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n)) / scale
+    Interval { point: p, low: if centre < half { 0.0 } else { centre - half },
+        high: if centre + half > 1.0 { 1.0 } else { centre + half } }
+}
+
+// Math.round on bounded, nonnegative data, without rounding a value
+// immediately below a half up to a half before applying the rule.
+priv fn rounded(value: f64) -> u64 {
+    let whole = value.to_u64()
+    if value - whole.to_f64() >= 0.5 { whole + 1 } else { whole }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub total: u64,
+    pub graded: u64,
+    pub resolved: u64,
+    pub unresolved: u64,
+    pub empty_patch: u64,
+    pub eval_errors: u64,
+    pub failed: u64,
+    pub in_flight: u64,
+    pub remaining: u64,
+    pub rate: Interval,
+    pub scored_graded: u64,
+    pub scored_resolved: u64,
+    pub scored_rate: Interval,
+    pub excluded: Vec<Exclusion>,
+    @std.Json(omit_empty) pub rate_excluding_rig_faults: Option<Interval>,
+    pub spent_usd: Option<f64>,
+    pub unknown_attempts: u64,
+    @std.Json(omit_empty) pub mean_usd: Option<f64>,
+    @std.Json(omit_empty) pub projected_usd: Option<f64>,
+    pub attempts: u64,
+    pub retried: u64,
+    pub tokens: Usage,
+    pub wall_total_seconds: f64,
+    @std.Json(omit_empty) pub mean_wall_seconds: Option<f64>,
+    pub torn: u64,
+    pub sessions: u64,
+}
+
+/// The fullbench scoreboard counts every folded verdict, including evaluator
+/// errors. Only the separately labelled sensitivity estimate removes them.
+pub fn summarise(ledger: Ledger, total: u64, exclusions: Vec<Exclusion> = []) -> Summary fails { Error } {
+    if total < ledger.entries.len() || total > max_instances { fail Error { code: .InvalidSample } }
+    let skipped = exclusion_ids(exclusions)?
+    let graded = Set.new<str>()
+    let resolved = 0u64
+    let unresolved = 0u64
+    let empty = 0u64
+    let errors = 0u64
+    let scored = 0u64
+    let failed = 0u64
+    let in_flight = 0u64
+    let wall = 0.0
+    let walls = 0u64
+    for entry in ledger.entries {
+        let state = entry.latest
+        if state.wall_seconds is .Some(seconds) { walls += 1; wall += seconds }
+        if state.state == "failed" { failed += 1 }
+        if state.state == "pulled" || state.state == "ran" { in_flight += 1 }
+        let .Some(verdict) = state.verdict else { continue }
+        let _ = graded.insert(state.id.clone())
+        match verdict {
+            "resolved" => {
+                resolved += 1
+                if !skipped.contains(state.id) { scored += 1 }
+            },
+            "unresolved" => unresolved += 1,
+            "empty patch" => empty += 1,
+            "eval error" => errors += 1,
+            _ => (),
+        }
+    }
+    let excluded = present(exclusions, graded)
+    let size = graded.len()
+    let counted = size - excluded.len()
+    let spent: Option<f64> = if ledger.bill.unknown_attempts > 0 { .None } else {
+        .Some(rounded(ledger.bill.usd * 100.0).to_f64() / 100.0)
+    }
+    let attempts = ledger.charges.len()
+    let mean: Option<f64> = if spent is .Some(usd) && attempts > 0 { .Some(usd / attempts.to_f64()) } else { .None }
+    Summary {
+        total, graded: size, resolved, unresolved, empty_patch: empty, eval_errors: errors,
+        failed, in_flight, remaining: total - size, rate: wilson(resolved, size)?,
+        scored_graded: counted, scored_resolved: scored, scored_rate: wilson(scored, counted)?,
+        excluded: move excluded,
+        rate_excluding_rig_faults: if errors == 0 { .None } else { .Some(wilson(resolved, size - errors)?) },
+        spent_usd: spent, unknown_attempts: ledger.bill.unknown_attempts, mean_usd: mean,
+        projected_usd: if mean is .Some(usd) { .Some(usd * total.to_f64()) } else { .None },
+        attempts, retried: attempts - ledger.billed_instances, tokens: ledger.usage,
+        wall_total_seconds: wall, mean_wall_seconds: if walls == 0 { .None } else { .Some(wall / walls.to_f64()) },
+        torn: ledger.source.torn, sessions: ledger.source.subjects.len(),
+    }
+}

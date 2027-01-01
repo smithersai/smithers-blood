@@ -1,0 +1,181 @@
+namespace smithers.eval_swebench;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Pin { pub subject: str, pub sha256: str }
+
+/// Establish these values independently of the records being assessed.
+/// Population is the raw set, including every declared exclusion.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Policy {
+    pub baseline: Pin,
+    pub rerun: Pin,
+    pub population: Vec<str>,
+    pub exclusions: Vec<Exclusion> = [],
+    pub targets: Targets = Targets {},
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Decision { Refused, Failed, Unknown, Pending, Met }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Side { Baseline, Rerun }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Reason {
+    BytesMismatch, MissingSubject, SubjectMismatch, DamagedLedger, UnexpectedInstance, IncompleteBaseline,
+    AwaitingGrade, InvalidGrade, AmbiguousAttempt, EvaluatorError, UnknownCost, MissingFrames, MissingWall,
+}
+
+@derive(std.Json)
+pub struct Issue {
+    pub side: Side,
+    pub reason: Reason,
+    @std.Json(omit_empty) pub id: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Assessment {
+    pub policy_sha256: str, pub baseline: Identity, pub rerun: Identity,
+    pub decision: Decision, pub issues: Vec<Issue>, pub comparison: Comparison,
+}
+
+priv fn valid_pin(pin: Pin) -> bool { valid_label(pin.subject) && smithers.keys.is_sha256_hex(pin.sha256) }
+
+/// Declaration order is immaterial. Keep the pins in distinct named roles.
+priv fn normalized(policy: Policy) -> Policy fails { Error } {
+    validate(policy.targets)?
+    if !valid_pin(policy.baseline) || !valid_pin(policy.rerun) || policy.population.is_empty() ||
+        policy.population.len() > max_instances { fail Error { code: .InvalidPolicy } }
+    let names = Set.new<str>()
+    for id in policy.population {
+        if !valid_label(id) || !names.insert(id.clone()) { fail Error { code: .InvalidPolicy } }
+    }
+    let skipped = exclusion_ids(policy.exclusions)?
+    for row in policy.exclusions {
+        if !names.contains(row.id) { fail Error { code: .InvalidPolicy } }
+    }
+    if skipped.len() >= names.len() || policy.targets.resolved == 0 || policy.targets.resolved > names.len() - skipped.len() {
+        fail Error { code: .InvalidPolicy }
+    }
+    let result = policy.clone()
+    result.population.sort_by { a, b => order(a, b) }
+    result.exclusions.sort_by { a, b => order(a.id, b.id) }
+    move result
+}
+
+priv fn policy_digest(policy: Policy) -> str fails { Error } {
+    let encoded = try { smithers.canonical.encode(smithers.canonical.parse(std.json.encode(policy))?)? }
+        catch { smithers.canonical.CanonicalError.ResourceLimit => fail Error { code: .ResourceLimit },
+            _ => fail Error { code: .InvalidPolicy } }
+    smithers.crypto.digest_sync("smithers/eval-swebench/policy/v1\n$encoded")
+}
+
+pub fn Policy.identity(policy: Policy) -> str fails { Error } { policy_digest(normalized(policy)?)? }
+
+priv fn inspect_source(ledger: Ledger, side: Side, pin: Pin, mut issues: Vec<Issue>) {
+    let input = ledger.source
+    if pin.sha256 != input.sha256 { issues.push(Issue { side, reason: .BytesMismatch }) }
+    if input.torn > 0 || !input.malformed.is_empty() { issues.push(Issue { side, reason: .DamagedLedger }) }
+    let missing = input.subjects.is_empty() || input.unbound_rows > 0
+    let mismatch = !input.subject_conflicts.is_empty()
+    for subject in input.subjects {
+        if subject is .Some(name) && !name.is_empty() {
+            if name != pin.subject { mismatch = true }
+        } else { missing = true }
+    }
+    if missing { issues.push(Issue { side, reason: .MissingSubject }) }
+    if mismatch { issues.push(Issue { side, reason: .SubjectMismatch }) }
+}
+
+priv fn note(mut issues: Vec<Issue>, side: Side, id: str, reason: Reason) {
+    issues.push(Issue { side, reason, id: .Some(id.clone()) })
+}
+
+priv fn inspect_entry(ledger: Ledger, side: Side, id: str, scored: bool, mut issues: Vec<Issue>) {
+    let unavailable: Reason = if side == .Baseline { .IncompleteBaseline } else { .AwaitingGrade }
+    let position: Option<u64> = try ledger.positions.get(id)
+    let .Some(index) = position else { note(mut issues, side, id, unavailable); return }
+    let entry = ledger.entries[index]
+    let state = entry.latest
+    if !state.is_done() {
+        let waiting = state.state == "pulled" || state.state == "ran" || state.state == "failed"
+        note(mut issues, side, id, if waiting { unavailable } else { .InvalidGrade })
+        return
+    }
+    if entry.ambiguous_attempt || entry.grade != state.verdict {
+        note(mut issues, side, id, .AmbiguousAttempt)
+    }
+    if !scored { return }
+    if state.verdict == .Some("eval error") { note(mut issues, side, id, .EvaluatorError) }
+    if ledger.spend_by_instance(id).is_none() { note(mut issues, side, id, .UnknownCost) }
+    if state.cost.frames.is_none() { note(mut issues, side, id, .MissingFrames) }
+    if state.wall_seconds.is_none() { note(mut issues, side, id, .MissingWall) }
+}
+
+priv fn inspect(ledger: Ledger, side: Side, policy: Policy, mut issues: Vec<Issue>) {
+    if side == .Baseline { inspect_source(ledger, side, policy.baseline, mut issues) }
+    else { inspect_source(ledger, side, policy.rerun, mut issues) }
+    let ids = Set.new<str>()
+    let skipped = Set.new<str>()
+    for row in policy.exclusions { let _ = skipped.insert(row.id.clone()) }
+    for id in policy.population {
+        let _ = ids.insert(id.clone())
+        inspect_entry(ledger, side, id, !skipped.contains(id), mut issues)
+    }
+    for entry in ledger.entries {
+        if !ids.contains(entry.latest.id) { note(mut issues, side, entry.latest.id, .UnexpectedInstance) }
+    }
+}
+
+priv fn decide(criteria: Criteria, issues: Vec<Issue>) -> Decision {
+    let unknown = false
+    let pending = !criteria.complete
+    for issue in issues {
+        match issue.reason {
+            .AwaitingGrade => pending = true,
+            .MissingFrames | .MissingWall | .UnknownCost => unknown = true,
+            _ => return .Refused,
+        }
+    }
+    for status in [criteria.resolved.answer(), criteria.total_usd.answer(), criteria.wall_minutes.answer(),
+        criteria.per_instance_usd.answer(), criteria.per_instance_frames.answer(), criteria.no_regression.answer()] {
+        match status {
+            .Missed => return .Failed,
+            .Unknown => unknown = true,
+            .Pending => pending = true,
+            .Met => (),
+        }
+    }
+    if unknown { .Unknown } else if pending { .Pending } else { .Met }
+}
+
+/// Strict review over independently pinned bytes and a closed population.
+/// Diagnostic criteria are retained even when the evidence is ineligible.
+pub fn assess(policy: Policy, baseline: Ledger, rerun: Ledger) -> Assessment fails { Error } {
+    let bound = normalized(policy)?
+    let digest = policy_digest(bound)?
+    let issues: Vec<Issue> = []
+    inspect(baseline, .Baseline, bound, mut issues)
+    inspect(rerun, .Rerun, bound, mut issues)
+    let comparison = compare_runs(baseline, rerun, bound.exclusions, bound.targets)?
+    let decision = decide(comparison.criteria, issues)
+    Assessment {
+        policy_sha256: move digest, baseline: baseline.identity(), rerun: rerun.identity(), decision,
+        issues: move issues, comparison: move comparison,
+    }
+}
+
+/// Recompute the assessment, including its decisions, from independent
+/// inputs. An exact replay returns the freshly calculated decision, never
+/// a value supplied by the receipt. Whitespace and key order are significant.
+pub fn verify_assessment(policy: Policy, baseline: Ledger, rerun: Ledger, receipt: str) -> Decision fails { Error } {
+    let expected = assess(policy, baseline, rerun)?
+    if std.json.encode(expected) != receipt { fail Error { code: .ReceiptMismatch } }
+    expected.decision
+}

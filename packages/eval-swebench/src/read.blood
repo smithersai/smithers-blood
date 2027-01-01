@@ -1,0 +1,161 @@
+namespace smithers.eval_swebench;
+
+priv fn valid_label(value: str) -> bool {
+    if value.len() > 512 || value.trim().is_empty() { return false }
+    for point in value.chars() {
+        if point <= 31 || (point >= 127 && point <= 159) || point == 0x061c || point == 0x200e ||
+            point == 0x200f || (point >= 0x2028 && point <= 0x202e) || (point >= 0x2066 && point <= 0x2069) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn optional_text(node: std.json.DocNode, key: str, line: u64) -> Option<str> fails { Error } {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(text) = field.as_str() else { fail Error { code: .InvalidRow, line } }
+    if !text.is_empty() && !valid_label(text) { fail Error { code: .InvalidRow, line } }
+    .Some(text.clone())
+}
+
+priv fn quantity(node: std.json.DocNode, key: str, line: u64) -> Option<f64> fails { Error } {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(value) = field.as_f64() else { fail Error { code: .InvalidMeasurement, line } }
+    if !std.f64.is_finite(value) || value < 0.0 || value > 10000000000.0 { fail Error { code: .InvalidMeasurement, line } }
+    .Some(value)
+}
+
+priv fn count(node: std.json.DocNode, key: str, line: u64) -> Option<u64> fails { Error } {
+    let .Some(value) = quantity(node, key, line)? else { return .None }
+    if value.floor() != value { fail Error { code: .InvalidMeasurement, line } }
+    .Some(value.to_u64())
+}
+
+/// totalUsd is authoritative when present, even if explicitly null.
+/// An unpriced record cannot turn into free work via the legacy usd field.
+pub fn attempt_usd(cost: std.json.DocNode) -> Option<f64> {
+    if !cost.is_object() { return .None }
+    if cost.get("unknown") is .Some(flag) && flag.as_bool() == .Some(true) { return .None }
+    let key = if cost.get("totalUsd").is_some() { "totalUsd" } else { "usd" }
+    let .Some(field) = cost.get(key) else { return .None }
+    let .Some(dollars) = field.as_f64() else { return .None }
+    if !std.f64.is_finite(dollars) || dollars < 0.0 { return .None }
+    .Some(dollars)
+}
+
+priv fn measure(node: std.json.DocNode, line: u64) -> Cost fails { Error } {
+    if !node.is_object() { return Cost {} }
+    if node.get("unknown") is .Some(flag) && flag.as_bool().is_none() {
+        fail Error { code: .InvalidMeasurement, line }
+    }
+    let usd = attempt_usd(node)
+    if usd is .Some(dollars) && dollars > 1000000000.0 { fail Error { code: .ResourceLimit, line } }
+    let usage = if node.get("usage") is .Some(value) && value.is_object() {
+        Usage {
+            input_tokens: count(value, "inputTokens", line)? ?? 0,
+            cached_input_tokens: count(value, "cachedInputTokens", line)? ?? 0,
+            output_tokens: count(value, "outputTokens", line)? ?? 0,
+            reasoning_tokens: count(value, "reasoningTokens", line)? ?? 0,
+        }
+    } else { Usage {} }
+    Cost { usd, frames: count(node, "frames", line)?, span_millis: quantity(node, "spanMillis", line)?, usage }
+}
+
+priv fn position(mut ledger: Ledger, id: str, line: u64) -> u64 fails { Error } {
+    let existing: Option<u64> = try ledger.positions.get(id)
+    if existing is .Some(index) { return index }
+    let i = ledger.entries.len()
+    if i >= max_instances { fail Error { code: .ResourceLimit, line } }
+    ledger.positions.insert(id.clone(), i)
+    ledger.entries.push(Entry { latest: State { id: id.clone() } })
+    i
+}
+
+priv fn observe(mut ledger: Ledger, node: std.json.DocNode, line: u64) fails { Error } {
+    let .Some(id) = optional_text(node, "id", line)? else { fail Error { code: .InvalidRow, line } }
+    if id.is_empty() { fail Error { code: .InvalidRow, line } }
+    let i = position(mut ledger, id, line)?
+    let sessions = ledger.source.subjects.len()
+    if sessions == 0 { ledger.source.unbound_rows += 1 }
+    else if node.get("subject").is_some() {
+        let stamp = optional_text(node, "subject", line)?
+        if stamp.is_none() || ledger.source.subjects[sessions - 1] != stamp {
+            ledger.source.subject_conflicts.push(line)
+        }
+    }
+    let transition = optional_text(node, "state", line)? ?? ""
+    if transition == "pulled" {
+        ledger.entries[i].latest = State { id: id.clone() }
+        ledger.entries[i].open = .None
+        ledger.entries[i].grade = .None
+        ledger.entries[i].ambiguous_attempt = false
+    }
+    if transition == "ran" && ledger.entries[i].open.is_some() {
+        ledger.entries[i].ambiguous_attempt = true
+    }
+    if transition == "ran" || transition == "failed" { ledger.entries[i].grade = .None }
+    if transition == "graded" { ledger.entries[i].grade = optional_text(node, "verdict", line)? }
+    if transition != "graded" && transition != "ran" &&
+        (node.get("cost").is_some() || (ledger.entries[i].grade.is_some() && node.get("wallSeconds").is_some())) {
+        ledger.entries[i].ambiguous_attempt = true
+    }
+    if node.get("state").is_some() { ledger.entries[i].latest.state = transition.clone() }
+    if node.get("verdict").is_some() {
+        let found = optional_text(node, "verdict", line)?
+        if found is .Some(value) && !value.is_empty() { ledger.entries[i].arm_verdict = .Some(value.clone()) }
+        ledger.entries[i].latest.verdict = move found
+    }
+    if node.get("wallSeconds").is_some() { ledger.entries[i].latest.wall_seconds = quantity(node, "wallSeconds", line)? }
+    if node.get("regrade").is_some() { ledger.entries[i].latest.regrade = optional_text(node, "regrade", line)? }
+    let cost: Option<Cost> = if node.get("cost") is .Some(raw) { .Some(measure(raw, line)?) } else { .None }
+    if cost is .Some(details) { ledger.entries[i].latest.cost = details.clone() }
+
+    // The invoice is a second fold. A grade can replace its open attempt's
+    // cost, never the charge for an earlier attempt closed by a pull.
+    if transition == "ran" || (transition == "graded" && ledger.entries[i].open.is_none()) {
+        ledger.entries[i].open = .Some(ledger.charges.len())
+        ledger.charges.push(Charge { index: i, cost: cost.clone() ?? Cost {} })
+    } else if transition == "graded" && cost is .Some(details) && ledger.entries[i].open is .Some(slot) {
+        ledger.charges[slot].cost = details.clone()
+    }
+}
+
+priv fn append(mut ledger: Ledger, raw: str, line: u64, tail: bool) fails { Error } {
+    if line > max_lines || raw.len() > max_line_bytes { fail Error { code: .ResourceLimit, line } }
+    if raw.is_empty() { return }
+    let parsed: Option<std.json.Doc> = try std.json.Doc.parse_with(raw, std.json.ParseOptions { surrogates: .Reject })
+    let .Some(doc) = parsed else {
+        if tail { ledger.source.torn = 1 } else { ledger.source.malformed.push(line) }
+        return
+    }
+    let row = doc.root()
+    if !smithers.canonical.unique_members(row, 64) { fail Error { code: .AmbiguousRow, line } }
+    let .Some(kind) = optional_text(row, "kind", line)? else { fail Error { code: .InvalidRow, line } }
+    match kind {
+        "header" => ledger.source.subjects.push(optional_text(row, "subject", line)?),
+        "note" => ledger.source.notes += 1,
+        "instance" => observe(mut ledger, row, line)?,
+        _ => fail Error { code: .InvalidRow, line },
+    }
+    ledger.source.row_count += 1
+}
+
+/// A parseable last line is a row even without LF. Retain recoverable
+/// diagnostics by line number only, never the payload of a damaged row.
+pub fn read_ledger(source: str) -> Ledger fails { Error } {
+    if source.len() > max_ledger_bytes { fail Error { code: .ResourceLimit } }
+    let ledger = Ledger { source: Identity { sha256: smithers.crypto.digest_sync(source), bytes: source.len() } }
+    let start = 0u64
+    let line = 1u64
+    for i in 0..source.len() {
+        if source.byte(i) != '\n' { continue }
+        append(mut ledger, source[start..i], line, false)?
+        line += 1
+        start = i + 1
+    }
+    if start < source.len() { append(mut ledger, source[start..], line, true)? }
+    accumulate(mut ledger)
+    move ledger
+}

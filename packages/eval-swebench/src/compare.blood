@@ -1,0 +1,132 @@
+namespace smithers.eval_swebench;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Facts {
+    pub verdict: str, pub resolved: bool, pub frames: u64, pub wall_seconds: f64, pub agent_seconds: u64,
+    @std.Json(omit_empty) pub regrade: Option<str>,
+    pub usd: Option<f64>,
+}
+
+/// Durations and frames follow the surviving attempt. Dollars follow every
+/// bill. The diagnostic comparison follows the JS zero defaults for missing
+/// timing and frame counters. The bound assessment checks their presence.
+pub fn Ledger.facts_of(ledger: Ledger, id: str) -> Option<Facts> {
+    let .Some(row) = ledger.state(id) else { return .None }
+    if !row.is_done() { return .None }
+    let .Some(verdict) = row.verdict else { return .None }
+    .Some(Facts {
+        verdict: verdict.clone(), resolved: verdict == "resolved", frames: row.cost.frames ?? 0,
+        wall_seconds: row.wall_seconds ?? 0.0, agent_seconds: rounded((row.cost.span_millis ?? 0.0) / 1000.0),
+        regrade: row.regrade.clone(), usd: ledger.spend_by_instance(id),
+    })
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Movement { Same, Gained, Lost }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Delta { pub usd: Option<f64>, pub frames: i64, pub wall_seconds: f64, pub agent_seconds: i64 }
+
+@derive(std.Json)
+pub struct Change {
+    pub id: str, pub before: Facts,
+    @std.Json(omit_empty) pub after: Option<Facts> = .None,
+    pub pending: bool,
+    @std.Json(omit_empty) pub delta: Option<Delta> = .None,
+    @std.Json(omit_empty) pub moved: Option<Movement> = .None,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Total {
+    pub instances: u64 = 0, pub resolved: u64 = 0, pub usd: Option<f64> = .Some(0.0), pub unknown_cost: u64 = 0,
+    pub frames: u64 = 0, pub wall_seconds: f64 = 0.0, pub agent_seconds: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Pair { pub baseline: Total = Total {}, pub rerun: Total = Total {} }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Totals {
+    pub compared: Pair = Pair {}, pub scored: Pair = Pair {}, pub whole_baseline: Total = Total {},
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Comparison {
+    pub baseline_path: str, pub rerun_path: str, pub population: u64, pub compared_count: u64, pub scored_count: u64,
+    pub excluded: Vec<Exclusion>, pub pending: u64, pub totals: Totals, pub gained: Vec<str>, pub lost: Vec<str>,
+    pub criteria: Criteria, pub instances: Vec<Change>,
+}
+
+priv fn add_to(mut totals: Total, facts: Facts) {
+    totals.instances += 1
+    if facts.resolved { totals.resolved += 1 }
+    if facts.usd.is_none() { totals.unknown_cost += 1 }
+    totals.usd = if totals.usd is .Some(current) && facts.usd is .Some(usd) { .Some(current + usd) } else { .None }
+    totals.frames += facts.frames
+    totals.wall_seconds += facts.wall_seconds
+    totals.agent_seconds += facts.agent_seconds
+}
+
+priv fn change(before: Facts, after: Facts) -> Delta {
+    Delta {
+        usd: if before.usd is .Some(a) && after.usd is .Some(b) { .Some(b - a) } else { .None },
+        frames: after.frames.to_i64() - before.frames.to_i64(),
+        wall_seconds: after.wall_seconds - before.wall_seconds,
+        agent_seconds: after.agent_seconds.to_i64() - before.agent_seconds.to_i64(),
+    }
+}
+
+priv fn source_name(ledger: Ledger) -> str { "sha256:${ledger.source.sha256}" }
+
+/// Compare the exact intersection of finished baseline and rerun rows. A
+/// partial rerun never gets compared with the entire baseline by accident.
+pub fn compare_runs(baseline: Ledger, rerun: Ledger, exclusions: Vec<Exclusion> = [], targets: Targets = Targets {})
+    -> Comparison fails { Error } {
+    validate(targets)?
+    let skipped = exclusion_ids(exclusions)?
+    let population: Vec<str> = []
+    let included = Set.new<str>()
+    for entry in baseline.entries {
+        if !entry.latest.is_done() { continue }
+        population.push(entry.latest.id.clone())
+        let _ = included.insert(entry.latest.id.clone())
+    }
+    population.sort_by { a, b => order(a, b) }
+    let changes: Vec<Change> = []
+    let totals = Totals {}
+    let seen = Witnesses {}
+    let pending = 0u64
+    for id in population {
+        let .Some(before) = baseline.facts_of(id) else { fail Error { code: .InvalidRow } }
+        add_to(mut totals.whole_baseline, before)
+        let .Some(after) = rerun.facts_of(id) else {
+            pending += 1
+            changes.push(Change { id: id.clone(), before: before.clone(), pending: true })
+            continue
+        }
+        add_to(mut totals.compared.baseline, before)
+        add_to(mut totals.compared.rerun, after)
+        let moved: Movement = if before.resolved == after.resolved { .Same }
+            else if after.resolved { .Gained } else { .Lost }
+        if !skipped.contains(id) {
+            add_to(mut totals.scored.baseline, before)
+            add_to(mut totals.scored.rerun, after)
+            record(mut seen, id, after, moved, targets)
+        }
+        changes.push(Change { id: id.clone(), before: before.clone(), after: .Some(after.clone()), pending: false,
+            moved: .Some(moved), delta: .Some(change(before, after)) })
+    }
+    let criteria = evaluate(targets, totals, pending == 0, seen)
+    Comparison {
+        baseline_path: source_name(baseline), rerun_path: source_name(rerun), population: population.len(),
+        compared_count: totals.compared.rerun.instances, scored_count: totals.scored.rerun.instances,
+        excluded: present(exclusions, included), pending, totals: move totals,
+        gained: seen.gained.clone(), lost: seen.lost.clone(), criteria: move criteria, instances: move changes,
+    }
+}
