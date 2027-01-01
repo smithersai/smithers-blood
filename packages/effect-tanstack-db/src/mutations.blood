@@ -1,0 +1,111 @@
+namespace smithers.tanstack;
+
+priv struct Prepared<A> { rows: Vec<A>, changes: Vec<Change<A>> }
+
+priv fn same<A: std.Json>(a: A, b: A) -> bool { std.json.encode(a) == std.json.encode(b) }
+
+priv fn insert_into<A: std.Clone>(schema: Schema<A>, mut rows: Vec<A>, move value: A)
+    -> Change<A> fails { Error } {
+    let key = (schema.key)(value).clone()
+    if !safe(key) || !(schema.valid)(value) { fail refused(.Insert, .Schema, key) }
+    if locate(schema, rows, key).is_some() { fail refused(.Insert, .DuplicateKey, key) }
+    rows.push(value.clone())
+    Change { operation: .Insert, key: move key, value: move value }
+}
+
+priv fn prepare<A: std.Json + std.Clone>(schema: Schema<A>, before: Vec<A>, operations: Vec<Mutation<A>>)
+    -> Prepared<A> fails { Error } {
+    let rows = before.clone()
+    let changes: Vec<Change<A>> = []
+    for index in 0..operations.len() {
+        match move operations[index].clone() {
+            .Insert { value } => changes.push(insert_into(schema, mut rows, move value)?),
+            .Update { key, value } => {
+                let .Some(i) = locate(schema, rows, key) else { fail refused(.Update, .MissingKey, key) }
+                if !(schema.valid)(value) { fail refused(.Update, .Schema, key) }
+                if (schema.key)(value) != key { fail refused(.Update, .ChangedKey, key) }
+                if same(rows[i], value) { continue }
+                changes.push(Change { operation: .Update, key: key.clone(), value: value.clone(),
+                    previous_value: .Some(rows[i].clone()) })
+                rows[i] = value.clone()
+            },
+            .Delete { key } => {
+                let .Some(i) = locate(schema, rows, key) else { fail refused(.Delete, .MissingKey, key) }
+                changes.push(Change { operation: .Delete, key: key.clone(), value: rows[i].clone() })
+                if (try rows.swap_remove(i)) is .Err(_) { fail refused(.Delete, .MissingKey, key) }
+            },
+        }
+    }
+    order(schema, mut rows)
+    Prepared { rows: move rows, changes: move changes }
+}
+
+priv fn track<A>(mut table: Collection<A>, status: Settlement) -> Transaction {
+    let tx = Transaction { collection: table.id.clone(), id: table.transactions.len() }
+    table.transactions.push(status)
+    move tx
+}
+
+pub fn Collection.settlement<A>(table: Collection<A>, tx: Transaction) -> Settlement fails { Error } {
+    if table.id != tx.collection || tx.id >= table.transactions.len() {
+        fail problem(.UnknownTransaction, .UnknownReceipt)
+    }
+    table.transactions[tx.id]
+}
+
+pub fn Collection.persisted<A>(table: Collection<A>, tx: Transaction) -> bool fails { Error } {
+    match table.settlement(tx)? {
+        .Persisted => true,
+        .Pending => false,
+        .Failed { reason } => fail problem(.TransactionFailed, reason),
+    }
+}
+
+/// Validate the entire batch against a private copy. Subscribers see one
+/// batch after installation or none when any operation was refused.
+pub fn Collection.transact<A: std.Json + std.Clone>(mut table: Collection<A>, operations: Vec<Mutation<A>>)
+    -> Transaction fails { Error } {
+    require_open(table)?
+    let batch = prepare(table.schema, table.rows, operations)?
+    install(mut table, move batch.rows, batch.changes)
+    track(mut table, .Persisted)
+}
+
+pub fn Collection.insert<A: std.Json + std.Clone>(mut table: Collection<A>, rows: Vec<A>) -> Transaction fails { Error } {
+    let operations: Vec<Mutation<A>> = []
+    for row in rows { operations.push(.Insert { value: row.clone() }) }
+    table.transact(operations)?
+}
+
+pub fn Collection.insert_one<A: std.Json + std.Clone>(mut table: Collection<A>, row: A) -> Transaction fails { Error } {
+    table.transact([.Insert { value: row.clone() }])?
+}
+
+pub fn Collection.update<A: std.Json + std.Clone>(mut table: Collection<A>, key: Key, recipe: |mut A| -> ())
+    -> Transaction fails { Error } {
+    let .Some(value) = table.get(key)? else { fail refused(.Update, .MissingKey, key) }
+    let draft = value.clone()
+    recipe(mut draft)
+    table.transact([.Update { key: key.clone(), value: move draft }])?
+}
+
+pub fn Collection.delete<A: std.Json + std.Clone>(mut table: Collection<A>, keys: Vec<Key>) -> Transaction fails { Error } {
+    require_open(table)?
+    if keys.is_empty() { fail Error { code: .MutationRefused, operation: .Some(.Delete), reason: .EmptyBatch } }
+    let operations: Vec<Mutation<A>> = []
+    // TanStack checks the original batch, then merges repeated keys.
+    for i in 0..keys.len() {
+        let duplicate = for j in 0..i { if keys[j] == keys[i] { break true } } else { false }
+        if !duplicate { operations.push(.Delete { key: keys[i].clone() }) }
+    }
+    table.transact(operations)?
+}
+
+pub fn Collection.delete_one<A: std.Json + std.Clone>(mut table: Collection<A>, key: Key) -> Transaction fails { Error } {
+    table.transact([.Delete { key: key.clone() }])?
+}
+
+pub fn Collection.is_synced<A>(table: Collection<A>, key: Key) -> bool fails { Error } {
+    require_open(table)?
+    locate(table.schema, table.rows, key).is_some()
+}

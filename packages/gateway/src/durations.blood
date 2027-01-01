@@ -1,0 +1,88 @@
+namespace smithers.gateway;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NodeDuration { pub action_tag: str, pub duration_ms: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FlowDurationRow {
+    pub flow_id: str, pub action_tag: str, pub samples: u64, pub p50_ms: u64, pub p90_ms: u64,
+}
+
+priv fn compare(a: str, b: str) -> Ordering {
+    if std.text.is_ascii(a) || std.text.is_ascii(b) { return std.text.cmp(a, b) }
+    std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a), std.utf16.utf8_to_utf16(b))
+}
+
+priv fn duration_payload(value: std.json.Value, scheduling: bool) -> bool {
+    if value.get_view("planId").is_some() && (field(value, "planId") ?? "").is_empty() { return false }
+    for name in ["planKey", "dispatchKey", "action"] {
+        if value.get_view(name).is_some() && field(value, name).is_none() { return false }
+    }
+    if scheduling {
+        if value.get_view("priority") is .Some(priority) {
+            let .Some(n) = priority.as_i64() else { return false }
+            if n < -9007199254740991i64 || n > 9007199254740991i64 { return false }
+        }
+        return value.get_view("waited").is_none() || numeric(value, "waited").is_some()
+    }
+    if value.get_view("rebases").is_some() && numeric(value, "rebases").is_none() { return false }
+    if value.get_view("stepKeyDigests") is .Some(names) {
+        let .List { items } = names else { return false }
+        for i in 0..items.len() { if (items[i].as_str() ?? "").is_empty() { return false } }
+    }
+    if value.get_view("result") is .Some(result) {
+        if field(result, "preview").is_none() || numeric(result, "bytes").is_none() ||
+            child(result, "truncated").as_bool().is_none() { return false }
+    }
+    true
+}
+
+pub fn node_durations(events: Vec<ControlEvent>) -> Vec<NodeDuration> {
+    let state = ResolutionState {}
+    for event in events { observe_native(mut state, event) }
+    let bound: Option<str> = if state.resolution.conflict.is_none() && state.resolution.binding is .Some(binding) {
+        .Some(binding.execution_id.clone())
+    } else { .None }
+    let scheduled = Map.new<str, u64>()
+    let rows: Vec<NodeDuration> = []
+    for event in events {
+        if event.kind != "control.engine.event" || numeric(event.payload, "version") != .Some(1) { continue }
+        let .Some(execution) = field(event.payload, "executionId") else { continue }
+        let .Some(at) = numeric(event.payload, "emittedAtMs") else { continue }
+        let payload = child(event.payload, "payload")
+        let node = field(payload, "nodeId") ?? ""
+        if node.is_empty() || (node == "root" && bound is .Some(id) && id != execution) { continue }
+        let key = identity(execution, node)
+        if field(event.payload, "eventType") == .Some("flows.engine.node-scheduled") &&
+            (numeric(payload, "attempt") ?? 0) > 0 && field(payload, "kind").is_some() && duration_payload(payload, true) {
+            scheduled.insert(move key, at)
+        } else if field(event.payload, "eventType") == .Some("flows.engine.node-settled") &&
+            field(payload, "outcome") == .Some("built") && numeric(payload, "attempts").is_some() &&
+            duration_payload(payload, false) && field(payload, "action") is .Some(tag) && scheduled.remove(key) is .Some(begin) && begin <= at {
+            rows.push(NodeDuration { action_tag: tag.clone(), duration_ms: at - begin })
+        }
+    }
+    move rows
+}
+
+pub fn flow_durations(flow_id: str, samples: Vec<NodeDuration>) -> Vec<FlowDurationRow> {
+    let by_tag = Map.new<str, Vec<u64>>()
+    for sample in samples {
+        if by_tag.index_of_opt(sample.action_tag) is .Some(i) {
+            by_tag.with_value_mut(i) { mut durations => durations.push(sample.duration_ms) }
+        } else { by_tag.insert(sample.action_tag.clone(), [sample.duration_ms]) }
+    }
+    let result: Vec<FlowDurationRow> = []
+    for tag in by_tag.keys() {
+        let .Some(sorted) = by_tag.lookup(tag) else { continue }
+        let times = sorted.clone()
+        times.sort_by { a, b => a.cmp(b) }
+        let n = times.len()
+        result.push(FlowDurationRow { flow_id: flow_id.clone(), action_tag: tag.clone(), samples: n,
+            p50_ms: times[(n - 1) / 2], p90_ms: times[(9 * n - 1) / 10] })
+    }
+    result.sort_by { a, b => compare(a.action_tag, b.action_tag) }
+    move result
+}

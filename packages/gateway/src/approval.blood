@@ -1,0 +1,187 @@
+namespace smithers.gateway;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Decision { Approve, Deny }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum GrantScope { Once, Run, Remembered }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum OnExceeded { Fail, Warn, SkipRemaining, Park }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Budget {
+    @std.Json(omit_empty) pub tokens: Option<f64> = .None,
+    @std.Json(omit_empty) pub milliseconds: Option<f64> = .None,
+    @std.Json(omit_empty) pub usd: Option<f64> = .None,
+    @std.Json(omit_empty) pub on_exceeded: Option<OnExceeded> = .None,
+    @std.Json(omit_empty) pub deadline: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Envelope {
+    pub capabilities: Vec<str>,
+    @std.Json(omit_empty) pub host_imports: Option<Vec<str>> = .None,
+    pub flows: Vec<str>,
+    pub budget: Budget,
+    @std.Json(omit_empty) pub host: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag: "_tag", rename_all_fields: "camelCase", deny_unknown_fields: true)
+pub enum ApprovalTarget {
+    Plan { plan_id: str, digest: str, envelope: Envelope },
+    Node { run_id: str, request_id: str, digest: str, envelope: Envelope },
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ApprovalPayload {
+    pub target: ApprovalTarget,
+    pub scope: GrantScope,
+    pub idempotency_key: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SubmitApprovalInput {
+    pub target: ApprovalTarget,
+    pub scope: GrantScope,
+    pub idempotency_key: str,
+    pub decision: Decision,
+    // The empty string denotes an omitted field. A JSON null is an answer.
+    @std.Json(raw: true, omit_empty: true) pub answer: str = "",
+}
+
+pub fn ApprovalPayload.decide(payload: ApprovalPayload, decision: Decision, answer: Option<std.json.Value> = .None)
+    -> SubmitApprovalInput {
+    SubmitApprovalInput { target: payload.target.clone(), scope: payload.scope,
+        idempotency_key: payload.idempotency_key.clone(), decision,
+        answer: match answer { .Some(value) => std.json.encode(value), .None => "" } }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Principal { pub id: str, pub kind: str, pub stamped_at: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunHost { pub host_id: str, pub pid: u64 }
+
+@derive(std.Json)
+@std.Json(tag: "_tag", rename_all_fields: "camelCase")
+pub enum Receipt {
+    Accepted {
+        receipt_id: str, @std.Json(omit_empty) run_id: Option<str> = .None,
+        @std.Json(omit_empty) input_consumed: Option<bool> = .None,
+        @std.Json(omit_empty) input_body: Option<str> = .None,
+        @std.Json(omit_empty) handed_to: Option<RunHost> = .None,
+    },
+    AlreadyApplied {
+        receipt_id: str, @std.Json(omit_empty) run_id: Option<str> = .None,
+        @std.Json(omit_empty) input_consumed: Option<bool> = .None,
+        @std.Json(omit_empty) input_body: Option<str> = .None,
+    },
+    Parked { receipt_id: str, plan_id: str, status: str = "waiting-approval" },
+    Conflict { message: str },
+    Terminal { run_id: str, status: str },
+}
+
+@derive(std.Json)
+pub struct SubmitApprovalOutput { pub decision: Receipt }
+
+/// Approval-domain errors stay distinct from read failures. A trusted
+/// control layer may return its own refusal without exposing a raw cause.
+@derive(std.Json)
+pub struct ControlError {
+    @std.Json(rename: "_tag") pub tag: str,
+    pub code: str,
+    @std.Json(omit_empty) pub message: Option<str> = .None,
+    @std.Json(omit_empty) pub issue: Option<str> = .None,
+}
+
+priv fn invalid(issue: str) -> ControlError {
+    ControlError { tag: "/control/InvalidInput", code: "invalid_input", issue: .Some(issue.clone()) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Grant {
+    pub target: ApprovalTarget,
+    pub scope: GrantScope,
+    pub idempotency_key: str,
+    pub principal: Principal,
+}
+
+@derive(std.Json)
+pub struct Signal { pub name: str, pub payload: std.json.Value }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Answer {
+    pub run_id: str,
+    pub signal: Signal,
+    pub idempotency_key: str,
+    pub principal: Principal,
+    pub answers: ApprovalTarget,
+}
+
+pub service ControlPrincipal { fn current() -> Principal fails { ControlError }; }
+
+pub service ApprovalControl {
+    fn approve(input: Grant) -> Receipt fails { ControlError };
+    fn deny(input: Grant) -> Receipt fails { ControlError };
+    fn signal(input: Answer) -> Receipt fails { ControlError };
+}
+
+priv fn valid_budget(target: ApprovalTarget) -> bool {
+    let budget = match target { .Node { envelope, .. } | .Plan { envelope, .. } => envelope.budget.clone() }
+    for amount in [budget.tokens, budget.milliseconds, budget.usd] {
+        if amount is .Some(value) && (value < 0.0 || !std.f64.is_finite(value)) { return false }
+    }
+    !(budget.deadline is .Some(n) && (n == 0 || n > safe_integer))
+}
+
+pub fn answerable_wait(target: ApprovalTarget) -> Option<str> {
+    if target is .Node { digest, .. } && smithers.deferred.decode_token(digest) is .Some(address) &&
+        address.name.starts_with("WaitFor/") { return .Some(address.name[8..].clone()) }
+    .None
+}
+
+pub fn submit_approval(input: SubmitApprovalInput) -> SubmitApprovalOutput
+    needs { ControlPrincipal, ApprovalControl } fails { ControlError } {
+    let principal = ControlPrincipal.current()?
+    if principal.id == "loopback" && principal.kind == "anonymous" {
+        fail ControlError { tag: "/control/Unauthorized", code: "unauthorized",
+            message: .Some("An operator credential is required") }
+    }
+    if !valid_budget(input.target) { fail invalid("target.envelope.budget: invalid budget") }
+    if input.target is .Node { run_id, request_id, digest, .. } {
+        if digest.len() > smithers.deferred.token_limit { fail invalid("target.digest: exceeds the token limit") }
+        if answerable_wait(input.target) is .Some(name) {
+            if request_id != name {
+                fail invalid("target.requestId: \"$request_id\" is not the wait its digest addresses, \"$name\"")
+            }
+            if input.decision == .Deny {
+                fail invalid("decision: \"$name\" asks a question, which is answered rather than denied")
+            }
+            if input.answer.is_empty() {
+                fail invalid("answer: \"$name\" asks a question, so a decision alone does not answer it")
+            }
+            let payload = try { std.json.Value.parse(input.answer)? }
+                catch { _ => fail invalid("answer: expected JSON") }
+            let answer = Answer { run_id: run_id.clone(), signal: Signal { name: name.clone(), payload: move payload },
+                idempotency_key: input.idempotency_key.clone(), principal: move principal, answers: input.target.clone() }
+            return SubmitApprovalOutput { decision: ApprovalControl.signal(answer)? }
+        }
+    }
+    let grant = Grant { target: input.target.clone(), scope: input.scope,
+        idempotency_key: input.idempotency_key.clone(), principal: move principal }
+    let receipt = match input.decision { .Approve => ApprovalControl.approve(grant)?, .Deny => ApprovalControl.deny(grant)? }
+    SubmitApprovalOutput { decision: move receipt }
+}

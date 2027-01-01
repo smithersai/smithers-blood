@@ -1,0 +1,118 @@
+namespace smithers.tanstack;
+
+@derive(Copy, std.Json)
+pub struct Status {
+    pub leader: bool,
+    pub held: bool,
+    pub failing: Option<Failure>,
+}
+
+pub fn Outbox.status<A>(box: Outbox<A>) -> Status {
+    let status = Status { leader: box.role == .Leader, held: false, failing: .None }
+    if oldest(box.image) is .Some(i) {
+        status.held = box.image.slots[i].held
+        status.failing = box.image.slots[i].failing
+    }
+    move status
+}
+
+pub fn Outbox.to_array<A: std.Clone>(box: Outbox<A>) -> Vec<A> fails { Error } { box.view.to_array()? }
+pub fn Outbox.get<A: std.Clone>(box: Outbox<A>, key: Key) -> Option<A> fails { Error } { box.view.get(key)? }
+
+pub fn Outbox.changes<A: std.Clone>(mut box: Outbox<A>, initial: bool = false) -> Subscription fails { Error } {
+    box.view.changes(initial)?
+}
+
+pub fn Outbox.drain<A: std.Storable>(mut box: Outbox<A>, sub: Subscription) -> Vec<Vec<Change<A>>> fails { Error } {
+    box.view.drain(sub)?
+}
+
+pub fn Outbox.unsubscribe<A>(mut box: Outbox<A>, sub: Subscription) fails { Error } { box.view.unsubscribe(sub)? }
+
+pub fn Outbox.admission<A>(box: Outbox<A>, name: str, key: str) -> Option<Ticket> {
+    for slot in box.image.slots {
+        if pending(slot.phase) && slot.ticket.name == name && slot.ticket.idempotency_key == key {
+            return .Some(slot.ticket.clone())
+        }
+    }
+    .None
+}
+
+pub fn Outbox.phase<A>(box: Outbox<A>, ticket: Ticket) -> Phase fails { Error } {
+    if ticket.id >= box.image.slots.len() || ticket != box.image.slots[ticket.id].ticket {
+        fail problem(.UnknownTransaction, .UnknownReceipt)
+    }
+    box.image.slots[ticket.id].phase
+}
+
+pub fn Outbox.settled<A>(box: Outbox<A>, ticket: Ticket) -> bool fails { Error } {
+    match box.phase(ticket)? {
+        .Confirmed => true,
+        .Queued | .Sending => false,
+        .Refused => fail problem(.TransactionFailed, .Rejected),
+        .Withdrawn => fail problem(.TransactionFailed, .Gone),
+    }
+}
+
+/// A successful return from transact means admitted. Confirmation is a
+/// separate outcome. Joining a live receipt never re-runs the mutation.
+pub fn Outbox.transact<A: std.Json + std.Clone>(mut box: Outbox<A>, name: str, key: str,
+    operations: Vec<Mutation<A>>, join_existing: bool = false) -> Ticket needs { Storage } fails { Error } {
+    if join_existing && box.admission(name, key) is .Some(live) {
+        // Admission is a snapshot read. Joining must still observe a live
+        // ticket at the storage boundary, even for a follower.
+        let current = try { Storage.read(box.view.id)? } catch { _ => fail problem(.NotAdmitted, .Storage) }
+        if current != box.prior { fail problem(.NotAdmitted, .Conflict) }
+        return live.clone()
+    }
+    if box.role != .Leader { fail problem(.NotAdmitted, .Follower) }
+    if !allowed(box.names, name) { fail problem(.NotAdmitted, .Declaration) }
+    let batch = prepare(box.view.schema, box.view.rows, operations)?
+    if batch.changes.is_empty() { fail problem(.MutationRefused, .EmptyBatch) }
+    let ticket = Ticket { collection: box.view.id.clone(), id: box.image.slots.len(), name: name.clone(),
+        idempotency_key: key.clone() }
+    if !independent(box.image, ticket.id, ticket, batch.changes) { fail problem(.NotAdmitted, .Conflict) }
+    let image = box.image.clone()
+    image.slots.push(Slot { ticket: ticket.clone(), changes: move batch.changes, phase: .Queued,
+        attempts: 0, not_before: 0, held: false })
+    save(mut box, move image, .NotAdmitted)?
+    move ticket
+}
+
+priv fn clear_failure<A>(mut slot: Slot<A>) {
+    slot.failing = .None
+    slot.not_before = 0
+    slot.held = false
+}
+
+priv fn terminal<A>(mut slot: Slot<A>, phase: Phase) {
+    clear_failure(mut slot)
+    slot.phase = phase
+    slot.changes.clear()
+}
+
+pub fn Outbox.withdraw<A: std.Json + std.Clone>(mut box: Outbox<A>, key: str, name: Option<str> = .None)
+    needs { Storage } fails { Error } {
+    if box.role != .Leader { fail problem(.NotWithdrawn, .Follower) }
+    let found: Option<u64> = .None
+    for slot in box.image.slots {
+        if !pending(slot.phase) || slot.ticket.idempotency_key != key { continue }
+        if name is .Some(expected) && expected != slot.ticket.name { continue }
+        if found.is_some() { fail problem(.NotWithdrawn, .Ambiguous) }
+        found = .Some(slot.ticket.id)
+    }
+    let .Some(i) = found else { fail problem(.NotWithdrawn, .Gone) }
+    if box.image.slots[i].phase == .Sending { fail problem(.NotWithdrawn, .Sending) }
+    let image = box.image.clone()
+    terminal(mut image.slots[i], .Withdrawn)
+    save(mut box, move image, .NotWithdrawn)?
+}
+
+pub fn Outbox.retry_now<A: std.Json + std.Clone>(mut box: Outbox<A>) needs { Storage } fails { Error } {
+    if box.role != .Leader { fail problem(.NotAdmitted, .Follower) }
+    if oldest(box.image) is .Some(i) && box.image.slots[i].failing.is_some() {
+        let image = box.image.clone()
+        clear_failure(mut image.slots[i])
+        save(mut box, move image, .Storage)?
+    }
+}

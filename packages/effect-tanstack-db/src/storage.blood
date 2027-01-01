@@ -1,0 +1,177 @@
+namespace smithers.tanstack;
+
+/// A host owns one atomic compare-and-replace per collection in its own
+/// principal's namespace. Never report ambiguous writes as successful.
+pub service Storage {
+    fn read(collection: str) -> Option<str> fails { Error };
+    fn replace(collection: str, expected: Option<str>, value: str) -> bool fails { Error };
+}
+
+pub layer Storage.Memory: Storage {
+    let state: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new())
+
+    fn read(collection: str) -> Option<str> {
+        state.with { mut entries => entries.get_cloned_str(collection) }
+    }
+
+    fn replace(collection: str, expected: Option<str>, value: str) -> bool {
+        state.with { mut entries =>
+            let matches = entries.get_cloned_str(collection) == expected
+            if matches { entries.insert(collection.clone(), value.clone()) }
+            matches
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Role { Leader, Follower }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Failure { Network, Server }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Phase { Queued, Sending, Confirmed, Refused, Withdrawn }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Ticket {
+    pub collection: str,
+    pub id: u64,
+    pub name: str,
+    pub idempotency_key: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Slot<A> {
+    ticket: Ticket,
+    changes: Vec<Change<A>>,
+    phase: Phase,
+    attempts: u64,
+    not_before: u64,
+    failing: Option<Failure> = .None,
+    held: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Image<A> {
+    collection: str,
+    schema_version: u64,
+    revision: u64,
+    base: Vec<A>,
+    slots: Vec<Slot<A>>,
+}
+
+pub struct Outbox<A> {
+    priv view: Collection<A>,
+    priv image: Image<A>,
+    priv prior: Option<str>,
+    priv role: Role,
+    priv names: Vec<str>,
+}
+
+priv fn pending(phase: Phase) -> bool { phase == .Queued || phase == .Sending }
+
+priv fn oldest<A>(image: Image<A>) -> Option<u64> {
+    for i in 0..image.slots.len() { if pending(image.slots[i].phase) { return .Some(i) } }
+    .None
+}
+
+priv fn allowed(names: Vec<str>, name: str) -> bool {
+    for item in names { if name == item { return true } }
+    false
+}
+
+/// Only independent writes may wait in different slots. This lets a
+/// withdrawal or refusal roll one slot back without invalidating another.
+priv fn independent<A>(image: Image<A>, index: u64, ticket: Ticket, changes: Vec<Change<A>>) -> bool {
+    for i in 0..index {
+        let earlier = image.slots[i]
+        if !pending(earlier.phase) { continue }
+        if earlier.ticket.name == ticket.name && earlier.ticket.idempotency_key == ticket.idempotency_key { return false }
+        for prior in earlier.changes {
+            for change in changes { if prior.key == change.key { return false } }
+        }
+    }
+    true
+}
+
+priv fn verify_slot<A: std.Json + std.Clone>(schema: Schema<A>, image: Image<A>, names: Vec<str>, i: u64)
+    fails { Error } {
+    let slot = image.slots[i]
+    let ticket = slot.ticket
+    let bad = problem(.LoadFailed, .Schema)
+    if ticket.id != i || ticket.collection != image.collection || slot.attempts > max_safe || slot.not_before > max_safe {
+        fail bad
+    }
+    if !pending(slot.phase) {
+        if !slot.changes.is_empty() || slot.held || slot.failing.is_some() || slot.not_before != 0 { fail bad }
+        if slot.attempts == 0 && slot.phase != .Withdrawn { fail bad }
+        return
+    }
+    if !allowed(names, ticket.name) || slot.changes.is_empty() || !independent(image, i, ticket, slot.changes) { fail bad }
+    if slot.phase == .Sending && (slot.attempts == 0 || slot.failing.is_some() || slot.held || slot.not_before != 0) { fail bad }
+    if slot.attempts > 0 && oldest(image) != .Some(i) { fail bad }
+    if slot.failing.is_none() && (slot.held || slot.not_before != 0) { fail bad }
+    if slot.failing.is_some() && slot.attempts == 0 { fail bad }
+    let operations: Vec<Mutation<A>> = []
+    for change in slot.changes {
+        match change.operation {
+            .Insert => operations.push(.Insert { value: change.value.clone() }),
+            .Update => operations.push(.Update { key: change.key.clone(), value: change.value.clone() }),
+            .Delete => operations.push(.Delete { key: change.key.clone() }),
+        }
+    }
+    let prepared = try { prepare(schema, image.base, operations)? } catch { _ => fail bad }
+    if !same(prepared.changes, slot.changes) { fail bad }
+}
+
+priv fn optimistic<A: std.Clone>(schema: Schema<A>, image: Image<A>) -> Vec<A> {
+    let rows = image.base.clone()
+    for i in 0..image.slots.len() {
+        let slot = image.slots[i].clone()
+        if pending(slot.phase) { overlay(schema, mut rows, slot.changes) }
+    }
+    order(schema, mut rows)
+    move rows
+}
+
+/// Restore a checkpoint, or seed a new local view. Initial rows never
+/// overwrite a previously written checkpoint.
+pub fn outbox<A: std.Json + std.Clone>(id: str, schema: Schema<A>, version: u64, names: Vec<str>, role: Role,
+    initial: Vec<A> = []) -> Outbox<A> needs { Storage } fails { Error } {
+    if version == 0 || version > max_safe { fail problem(.InvalidDeclaration, .Version) }
+    let prior = Storage.read(id)?
+    let image = if prior is .Some(raw) {
+        decode<Image<A>>(raw)?
+    } else {
+        Image<A> { collection: id.clone(), schema_version: version, revision: 0, base: initial.clone(), slots: [] }
+    }
+    if image.collection != id || image.schema_version != version { fail problem(.LoadFailed, .Version) }
+    if image.revision > max_safe || image.revision < image.slots.len() { fail problem(.LoadFailed, .Schema) }
+    let view = local(id, schema, image.base)?
+    for i in 0..image.slots.len() { verify_slot(schema, image, names, i)? }
+    view.rows = optimistic(schema, image)
+    Outbox { view: move view, image: move image, prior: move prior, role, names: names.clone() }
+}
+
+priv fn save<A: std.Json + std.Clone>(mut box: Outbox<A>, move image: Image<A>, code: Code)
+    needs { Storage } fails { Error } {
+    if image.revision >= max_safe { fail problem(code, .Limit) }
+    image.revision += 1
+    let raw = std.json.encode(image)
+    // Do not publish a snapshot that cannot be reopened at the same bounds.
+    let restored = try { decode<Image<A>>(raw)? } catch { _ => fail problem(code, .Storage) }
+    if !same(restored, image) { fail problem(code, .Storage) }
+    let rows = optimistic(box.view.schema, image)
+    let changes = diff(box.view.schema, box.view.rows, rows)
+    let stored = try { Storage.replace(box.view.id, box.prior, raw)? } catch { _ => fail problem(code, .Storage) }
+    if !stored { fail problem(code, .Conflict) }
+    box.prior = .Some(move raw)
+    box.image = move image
+    install(mut box.view, move rows, changes)
+}

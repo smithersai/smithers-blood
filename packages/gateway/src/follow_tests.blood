@@ -1,0 +1,140 @@
+namespace smithers.gateway;
+
+priv fn sample(sequence: u64, kind: str, payload: str = "{}") -> ControlEvent fails { std.json.Bad } {
+    ControlEvent { sequence, occurred_at: 1000 + sequence, run_id: .Some("r"), kind: kind.clone(),
+        payload: std.json.Value.parse(payload)? }
+}
+
+priv fn history(move events: Vec<ControlEvent>) -> History {
+    History { run: smithers.control.RunSummary { run_id: "r", flow_id: "task", status: "running",
+        created_at: 1000, updated_at: 2000 }, events: move events }
+}
+
+priv fn log_request() -> Request { Request { selector: .RunEvents { run_id: "r" } } }
+
+test "subscription resumes in the middle of one sequence and new polls verify the observed prefix" {
+    let initial = history([sample(1, "control.run.accepted")?, sample(3, turn_opened)?])
+    let first = provide { Reader.Memory([initial.clone()]), Projections.Local(100) } {
+        Projections.subscribe(log_request(), 1000)?
+    }
+    assert first.frames.len() == 4 && first.frames[0] is .SnapshotStart { .. } && first.frames[3] is .SnapshotEnd { .. }
+    let cursor = first.subscription.cursor()
+    assert cursor.value == 3 && cursor.offset == 0
+    let later = initial.clone()
+    later.events.push(sample(3, "control.agent.model-settled")?)
+    later.events.push(sample(3, resolved)?)
+    later.events.push(sample(6, "control.run.completed")?)
+    provide { Reader.Memory([later.clone()]), Projections.Local(100) } {
+        let resumed = Projections.subscribe(Request { selector: cursor.selector.clone(), after: .Some(cursor.clone()) }, 1001)?
+        assert resumed.frames.len() == 3
+        assert resumed.frames[0] is .Delta { cursor: token, .. } && token.value == 3 && token.offset == 1
+        let next = Projections.poll(mut first.subscription, 1001)?
+        assert std.json.encode(next) == std.json.encode(resumed.frames)
+        assert Projections.poll(mut first.subscription, 1099)?.is_empty()
+        let beat = Projections.poll(mut first.subscription, 1100)?
+        assert beat.len() == 1 && beat[0] is .Heartbeat { at_ms } && at_ms == 1100
+        assert first.subscription.cursor() == resumed.subscription.cursor()
+    }
+    let previous = first.subscription.cursor()
+    later.events[1].kind = "rewritten"
+    provide { Reader.Memory([later]) } {
+        assert (try poll(mut first.subscription, 1200)) is .Err(e) && e.code == .RunUnavailable
+        assert first.subscription.cursor() == previous
+    }
+}
+
+test "only the exact issued run selector resumes and only event snapshots page" {
+    let data = history([sample(2, turn_opened)?, sample(4, resolved)?])
+    provide { Reader.Memory([data]) } {
+        let selector = Selector.NodeOutput { run_id: "r", node_id: "call-1" }
+        let request = Request { selector: selector.clone() }
+        let cursor = snapshot(request, 0)?.cursor
+        for i in 0..6 {
+            let bad = cursor.clone()
+            match i {
+                0 => bad.value = 3,
+                1 => bad.offset = 1,
+                2 => bad.value = safe_integer + 1,
+                3 => bad.projection = "run-summary",
+                4 => bad.run_id = .Some("other"),
+                _ => bad.selector = .NodeOutput { run_id: "r", node_id: "call-2" },
+            }
+            let query = Request { selector: selector.clone(), after: .Some(move bad) }
+            assert (try subscribe(query, 0)) is .Err(error) && error.code == .MalformedRequest
+        }
+        let valid = Request { selector: move selector, after: .Some(cursor) }
+        assert subscribe(valid, 0)?.frames.is_empty()
+        assert (try snapshot(valid, 0)) is .Err(wrong) && wrong.code == .MalformedRequest
+        let all = Request { selector: .WorkspaceRuns {} }
+        let cursor = snapshot(all, 0)?.cursor
+        let workspace = Request { selector: all.selector.clone(), after: .Some(move cursor) }
+        assert (try subscribe(workspace, 0)) is .Err(bad) && bad.code == .MalformedRequest
+        assert (try subscribe(all, 0, 0)) is .Err(time) && time.code == .BindFailed
+    }
+}
+
+test "pages of repeated journal sequences end exactly at their last emitted offset" {
+    let events: Vec<ControlEvent> = []
+    for _ in 0..1001 { events.push(sample(7, "tick")?) }
+    provide { Reader.Memory([history(move events)]) } {
+        let request = log_request()
+        let first = snapshot(request, 0)?
+        assert first.rows.len() == 1000 && first.cursor.value == 7 && first.cursor.offset == 999
+        request.after = .Some(first.cursor.clone())
+        let tail = snapshot(request, 0)?
+        assert tail.rows.len() == 1 && tail.cursor.offset == 1000
+        request.after = .Some(tail.cursor.clone())
+        let done = snapshot(request, 0)?
+        assert done.rows.is_empty() && done.cursor == tail.cursor
+    }
+}
+
+test "monotonic safe event sequence, unknown runs and large graph truncation are explicit" {
+    let bad = history([sample(7, "ok")?, sample(6, "backward")?])
+    provide { Reader.Memory([bad]) } {
+        assert (try snapshot(log_request(), 0)) is .Err(error) && error.code == .RunUnavailable
+        let request = Request { selector: .Transcript { run_id: "missing" } }
+        assert (try snapshot(request, 0)) is .Err(unknown) && unknown.code == .RunNotFound
+    }
+    let graph = std.json.object()
+    graph.push("eventType", .Str { value: "flows.engine.plan-recorded" })
+    graph.push("text", .Str { value: std.text.repeat("雪", 11000) })
+    let event = sample(2, "control.engine.event")?
+    event.payload = graph.finish()
+    let bytes = std.json.encode(event).len()
+    provide { Reader.Memory([history([event])]) } {
+        let page = snapshot(log_request(), 0)?
+        assert field(page.rows[0], "kind") == .Some("control.event.truncated")
+        assert numeric(child(page.rows[0], "payload"), "encodedBytes") == .Some(bytes)
+    }
+}
+
+test "a backlog can be drained across pulls and resumed at a bounded batch boundary" {
+    let start = provide { Reader.Memory([history([])]) } { subscribe(log_request(), 8)? }
+    let events: Vec<ControlEvent> = []
+    for i in 1..259u64 { events.push(sample(i, "tick")?) }
+    provide { Reader.Memory([history(move events)]) } {
+        let first = poll(mut start.subscription, 9)?
+        assert first.len() == 256 && start.subscription.cursor().value == 256
+        let query = log_request()
+        query.after = .Some(start.subscription.cursor())
+        let resumed = subscribe(query, 10)?
+        let second = poll(mut start.subscription, 10)?
+        assert second.len() == 2 && std.json.encode(second) == std.json.encode(resumed.frames)
+        assert start.subscription.cursor().value == 258 && poll(mut start.subscription, 10)?.is_empty()
+    }
+}
+
+test "workspace updates can clear visible runs and duration subscriptions end after their snapshot" {
+    let request = Request { selector: .WorkspaceRuns { flow_id: .Some("task") } }
+    let current = provide { Reader.Memory([history([])]) } { subscribe(request, 10)? }
+    assert current.frames.len() == 3 && current.frames[1] is .Row { .. }
+    provide { Reader.Memory([]) } {
+        let removed = poll(mut current.subscription, 20)?
+        assert removed.len() == 1 && removed[0] is .Delta { delta, .. } && delta.is_empty()
+        assert poll(mut current.subscription, 30)?.is_empty()
+        let final = subscribe(Request { selector: .FlowDurations { flow_id: "task" } }, 100)?
+        assert final.subscription.complete() && final.frames.len() == 2
+        assert poll(mut final.subscription, 100000)?.is_empty()
+    }
+}

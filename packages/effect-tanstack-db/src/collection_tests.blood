@@ -1,0 +1,128 @@
+namespace smithers.tanstack;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Note { id: str, n: i64, text: str }
+priv fn note(id: str, n: i64) -> Note { Note { id: id.clone(), n, text: id.clone() } }
+priv fn note_key(item: Note) -> Key { text(item.id) }
+priv fn note_ok(item: Note) -> bool { item.n >= 0 && !item.id.is_empty() }
+priv fn notes() -> Schema<Note> { Schema { key: note_key, valid: note_ok } }
+
+test "a local collection checks its initial data and owns snapshots" {
+    let table = local("notes", notes(), [note("b", 2), note("a", 1)])?
+    let rows = table.to_array()?
+    assert rows[0].id == "a" && rows[1].id == "b"
+    rows[0].n = 4
+    assert table.get(text("a"))? is .Some(a) && a.n == 1
+    assert table.get(number(1))?.is_none()
+    table.close()
+    assert table.is_closed() && (try table.to_array()) is .Err(Error { code: .Closed, .. })
+    assert (try local("notes", notes(), [note("bad", -1)])) is .Err(Error { reason: .Schema, .. })
+}
+
+priv fn visible(item: Note) -> bool { item.n >= 2 }
+priv fn descending(a: Note, b: Note) -> Ordering { b.n.cmp(a.n) }
+priv fn ranked() -> Query<Note> {
+    Query { predicate: .Some(visible), order_by: .Some(descending), window: .Some(Window {limit: 2}) }
+}
+
+test "batched CRUD orders rows by key and delivers changes in submitted order with previous updates" {
+    let table = local("c", notes(), [note("b", 2), note("a", 1)])?
+    let watch = table.changes(true)?
+    let tx = table.insert([note("d", 4), note("c", 3)])?
+    assert table.persisted(tx)? && table.is_synced(text("d"))?
+    let _ = table.update(text("b")) { mut b => b.n = 8 }?
+    let _ = table.update(text("b")) { mut b => b.n = 8 }?
+    let _ = table.delete_one(text("c"))?
+    let changes = table.drain(watch)?
+    assert changes.len() == 4
+    assert changes[0][0].key == text("a") && changes[0][1].key == text("b")
+    assert changes[1][0].key == text("d") && changes[1][1].key == text("c")
+    assert changes[2][0].previous_value is .Some(old) && old.n == 2 && changes[2][0].value.n == 8
+    assert changes[3][0].operation == .Delete && changes[3][0].value.id == "c" && changes[3][0].previous_value.is_none()
+    assert table.drain(watch)?.is_empty()
+    table.unsubscribe(watch)?
+    assert table.listener_count() == 0 && (try table.drain(watch)) is .Err(Error {code: .UnknownSubscription, ..})
+}
+
+test "transaction refusals are atomic and name the invalid operation and key" {
+    let table = local("work", notes(), [note("one", 1)])?
+    let watch = table.changes()?
+    assert (try table.insert([note("new", 4), note("one", 2)])) is .Err(Error {reason: .DuplicateKey, operation: .Some(.Insert), ..})
+    assert (try table.insert_one(note("two", -2))) is .Err(Error {reason: .Schema, ..})
+    assert (try table.delete([text("one"), text("missing")])) is .Err(Error {reason: .MissingKey, operation: .Some(.Delete), ..})
+    assert (try table.delete([])) is .Err(Error {reason: .EmptyBatch, ..})
+    let rename = try table.update(text("one")) { mut row => row.id = "other" }
+    assert rename is .Err(Error {reason: .ChangedKey, ..})
+    let invalid = try table.update(text("one")) { mut row => row.n = -4 }
+    assert invalid is .Err(Error {reason: .Schema, ..})
+    assert table.to_array()?.len() == 1 && table.get(text("one"))? is .Some(row) && row.n == 1
+    assert table.drain(watch)?.is_empty()
+}
+
+test "live rows coalesce bursts, changes retain batches and a failed window does not damage the previous view" {
+    let c = local("q", notes(), [note("a", 1)])?
+    let q = c.live(ranked(), .WithChanges)?
+    assert c.read_rows(q)? is .Some(initial) && initial.is_empty()
+    let _ = c.insert_one(note("z", 2))?
+    let _ = c.insert_one(note("b", 3))?
+    let _ = c.insert_one(note("c", 4))?
+    assert c.read_rows(q)? is .Some(rows) && rows.len() == 2 && rows[0].id == "c" && rows[1].id == "b"
+    assert c.read_rows(q)?.is_none()
+    let batches = c.drain(q)?
+    assert batches.len() == 3 && batches[2].len() == 2
+    assert batches[2][0].operation == .Delete && batches[2][0].key == text("z")
+    c.set_window(q, Window {offset: 1, limit: 1})?
+    assert (try c.set_window(q, Window {limit: 9007199254740992})) is .Err(Error {reason: .InvalidWindow, ..})
+    assert c.read_rows(q)? is .Some(rows) && rows.len() == 1 && rows[0].id == "b"
+    c.set_window(q, Window {offset: 10, limit: 1})?
+    assert c.read_rows(q)? is .Some(rows) && rows.is_empty()
+    let unpaged = c.live(Query {find_one: true})?
+    assert (try c.set_window(unpaged,Window {limit: 2})) is .Err(Error {code: .LoadFailed, ..})
+    assert c.read_rows(unpaged)? is .Some(one) && one.len() == 1
+    assert (try c.live(Query {window:.Some(Window {limit: 2})})) is .Err(Error {code: .LoadFailed, ..})
+}
+
+test "a waiting reader ignores deletes and detaches exactly once on success" {
+    let c = local("q", notes(), [note("a", 0)])?
+    let listener = c.changes(true)?
+    assert c.poll_row(listener) { row => row.n == 4 }?.is_none()
+    let _ = c.delete_one(text("a"))?
+    assert c.poll_row(listener) { row => row.id == "a" }?.is_none()
+    let _ = c.insert_one(note("a", 4))?
+    let result = c.poll_row(listener) { row => row.id == "a" }?
+    assert result is .Some(found) && found.n == 4 && c.listener_count() == 0
+}
+
+test "duplicate delete keys check existence once and emit one change at the first occurrence" {
+    let c = local("q", notes(), [note("x", 1), note("ß", 2)])?
+    let sub = c.changes()?
+    let tx = c.delete([text("ß"), text("x"), text("ß")])?
+    assert c.persisted(tx)?
+    let events = c.drain(sub)?
+    assert events.len() == 1 && events[0].len() == 2
+    assert events[0][0].key == text("ß") && events[0][1].key == text("x")
+    assert (try c.delete([text("x"), text("x")])) is .Err(Error { reason: .MissingKey, .. })
+}
+
+priv fn joined(a: Note, b: Note) -> str { "${a.id}/${b.text}" }
+
+test "subscription scopes drop on early error, explicit detach and normal completion" {
+    let table = local("q", notes(), [note("x", 2)])?
+    let bad = try table.with_changes(true) { mut c, listener =>
+        assert c.listener_count() == 1 && c.drain(listener)?.len() == 1
+        c.insert_one(note("x", 9))?
+    }
+    assert bad is .Err(Error { reason: .DuplicateKey, .. }) && table.listener_count() == 0
+    let rows = table.with_live(ranked(), .Rows) { mut c, listener =>
+        let rows = c.read_rows(listener)?
+        c.unsubscribe(listener)?
+        move rows
+    }?
+    assert rows is .Some(items) && items.len() == 1 && table.listener_count() == 0
+    let results = scoped("q", notes(), [note("z",1),note("x",4)]) { mut c =>
+        let _ = c.changes()?
+        join(c.to_array()?, table.to_array()?, note_key, note_key, joined)
+    }?
+    assert results.len() == 1 && results[0] == "x/x"
+}

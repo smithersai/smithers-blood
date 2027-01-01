@@ -1,0 +1,181 @@
+namespace smithers.gateway;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApprovalRow {
+    pub run_id: str,
+    @std.Json(omit_empty) pub wait_run_id: Option<str> = .None,
+    @std.Json(omit_empty) pub question_provenance: Option<str> = .None,
+    pub request_id: str,
+    pub title: str,
+    pub request: std.json.Value,
+    pub payload: ApprovalPayload,
+    pub requested_at: u64,
+    pub status: str = "pending",
+}
+
+priv fn human_wait(run_id: str, wait: smithers.control.PendingWait, evidence: Option<Evidence>)
+    -> ApprovalRow fails { GatewayError } {
+    let provenance = "legacy-observation"
+    let flow_id = wait.flow_id.clone()
+    let at = wait.created_at
+    let projected: Option<std.json.Value> = .None
+    if evidence is .Some(source) && source.provenance.human_waits is .Some(kind) {
+        provenance = "unverified-observation"
+        if kind == "events" && source.provenance.source == "events" &&
+            source.human.lookup(wait.run_id) is .Some(found) && found.question_digest == .Some(wait.token_digest.clone()) {
+            provenance = "events"
+            projected = .Some(found.request.clone())
+            flow_id = .Some(found.flow.clone())
+            at = found.created
+        }
+    }
+    let question = if projected is .Some(value) { value.clone() } else if wait.request.is_empty() { std.json.Value.Null } else {
+        try { std.json.Value.parse(wait.request)? }
+        catch { _ => fail error(.RunUnavailable, "The control plane returned an invalid human wait") }
+    }
+    let name = wait.name.clone() ?? field(question, "name") ?? wait.token.clone()
+    let request_id = if wait.attempt is .Some(n) { "$name#$n" } else { name.clone() }
+    let request = std.json.object()
+    if question is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] is "kind" | "name" | "token" || (keys[i] == "attempt" && wait.attempt.is_some()) ||
+                (keys[i] == "waitFlowId" && flow_id.is_some()) { continue }
+            request.push(keys[i], values[i])
+        }
+    }
+    request.push("kind", .Str { value: field(question, "kind") ?? "ask" })
+    request.push("name", .Str { value: name.clone() })
+    if wait.attempt is .Some(n) { request.push("attempt", std.json.Value.from_u64(n)) }
+    if flow_id is .Some(flow) { request.push("waitFlowId", .Str { value: flow.clone() }) }
+    request.push("token", .Str { value: wait.token.clone() })
+    let target = ApprovalTarget.Node { run_id: run_id.clone(), request_id: request_id.clone(), digest: wait.token.clone(),
+        envelope: Envelope { capabilities: [], flows: [], budget: Budget {} } }
+    let key = "answer:$run_id:$request_id:${wait.token_digest}"
+    ApprovalRow { run_id: run_id.clone(), wait_run_id: .Some(wait.run_id.clone()),
+        question_provenance: .Some(move provenance), request_id: move request_id,
+        title: field(question, "prompt") ?? "Answer needed — $name", request: request.finish(),
+        payload: ApprovalPayload { target: move target, scope: .Once, idempotency_key: move key },
+        requested_at: at }
+}
+
+priv struct Gate { row: ApprovalRow, versioned: bool }
+priv struct Resolution { key: str, digest: Option<str>, status: str }
+
+priv fn identity(run: str, request: str) -> str { "${run.len()}:$run$request" }
+
+priv fn valid_incident(value: std.json.Value) -> bool {
+    let .Some(incident) = value.get_view("incident") else { return true }
+    if !(field(incident, "classification") is .Some("Runaway" | "Stuck")) ||
+        !(field(incident, "source") is .Some("tokens" | "usd" | "latency" | "model-call" | "tool-call" | "cell")) ||
+        field(incident, "message").is_none() { return false }
+    for name in ["used", "reserved", "max", "next", "allowance"] {
+        if incident.get_view(name) is .Some(number) && number.as_f64().is_none() { return false }
+    }
+    incident.get_view("subject").is_none() || field(incident, "subject").is_some()
+}
+
+priv fn request_of(event: ControlEvent) -> Option<Gate> {
+    let value = event.payload
+    let versioned = value.get_view("factVersion").is_some()
+    let run = field(value, "runId") ?? event.run_id.clone() ?? ""
+    let .Some(id) = field(value, "requestId") else { return .None }
+    if event.run_id != .Some(run.clone()) { return .None }
+    let raw = child(value, "payload")
+    let .Ok(payload) = try std.json.decode<ApprovalPayload>(std.json.encode(raw)) else { return .None }
+    if !valid_budget(payload.target) { return .None }
+    if versioned && (numeric(value, "factVersion") != .Some(1) || field(value, "question").is_none() ||
+        field(value, "runId").is_none() || !valid_incident(value)) { return .None }
+    let .Node { run_id, request_id, .. } = payload.target else { return .None }
+    if run_id != run || request_id != id { return .None }
+    .Some(Gate { versioned, row: ApprovalRow { run_id: move run, request_id: id.clone(),
+        title: field(value, "question") ?? "Approval needed — $id", request: value.clone(),
+        payload: payload.clone(), requested_at: time_of(event) } })
+}
+
+priv fn resolution(event: ControlEvent, gates: Vec<Gate>) -> Option<Resolution> {
+    let status = match event.kind {
+        "control.approval.approved" => "approved", "control.approval.denied" => "denied", _ => return .None,
+    }
+    let .Some(run) = event.run_id else { return .None }
+    let payload = event.payload
+    if payload.get_view("factVersion").is_some() {
+        if numeric(payload, "factVersion") != .Some(1) { return .None }
+        let raw = child(payload, "approvalTarget")
+        let .Ok(target) = try std.json.decode<ApprovalTarget>(std.json.encode(raw)) else { return .None }
+        if !valid_budget(target) { return .None }
+        let .Node { run_id, request_id, digest, .. } = target else { return .None }
+        if run_id != run || field(payload, "tokenId") != .Some(request_id.clone()) { return .None }
+        return .Some(Resolution { key: identity(run, request_id), digest: .Some(digest.clone()), status: move status })
+    }
+    let token = field(payload, "tokenId")
+    let token = if token.is_none() { field(payload, "requestId") } else { token.clone() }
+    if token is .Some(request) {
+        return .Some(Resolution { key: identity(run, request), digest: .None, status: move status })
+    }
+    for gate in gates {
+        if !gate.versioned && gate.row.run_id == run && gate.row.status == "pending" {
+            return .Some(Resolution { key: identity(run, gate.row.request_id), digest: .None, status: move status })
+        }
+    }
+    .None
+}
+
+priv fn matches(gate: Gate, decision: Resolution) -> bool {
+    if gate.row.payload.target is .Node { digest, .. } && decision.digest is .Some(expected) { return digest == expected }
+    decision.digest.is_none()
+}
+
+/// Fold observed human waits, versioned requests and their decisions. The
+/// first matching decision wins even if it appeared before its request.
+pub fn approvals(history: History) -> Vec<ApprovalRow> fails { GatewayError } {
+    let gates: Vec<Gate> = []
+    let positions = Map.new<str, u64>()
+    let journal = Set.new<str>()
+    let early = Map.new<str, Vec<Resolution>>()
+    if history.run.pending_waits is .Some(waits) {
+        let evidence = evidence_of(history)
+        let grants = Map.new<str, Gate>()
+        for event in history.events {
+            if event.kind == "control.approval.requested" && request_of(event) is .Some(gate) && gate.versioned &&
+                gate.row.run_id == history.run.run_id && !grants.contains(gate.row.request_id) {
+                grants.insert(gate.row.request_id.clone(), gate.clone())
+            }
+        }
+        for wait in waits {
+            let gate = if grants.lookup(wait.token) is .Some(grant) { grant.clone() }
+                else { Gate { row: human_wait(history.run.run_id, wait, evidence)?, versioned: true } }
+            let key = identity(gate.row.run_id, gate.row.request_id)
+            if positions.lookup(key) is .Some(index) { gates[index] = move gate }
+            else { positions.insert(move key, gates.len()); gates.push(move gate) }
+        }
+    }
+    for event in history.events {
+        if event.kind == "control.approval.requested" {
+            let .Some(gate) = request_of(event) else { continue }
+            let key = identity(gate.row.run_id, gate.row.request_id)
+            if (!gate.versioned && positions.contains(key)) || !journal.insert(key.clone()) { continue }
+            let current = gate.clone()
+            if early.remove(key) is .Some(decisions) {
+                for decision in decisions {
+                    if matches(gate, decision) { current.row.status = decision.status.clone(); break }
+                }
+            }
+            if positions.lookup(key) is .Some(index) { gates[index] = move current }
+            else { positions.insert(move key, gates.len()); gates.push(move current) }
+        } else if resolution(event, gates) is .Some(decision) {
+            let key = decision.key
+            if !journal.contains(key) {
+                if early.index_of_opt(key) is .Some(index) {
+                    early.with_value_mut(index) { mut items => items.push(decision.clone()) }
+                } else { early.insert(key.clone(), [decision.clone()]) }
+            }
+            if positions.lookup(key) is .Some(index) && gates[index].row.status == "pending" && matches(gates[index], decision) {
+                gates[index].row.status = decision.status.clone()
+            }
+        }
+    }
+    let rows: Vec<ApprovalRow> = []
+    for gate in gates { rows.push(gate.row.clone()) }
+    move rows
+}

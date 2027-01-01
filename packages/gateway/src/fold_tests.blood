@@ -1,0 +1,145 @@
+namespace smithers.gateway;
+
+test "diagnosis separates child counters from parent verdicts and renders Unicode and fractional costs" {
+    let events: Vec<ControlEvent> = [
+        sample(1, "control.run.running", r#"{"at":500}"#)?,
+        sample(2, turn_opened, r#"{"seat":"review"}"#)?,
+        sample(2, model_settled, r#"{"usage":{"inputTokens":20,"outputTokens":3},"costUsd":0.000001}"#)?,
+        sample(3, started, r#"{"flowName":"read","callId":"a"}"#)?,
+        sample(4, settled, r#"{"outcome":"failure","message":"one\nline","callId":"a"}"#)?,
+        sample(4, settled, r#"{"outcome":"failure","message":"duplicate","callId":"a"}"#)?,
+        sample(5, resolved, r#"{"text":"root\nsecondary"}"#)?,
+        sample(6, resolved, r#"{"text":"other","step":{"executionId":"branch"}}"#)?,
+        sample(7, "control.run.completed", r#"{"at":60000}"#)?,
+        sample(8, "control.run.failed", r#"{"cause":"child","at":600000}"#)?,
+    ]
+    events[9].run_id = .Some("other")
+    let facts = digest(events, .Some("r"))
+    assert facts.turns == 1 && facts.calls == 1 && facts.calls_failed == 1 && facts.refusals.len() == 1
+    assert facts.final_output == .Some("root\nsecondary") && facts.cause.is_none()
+    assert duration(facts) == "1m 00s" && clip("雪🌙字", 2) == "雪…"
+    assert usd(1.005) == "$$1.00" && usd(0.125) == "$$0.1250"
+    let report = render(Subject { run_id: "r" }, facts)
+    assert report.contains("Cost      <$$0.0001") && report.contains("Refusals  1× one")
+    assert report.contains("completed — but 0 of 1 calls attempted an edit") && report.ends_with("Output    root")
+}
+
+test "settlements follow identity and step scope, outputs stay in settlement order" {
+    let data = history([
+        sample(1, turn_opened, r#"{"seat":"top"}"#)?,
+        sample(2, started, r#"{"flowName":"read","callId":"same","step":{"executionId":"one"}}"#)?,
+        sample(3, started, r#"{"flowName":"edit","callId":"same","step":{"executionId":"two"}}"#)?,
+        sample(4, settled, r#"{"flowName":"edit","callId":"same","step":{"executionId":"two"},"value":7}"#)?,
+        sample(5, settled, r#"{"callId":"other","flowName":"read"}"#)?,
+        sample(6, settled, r#"{"callId":"same","step":{"executionId":"one"},"outcome":"failure","message":"no"}"#)?,
+    ])
+    let tree = run_tree(data)
+    assert tree.len() == 2 && tree[0].status == "failed" && tree[1].status == "completed"
+    assert tree[0].seat == .Some("top") && tree[1].seat == .Some("top")
+    let rows = node_output(data.events)
+    assert rows.len() == 2 && rows[0].node_id == "call-2" && rows[0].output == "7"
+    assert rows[1].node_id == "call-1" && rows[1].output == "no"
+}
+
+test "committed agent output requires a matching binding and no conflicting native result" {
+    let bound = sample(1, "control.engine.bound", r#"{"version":1,"controlRunId":"r","executionId":"e"}"#)?
+    let event = sample(2, "control.engine.event", r#"{
+        "version":1,"executionId":"e","generation":0,"sequence":1,"eventType":"flows.engine.run-decision",
+        "payload":{"decision":"transitioned","status":"completed","executionFact":{"version":1,"baseline":"created",
+        "observation":{"executionId":"e","status":"completed","flowName":"agent/run"}},"state":{"version":1,
+        "flowName":"agent/run","payload":{"runId":"r","planId":"p"},"result":{"_tag":"Complete",
+        "exit":{"_tag":"Success","value":{"message":"hello"}}}}}}"#)?
+    assert committed_result([event.clone()]).is_none()
+    let events: Vec<ControlEvent> = [bound, event.clone()]
+    assert committed_result(events) is .Some(output) && output.sequence == 2 && field(output.value, "message") == .Some("hello")
+    let conflicting = event.clone()
+    conflicting.sequence = 3
+    conflicting.payload = std.json.Value.parse(std.json.encode(event.payload).replace("hello", "other"))?
+    events.push(move conflicting)
+    assert committed_result(events).is_none() && resolved_output(digest(events)).is_none()
+}
+
+test "only matching versioned decisions settle an approval and the first match wins" {
+    let action = grant("gate", "right")
+    let request = std.json.object()
+    request.push("factVersion", std.json.Value.from_u64(1))
+    request.push("runId", .Str { value: "root" })
+    request.push("requestId", .Str { value: "gate" })
+    request.push("question", .Str { value: "Allow?" })
+    request.push("payload", json(action)?)
+    let decision = std.json.object()
+    decision.push("factVersion", std.json.Value.from_u64(1))
+    decision.push("tokenId", .Str { value: "gate" })
+    decision.push("approvalTarget", json(action.target)?)
+    let text = std.json.encode(decision.finish())
+    let data = history([
+        sample(1, "control.approval.denied", text.replace("right", "wrong"))?,
+        sample(2, "control.approval.approved", text)?,
+        sample(3, asked, std.json.encode(request.finish()))?,
+        sample(4, "control.approval.denied", text)?,
+    ])
+    data.run.run_id = "root"
+    for i in 0..data.events.len() { data.events[i].run_id = .Some("root") }
+    let rows = approvals(data)?
+    assert rows.len() == 1 && rows[0].status == "approved" && rows[0].request_id == "gate"
+    data.events[1].run_id = .Some("foreign")
+    let _ = data.events.pop()?
+    assert approvals(data)?[0].status == "pending"
+}
+
+test "a shared human wait belongs to the parent regardless of the order of returned runs" {
+    let token = question_token()?
+    let wait = smithers.control.PendingWait { run_id: "leaf", reason: "approval", token: move token, token_digest: "digest",
+        name: .Some("answer"), attempt: .Some(2), request: r#"{"prompt":"Ship?"}"#, created_at: 20 }
+    let parent = history([])
+    parent.run.status = "waiting-approval"
+    parent.run.pending_waits = .Some([move wait])
+    let leaf = parent.clone()
+    leaf.run.run_id = "leaf"
+    leaf.run.parent_run_id = .Some("r")
+    let request = Request { selector: .Approvals {} }
+    for child_first in [true, false] {
+        let runs: Vec<History> = if child_first { [leaf.clone(), parent.clone()] } else { [parent.clone(), leaf.clone()] }
+        provide { Reader.Memory(move runs) } {
+            let page = snapshot(request, 0)?
+            assert page.rows.len() == 1
+            let row = std.json.decode<ApprovalRow>(std.json.encode(page.rows[0]))?
+            assert row.run_id == "r" && row.wait_run_id == .Some("leaf") && row.request_id == "answer#2"
+            assert row.title == "Ship?" && row.payload.idempotency_key == "answer:r:answer#2:digest"
+        }
+    }
+}
+
+test "nearest-rank durations group by action and order names by UTF-16" {
+    let samples: Vec<NodeDuration> = []
+    for i in 1..11u64 {
+        samples.push(NodeDuration { action_tag: "𐀀", duration_ms: i * 2 })
+        samples.push(NodeDuration { action_tag: "ﬀ", duration_ms: i })
+    }
+    let rows = flow_durations("test", samples)
+    assert rows.len() == 2 && rows[0].action_tag == "𐀀" && rows[0].p50_ms == 10 && rows[0].p90_ms == 18
+    assert rows[1].action_tag == "ﬀ" && rows[1].samples == 10 && rows[1].p90_ms == 9
+}
+
+test "extension fields cannot move a native call to a new step and double-count a legacy refusal" {
+    let id = "cell-call-v1:0000000000000000000000000000000000000000000000000000000000000007"
+    let legacy = sample(1, settled, "{\"callId\":\"$id\",\"flowName\":\"edit\",\"outcome\":\"failure\"}")?
+    let native = sample(2, "control.engine.event", r#"{
+        "version":1,"executionId":"r","sourceSequence":0,"sequence":2,"generation":0,
+        "sourceId":"call-fact-v1:cell-call-v1:0000000000000000000000000000000000000000000000000000000000000007:settled",
+        "eventType":"flows.harness.call-fact.v1","emittedAtMs":712,"payload":{
+            "version":1,"phase":"settled","callId":"cell-call-v1:0000000000000000000000000000000000000000000000000000000000000007",
+            "flowName":"edit","step":{"executionId":"foreign"},"runId":"unrelated","outcome":"success","value":[7],
+            "identity":{"runId":"r","frame":0,"cell":"a","ordinal":1,"declaration":"cell","layers":[],"extra":true}}}"#)?
+    let rows = unique_call_events([move legacy, move native])
+    assert rows.len() == 1 && rows[0].sequence == 1 && call_scope(rows[0]).is_none()
+    assert field(rows[0].payload, "outcome") == .Some("success") && field(rows[0].payload, "runId").is_none()
+    assert child(rows[0].payload, "identity").get_view("extra").is_none()
+}
+
+test "versioned incidents need a known classification, source and well-typed optional amounts" {
+    let value = std.json.Value.parse(r#"{"incident":{"classification":"Stuck","source":"model-call","message":"paused","used":0}}"#)?
+    assert valid_incident(value)
+    assert !valid_incident(std.json.Value.parse(r#"{"incident":{"classification":"Stuck","source":"cell","message":"paused","used":null}}"#)?)
+    assert !valid_incident(std.json.Value.parse(r#"{"incident":{}}"#)?)
+}

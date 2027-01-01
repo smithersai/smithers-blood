@@ -1,0 +1,178 @@
+namespace smithers.gateway;
+
+priv fn list_text(text: str) -> str {
+    let size = 0u64
+    let at = 0u64
+    let cut = 0u64
+    while at < text.len() {
+        let end = at + std.text.decode_char(text, at).len
+        size += smithers.canonical.encoded_text_bytes(text[at..end]) - 2
+        if size > 1024 { return "${text[..cut]}…" }
+        at = end
+        if size <= 1021 { cut = at }
+    }
+    text.clone()
+}
+
+priv fn add_rows<T: std.Json>(mut result: Vec<std.json.Value>, rows: Vec<T>) fails { GatewayError } {
+    for row in rows { result.push(json(row)?) }
+}
+
+priv fn project_one(selector: Selector, history: History, now: u64) -> Vec<std.json.Value> fails { GatewayError } {
+    let rows: Vec<std.json.Value> = []
+    match selector {
+        .RunSummary { .. } => rows.push(json(run_summary(history, now)?)?),
+        .WorkspaceRuns { .. } => {
+            let row = run_summary(history, now)?
+            row.diagnosis = list_text(row.diagnosis)
+            if row.final_output is .Some(text) { row.final_output = .Some(list_text(text)) }
+            if row.failure_message is .Some(text) { row.failure_message = .Some(list_text(text)) }
+            rows.push(json(row)?)
+        },
+        .RunTree { .. } => add_rows(mut rows, run_tree(history))?,
+        .RunEvents { .. } => add_rows(mut rows, history.events)?,
+        .Transcript { .. } => add_rows(mut rows, transcript(history.events))?,
+        .Approvals { .. } => add_rows(mut rows, approvals(history)?)?,
+        .NodeOutput { node_id, .. } => {
+            for row in node_output(history.events) { if row.node_id == node_id { rows.push(json(row)?) } }
+        },
+        .FlowDurations { flow_id } => add_rows(mut rows, flow_durations(flow_id, node_durations(history.events)))?,
+    }
+    bounded_rows(rows)?
+    move rows
+}
+
+priv struct InboxRun { run: smithers.control.RunSummary, pending: Vec<ApprovalRow> }
+
+priv fn depth(run: smithers.control.RunSummary, parents: Map<str, Option<str>>) -> u64 {
+    let parent = run.parent_run_id.clone()
+    let seen = Set.new<str>()
+    while parent is .Some(name) && parents.contains(name) {
+        if !seen.insert(name.clone()) { break }
+        parent = parents.lookup(name) ?? .None
+    }
+    seen.len()
+}
+
+priv fn add_inbox(mut rows: Vec<std.json.Value>, groups: Vec<InboxRun>) fails { GatewayError } {
+    let parents = Map.new<str, Option<str>>()
+    for group in groups { parents.insert(group.run.run_id.clone(), group.run.parent_run_id.clone()) }
+    let depths: Vec<u64> = []
+    let owners = Map.new<str, u64>()
+    for i in 0..groups.len() {
+        let group = groups[i]
+        depths.push(depth(group.run, parents))
+        for row in group.pending {
+            let .Some(wait) = row.wait_run_id else { continue }
+            let key = identity(wait, row.request_id)
+            if owners.lookup(key) is .Some(prev) {
+                let prior = groups[prev].run
+                let older = group.run.created_at < prior.created_at || (group.run.created_at == prior.created_at &&
+                    compare(group.run.run_id, prior.run_id) == .Less)
+                if depths[i] > depths[prev] || (depths[i] == depths[prev] && !older) { continue }
+            }
+            owners.insert(move key, i)
+        }
+    }
+    for i in 0..groups.len() {
+        for row in groups[i].pending {
+            if row.wait_run_id is .Some(wait) {
+                let key = identity(wait, row.request_id)
+                if owners.lookup(key) != .Some(i) { continue }
+                let _ = owners.remove(key)
+            }
+            rows.push(json(row)?)
+        }
+    }
+}
+
+priv fn eligible(selector: Selector, run: smithers.control.RunSummary) -> bool {
+    match selector {
+        .WorkspaceRuns { flow_id } => flow_id.is_none() || flow_id == .Some(run.flow_id.clone()),
+        .Approvals { .. } => run.status == "waiting-approval",
+        .FlowDurations { flow_id } => run.flow_id == flow_id && run.status is "completed" | "failed" | "cancelled",
+        _ => false,
+    }
+}
+
+priv fn workspace(selector: Selector, now: u64) -> Vec<std.json.Value> needs { Reader } fails { GatewayError } {
+    let ceiling = if selector is .FlowDurations { .. } { max_duration_runs } else { max_workspace_runs }
+    let rows: Vec<std.json.Value> = []
+    let groups: Vec<InboxRun> = []
+    let samples: Vec<NodeDuration> = []
+    let seen = Set.new<str>()
+    let bytes = 0u64
+    for run in Reader.list()? {
+        if seen.len() == ceiling { break }
+        if !eligible(selector, run) || !seen.insert(run.run_id.clone()) { continue }
+        let source = partition(run.run_id)?
+        let history = source.history
+        if !eligible(selector, history.run) { continue }
+        bytes += std.json.encode(history.run).len()
+        if selector is .Approvals { .. } {
+            let pending: Vec<ApprovalRow> = []
+            for row in approvals(history)? { if row.status == "pending" { pending.push(row.clone()) } }
+            if !pending.is_empty() {
+                bytes += std.json.encode(pending).len()
+                groups.push(InboxRun { run: history.run.clone(), pending: move pending })
+            }
+        } else if selector is .FlowDurations { .. } {
+            let durations = node_durations(history.events)
+            bytes += std.json.encode(durations).len()
+            samples.append_cloned(durations)
+        } else {
+            let added = project_one(selector, history, now)?
+            bytes += std.json.encode(added).len()
+            rows.append_cloned(added)
+        }
+        if bytes > max_projection_bytes {
+            fail error(.ResourceLimit, "Workspace projection state exceeds $max_projection_bytes encoded bytes")
+        }
+    }
+    if selector is .FlowDurations { flow_id } { add_rows(mut rows, flow_durations(flow_id, samples))? }
+    if selector is .Approvals { .. } { add_inbox(mut rows, groups)? }
+    bounded_rows(rows)?
+    move rows
+}
+
+priv fn events_page(request: Request, run_id: str) -> Snapshot needs { Reader } fails { GatewayError } {
+    let data = partition(run_id, true)?
+    let rows: Vec<std.json.Value> = []
+    let bytes = 2u64
+    let position = if request.after is .Some(cursor) { point(cursor) } else { Position {} }
+    for i in 0..data.positions.len() {
+        let at = data.positions[i]
+        if request.after.is_some() && !later(at, position) { continue }
+        let event = retain(data.history.events[i], true)?
+        bytes += std.json.encode(event).len() + (if rows.is_empty() { 0u64 } else { 1u64 })
+        if bytes > max_projection_bytes { break }
+        rows.push(json(event)?)
+        position = at
+        if rows.len() == max_events_per_page { break }
+    }
+    Snapshot { selector: request.selector.clone(), cursor: cursor_for(request.selector, position), rows: move rows }
+}
+
+priv fn validate(selector: Selector) fails { GatewayError } {
+    if selector is .WorkspaceRuns { flow_id } && flow_id == .Some("") {
+        fail error(.MalformedRequest, "The workspace flowId must be nonempty")
+    }
+}
+
+pub fn snapshot(request: Request, now_ms: u64) -> Snapshot needs { Reader } fails { GatewayError } {
+    let selector = request.selector
+    validate(selector)?
+    if request.after is .Some(cursor) {
+        if !(selector is .RunEvents { .. }) {
+            fail error(.MalformedRequest, "Only run-events snapshots accept an after cursor")
+        }
+        check_scope(selector, cursor)?
+    }
+    if selector is .RunEvents { run_id } { return events_page(request, run_id)? }
+    if selector.scope() is .Some(run_id) {
+        let source = partition(run_id)?
+        return Snapshot { selector: selector.clone(), cursor: cursor_for(selector, source.last),
+            rows: project_one(selector, source.history, now_ms)? }
+    }
+    Snapshot { selector: selector.clone(), cursor: cursor_for(selector, Position {}), rows: workspace(selector, now_ms)? }
+}

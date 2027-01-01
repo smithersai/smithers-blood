@@ -1,0 +1,172 @@
+namespace collection_check;
+
+@derive(std.Json)
+priv struct Note { id: str, n: i64, text: str }
+
+priv fn identify(row: Note) -> smithers.tanstack.Key { smithers.tanstack.text(row.id) }
+priv fn valid(_row: Note) -> bool { true }
+priv fn schema() -> smithers.tanstack.Schema<Note> { smithers.tanstack.Schema { key: identify, valid } }
+priv fn visible(row: Note) -> bool { row.n >= 2 }
+priv fn descending(a: Note, b: Note) -> Ordering { b.n.cmp(a.n) }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase")
+priv enum Action { Insert { rows: Vec<Note> }, Update { id: str, row: Note }, Delete { ids: Vec<str> } }
+
+@derive(std.Json)
+priv struct Session { initial: Vec<Note>, actions: Vec<Action>, window: smithers.tanstack.Window }
+
+@derive(std.Json)
+priv struct Declarations {
+    stores: Vec<smithers.tanstack.Declaration>, payloads: Vec<smithers.tanstack.Payload>, name: str, version: u64,
+}
+
+@derive(std.Json)
+priv struct LockCase {
+    stores: Vec<smithers.tanstack.Declaration>, payloads: Vec<smithers.tanstack.Payload>,
+    histories: smithers.tanstack.Histories, recorded: smithers.tanstack.Snapshot,
+}
+
+@derive(std.Json)
+priv struct Schedule { order: Vec<u64>, rejected: u64 }
+
+@derive(Copy, std.Json)
+priv struct Observation { committed: u64, failed: bool }
+
+@derive(std.Json)
+priv struct Input {
+    receipts: Vec<Schedule>,
+    locks: Vec<LockCase>,
+    sessions: Vec<Session>, journals: Vec<Vec<smithers.tanstack.Batch<Note>>>, registries: Vec<Declarations>,
+}
+
+@derive(std.Json)
+priv struct Step {
+    code: Option<smithers.tanstack.Code>,
+    operation: Option<smithers.tanstack.Operation>,
+    synced: bool,
+    rows: Vec<Note>,
+    ranked: Vec<Note>,
+}
+
+@derive(std.Json)
+priv struct History { steps: Vec<Step>, changes: Vec<Vec<smithers.tanstack.Change<Note>>>, page: Vec<Note> }
+
+@derive(std.Json)
+priv struct Version { epoch: Option<u64>, store: Option<str>, code: Option<smithers.tanstack.Code> }
+
+@derive(std.Json)
+priv struct Projection {
+    committed: Option<u64>, rows: Vec<Note>, code: smithers.tanstack.Code, reason: smithers.tanstack.Reason,
+}
+
+@derive(std.Json)
+priv struct Output { receipts: Vec<Vec<Observation>> = [], locks: Vec<smithers.tanstack.Review> = [], sessions: Vec<History> = [], journals: Vec<Projection> = [], registries: Vec<Version> = [] }
+
+priv fn apply_action(mut c: smithers.tanstack.Collection<Note>, action: Action)
+    -> smithers.tanstack.Transaction fails { smithers.tanstack.Error } {
+    match action {
+        .Insert { rows } => c.insert(rows)?,
+        .Update { id, row } => c.update(smithers.tanstack.text(id)) { mut draft => draft = row.clone() }?,
+        .Delete { ids } => {
+            let keys: Vec<smithers.tanstack.Key> = []
+            for id in ids { keys.push(smithers.tanstack.text(id)) }
+            c.delete(keys)?
+        },
+    }
+}
+
+priv fn replay(session: Session) -> History fails { smithers.tanstack.Error } {
+    let c = smithers.tanstack.local("c", schema(), session.initial)?
+    let sub = c.changes(true)?
+    let query = smithers.tanstack.Query<Note> { predicate: .Some(visible), order_by: .Some(descending),
+        window: .Some(smithers.tanstack.Window {limit:4}) }
+    let live = c.live(query)?
+    let steps: Vec<Step> = []
+    for action in session.actions {
+        let step = Step { code: .None, operation: .None, synced: false, rows: [], ranked: [] }
+        match try apply_action(mut c, action) {
+            .Ok(tx) => { assert c.persisted(tx)? },
+            .Err(error) => { step.code = .Some(error.code); step.operation = error.operation },
+        }
+        step.synced = c.is_synced(smithers.tanstack.text("a"))?
+        step.rows = c.to_array()?
+        step.ranked = c.query(query)?
+        steps.push(move step)
+    }
+    c.set_window(live, session.window)?
+    let .Some(page) = c.read_rows(live)? else { fail smithers.tanstack.Error { code: .LoadFailed, reason: .InvalidWindow } }
+    History { steps: move steps, changes: c.drain(sub)?, page: move page }
+}
+
+priv fn project(batches: Vec<smithers.tanstack.Batch<Note>>) -> Projection fails { smithers.tanstack.Error } {
+    let j = smithers.tanstack.journal("j", schema())?
+    for batch in batches { j.apply(batch)? }
+    j.stop(.Ended)
+    let .Err(error) = try j.reached(999) else { fail smithers.tanstack.Error { code: .LoadFailed, reason: .Cursor } }
+    Projection { committed: j.committed(), rows: j.to_array()?, code: error.code, reason: error.reason }
+}
+
+priv fn version(d: Declarations) -> Version {
+    let v = Version { epoch: .None, store: .None, code: .None }
+    match try smithers.tanstack.registry(d.stores, d.payloads) {
+        .Ok(reg) => {
+            v.epoch = .Some(reg.epoch())
+            if reg.declaration_of(d.name) is .Some(store) { v.store = .Some(store.id.clone()) }
+            if (try reg.declared(d.name, .Synced, d.version)) is .Err(error) { v.code = .Some(error.code) }
+        },
+        .Err(error) => { v.code = .Some(error.code) },
+    }
+    move v
+}
+
+priv fn hash_documents(mut versions: Map<str, smithers.tanstack.History>) fails { smithers.tanstack.Error } {
+    for key in versions.keys() {
+        let .Some(history) = versions.get_cloned_str(key) else { continue }
+        for i in 0..history.versions.len() {
+            let stamp = smithers.tanstack.fingerprint(history.versions[i])?
+            history.versions[i] = move stamp
+        }
+        versions.insert(key.clone(), history.clone())
+    }
+}
+
+priv fn locking(item: LockCase) -> smithers.tanstack.Review fails { smithers.tanstack.Error } {
+    let reg = smithers.tanstack.registry(item.stores, item.payloads)?
+    let histories = item.histories.clone()
+    hash_documents(mut histories.stores)?
+    hash_documents(mut histories.payloads)?
+    reg.review(histories, item.recorded)?
+}
+
+priv fn settle(schedule: Schedule) -> Vec<Observation> fails { smithers.tanstack.Error } {
+    let j = smithers.tanstack.journal("receipts", schema())?
+    j.apply(smithers.tanstack.Batch<Note> { snapshot: true, through: 0, changes: [] })?
+    for i in 0..schedule.order.len() {
+        j.accept(smithers.tanstack.Batch<Note> { snapshot: false, through: i + 1, changes: [] })?
+    }
+    let observations: Vec<Observation> = []
+    for cursor in schedule.order {
+        let completion = try j.complete_receipt(cursor, cursor != schedule.rejected)
+        observations.push(Observation { committed: j.committed() ?? 0,
+            failed: completion is .Err(error) && error.reason == .Failed })
+    }
+    move observations
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.json.decode<Input>(std.sys.Stdio.read_all_bytes(4194304)?.into_str()?)?
+        let out = Output {}
+        for schedule in input.receipts { out.receipts.push(settle(schedule)?) }
+        for item in input.locks { out.locks.push(locking(item)?) }
+        for session in input.sessions { out.sessions.push(replay(session)?) }
+        for batches in input.journals { out.journals.push(project(batches)?) }
+        for d in input.registries { out.registries.push(version(d)) }
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(std.json.encode(out)))?
+        0
+    } catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid fixture"); 2 },
+        _ => { std.sys.Stdio.eprintln("Fixture processing failed"); 2 },
+    }
+}

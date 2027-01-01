@@ -1,0 +1,157 @@
+namespace smithers.tanstack;
+
+pub struct Subscription { priv collection: str, priv id: u64 }
+
+priv struct Listener<A> {
+    id: u64,
+    query: Option<Query<A>>,
+    track_changes: bool,
+    batches: Vec<Vec<Change<A>>> = [],
+    rows: Vec<A> = [],
+    dirty: bool = false,
+}
+
+priv fn inserted<A: std.Clone>(schema: Schema<A>, rows: Vec<A>) -> Vec<Change<A>> {
+    let changes: Vec<Change<A>> = []
+    for row in rows {
+        changes.push(Change { operation: .Insert, key: (schema.key)(row).clone(), value: row.clone() })
+    }
+    move changes
+}
+
+priv fn diff<A: std.Json + std.Clone>(schema: Schema<A>, before: Vec<A>, after: Vec<A>) -> Vec<Change<A>> {
+    let changes: Vec<Change<A>> = []
+    for prior in before {
+        let key = (schema.key)(prior)
+        if locate(schema, after, key).is_none() {
+            changes.push(Change { operation: .Delete, key: key.clone(), value: prior.clone() })
+        }
+    }
+    for item in after {
+        let key = (schema.key)(item)
+        if locate(schema, before, key) is .Some(i) {
+            if !same(before[i], item) {
+                changes.push(Change { operation: .Update, key: key.clone(), value: item.clone(),
+                    previous_value: .Some(before[i].clone()) })
+            }
+        } else {
+            changes.push(Change { operation: .Insert, key: key.clone(), value: item.clone() })
+        }
+    }
+    move changes
+}
+
+priv fn refresh<A: std.Json + std.Clone>(mut listener: Listener<A>, schema: Schema<A>, rows: Vec<A>) {
+    let .Some(query) = listener.query else { return }
+    let next = project(schema, rows, query)
+    if std.json.encode(next) == std.json.encode(listener.rows) { return }
+    if listener.track_changes {
+        let changes = diff(schema, listener.rows, next)
+        if !changes.is_empty() { listener.batches.push(move changes) }
+    }
+    listener.rows = move next
+    listener.dirty = true
+}
+
+priv fn install<A: std.Json + std.Clone>(mut table: Collection<A>, move rows: Vec<A>, changes: Vec<Change<A>>) {
+    if changes.is_empty() { return }
+    for listener in mut table.listeners {
+        if listener.query.is_some() { refresh(mut listener, table.schema, rows) }
+        else { listener.batches.push(changes.clone()) }
+    }
+    table.rows = move rows
+}
+
+priv fn watch<A: std.Clone>(mut table: Collection<A>, query: Option<Query<A>>, changes: bool, initial: bool)
+    -> Subscription fails { Error } {
+    require_open(table)?
+    let id = table.next_subscription
+    let listener = Listener<A> { id, query, track_changes: changes }
+    if query is .Some(view) {
+        check_query(view)?
+        listener.rows = project(table.schema, table.rows, view)
+        listener.dirty = true
+    }
+    if changes && initial {
+        let values = if query.is_some() { inserted(table.schema, listener.rows) } else { inserted(table.schema, table.rows) }
+        if !values.is_empty() { listener.batches.push(move values) }
+    }
+    table.listeners.push(move listener)
+    table.next_subscription += 1
+    Subscription { collection: table.id.clone(), id }
+}
+
+pub fn Collection.changes<A: std.Clone>(mut table: Collection<A>, initial: bool = false) -> Subscription fails { Error } {
+    watch(mut table, .None, true, initial)?
+}
+
+@derive(Copy, Eq)
+pub enum Publication { Rows, WithChanges, WithInitialChanges }
+
+pub fn Collection.live<A: std.Clone>(mut table: Collection<A>, query: Query<A>, mode: Publication = .Rows)
+    -> Subscription fails { Error } {
+    watch(mut table, .Some(query), mode != .Rows, mode == .WithInitialChanges)?
+}
+
+priv fn listener_index<A>(table: Collection<A>, sub: Subscription) -> u64 fails { Error } {
+    require_open(table)?
+    if table.id == sub.collection {
+        for i in 0..table.listeners.len() {
+            if table.listeners[i].id == sub.id { return i }
+        }
+    }
+    fail problem(.UnknownSubscription, .Gone)
+}
+
+pub fn Collection.unsubscribe<A>(mut table: Collection<A>, sub: Subscription) fails { Error } {
+    let i = listener_index(table, sub)?
+    let _ = try { table.listeners.swap_remove(i)? } catch { _ => fail problem(.UnknownSubscription, .Gone) }
+}
+
+/// Changes are lossless and preserve batch boundaries. The consumer takes
+/// ownership of every batch since its last drain.
+pub fn Collection.drain<A: std.Storable>(mut table: Collection<A>, sub: Subscription) -> Vec<Vec<Change<A>>> fails { Error } {
+    let i = listener_index(table, sub)?
+    if !table.listeners[i].track_changes { fail problem(.UnknownSubscription, .Gone) }
+    std.mem.take(mut table.listeners[i].batches)
+}
+
+/// Rows have an initial publication even when empty. A paused consumer sees
+/// only the latest result. The change queue is independent.
+pub fn Collection.read_rows<A: std.Clone>(mut table: Collection<A>, sub: Subscription) -> Option<Vec<A>> fails { Error } {
+    let i = listener_index(table, sub)?
+    if table.listeners[i].query.is_none() { fail problem(.UnknownSubscription, .Gone) }
+    if !table.listeners[i].dirty { return .None }
+    table.listeners[i].dirty = false
+    .Some(table.listeners[i].rows.clone())
+}
+
+pub fn Collection.set_window<A: std.Json + std.Clone>(mut table: Collection<A>, sub: Subscription, window: Window)
+    fails { Error } {
+    let i = listener_index(table, sub)?
+    let .Some(current) = table.listeners[i].query else { fail problem(.LoadFailed, .InvalidWindow) }
+    if current.window.is_none() { fail problem(.LoadFailed, .InvalidWindow) }
+    let changed = current
+    changed.window = .Some(window)
+    check_query(changed)?
+    table.listeners[i].query = .Some(changed)
+    refresh(mut table.listeners[i], table.schema, table.rows)
+}
+
+pub fn Collection.listener_count<A>(table: Collection<A>) -> u64 { table.listeners.len() }
+
+/// Poll a dedicated changes(initial = true) subscription. On success the
+/// listener detaches. The host owns timeout and cancellation via unsubscribe.
+pub fn Collection.poll_row<A: std.Clone + std.Storable>(mut table: Collection<A>, sub: Subscription, matches: |A| -> bool)
+    -> Option<A> fails { Error } {
+    let batches = table.drain(sub)?
+    for batch in batches {
+        for change in batch {
+            if change.operation != .Delete && matches(change.value) {
+                table.unsubscribe(sub)?
+                return .Some(change.value.clone())
+            }
+        }
+    }
+    .None
+}

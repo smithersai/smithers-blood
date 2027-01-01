@@ -1,0 +1,190 @@
+namespace smithers.tanstack;
+
+priv layer Reply(answer: Outcome): Delivery needs { Storage } {
+    fn send(envelope: Envelope) -> Outcome {
+        // A durable claim must exist before *every* external attempt.
+        let recovered = try reopen()
+        assert recovered is .Ok(box) && box.sending() == .Some(envelope.attempt.clone())
+        assert envelope.mutations.len() == 1 && envelope.mutations[0].operation == .Insert
+        assert envelope.mutations[0].key == text("a")
+        assert envelope.attempt.ticket.name == "send" && envelope.attempt.ticket.idempotency_key == "one"
+        answer
+    }
+}
+
+priv layer NeverSend: Delivery {
+    fn send(_envelope: Envelope) -> Outcome { assert false; .Uncertain }
+}
+
+priv fn reopen(role: Role = .Leader) -> Outbox<Note> needs { Storage } fails { Error } {
+    outbox("notes", notes(), 2, ["send", "edit"], role)?
+}
+
+priv fn add(mut box: Outbox<Note>) -> Ticket needs { Storage } fails { Error } {
+    box.transact("send", "one", [.Insert { value: note("a", 1) }])?
+}
+
+test "only a leader may admit, stale writers cannot send and joins are idempotent across restarts" {
+    provide { Storage.Memory, NeverSend } {
+        let box = reopen()?
+        let stale = reopen()?
+        let watch = stale.changes()?
+        let ticket = add(mut box)?
+        assert !box.settled(ticket)? && box.to_array()?.len() == 1
+        assert (try add(mut stale)) is .Err(Error { code: .NotAdmitted, reason: .Conflict, .. })
+        assert stale.to_array()?.is_empty() && stale.drain(watch)?.is_empty()
+        let reader = reopen(.Follower)?
+        assert !reader.status().leader && reader.admission("send", "one") == .Some(ticket.clone())
+        let joined = reader.transact("send", "one", [.Delete { key: text("missing") }], true)?
+        assert joined == ticket
+        assert (try add(mut reader)) is .Err(Error { reason: .Follower, .. })
+        assert (try reader.withdraw("one")) is .Err(Error { code: .NotWithdrawn, reason: .Follower, .. })
+        assert (try reader.dispatch(1)) is .Err(Error { reason: .Follower, .. })
+        let sender = reopen()?
+        box.withdraw("one")?
+        assert (try sender.dispatch(1)) is .Err(Error { code: .Storage, reason: .Conflict, .. })
+        assert (try reopen()?.settled(ticket)) is .Err(Error { reason: .Gone, .. })
+        assert (try box.withdraw("one")) is .Err(Error { reason: .Gone, .. })
+    }
+}
+
+test "keys shared across mutation names are ambiguous until qualified, and conflicting edits cannot overlap" {
+    provide { Storage.Memory } {
+        let box = reopen()?
+        let tx = add(mut box)?
+        assert (try box.transact("undeclared","other",[.Insert {value:note("b",3)}])) is .Err(Error {reason:.Declaration,..})
+        assert (try box.transact("edit","other",[.Delete {key:text("a")}])) is .Err(Error {reason:.Conflict,..})
+        let second = box.transact("edit","one",[.Insert { value:note("b",2) }])?
+        let watch = box.changes()?
+        assert (try box.withdraw("one")) is .Err(Error { code: .NotWithdrawn, reason: .Ambiguous, .. })
+        assert box.drain(watch)?.is_empty()
+        box.withdraw("one", .Some("send"))?
+        let changes = box.drain(watch)?
+        assert changes.len() == 1 && changes[0][0].operation == .Delete
+        let resumed = reopen()?
+        assert resumed.get(text("a"))?.is_none() && resumed.get(text("b"))?.is_some()
+        assert resumed.phase(tx)? == .Withdrawn && resumed.phase(second)? == .Queued
+        resumed.withdraw("one")?
+        assert reopen()?.to_array()?.is_empty()
+    }
+}
+
+test "an ambiguous attempt must be explicitly resolved before any retry and a stale resolution cannot confirm it" {
+    provide { Storage.Memory, Reply(.Uncertain) } {
+        let box = reopen()?
+        let tx = add(mut box)?
+        let .Some(first) = box.dispatch(1)? else { assert false; return }
+        assert first.number == 1 && !box.settled(tx)?
+        let recovered = reopen()?
+        assert recovered.sending() == .Some(first.clone()) && recovered.dispatch(2)?.is_none()
+        assert (try recovered.withdraw("one")) is .Err(Error { reason: .Sending, .. })
+        recovered.resolve(first, .Retry { held: false, failing: .Network, not_before: 10 })?
+        assert recovered.status().failing == .Some(.Network) && recovered.dispatch(9)?.is_none()
+        let .Some(second) = recovered.dispatch(10)? else { assert false; return }
+        assert second.number == 2 && first.ticket == second.ticket
+        assert (try recovered.resolve(first, .Confirmed)) is .Err(Error {reason:.UnknownReceipt,..})
+        assert (try box.resolve(first, .Confirmed)) is .Err(Error {reason:.Conflict,..})
+        recovered.resolve(second, .Confirmed)?
+        let done = reopen()?
+        assert done.settled(tx)? && done.to_array()?.len() == 1 && done.dispatch(10)?.is_none()
+    }
+}
+
+test "held deliveries wait across restart and a final refusal rolls back only their own rows" {
+    provide { Storage.Memory } {
+        let box = reopen()?
+        let tx = add(mut box)?
+        let other = box.transact("edit","also",[.Insert {value:note("b",4)}])?
+        provide { Reply(.Retry { failing:.Server, held:true, not_before:10 }) } {
+            assert box.dispatch(0)?.is_some()
+        }
+        let resumed = reopen()?
+        assert resumed.status().held && resumed.status().failing == .Some(.Server)
+        provide { Reply(.Refused) } {
+            assert resumed.dispatch(50)?.is_none()
+            resumed.retry_now()?
+            assert resumed.dispatch(5)? is .Some(delivery) && delivery.number == 2
+        }
+        let saved = reopen()?
+        assert (try saved.settled(tx)) is .Err(Error {code:.TransactionFailed,reason:.Rejected,..})
+        assert !saved.settled(other)? && saved.get(text("b"))?.is_some() && saved.get(text("a"))?.is_none()
+    }
+}
+
+test "restore checks schema version, active mutation names, and the key of every decoded change" {
+    provide { Storage.Memory } {
+        let box = reopen()?
+        let _ = add(mut box)?
+        assert (try outbox("notes",notes(),3,["send"],.Leader)) is .Err(Error {reason:.Version,..})
+        assert (try outbox("notes",notes(),2,["edit"],.Leader)) is .Err(Error {reason:.Schema,..})
+        let bad = box.image.clone()
+        bad.slots[0].changes[0].key = text("substitution")
+        assert Storage.replace("notes", box.prior, std.json.encode(bad))?
+        assert (try reopen()) is .Err(Error {code:.LoadFailed,reason:.Schema,..})
+    }
+}
+
+priv layer Fault(fail_at: u64, after_write: bool): Storage needs { Storage } {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn replace(collection: str, expected: Option<str>, value: str) -> bool fails { Error } {
+        let attempt = count.with { mut n => n += 1; n }
+        if attempt == fail_at && !after_write { fail problem(.Storage, .Storage) }
+        let stored = Storage.replace(collection, expected, value)?
+        if attempt == fail_at { fail problem(.Storage, .Storage) }
+        stored
+    }
+    ..
+}
+
+test "failed storage publishes nothing, and recovery distinguishes a lost confirmation from an unapplied one" {
+    provide { Storage.Memory } {
+        let box = reopen()?
+        let sub = box.changes()?
+        provide { Fault(1,false) } {
+            assert (try add(mut box)) is .Err(Error {code:.NotAdmitted,reason:.Storage,..})
+        }
+        assert box.to_array()?.is_empty() && box.drain(sub)?.is_empty() && Storage.read("notes")?.is_none()
+        let tx = add(mut box)?
+        provide { Fault(1,false), NeverSend } {
+            assert (try box.dispatch(0)) is .Err(Error {code:.Storage,..})
+        }
+        assert reopen()?.phase(tx)? == .Queued
+    }
+    for stored in [false,true] {
+        provide { Storage.Memory } {
+            let box = reopen()?
+            let tx = add(mut box)?
+            provide { Fault(2,stored), Reply(.Confirmed) } {
+                assert (try box.dispatch(1)) is .Err(Error {code:.Storage,..})
+                assert !box.settled(tx)?
+            }
+            let resumed = reopen()?
+            assert resumed.settled(tx)? == stored
+            assert resumed.sending().is_some() != stored
+            provide { NeverSend } { assert resumed.dispatch(9)?.is_none() }
+        }
+    }
+}
+
+test "an interrupted checkpoint missing its phase cannot become a new send" {
+    provide { Storage.Memory, Reply(.Uncertain) } {
+        let box = reopen()?
+        let _ = add(mut box)?
+        let _ = box.dispatch(1)?
+        let saved = Storage.read("notes")? ?? ""
+        let broken = saved.replace(r#""phase":"sending","#,"")
+        assert broken != saved && Storage.replace("notes", .Some(saved.clone()), broken)?
+        assert (try reopen()) is .Err(Error { code: .LoadFailed, reason: .Schema, .. })
+    }
+}
+
+test "a stale reader cannot join a ticket that the leader already withdrew" {
+    provide { Storage.Memory } {
+        let leader = reopen()?
+        let _ = add(mut leader)?
+        let observer = reopen(.Follower)?
+        leader.withdraw("one")?
+        let stale = try observer.transact("send", "one", [], true)
+        assert stale is .Err(Error { code: .NotAdmitted, reason: .Conflict, .. })
+    }
+}

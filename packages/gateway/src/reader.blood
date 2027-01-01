@@ -1,0 +1,201 @@
+namespace smithers.gateway;
+
+/// One read is a complete, coherent control partition. Readers enforce
+/// authorization and return only metadata visible to this caller in list().
+pub service Reader {
+    fn read(run_id: str) -> History fails { GatewayError };
+    fn list() -> Vec<smithers.control.RunSummary> fails { GatewayError };
+}
+
+pub layer Reader.Memory(move histories: Vec<History>): Reader {
+    fn read(run_id: str) -> History fails { GatewayError } {
+        for history in histories { if history.run.run_id == run_id { return history.clone() } }
+        fail error(.RunNotFound, "No run $run_id")
+    }
+
+    fn list() -> Vec<smithers.control.RunSummary> {
+        let runs: Vec<smithers.control.RunSummary> = []
+        for history in histories { runs.push(history.run.clone()) }
+        move runs
+    }
+}
+
+/// The existing ControlRuns service reads summaries. The host supplies
+/// its *expanded* Control events, never raw journal entries relabelled here.
+pub service ControlFeed {
+    fn watch(run_id: str) -> Vec<ControlEvent> fails { GatewayError };
+    fn list() -> Vec<smithers.control.RunSummary> fails { GatewayError };
+}
+
+priv fn control_run(run_id: str) -> smithers.control.RunSummary
+    needs { smithers.control.ControlRuns } fails { GatewayError } {
+    try { smithers.control.ControlRuns.get(run_id)? } catch {
+        smithers.control.ControlError.RunNotFound { .. } => fail error(.RunNotFound, "No run $run_id"),
+        _ => fail error(.RunUnavailable, "Listing runs failed"),
+    }
+}
+
+pub layer Reader.Control: Reader needs { smithers.control.ControlRuns, ControlFeed } {
+    fn read(run_id: str) -> History fails { GatewayError } {
+        let before = control_run(run_id)?
+        for _ in 0..8 {
+            let events = ControlFeed.watch(run_id)?
+            let run = control_run(run_id)?
+            if std.json.encode(run) == std.json.encode(before) {
+                return History { run: move run, events: move events }
+            }
+            before = move run
+        }
+        fail error(.RunUnavailable, "Run changed throughout the snapshot read")
+    }
+
+    fn list() -> Vec<smithers.control.RunSummary> fails { GatewayError } { ControlFeed.list()? }
+}
+
+@derive(Copy, Eq)
+priv struct Position { value: u64 = 0, offset: u64 = 0 }
+
+priv fn point(cursor: ProjectionCursor) -> Position { Position { value: cursor.value, offset: cursor.offset } }
+
+priv fn later(a: Position, b: Position) -> bool {
+    a.value > b.value || (a.value == b.value && a.offset > b.offset)
+}
+
+priv fn cursor_for(selector: Selector, position: Position) -> ProjectionCursor {
+    ProjectionCursor { selector: selector.clone(), projection: selector.name(), run_id: selector.scope(),
+        value: position.value, offset: position.offset }
+}
+
+priv fn check_scope(selector: Selector, after: ProjectionCursor) fails { GatewayError } {
+    if after.value > safe_integer {
+        fail error(.MalformedRequest, "Cursor value ${after.value} must be a non-negative safe integer")
+    }
+    if after.offset > safe_integer {
+        fail error(.MalformedRequest, "Cursor offset ${after.offset} must be a non-negative safe integer")
+    }
+    if !(after.projection is "workspace-runs" | "run-summary" | "run-events" | "transcript" | "run-tree" |
+        "approvals" | "node-output" | "flow-durations") || (after.selector is .WorkspaceRuns { flow_id } && flow_id == .Some("")) {
+        fail error(.MalformedRequest, "The projection cursor is not a valid gateway cursor")
+    }
+    let name = selector.name()
+    if after.projection != name {
+        fail error(.MalformedRequest, "A cursor for the ${after.projection} projection cannot resume a $name subscription")
+    }
+    if after.selector != selector {
+        fail error(.MalformedRequest, "A cursor can resume only the exact selector that issued it")
+    }
+    let .Some(id) = selector.scope() else {
+        fail error(.MalformedRequest, "A $name subscription has no resumable cursor, because control journal sequences belong to per-run partitions")
+    }
+    if after.run_id != .Some(id.clone()) {
+        let previous = after.run_id.clone() ?? "none"
+        fail error(.MalformedRequest, "A cursor for run $previous cannot resume a subscription to run $id")
+    }
+}
+
+priv fn checked_positions(events: Vec<ControlEvent>, run_id: str) -> Vec<Position> fails { GatewayError } {
+    let positions: Vec<Position> = []
+    let last = Position {}
+    for event in events {
+        if event.sequence > safe_integer || event.sequence < last.value || event.occurred_at > safe_integer ||
+            (event.cursor is .Some(token) && (token.sequence >= safe_integer || (token.offset ?? 0) >= safe_integer)) {
+            fail error(.RunUnavailable, "Reading the events of $run_id failed")
+        }
+        let offset = if !positions.is_empty() && event.sequence == last.value { last.offset + 1 } else { 0u64 }
+        last = Position { value: event.sequence, offset }
+        positions.push(last)
+    }
+    move positions
+}
+
+priv fn clip_deep(value: std.json.Value, depth: u64) -> std.json.Value fails { GatewayError } {
+    if depth > 64 { fail error(.ResourceLimit, "Event nesting exceeds 64 levels") }
+    match value {
+        .Str { value: text } => .Str { value: clip(text, 2048) },
+        .Object { keys, values } => {
+            let result = std.json.object()
+            for i in 0..keys.len() { result.push(keys[i], clip_deep(values[i], depth + 1)?) }
+            result.finish()
+        },
+        .List { items } => {
+            let clipped = std.buf.new<std.json.Value>()
+            for item in std.buf.view_of(items) { std.buf.push(mut clipped, clip_deep(item, depth + 1)?) }
+            .List { items: move clipped }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn retain(event: ControlEvent, window: bool) -> ControlEvent fails { GatewayError } {
+    let bytes = std.json.encode(event).len()
+    if bytes <= max_event_bytes { return event.clone() }
+    let result = event.clone()
+    if event.kind == "control.engine.event" {
+        let graph = field(event.payload, "eventType") is .Some("flows.engine.plan-recorded" | "flows.engine.subgraph-appended")
+        if graph || (window && bytes + 2 > max_projection_bytes) {
+            result.kind = "control.event.truncated"
+            let marker = std.json.object()
+            marker.push("encodedBytes", std.json.Value.from_u64(bytes))
+            result.payload = marker.finish()
+            return move result
+        }
+        if window { return move result }
+        // Preserve verifiable committed outputs for diagnosis. The enclosing
+        // history budget still applies.
+        let resolution = ResolutionState {}
+        observe_native(mut resolution, event)
+        if resolution.resolution.result.is_some() { return move result }
+    }
+    result.payload = clip_deep(event.payload, 0)?
+    if std.json.encode(result).len() <= max_event_bytes { return move result }
+    let marker = std.json.object()
+    marker.push("truncated", .Bool { value: true })
+    marker.push("encodedBytes", std.json.Value.from_u64(std.json.encode(event.payload).len()))
+    result.payload = marker.finish()
+    if event.kind == "control.agent.relevance-settled" {
+        let memories = std.json.object()
+        for key in ["kept", "withheld"] {
+            let subset = std.buf.new<std.json.Value>()
+            if event.payload.get_view(key) is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    if field(items[i], "kind") == .Some("memory") { std.buf.push(mut subset, clip_deep(items[i], 0)?) }
+                }
+            }
+            memories.push(key, .List { items: move subset })
+        }
+        let compact = result.clone()
+        compact.payload = overlay(result.payload, memories.finish())
+        if std.json.encode(compact).len() <= max_event_bytes { return move compact }
+    }
+    move result
+}
+
+priv struct Partition { history: History, positions: Vec<Position>, last: Position }
+
+priv fn partition(run_id: str, window: bool = false) -> Partition needs { Reader } fails { GatewayError } {
+    let history = Reader.read(run_id)?
+    if history.run.run_id != run_id || !valid_status(history.run.status) {
+        fail error(.RunUnavailable, "The control plane returned a mismatched run")
+    }
+    if history.events.len() > (if window { max_events_scanned } else { max_events_per_run }) {
+        fail error(.ResourceLimit, "Run history exceeds the local projection window")
+    }
+    let positions = checked_positions(history.events, run_id)?
+    let last = if positions.is_empty() { Position {} } else { positions[positions.len() - 1] }
+    if !window {
+        let bytes = 2u64
+        for i in 0..history.events.len() {
+            let kept = retain(history.events[i], false)?
+            bytes += std.json.encode(kept).len() + (if i > 0 { 1u64 } else { 0u64 })
+            if bytes > max_projection_bytes { fail error(.ResourceLimit, "Run history exceeds the local byte budget") }
+            history.events[i] = move kept
+        }
+    }
+    Partition { history: move history, positions: move positions, last }
+}
+
+priv fn bounded_rows(rows: Vec<std.json.Value>) fails { GatewayError } {
+    if std.json.encode(rows).len() > max_projection_bytes {
+        fail error(.ResourceLimit, "Projection rows exceed $max_projection_bytes encoded bytes")
+    }
+}

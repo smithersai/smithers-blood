@@ -1,0 +1,184 @@
+namespace smithers.tanstack;
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase", deny_unknown_fields: true)
+pub enum RowChange<A> { Insert { value: A }, Update { value: A }, Delete { key: Key } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Batch<A> { pub snapshot: bool, pub through: u64, pub changes: Vec<RowChange<A>> }
+
+priv struct Installation<A> { through: u64, rows: Vec<A>, ready: bool = false }
+priv struct Pending<A> { tx: Transaction, changes: Vec<Change<A>>, through: Option<u64> = .None }
+
+/// Accepted and visibly installed batches have different cursors. A held
+/// receipt must not let a later completed receipt publish rows early.
+pub struct Journal<A> {
+    priv view: Collection<A>,
+    priv base: Vec<A> = [],
+    priv queue: Vec<Installation<A>> = [],
+    priv pending: Vec<Pending<A>> = [],
+    priv accepted: Option<u64> = .None,
+    priv applied: Option<u64> = .None,
+    priv ending: bool = false,
+    priv stopped: Option<Stop> = .None,
+}
+
+pub fn journal<A: std.Json + std.Clone>(id: str, schema: Schema<A>) -> Journal<A> fails { Error } {
+    Journal { view: local(id, schema)? }
+}
+
+pub fn Journal.committed<A>(j: Journal<A>) -> Option<u64> { j.applied }
+pub fn Journal.accepted<A>(j: Journal<A>) -> Option<u64> { j.accepted }
+
+priv fn reason(stop: Stop) -> Reason {
+    match stop { .Closed => .Closed, .Failed => .Failed, .Ended => .Ended }
+}
+
+priv fn at_least(cursor: Option<u64>, through: u64) -> bool { cursor is .Some(n) && n >= through }
+
+pub fn Journal.reached<A>(j: Journal<A>, through: u64) -> bool fails { Error } {
+    if at_least(j.applied, through) { return true }
+    if j.stopped is .Some(stop) { fail problem(.JournalStopped, reason(stop)) }
+    false
+}
+
+pub fn Journal.initial_sync<A>(j: Journal<A>) -> bool fails { Error } { j.reached(0)? }
+
+priv fn put<A: std.Clone>(schema: Schema<A>, mut rows: Vec<A>, value: A) {
+    let key = (schema.key)(value)
+    if locate(schema, rows, key) is .Some(i) { rows[i] = value.clone() }
+    else { rows.push(value.clone()) }
+}
+
+priv fn remove_key<A>(schema: Schema<A>, mut rows: Vec<A>, key: Key) {
+    if locate(schema, rows, key) is .Some(i) {
+        let removed = try rows.swap_remove(i)
+        assert removed is .Ok(_)
+    }
+}
+
+priv fn projection<A: std.Clone>(schema: Schema<A>, before: Vec<A>, batch: Batch<A>) -> Vec<A> fails { Error } {
+    let rows: Vec<A> = if batch.snapshot { [] } else { before.clone() }
+    for i in 0..batch.changes.len() {
+        match move batch.changes[i].clone() {
+            .Delete { key } => remove_key(schema, mut rows, key),
+            .Insert { value } | .Update { value } => {
+                if !(schema.valid)(value) || !safe((schema.key)(value)) { fail problem(.LoadFailed, .Schema) }
+                put(schema, mut rows, value)
+            },
+        }
+    }
+    order(schema, mut rows)
+    move rows
+}
+
+priv fn overlay<A: std.Clone>(schema: Schema<A>, mut rows: Vec<A>, changes: Vec<Change<A>>) {
+    for i in 0..changes.len() {
+        let change = changes[i].clone()
+        if change.operation == .Delete { remove_key(schema, mut rows, change.key) }
+        else { put(schema, mut rows, change.value) }
+    }
+}
+
+priv fn publish<A: std.Json + std.Clone>(mut j: Journal<A>) {
+    let rows = j.base.clone()
+    let retained: Vec<Pending<A>> = []
+    for i in 0..j.pending.len() {
+        let write = j.pending[i].clone()
+        if write.through is .Some(target) && at_least(j.applied, target) { continue }
+        if j.view.transactions[write.tx.id] is .Failed { .. } { continue }
+        overlay(j.view.schema, mut rows, write.changes)
+        retained.push(write.clone())
+    }
+    j.pending = move retained
+    order(j.view.schema, mut rows)
+    let changes = diff(j.view.schema, j.view.rows, rows)
+    install(mut j.view, move rows, changes)
+}
+
+priv fn settle_accepted<A>(mut j: Journal<A>) {
+    for write in j.pending {
+        if write.through is .Some(target) && at_least(j.accepted, target) {
+            j.view.transactions[write.tx.id] = .Persisted
+        }
+    }
+}
+
+priv fn reject_pending<A>(mut j: Journal<A>, why: Reason) {
+    for write in j.pending {
+        let i = write.tx.id
+        if j.view.transactions[i] == .Pending { j.view.transactions[i] = .Failed { reason: why } }
+    }
+}
+
+pub fn Journal.stop<A: std.Json + std.Clone>(mut j: Journal<A>, cause: Stop) {
+    if j.stopped.is_some() { return }
+    j.ending = true
+    reject_pending(mut j, reason(cause))
+    if cause != .Ended || j.queue.is_empty() {
+        j.queue.clear()
+        j.pending.clear()
+        j.stopped = .Some(cause)
+    }
+    publish(mut j)
+}
+
+pub fn Journal.close<A: std.Json + std.Clone>(mut j: Journal<A>) {
+    j.stop(.Closed)
+    j.view.close()
+}
+
+priv fn open_for_writes<A>(j: Journal<A>) fails { Error } {
+    if j.stopped is .Some(stop) { fail problem(.JournalStopped, reason(stop)) }
+    if j.ending { fail problem(.JournalStopped, .Ended) }
+}
+
+/// Accept a full-row batch. The host separately settles the installation
+/// receipt using complete_receipt. Cursors strictly increase in a projection session.
+pub fn Journal.accept<A: std.Json + std.Clone>(mut j: Journal<A>, batch: Batch<A>, immediate: bool = false) fails { Error } {
+    open_for_writes(j)?
+    if batch.through > max_safe || at_least(j.accepted, batch.through) {
+        j.stop(.Failed)
+        fail problem(.LoadFailed, .Cursor)
+    }
+    let rows = try {
+        if j.queue.is_empty() { projection(j.view.schema, j.base, batch)? }
+        else { projection(j.view.schema, j.queue[j.queue.len()-1].rows, batch)? }
+    } catch { error => { j.stop(.Failed); fail error } }
+    j.accepted = .Some(batch.through)
+    settle_accepted(mut j)
+    if immediate && j.queue.is_empty() {
+        j.base = move rows
+        j.applied = .Some(batch.through)
+        publish(mut j)
+    } else {
+        j.queue.push(Installation { through: batch.through, rows: move rows, ready: immediate })
+    }
+}
+
+pub fn Journal.complete_receipt<A: std.Json + std.Clone>(mut j: Journal<A>, through: u64, installed: bool) fails { Error } {
+    if j.stopped is .Some(stop) { fail problem(.JournalStopped, reason(stop)) }
+    let at = for i in 0..j.queue.len() {
+        if j.queue[i].through == through { break i }
+    } else { fail problem(.LoadFailed, .UnknownReceipt) }
+    if j.queue[at].ready { fail problem(.LoadFailed, .UnknownReceipt) }
+    if !installed {
+        j.stop(.Failed)
+        fail problem(.JournalStopped, .Failed)
+    }
+    j.queue[at].ready = true
+    let count = 0u64
+    while count < j.queue.len() && j.queue[count].ready {
+        j.base = j.queue[count].rows.clone()
+        j.applied = .Some(j.queue[count].through)
+        publish(mut j)
+        count += 1
+    }
+    if count > 0 { j.queue.drop_front(count) }
+    if j.ending && j.queue.is_empty() { j.stop(.Ended) }
+}
+
+pub fn Journal.apply<A: std.Json + std.Clone>(mut j: Journal<A>, batch: Batch<A>) fails { Error } {
+    j.accept(batch, true)?
+}

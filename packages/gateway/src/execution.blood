@@ -1,0 +1,225 @@
+namespace smithers.gateway;
+
+/// Event-only execution provenance. A missing observation or a gap in
+/// any known stream prevents claims of a fully observed human-wait tree.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WaitSource {
+    pub execution_id: str, pub generation: i64, pub baseline: str, pub from_sequence: u64, pub through_sequence: i64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExecutionProvenance {
+    pub source: str, pub root_execution_id: str,
+    @std.Json(omit_empty) pub human_waits: Option<str> = .None,
+    @std.Json(omit_empty) pub human_wait_sources: Option<Vec<WaitSource>> = .None,
+    @std.Json(omit_empty) pub current_execution_id: Option<str> = .None,
+    @std.Json(omit_empty) pub generation: Option<i64> = .None,
+    @std.Json(omit_empty) pub baseline: Option<str> = .None,
+    @std.Json(omit_empty) pub from_sequence: Option<u64> = .None,
+    @std.Json(omit_empty) pub through_sequence: Option<i64> = .None,
+}
+
+priv struct Observation {
+    id: str, flow: str, created: u64, parent: Option<str>, lineage: str, round: u64, tree: bool, detached: bool,
+    complete_tree: bool, question_digest: Option<str>, request: std.json.Value,
+}
+
+priv struct Track {
+    generation: i64, sequence: i64 = -1, observation: Option<Observation> = .None,
+    baseline: Option<str> = .None, from: Option<u64> = .None, tree_from: Option<u64> = .None,
+    tree_baseline: Option<str> = .None, uncovered: bool,
+}
+
+priv struct Evidence { provenance: ExecutionProvenance, human: Map<str, Observation> }
+
+priv fn id_of(raw: std.json.Value, key: str) -> Option<str> {
+    if field(raw, key) is .Some(id) && smithers.run_store.durable_identifier(id) { return .Some(id.clone()) }
+    .None
+}
+
+priv fn observation(raw: std.json.Value, id: str) -> Option<Observation> {
+    let status = field(raw, "status") ?? ""
+    if !(status is "pending" | "running" | "suspended" | "completed" | "failed" | "cancelled") ||
+        field(raw, "executionId") != .Some(id.clone()) { return .None }
+    let .Some(flow) = field(raw, "flowName") else { return .None }
+    let .Some(created) = numeric(raw, "createdAtMs") else { return .None }
+    let .Some(lineage) = id_of(raw, "lineageId") else { return .None }
+    let .Some(round) = numeric(raw, "roundOrdinal") else { return .None }
+    for key in ["startedAtMs", "finishedAtMs", "cancelRequestedAtMs"] {
+        if !(raw.get_view(key) is .Some(.Null)) && numeric(raw, key).is_none() { return .None }
+    }
+    let parent = id_of(raw, "parentRunId")
+    let tree = numeric(raw, "treeVersion") == .Some(1)
+    let policy = field(raw, "parentPolicy")
+    if flow.is_empty() || (parent.is_none() && !(raw.get_view("parentRunId") is .Some(.Null))) ||
+        (raw.get_view("treeVersion").is_some() && !tree) ||
+        (raw.get_view("parentPolicy").is_some() && !(policy is .Some("cancel" | "detach"))) { return .None }
+    let .Some(waiting) = raw.get_view("waiting") else { return .None }
+    let digest: Option<str> = .None
+    let complete = tree && policy.is_some()
+    if !(waiting is .Null) {
+        let reason = field(waiting, "reason") ?? ""
+        let token = field(waiting, "tokenDigest")
+        if reason.is_empty() || (!(waiting.get_view("wakeAtMs") is .Some(.Null)) && numeric(waiting, "wakeAtMs").is_none()) ||
+            (!(waiting.get_view("tokenDigest") is .Some(.Null)) && (token.clone() ?? "").is_empty()) ||
+            (waiting.get_view("point").is_some() && !(waiting.get_view("point") is .Some(.Null)) &&
+                field(waiting, "point").is_none()) { return .None }
+        complete = complete && waiting.get_view("point").is_some() && waiting.get_view("request").is_some()
+        if reason == "approval" && !(status is "completed" | "failed" | "cancelled") { digest = token.clone() }
+    }
+    .Some(Observation { id: id.clone(), flow: flow.clone(), created, parent: move parent,
+        lineage: lineage.clone(), round, tree, detached: policy == .Some("detach"), complete_tree: complete,
+        question_digest: move digest, request: child(waiting, "request") })
+}
+
+priv fn advance_track(mut tracks: Map<str, Track>, id: str, generation: i64, sequence: i64,
+    kind: str, payload: std.json.Value) {
+    let track = tracks.lookup(id) ?? Track { generation, uncovered: generation > 0 }
+    if generation >= 0 && generation < track.generation { return }
+    if generation > track.generation { track = Track { generation, uncovered: true } }
+    if sequence < 0 {
+        track.uncovered = true
+        tracks.insert(id.clone(), move track)
+        return
+    }
+    if sequence <= track.sequence { return }
+    track.sequence = sequence
+    let decision = kind == "flows.engine.run-decision"
+    let interrupted = kind == "flows.engine.interrupted"
+    if payload.get_view("executionFact") is .Some(candidate) {
+        let baseline = field(candidate, "baseline")
+        if (decision || interrupted) && numeric(candidate, "version") == .Some(1) &&
+            baseline is .Some("created" | "legacy") && observation(child(candidate, "observation"), id) is .Some(found) {
+            if track.observation.is_none() || track.uncovered {
+                track.baseline = if track.uncovered { .Some("legacy") } else { baseline.clone() }
+                track.from = .Some(sequence.to_u64())
+            }
+            if !found.complete_tree {
+                track.tree_from = .None
+                track.tree_baseline = .None
+            } else if track.tree_from.is_none() || track.uncovered {
+                track.tree_from = .Some(sequence.to_u64())
+                track.tree_baseline = if track.uncovered || track.observation.is_some() { .Some("legacy") } else { baseline.clone() }
+            }
+            track.observation = .Some(found.clone())
+            track.uncovered = false
+        } else { track.uncovered = true }
+    } else if track.observation.is_some() {
+        let diagnostic = field(payload, "decision") is .Some("wake-scheduled" | "claim-lost" | "activation-lost" |
+            "steal-refused-owner-alive" | "child-policy-applied" | "lease-reconfirmed")
+        if interrupted || (decision && !diagnostic) { track.uncovered = true }
+    }
+    tracks.insert(id.clone(), move track)
+}
+
+priv struct Reach { id: str, depth: u64, created: u64 }
+
+priv fn verified_tree(tracks: Map<str, Track>, current: Observation) -> Option<Vec<Reach>> {
+    let seen = Map.new<str, u64>()
+    seen.insert(current.id.clone(), 0)
+    let rows: Vec<Reach> = [Reach { id: current.id.clone(), depth: 0, created: current.created }]
+    for state in tracks.values_view() { if state.uncovered || state.observation.is_none() { return .None } }
+    for depth in 1..65u64 {
+        let before = rows.len()
+        for state in tracks.values_view() {
+            let .Some(item) = state.observation else { return .None }
+            if seen.contains(item.id) || item.detached { continue }
+            if item.parent is .Some(parent) && seen.lookup(parent) == .Some(depth - 1) {
+                if !item.complete_tree { return .None }
+                seen.insert(item.id.clone(), depth)
+                rows.push(Reach { depth, id: item.id.clone(), created: item.created })
+            }
+        }
+        if rows.len() == before { break }
+    }
+    rows.sort_by { a, b =>
+        if a.depth != b.depth { a.depth.cmp(b.depth) }
+        else if a.created != b.created { a.created.cmp(b.created) } else { compare(a.id, b.id) }
+    }
+    .Some(move rows)
+}
+
+priv fn coverage(tracks: Map<str, Track>, root: str) -> Evidence {
+    let root_state = tracks.lookup(root)
+    let current = root_state.clone()
+    if root_state is .Some(base) && base.observation is .Some(first) {
+        let ordinal = first.round
+        for state in tracks.values_view() {
+            if state.observation is .Some(obs) && obs.lineage == first.lineage && obs.round > ordinal {
+                current = .Some(state.clone())
+                ordinal = obs.round
+            }
+        }
+    }
+    let out = Evidence { provenance: ExecutionProvenance { root_execution_id: root.clone(), source: "legacy-observation" },
+        human: Map.new() }
+    let .Some(state) = current else { return move out }
+    out.provenance.generation = .Some(state.generation)
+    out.provenance.through_sequence = .Some(state.sequence)
+    out.provenance.from_sequence = state.from
+    let .Some(base) = root_state else { return move out }
+    if state.baseline.is_some() {
+        out.provenance.baseline = if base.baseline == .Some("legacy") { .Some("legacy") } else { state.baseline.clone() }
+    }
+    if base.observation.is_none() && !base.uncovered { return move out }
+    out.provenance.source = "unverified-observation"
+    let .Some(observed) = state.observation else { return move out }
+    out.provenance.current_execution_id = .Some(observed.id.clone())
+    if observed.tree {
+        out.provenance.human_waits = .Some("unverified-observation")
+        if !observed.complete_tree { return move out }
+        let .Some(tree) = verified_tree(tracks, observed) else { return move out }
+        let sources: Vec<WaitSource> = []
+        for row in tree {
+            let .Some(track) = tracks.lookup(row.id) else { return move out }
+            if track.observation is .Some(obs) && obs.question_digest.is_some() {
+                out.human.insert(row.id.clone(), obs.clone())
+            }
+            sources.push(WaitSource { execution_id: row.id.clone(), generation: track.generation,
+                baseline: track.tree_baseline.clone() ?? "legacy", from_sequence: track.tree_from ?? 0,
+                through_sequence: track.sequence })
+        }
+        out.provenance.human_waits = .Some("events")
+        out.provenance.human_wait_sources = .Some(move sources)
+    }
+    if !state.uncovered && !base.uncovered { out.provenance.source = "events" }
+    move out
+}
+
+priv fn evidence_of(history: History) -> Option<Evidence> {
+    let tracks = Map.new<str, Track>()
+    let since_gap = Set.new<str>()
+    let root: Option<str> = .None
+    for event in history.events {
+        if event.run_id != .Some(history.run.run_id.clone()) { continue }
+        let raw = event.payload
+        if event.kind == "control.engine.bound" {
+            let .Some(id) = id_of(raw, "executionId") else { return .None }
+            if numeric(raw, "version") != .Some(1) || field(raw, "controlRunId") != event.run_id ||
+                (root.is_some() && root != .Some(id.clone())) { return .None }
+            root = .Some(id.clone())
+        } else if event.kind == "control.engine.event" {
+            let .Some(id) = id_of(raw, "executionId") else { return .None }
+            let seq = numeric(raw, "sequence") ?? safe_integer
+            if numeric(raw, "version") == .Some(1) && seq < safe_integer && numeric(raw, "generation") is .Some(generation) &&
+                id_of(raw, "eventType") is .Some(kind) {
+                let _ = since_gap.insert(id.clone())
+                advance_track(mut tracks, id, generation.to_i64(), seq.to_i64(), kind, child(raw, "payload"))
+            } else { advance_track(mut tracks, id, -1, -1, "", .Null) }
+        } else if event.kind == "control.engine.projection-gap" {
+            if id_of(raw, "executionId") is .Some(id) {
+                let gen = if numeric(raw, "generation") is .Some(n) { n.to_i64() } else { -1i64 }
+                advance_track(mut tracks, id, gen, -1, "", .Null)
+            } else {
+                if root is .Some(id) { let _ = since_gap.insert(id.clone()) }
+                if since_gap.is_empty() { return .None }
+                for execution in since_gap.items_view() { advance_track(mut tracks, execution, -1, -1, "", .Null) }
+                since_gap = Set.new<str>()
+            }
+        }
+    }
+    if root is .Some(id) { return .Some(coverage(tracks, id)) }
+    .None
+}

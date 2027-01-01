@@ -1,0 +1,110 @@
+namespace consumer;
+
+@derive(std.Json)
+priv struct Submission { actor: smithers.gateway.Principal, input: smithers.gateway.SubmitApprovalInput }
+
+@derive(std.Json)
+priv struct Query { subscribe: bool, request: smithers.gateway.Request }
+
+@derive(std.Json)
+priv struct Input {
+    histories: Vec<smithers.gateway.History>,
+    queries: Vec<Query>,
+    approvals: Vec<Submission>,
+    now: u64,
+}
+
+@derive(std.Json)
+priv struct Output {
+    digests: Vec<smithers.gateway.Digest> = [],
+    reports: Vec<str> = [],
+    results: Vec<Option<smithers.gateway.CommittedResult>> = [],
+    responses: Vec<std.json.Value> = [],
+    submissions: Vec<std.json.Value> = [],
+}
+
+priv fn json<T: std.Json>(item: T) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(std.json.encode(item))?
+}
+
+priv layer Actor(current_actor: smithers.gateway.Principal): smithers.gateway.ControlPrincipal {
+    fn current() -> smithers.gateway.Principal { current_actor.clone() }
+}
+
+priv layer Recorder: smithers.gateway.ApprovalControl {
+    fn approve(input: smithers.gateway.Grant) -> smithers.gateway.Receipt {
+        .Accepted { receipt_id: "approve", input_body: .Some(std.json.encode(input)) }
+    }
+    fn deny(input: smithers.gateway.Grant) -> smithers.gateway.Receipt {
+        .Accepted { receipt_id: "deny", input_body: .Some(std.json.encode(input)) }
+    }
+    fn signal(input: smithers.gateway.Answer) -> smithers.gateway.Receipt {
+        .Accepted { receipt_id: "signal", input_body: .Some(std.json.encode(input)) }
+    }
+}
+
+priv fn query(item: Query, now: u64) -> std.json.Value needs { smithers.gateway.Projections } fails { std.json.Bad } {
+    if item.subscribe {
+        if item.request.after is .Some(cursor) && item.request.selector == cursor.selector {
+            match try gateway_example.resume(cursor, now) {
+                .Ok(start) => return json(start.frames)?,
+                .Err(error) => return json(error)?,
+            }
+        }
+        match try smithers.gateway.Projections.subscribe(item.request, now) {
+            .Ok(start) => json(start.frames)?,
+            .Err(error) => json(error)?,
+        }
+    } else {
+        match try smithers.gateway.Projections.snapshot(item.request, now) {
+            .Ok(snapshot) => json(snapshot)?,
+            .Err(error) => json(error)?,
+        }
+    }
+}
+
+priv fn submit(input: smithers.gateway.SubmitApprovalInput) -> smithers.gateway.SubmitApprovalOutput
+    needs { smithers.gateway.ControlPrincipal, smithers.gateway.ApprovalControl } fails { smithers.gateway.ControlError } {
+    if input.answer == "null" && input.decision == .Approve {
+        let payload = smithers.gateway.ApprovalPayload { target: input.target.clone(), scope: input.scope,
+            idempotency_key: input.idempotency_key.clone() }
+        return gateway_example.answer(payload, .Null)?
+    }
+    smithers.gateway.submit_approval(input)?
+}
+
+priv fn compare(input: Input) -> Output fails { std.json.Bad, smithers.gateway.GatewayError } {
+    let out = Output {}
+    for history in input.histories {
+        let facts = smithers.gateway.digest(history.events, .Some(history.run.run_id.clone()))
+        let subject = smithers.gateway.Subject { run_id: history.run.run_id.clone(), flow_id: .Some(history.run.flow_id.clone()) }
+        out.reports.push(smithers.gateway.render(subject, facts))
+        out.digests.push(move facts)
+        out.results.push(smithers.gateway.committed_result(history.events))
+    }
+    provide { smithers.gateway.Reader.Memory(input.histories.clone()), smithers.gateway.Projections.Local(30000) } {
+        for item in input.queries { out.responses.push(query(item, input.now)?) }
+    }
+    for item in input.approvals {
+        provide { Actor(item.actor), Recorder } {
+            match try submit(item.input) {
+                .Ok(response) => out.submissions.push(json(response)?),
+                .Err(error) => out.submissions.push(json(error)?),
+            }
+        }
+    }
+    move out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        if gateway_example.transcript()?.rows.len() != 1 { return 4 }
+        let input = std.json.decode<Input>(std.sys.Stdio.read_all_bytes(4194304)?.into_str()?)?
+        let output = compare(input)?
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(std.json.encode(output)))?
+        0
+    } catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid fixture"); 2 },
+        _ => { std.sys.Stdio.eprintln("consumer I/O failed"); 3 },
+    }
+}

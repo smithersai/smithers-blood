@@ -1,0 +1,213 @@
+namespace smithers.gateway;
+
+@derive(std.Json)
+pub struct Refusal { pub message: str, pub count: u64 }
+
+@derive(std.Json)
+pub struct Fault { pub class: str, pub tag: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Digest {
+    @std.Json(omit_empty) pub status: Option<str> = .None,
+    @std.Json(omit_empty) pub cause: Option<str> = .None,
+    @std.Json(omit_empty) pub fault: Option<Fault> = .None,
+    @std.Json(omit_empty) pub seat: Option<str> = .None,
+    pub turns: u64 = 0,
+    pub calls: u64 = 0,
+    pub calls_failed: u64 = 0,
+    pub edits_attempted: u64 = 0,
+    pub edits_succeeded: u64 = 0,
+    pub refusals: Vec<Refusal> = [],
+    pub input_tokens: f64 = 0.0,
+    pub output_tokens: f64 = 0.0,
+    pub cost_usd: f64 = 0.0,
+    @std.Json(omit_empty) pub final_output: Option<str> = .None,
+    @std.Json(omit_empty) pub native_resolution: Option<NativeResolution> = .None,
+    @std.Json(omit_empty) pub parked_question: Option<str> = .None,
+    @std.Json(omit_empty) pub started_at: Option<u64> = .None,
+    @std.Json(omit_empty) pub ended_at: Option<u64> = .None,
+}
+
+pub struct Subject { pub run_id: str, pub flow_id: Option<str> = .None }
+
+pub fn first_line(text: str) -> str {
+    for i in 0..text.len() { if text.byte(i) == '\n' || text.byte(i) == '\r' { return text[..i].clone() } }
+    text.clone()
+}
+
+pub fn clip(text: str, width: u64) -> str {
+    if width == 0 { return "" }
+    let at = 0u64
+    let cut = 0u64
+    for i in 0..width {
+        if at == text.len() { return text.clone() }
+        cut = at
+        at += std.text.decode_char(text, at).len
+    }
+    if at == text.len() { text.clone() } else { "${text[..cut]}…" }
+}
+
+priv fn valid_status(status: str) -> bool {
+    status is "accepted" | "running" | "parked" | "waiting-approval" | "completed" | "failed" | "cancelled"
+}
+
+priv fn edit(payload: std.json.Value) -> bool {
+    field(payload, "flowName") is .Some("write" | "edit" | "apply_patch")
+}
+
+priv fn count(value: std.json.Value, name: str) -> f64 {
+    if value.get_view(name) is .Some(item) && item.as_f64() is .Some(n) && std.f64.is_finite(n) { return n }
+    0.0
+}
+
+priv fn amount(number: f64) -> str { smithers.json_decimal(std.json.encode(number)) ?? "0" }
+
+pub fn foreign_verdict(event: ControlEvent, run_id: Option<str>) -> bool {
+    run_id.is_some() && event.run_id.is_some() && run_id != event.run_id && event.kind.starts_with("control.run.")
+}
+
+pub fn digest(events: Vec<ControlEvent>, run_id: Option<str> = .None) -> Digest {
+    let out = Digest {}
+    let seen = Map.new<str, u64>()
+    let native = ResolutionState {}
+    for event in unique_call_events(events) {
+        if foreign_verdict(event, run_id) { continue }
+        observe_native(mut native, event)
+        let payload = event.payload
+        if event.kind == turn_opened {
+            out.turns += 1
+            if field(payload, "seat") is .Some(seat) { out.seat = .Some(seat.clone()) }
+        } else if event.kind == model_settled {
+            let usage = child(payload, "usage")
+            out.input_tokens += count(usage, "inputTokens")
+            out.output_tokens += count(usage, "outputTokens")
+            let cost = count(payload, "costUsd")
+            if cost > 0.0 { out.cost_usd += cost }
+        } else if event.kind == started {
+            out.calls += 1
+            if edit(payload) { out.edits_attempted += 1 }
+        } else if event.kind == settled {
+            if field(payload, "outcome") == .Some("failure") {
+                out.calls_failed += 1
+                let reason = first_line(field(payload, "message") ?? "unknown refusal")
+                if seen.lookup(reason) is .Some(i) { out.refusals[i].count += 1 }
+                else {
+                    seen.insert(reason.clone(), out.refusals.len())
+                    out.refusals.push(Refusal { message: move reason, count: 1 })
+                }
+            } else if edit(payload) { out.edits_succeeded += 1 }
+        } else if event.kind == resolved {
+            if call_scope(event).is_none() { out.final_output = field(payload, "text") }
+        } else if event.kind == asked {
+            if call_scope(event).is_none() { out.parked_question = field(payload, "question") }
+        } else if event.kind.starts_with("control.run.") && valid_status(event.kind[12..]) {
+            let status = event.kind[12..]
+            out.status = .Some(status.clone())
+            out.cause = .None
+            out.fault = .None
+            if status == "failed" {
+                out.cause = field(payload, "cause")
+                let fault = child(payload, "fault")
+                let kind = field(fault, "class") ?? ""
+                if kind is "user" | "wait" | "infra" | "dependency" | "bug" | "factory" | "policy" &&
+                    field(fault, "tag") is .Some(tag) { out.fault = .Some(Fault { class: kind.clone(), tag: tag.clone() }) }
+            }
+        } else { continue }
+        let at = time_of(event)
+        out.started_at = .Some(std.num.min(out.started_at ?? at, at))
+        out.ended_at = .Some(std.num.max(out.ended_at ?? at, at))
+    }
+    out.native_resolution = resolution_of(native)
+    out.refusals.sort_by { left, right =>
+        let order = right.count.cmp(left.count)
+        if left.count == right.count { (seen.lookup(left.message) ?? 0).cmp(seen.lookup(right.message) ?? 0) } else { order }
+    }
+    move out
+}
+
+pub fn duration(value: Digest) -> str {
+    if value.started_at is .Some(start) && value.ended_at is .Some(end) && start <= end {
+        let span = end - start
+        let seconds = span / 1000 + (if span % 1000 >= 500 { 1u64 } else { 0u64 })
+        if seconds < 60 { return "${seconds}s" }
+        let minutes = seconds / 60
+        let suffix = seconds % 60
+        let zero = if suffix < 10 { "0" } else { "" }
+        return "${minutes}m $zero${suffix}s"
+    }
+    "0s"
+}
+
+// Scale the exact binary significand, then round once like Number.toFixed.
+pub fn usd(value: f64) -> str {
+    if !std.f64.is_finite(value) { return "$$0.0000" }
+    if std.f64.abs(value) >= 1.0e21 { return "$$${amount(value)}" }
+    let width = if value >= 1.0 { 2u64 } else { 4u64 }
+    let bits = std.f64.to_bits(std.f64.abs(value))
+    let exponent = bits >> 52
+    let leading = 1u64 << 52
+    let factor = if width == 2 { 25u64 } else { 625u64 }
+    let scaled = std.bigint.BigInt.from_u64(((bits & (leading - 1)) | leading) * factor)
+    let point = 1075 - width
+    let rounded = if exponent < point { scaled.shr(point - exponent - 1).add(std.bigint.BigInt.one()).shr(1) }
+        else { scaled.shl(exponent - point) }
+    let digits = rounded.to_str()
+    let padded = if digits.len() <= width { "${std.text.repeat("0", width + 1 - digits.len())}$digits" } else { digits.clone() }
+    let dot = padded.len() - width
+    let sign = if value < 0.0 { "-" } else { "" }
+    "$$$sign${padded[..dot]}.${padded[dot..]}"
+}
+
+pub fn resolved_output(value: Digest) -> Option<str> {
+    if value.final_output.is_some() { return value.final_output.clone() }
+    if value.native_resolution is .Some(resolution) && valid_resolution(resolution) && resolution.result is .Some(result) {
+        return .Some(result.text.clone())
+    }
+    .None
+}
+
+pub fn verdict(value: Digest) -> str {
+    let status = value.status.clone() ?? "unlaunched"
+    if status == "failed" {
+        if value.cause is .Some(cause) { return "failed — ${clip(first_line(cause), 100)}" }
+        return "failed — no cause recorded in the journal"
+    }
+    if status == "waiting-approval" {
+        if value.parked_question is .Some(question) { return "waiting-approval — asks: ${clip(first_line(question), 90)}" }
+        return "waiting-approval — a permission gate is pending"
+    }
+    if status == "completed" && value.calls > 0 && value.edits_attempted == 0 {
+        return "completed — but 0 of ${value.calls} calls attempted an edit; the run only read"
+    }
+    if status == "completed" && resolved_output(value) is .Some(output) && !output.is_empty() {
+        return "completed — ${clip(first_line(output), 100)}"
+    }
+    move status
+}
+
+pub fn render(subject: Subject, value: Digest) -> str {
+    let run = subject.run_id.clone()
+    if subject.flow_id is .Some(flow) { run.push(" · $flow") }
+    if value.seat is .Some(seat) { run.push(" · $seat") }
+    let lines: Vec<str> = [
+        "Verdict   ${verdict(value)}",
+        "Run       $run · ${duration(value)}",
+        "Activity  ${value.turns} turns · ${value.calls} calls (${value.calls_failed} refused) · edits ${value.edits_succeeded}/${value.edits_attempted}",
+        "Tokens    ${amount(value.input_tokens)} in / ${amount(value.output_tokens)} out",
+    ]
+    if value.cost_usd > 0.0 {
+        let cost = usd(value.cost_usd)
+        lines.push(if cost == "$$0.0000" { "Cost      <$$0.0001" } else { "Cost      $cost" })
+    }
+    for i in 0..std.num.min(3u64, value.refusals.len()) {
+        let row = value.refusals[i]
+        let label = if i == 0 { "Refusals  " } else { "          " }
+        lines.push("$label${row.count}× ${clip(row.message, 110)}")
+    }
+    if value.cause is .Some(cause) { lines.push("Cause     ${clip(first_line(cause), 120)}") }
+    if resolved_output(value) is .Some(output) && !output.is_empty() {
+        lines.push("Output    ${clip(first_line(output), 120)}")
+    }
+    std.text.join(lines, "\n")
+}

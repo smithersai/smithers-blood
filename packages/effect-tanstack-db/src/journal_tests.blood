@@ -1,0 +1,148 @@
+namespace smithers.tanstack;
+
+priv fn snapshot(through: u64, row: Note) -> Batch<Note> {
+    Batch { through, snapshot: true, changes: [.Insert { value: row.clone() }] }
+}
+
+priv fn patch(through: u64, row: Note) -> Batch<Note> {
+    Batch { through, snapshot: false, changes: [.Update { value: row.clone() }] }
+}
+
+test "an accepted answer can settle before visible rows advance past a held receipt" {
+    let j = journal("notes", notes())?
+    assert !j.initial_sync()? && j.committed().is_none()
+    j.apply(snapshot(0, note("base", 1)))?
+    let changes = j.changes()?
+    provide { Submissions.Memory, Source.Buffered } {
+        let tx = j.submit([.Insert { value: note("new", 2) }])?
+        let request = Submissions.drain()
+        assert request.len() == 1 && request[0].transaction == tx
+        assert request[0].mutations[0].operation == .Insert && request[0].mutations[0].key == text("new")
+        assert j.get(text("new"))?.is_some() && !j.persisted(tx)?
+        assert !j.is_synced(text("new"))? && j.pending_writes(text("new")).len() == 1
+        j.answer(tx, .Answer { through: 1 })?
+        j.accept(snapshot(1, note("installed", 3)))?
+        assert j.persisted(tx)? && j.pending_writes(text("new")).is_empty()
+        assert j.committed() == .Some(0) && j.accepted() == .Some(1) && !j.reached(1)?
+        assert j.get(text("installed"))?.is_none()
+        j.apply(patch(2, note("installed", 9)))?
+        assert j.committed() == .Some(0)
+        j.complete_receipt(1, true)?
+        assert j.reached(2)? && j.get(text("new"))?.is_none()
+        assert j.get(text("installed"))? is .Some(row) && row.n == 9
+        let batches = j.drain(changes)?
+        assert batches.len() == 3 && batches[0][0].operation == .Insert && batches[2][0].operation == .Update
+        assert (try j.answer(tx, .Rejected)) is .Err(Error { code: .UnknownTransaction, .. })
+    }
+}
+
+test "out of order receipts wait, then apply in order even after the source ends" {
+    let j = journal("notes", notes())?
+    j.accept(snapshot(1, note("a", 1)))?
+    j.accept(patch(4, note("a", 4)))?
+    j.complete_receipt(4, true)?
+    assert !j.initial_sync()? && j.to_array()?.is_empty()
+    j.stop(.Ended)
+    assert !j.reached(4)?
+    j.complete_receipt(1, true)?
+    assert j.reached(4)? && j.reached(2)? && j.initial_sync()?
+    assert (try j.reached(7)) is .Err(Error { code: .JournalStopped, reason: .Ended, .. })
+    assert j.get(text("a"))? is .Some(row) && row.n == 4
+}
+
+test "an installation rejection fences every later cursor without publishing their rows" {
+    let j = journal("notes", notes())?
+    j.apply(snapshot(1, note("before", 1)))?
+    j.accept(snapshot(2, note("bad", 2)))?
+    j.accept(snapshot(3, note("later", 3)))?
+    j.complete_receipt(3, true)?
+    assert (try j.complete_receipt(2, false)) is .Err(Error { code: .JournalStopped, reason: .Failed, .. })
+    assert (try j.reached(3)) is .Err(Error { reason: .Failed, .. })
+    assert j.reached(1)? && j.get(text("before"))?.is_some() && j.get(text("later"))?.is_none()
+}
+
+test "pending writes roll back on rejection, failed projection, early end or close" {
+    for cause in [Stop.Failed, Stop.Ended, Stop.Closed] {
+        let j = journal("notes", notes())?
+        j.apply(snapshot(0, note("a", 1)))?
+        provide { Submissions.Memory, Source.Buffered } {
+            let tx = j.submit([.Update { key: text("a"), value: note("a", 5) }])?
+            let tx2 = j.submit([.Insert { value: note("b", 7) }])?
+            j.answer(tx, .Rejected)?
+            assert (try j.persisted(tx)) is .Err(Error { code: .TransactionFailed, reason: .Rejected, .. })
+            assert j.get(text("a"))? is .Some(row) && row.n == 1
+            assert j.get(text("b"))?.is_some()
+            j.answer(tx2, .Answer { through: 2 })?
+            j.stop(cause)
+            assert j.get(text("b"))?.is_none()
+            let result = try j.persisted(tx2)
+            assert result is .Err(err) && err.code == .TransactionFailed && err.reason == reason(cause)
+            assert (try j.submit([.Delete { key: text("a") }])) is .Err(Error { code: .JournalStopped, .. })
+            assert Submissions.drain().len() == 2
+        }
+    }
+}
+
+test "malformed rows and regressing cursors never replace an installed projection" {
+    let j = journal("notes", notes())?
+    j.apply(snapshot(1, note("ok", 2)))?
+    assert (try j.apply(patch(2, note("bad", -3)))) is .Err(Error { code: .LoadFailed, reason: .Schema, .. })
+    assert j.get(text("ok"))?.is_some() && j.committed() == .Some(1)
+    let next = journal("notes", notes())?
+    next.apply(snapshot(3, note("ok", 2)))?
+    assert (try next.accept(snapshot(2, note("old", 1)))) is .Err(Error { reason: .Cursor, .. })
+    assert next.committed() == .Some(3)
+}
+
+test "initial data, row JSON and sync mutations pass the same checks" {
+    assert (try decode_row(notes(), r#"{"id":"a","n":1,"\u006e":2,"text":"a"}"#)) is .Err(_)
+    assert (try decode_row(notes(), r#"{"id":"a","n":-1,"text":"a"}"#)) is .Err(_)
+    assert decode_row(notes(), r#"{"id":"a","n":1.0,"text":"a"}"#)?.n == 1
+    let j = journal("notes", notes())?
+    provide { Submissions.Memory, Source.Buffered } {
+        assert (try j.submit([.Insert { value: note("bad", -1) }])) is .Err(Error { code: .MutationRefused, .. })
+        assert Submissions.drain().is_empty()
+        let tx = j.submit([.Insert { value: note("ok", 1) }])?
+        j.apply(snapshot(5, note("ok", 2)))?
+        j.answer(tx, .Answer { through: 4 })?
+        assert j.persisted(tx)? && j.get(text("ok"))? is .Some(row) && row.n == 2
+    }
+    j.close()
+    assert (try j.get(text("ok"))) is .Err(Error {code:.Closed,..})
+}
+
+test "generated interleavings publish exactly the successful contiguous installation prefix" (seed: u64, mut tape: std.Tape) {
+    let j = journal("stream", notes())?
+    j.apply(snapshot(0, note("row", 0)))?
+    let outstanding: Vec<u64> = []
+    let n = 1 + tape.pick(18)
+    for index in 1..n+1 {
+        j.accept(patch(index, note("row", index.to_i64())))?
+        outstanding.push(index)
+    }
+    let end = tape.pick(2) == 1
+    if end { j.stop(.Ended) }
+    let rejection = tape.pick(n+1)
+    for _ in 0..n {
+        let offset = tape.pick(outstanding.len())
+        let current = outstanding[offset]
+        let _ = outstanding.swap_remove(offset)?
+        if rejection == current {
+            let before = j.committed()
+            assert (try j.complete_receipt(current,false)) is .Err(Error {reason:.Failed,..})
+            assert j.committed() == before && (try j.reached(n)) is .Err(Error {reason:.Failed,..})
+            break
+        }
+        j.complete_receipt(current,true)?
+        let next = n + 1
+        for cursor in outstanding { if cursor < next { next = cursor } }
+        assert j.committed() == .Some(next - 1)
+        assert j.get(text("row"))? is .Some(row) && row.n == (next - 1).to_i64()
+        assert j.reached(next-1)?
+        if next <= n { assert !j.reached(next)? }
+    }
+    if rejection == 0 {
+        assert j.reached(n)?
+        if end { assert (try j.reached(n+1)) is .Err(Error {reason:.Ended,..}) }
+    }
+}

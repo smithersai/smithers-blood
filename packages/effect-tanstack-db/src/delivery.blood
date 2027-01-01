@@ -1,0 +1,76 @@
+namespace smithers.tanstack;
+
+@derive(Eq, std.Json)
+pub struct Attempt { pub ticket: Ticket, pub number: u64 }
+
+@derive(std.Json)
+pub struct Envelope { pub attempt: Attempt, pub mutations: Vec<Write> }
+
+/// Delivery decides how long to back off. An indeterminate outcome must
+/// leave the claim in place until a trusted host reconciles that attempt.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Confirmed,
+    Refused,
+    Retry { failing: Failure, held: bool, not_before: u64 },
+    Uncertain,
+}
+
+pub service Delivery {
+    fn send(envelope: Envelope) -> Outcome;
+}
+
+pub fn Outbox.sending<A>(box: Outbox<A>) -> Option<Attempt> {
+    if oldest(box.image) is .Some(i) && box.image.slots[i].phase == .Sending {
+        let first = box.image.slots[i]
+        return .Some(Attempt { ticket: first.ticket.clone(), number: first.attempts })
+    }
+    .None
+}
+
+pub fn Outbox.resolve<A: std.Json + std.Clone>(mut box: Outbox<A>, attempt: Attempt, result: Outcome)
+    needs { Storage } fails { Error } {
+    if box.role != .Leader { fail problem(.NotAdmitted, .Follower) }
+    if box.sending() != .Some(attempt.clone()) { fail problem(.UnknownTransaction, .UnknownReceipt) }
+    let image = box.image.clone()
+    let i = attempt.ticket.id
+    match result {
+        .Confirmed => {
+            let changes = image.slots[i].changes.clone()
+            overlay(box.view.schema, mut image.base, changes)
+            order(box.view.schema, mut image.base)
+            terminal(mut image.slots[i], .Confirmed)
+        },
+        .Refused => terminal(mut image.slots[i], .Refused),
+        .Retry { failing, held, not_before } => {
+            if not_before > max_safe { fail problem(.Storage, .Limit) }
+            image.slots[i].phase = .Queued
+            image.slots[i].held = held
+            image.slots[i].failing = .Some(failing)
+            image.slots[i].not_before = not_before
+        },
+        .Uncertain => return,
+    }
+    save(mut box, move image, .Storage)?
+}
+
+/// Record the attempt before delivery. A stale writer cannot call send.
+/// After an ambiguous failure, reopen from storage and inspect sending().
+pub fn Outbox.dispatch<A: std.Json + std.Clone>(mut box: Outbox<A>, now: u64)
+    -> Option<Attempt> needs { Storage, Delivery } fails { Error } {
+    if box.role != .Leader { fail problem(.NotAdmitted, .Follower) }
+    let .Some(i) = oldest(box.image) else { return .None }
+    let slot = box.image.slots[i].clone()
+    if slot.phase == .Sending || slot.held || slot.not_before > now { return .None }
+    if slot.attempts >= max_safe { fail problem(.Storage, .Limit) }
+    let attempt = Attempt { ticket: slot.ticket.clone(), number: slot.attempts + 1 }
+    let envelope = Envelope { attempt: attempt.clone(), mutations: writes(slot.changes)? }
+    let image = box.image.clone()
+    image.slots[i].phase = .Sending
+    image.slots[i].attempts = attempt.number
+    clear_failure(mut image.slots[i])
+    save(mut box, move image, .Storage)?
+    let result = Delivery.send(envelope)
+    box.resolve(attempt, result)?
+    .Some(move attempt)
+}

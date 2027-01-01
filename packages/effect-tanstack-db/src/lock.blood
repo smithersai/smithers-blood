@@ -1,0 +1,173 @@
+namespace smithers.tanstack;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum LockKind { Local, Synced, Payload }
+
+@derive(std.Json)
+pub struct LockEntry {
+    pub kind: LockKind,
+    @std.Json(omit_empty) pub retired: Option<bool> = .None,
+    pub versions: Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub stores: Map<str, LockEntry>,
+    pub payloads: Map<str, LockEntry>,
+    pub mutations: Vec<str>,
+}
+
+pub fn empty_snapshot() -> Snapshot { Snapshot { stores: Map.new(), payloads: Map.new(), mutations: [] } }
+
+/// Supply one fingerprint per contiguous version, oldest first. A synced
+/// collection supplies only its current version. A payload starts at one.
+@derive(std.Json)
+pub struct History {
+    pub first: u64,
+    pub versions: Vec<str>,
+    pub discard: bool = false,
+}
+
+@derive(std.Json)
+pub struct Histories {
+    pub stores: Map<str, History>,
+    pub payloads: Map<str, History>,
+    pub mutations: Vec<str> = [],
+    pub renamed: Vec<str> = [],
+    pub retired: Vec<str> = [],
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Issue {
+    ChangedWithoutVersion, HistoryChanged, VersionWentBack, KindChanged, Removed, MutationRemoved, Unrecorded,
+}
+
+@derive(std.Json)
+pub struct Problem {
+    pub store: str,
+    pub problem: Issue,
+    @std.Json(omit_empty) pub version: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Review {
+    pub problems: Vec<Problem>,
+    pub proposed: Option<Snapshot>,
+}
+
+priv fn mark(mut issues: Vec<Problem>, store: str, problem: Issue, version: Option<u64> = .None) {
+    issues.push(Problem { store: store.clone(), problem, version })
+}
+
+priv fn match_history(kind: LockKind, current: u64, declared: History) -> bool {
+    if declared.first == 0 || declared.first > current || current - declared.first + 1 != declared.versions.len() {
+        return false
+    }
+    if kind == .Synced && declared.first != current { return false }
+    if kind == .Payload && declared.first != 1 { return false }
+    if kind != .Local && declared.discard { return false }
+    for version in declared.versions { if version.is_empty() { return false } }
+    true
+}
+
+priv fn recorded_versions(entry: LockEntry) -> Vec<u64> fails { Error } {
+    let versions: Vec<u64> = []
+    for raw in entry.versions.keys() {
+        let n = try { std.num.parse_u64(raw)? } catch { _ => fail problem(.InvalidDeclaration, .Version) }
+        if n == 0 || n > max_safe || raw != "$n" { fail problem(.InvalidDeclaration, .Version) }
+        versions.push(n)
+    }
+    versions.sort_by { a, b => a.cmp(b) }
+    move versions
+}
+
+/// Add missing fingerprints, preserving every previously committed value.
+priv fn record_history(mut issues: Vec<Problem>, name: str, kind: LockKind, current: u64,
+    histories: Map<str, History>, recorded: Map<str, LockEntry>) -> LockEntry fails { Error } {
+    let .Some(history) = histories.get_cloned_str(name) else { fail problem(.InvalidDeclaration, .Schema) }
+    if !match_history(kind, current, history) { fail problem(.InvalidDeclaration, .Version) }
+    let entry = LockEntry { kind, versions: Map.new() }
+    let previous = recorded.get_cloned_str(name)
+    if previous is .Some(saved) {
+        if saved.kind != kind { mark(mut issues, name, .KindChanged) }
+        let versions = recorded_versions(saved)?
+        if !versions.is_empty() && versions[versions.len()-1] > current {
+            mark(mut issues, name, .VersionWentBack, .Some(current))
+        }
+        if kind == .Local && !history.discard {
+            for version in versions {
+                if version < history.first { mark(mut issues, name, .HistoryChanged, .Some(version)) }
+            }
+        }
+        entry.versions = saved.versions.clone()
+    } else { mark(mut issues, name, .Unrecorded, .Some(current)) }
+    for i in 0..history.versions.len() {
+        let version = history.first + i
+        let key = "$version"
+        if entry.versions.get_cloned_str(key) is .Some(saved) {
+            if saved != history.versions[i] {
+                let issue = if version == current { Issue.ChangedWithoutVersion } else { Issue.HistoryChanged }
+                mark(mut issues, name, issue, .Some(version))
+            }
+        } else {
+            if previous.is_some() { mark(mut issues, name, .Unrecorded, .Some(version)) }
+            entry.versions.insert(key, history.versions[i].clone())
+        }
+    }
+    move entry
+}
+
+priv fn lock_kind(kind: Kind) -> LockKind { if kind == .Local { .Local } else { .Synced } }
+
+/// Equivalent to the check/lock decision with caller-supplied schema
+/// fingerprints. Only additive updates receive a proposed snapshot.
+pub fn Registry.review(reg: Registry, histories: Histories, recorded: Snapshot) -> Review fails { Error } {
+    let issues: Vec<Problem> = []
+    let result = empty_snapshot()
+    for d in reg.stores {
+        if d.retired { continue }
+        let entry = record_history(mut issues, d.id, lock_kind(d.kind), d.schema_version,
+            histories.stores, recorded.stores)?
+        result.stores.insert(d.id.clone(), move entry)
+    }
+    for d in reg.payloads {
+        let entry = record_history(mut issues, d.key, .Payload, d.schema_version, histories.payloads, recorded.payloads)?
+        result.payloads.insert(d.key.clone(), move entry)
+    }
+    if result.stores.len() != histories.stores.len() || result.payloads.len() != histories.payloads.len() {
+        fail problem(.InvalidDeclaration, .Declaration)
+    }
+    for id in recorded.stores.keys() {
+        let .Some(entry) = recorded.stores.get_cloned_str(id) else { continue }
+        if entry.retired == .Some(true) {
+            if !result.stores.contains(id) { result.stores.insert(id.clone(), entry.clone()) }
+        } else {
+            let known = for d in reg.stores { if d.id == id { break true } } else { false }
+            if !known { mark(mut issues, id, .Removed) }
+        }
+    }
+    for d in reg.stores {
+        if !d.retired { continue }
+        let entry = recorded.stores.get_cloned_str(d.id) ?? LockEntry { kind: lock_kind(d.kind), versions: Map.new() }
+        if entry.kind != lock_kind(d.kind) { mark(mut issues, d.id, .KindChanged) }
+        entry.retired = .Some(true)
+        result.stores.insert(d.id.clone(), move entry)
+    }
+    for key in recorded.payloads.keys() {
+        if !result.payloads.contains(key) { mark(mut issues, key, .Removed) }
+    }
+    for name in recorded.mutations {
+        if !allowed(histories.mutations, name) && !allowed(histories.renamed, name) && !allowed(histories.retired, name) {
+            mark(mut issues, name, .MutationRemoved)
+        }
+    }
+    for name in histories.mutations {
+        if !allowed(result.mutations, name) { result.mutations.push(name.clone()) }
+    }
+    result.mutations.sort_by { a, b => text(a).compare(text(b)) }
+    let ok = for issue in issues { if issue.problem != .Unrecorded { break false } } else { true }
+    let proposed: Option<Snapshot> = if ok { .Some(move result) } else { .None }
+    Review { problems: move issues, proposed: move proposed }
+}

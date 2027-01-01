@@ -1,0 +1,194 @@
+namespace smithers.gateway;
+
+/// The caller owns the polling cadence. A failed poll never advances a cursor.
+pub struct Subscription {
+    priv selector: Selector,
+    priv cursor: ProjectionCursor,
+    priv count: u64 = 0,
+    priv fingerprint: Option<str> = .None,
+    priv heartbeat_ms: u64,
+    priv last_ms: u64,
+}
+
+pub struct Started { pub subscription: Subscription, pub frames: Vec<Frame> }
+
+pub fn Subscription.cursor(subscription: Subscription) -> ProjectionCursor { subscription.cursor.clone() }
+pub fn Subscription.complete(subscription: Subscription) -> bool { subscription.selector is .FlowDurations { .. } }
+
+pub service Projections {
+    fn snapshot(request: Request, now_ms: u64) -> Snapshot fails { GatewayError };
+    fn subscribe(request: Request, now_ms: u64) -> Started fails { GatewayError };
+    fn poll(mut subscription: Subscription, now_ms: u64) -> Vec<Frame> fails { GatewayError };
+}
+
+priv fn checked_heartbeat(heartbeat_ms: u64) -> u64 fails { GatewayError } {
+    if setting_refusal("The gateway keepalive cadence", .Some(heartbeat_ms)) is .Some(refusal) { fail refusal.clone() }
+    heartbeat_ms
+}
+
+pub layer Projections.Local(heartbeat_ms: u64): Projections needs { Reader } fails { GatewayError } {
+    let cadence: u64 = checked_heartbeat(heartbeat_ms)?
+
+    fn snapshot(request: Request, now_ms: u64) -> Snapshot fails { GatewayError } {
+        smithers.gateway.snapshot(request, now_ms)?
+    }
+    fn subscribe(request: Request, now_ms: u64) -> Started fails { GatewayError } {
+        smithers.gateway.subscribe(request, now_ms, cadence)?
+    }
+    fn poll(mut subscription: Subscription, now_ms: u64) -> Vec<Frame> fails { GatewayError } {
+        smithers.gateway.poll(mut subscription, now_ms)?
+    }
+}
+
+priv fn snapshot_frames(selector: Selector, cursor: ProjectionCursor, rows: Vec<std.json.Value>) -> Vec<Frame> {
+    let frames: Vec<Frame> = [.SnapshotStart { selector: selector.clone(), cursor: cursor.clone() }]
+    for row in rows {
+        frames.push(.Row { selector: selector.clone(), cursor: cursor.clone(), row: row.clone() })
+    }
+    frames.push(.SnapshotEnd { selector: selector.clone(), cursor: cursor.clone() })
+    move frames
+}
+
+priv fn locate(source: Partition, cursor: ProjectionCursor) -> u64 fails { GatewayError } {
+    let pos = point(cursor)
+    let last = source.last
+    let run = source.history.run.run_id
+    if later(pos, last) {
+        fail error(.MalformedRequest, "Cursor ${pos.value}:${pos.offset} cannot resume run $run past its last position ${last.value}:${last.offset}")
+    }
+    for i in 0..source.positions.len() {
+        if pos == source.positions[i] { return i + 1 }
+    }
+    if pos.value == 0 && pos.offset == 0 { return 0 }
+    fail error(.MalformedRequest, "Cursor ${pos.value}:${pos.offset} was not issued by run $run")
+}
+
+priv fn fingerprint<T: std.Json>(items: Vec<T>) -> str { smithers.crypto.digest_sync(std.json.encode(items)) }
+
+priv struct TranscriptState { turns: u64, calls: Map<str, bool> }
+
+// Return true when a native fact supersedes an earlier reported echo. A
+// replacement snapshot is necessary because append-only deltas cannot patch it.
+priv fn append_transcript(mut state: TranscriptState, event: ControlEvent, mut rows: Vec<std.json.Value>)
+    -> bool fails { GatewayError } {
+    if call_event_key(event) is .Some(key) {
+        let native = fact_event(event).is_some()
+        if state.calls.lookup(key) is .Some(prior) {
+            if native && !prior { state.calls.insert(key.clone(), true); return true }
+            return false
+        }
+        state.calls.insert(key.clone(), native)
+    }
+    for row in transcript([event.clone()]) {
+        let next = row.clone()
+        next.turn += state.turns
+        state.turns = next.turn
+        rows.push(json(next)?)
+    }
+    false
+}
+
+priv fn run_deltas(mut sub: Subscription, data: Partition, now: u64) -> Vec<Frame> fails { GatewayError } {
+    let selector = sub.selector
+    let events = data.history.events
+    if sub.count > events.len() { fail error(.RunUnavailable, "The subscribed event history was shortened") }
+    let seed = History { run: data.history.run.clone(), events: [] }
+    for i in 0..sub.count { seed.events.push(events[i].clone()) }
+    if sub.fingerprint is .Some(previous) && previous != fingerprint(seed.events) {
+        fail error(.RunUnavailable, "The subscribed event history changed before the cursor")
+    }
+    let state = TranscriptState { turns: 0, calls: Map.new() }
+    if selector is .Transcript { .. } {
+        for row in transcript(seed.events) { state.turns = row.turn }
+        for item in seed.events {
+            if call_event_key(item) is .Some(id) {
+                let native = (state.calls.lookup(id) ?? false) || fact_event(item).is_some()
+                state.calls.insert(id.clone(), native)
+            }
+        }
+    }
+    let frames: Vec<Frame> = []
+    let bytes = 0u64
+    // Bound each pull, including full replacement deltas. Callers can poll
+    // again immediately until the current batch has been drained.
+    let end = std.num.min(events.len(), sub.count + 256)
+    for i in sub.count..end {
+        let cursor = cursor_for(selector, data.positions[i])
+        let event = events[i]
+        seed.events.push(event.clone())
+        let rows: Vec<std.json.Value> = []
+        let replace = false
+        if selector is .RunEvents { .. } {
+            rows.push(json(event)?)
+        } else if selector is .Transcript { .. } {
+            replace = append_transcript(mut state, event, mut rows)?
+            if replace { rows = project_one(selector, seed, now)? }
+        } else {
+            rows = project_one(selector, seed, now)?
+        }
+        let payload_size = std.json.encode(rows).len()
+        if !frames.is_empty() && bytes + payload_size > max_projection_bytes {
+            let _ = try { seed.events.pop()? } catch { _ => fail error(.RunUnavailable, "Cursor history is invalid") }
+            break
+        }
+        bytes += payload_size
+        if replace { frames.append_cloned(snapshot_frames(selector, cursor, rows)) }
+        else { frames.push(.Delta { selector: selector.clone(), cursor: cursor.clone(), delta: move rows }) }
+        sub.cursor = move cursor
+        sub.count = i + 1
+    }
+    sub.fingerprint = .Some(fingerprint(seed.events))
+    move frames
+}
+
+pub fn subscribe(request: Request, now_ms: u64, heartbeat_ms: u64 = heartbeat_interval_millis)
+    -> Started needs { Reader } fails { GatewayError } {
+    let cadence = checked_heartbeat(heartbeat_ms)?
+    let selector = request.selector
+    validate(selector)?
+    if request.after is .Some(cursor) { check_scope(selector, cursor)? }
+    let sub = Subscription { selector: selector.clone(), cursor: cursor_for(selector, Position {}),
+        heartbeat_ms: cadence, last_ms: now_ms }
+    let rows: Vec<std.json.Value> = []
+    if selector.scope() is .Some(id) {
+        let data = partition(id)?
+        if request.after is .Some(cursor) {
+            sub.count = locate(data, cursor)?
+            sub.cursor = cursor.clone()
+            let frames = run_deltas(mut sub, data, now_ms)?
+            return Started { subscription: move sub, frames: move frames }
+        }
+        sub.cursor = cursor_for(selector, data.last)
+        sub.count = data.positions.len()
+        sub.fingerprint = .Some(fingerprint(data.history.events))
+        rows = project_one(selector, data.history, now_ms)?
+    } else {
+        rows = workspace(selector, now_ms)?
+        sub.fingerprint = .Some(fingerprint(rows))
+    }
+    let frames = snapshot_frames(selector, sub.cursor, rows)
+    Started { subscription: move sub, frames: move frames }
+}
+
+pub fn poll(mut subscription: Subscription, now_ms: u64) -> Vec<Frame> needs { Reader } fails { GatewayError } {
+    if subscription.complete() { return [] }
+    let next = subscription.clone()
+    let frames: Vec<Frame> = []
+    if next.selector.scope() is .Some(id) {
+        let data = partition(id)?
+        frames = run_deltas(mut next, data, now_ms)?
+    } else {
+        let rows = workspace(next.selector, now_ms)?
+        let hash = fingerprint(rows)
+        if next.fingerprint != .Some(hash.clone()) {
+            frames.push(.Delta { selector: next.selector.clone(), cursor: next.cursor.clone(), delta: move rows })
+            next.fingerprint = .Some(move hash)
+        }
+    }
+    if now_ms >= next.last_ms && now_ms - next.last_ms >= next.heartbeat_ms {
+        if frames.is_empty() { frames.push(.Heartbeat { at_ms: now_ms }) }
+        next.last_ms = now_ms
+    }
+    subscription = move next
+    move frames
+}

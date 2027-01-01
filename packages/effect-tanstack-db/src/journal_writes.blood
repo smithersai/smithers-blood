@@ -1,0 +1,101 @@
+namespace smithers.tanstack;
+
+pub fn Journal.to_array<A: std.Clone>(j: Journal<A>) -> Vec<A> fails { Error } { j.view.to_array()? }
+pub fn Journal.get<A: std.Clone>(j: Journal<A>, key: Key) -> Option<A> fails { Error } { j.view.get(key)? }
+pub fn Journal.persisted<A>(j: Journal<A>, tx: Transaction) -> bool fails { Error } { j.view.persisted(tx)? }
+
+pub fn Journal.pending_writes<A>(j: Journal<A>, key: Key) -> Vec<Transaction> {
+    let pending: Vec<Transaction> = []
+    for write in j.pending {
+        if j.view.transactions[write.tx.id] != .Pending { continue }
+        for change in write.changes {
+            if change.key == key { pending.push(write.tx.clone()); break }
+        }
+    }
+    move pending
+}
+
+pub fn Journal.is_synced<A>(j: Journal<A>, key: Key) -> bool fails { Error } {
+    j.view.is_synced(key)? && j.pending_writes(key).is_empty()
+}
+
+pub fn Journal.changes<A: std.Clone>(mut j: Journal<A>, initial: bool = false) -> Subscription fails { Error } {
+    j.view.changes(initial)?
+}
+
+pub fn Journal.drain<A: std.Storable>(mut j: Journal<A>, sub: Subscription) -> Vec<Vec<Change<A>>> fails { Error } {
+    j.view.drain(sub)?
+}
+
+pub fn Journal.live<A: std.Clone>(mut j: Journal<A>, query: Query<A>, mode: Publication = .Rows)
+    -> Subscription fails { Error } {
+    j.view.live(query, mode)?
+}
+
+pub fn Journal.read_rows<A: std.Clone>(mut j: Journal<A>, sub: Subscription) -> Option<Vec<A>> fails { Error } {
+    j.view.read_rows(sub)?
+}
+
+pub fn Journal.unsubscribe<A>(mut j: Journal<A>, sub: Subscription) fails { Error } { j.view.unsubscribe(sub)? }
+
+/// Give a deferred submit its cursor or reject it. Replays of receipt answers
+/// are refused, so a late answer cannot overwrite a terminal settlement.
+pub fn Journal.answer<A: std.Json + std.Clone>(mut j: Journal<A>, tx: Transaction, answer: Submission)
+    fails { Error } {
+    open_for_writes(j)?
+    let i = for i in 0..j.pending.len() {
+        if j.pending[i].tx == tx && j.pending[i].through.is_none() { break i }
+    } else { fail problem(.UnknownTransaction, .UnknownReceipt) }
+    match answer {
+        .Answer { through } => {
+            if through > max_safe { fail problem(.TransactionFailed, .Cursor) }
+            j.pending[i].through = .Some(through)
+            settle_accepted(mut j)
+        },
+        .Rejected => { j.view.transactions[tx.id] = .Failed { reason: .Rejected } },
+        .Deferred => fail problem(.UnknownTransaction, .UnknownReceipt),
+    }
+    publish(mut j)
+}
+
+/// Validate the complete request before invoking the source. An immediate
+/// refusal is a failed transaction. Invalid mutations never reach the source.
+pub fn Journal.submit<A: std.Json + std.Clone>(mut j: Journal<A>, operations: Vec<Mutation<A>>) -> Transaction
+    needs { Source } fails { Error } {
+    open_for_writes(j)?
+    let batch = prepare(j.view.schema, j.view.rows, operations)?
+    if batch.changes.is_empty() { return track(mut j.view, .Persisted) }
+    let request = writes(batch.changes)?
+    let tx = track(mut j.view, .Pending)
+    install(mut j.view, move batch.rows, batch.changes)
+    j.pending.push(Pending { tx: tx.clone(), changes: move batch.changes })
+    let answer = Source.submit(j.view.id, tx, request)
+    if answer is .Answer { through } && through > max_safe {
+        j.view.transactions[tx.id] = .Failed { reason: .Cursor }
+        publish(mut j)
+    } else if !(answer is .Deferred) { j.answer(tx, answer)? }
+    move tx
+}
+
+@derive(std.Json)
+pub struct Request { pub transaction: Transaction, pub mutations: Vec<Write> }
+
+/// Buffered transport for a host that drives journal submission itself.
+/// Drain after submit and call answer on the same journal for each request.
+pub service Submissions {
+    fn record(request: Request);
+    fn drain() -> Vec<Request>;
+}
+
+pub layer Submissions.Memory: Submissions {
+    let state: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new([])
+    fn record(request: Request) { state.with { mut queue => queue.push(request.clone()) } }
+    fn drain() -> Vec<Request> { state.with { mut queue => std.mem.take(mut queue) } }
+}
+
+pub layer Source.Buffered: Source needs { Submissions } {
+    fn submit(_collection: str, transaction: Transaction, mutations: Vec<Write>) -> Submission {
+        Submissions.record(Request { transaction: transaction.clone(), mutations: mutations.clone() })
+        .Deferred
+    }
+}

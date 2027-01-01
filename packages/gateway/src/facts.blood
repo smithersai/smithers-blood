@@ -1,0 +1,188 @@
+namespace smithers.gateway;
+
+priv const started: str = "control.agent.cell-call-started";
+priv const settled: str = "control.agent.cell-call-settled";
+priv const turn_opened: str = "control.agent.turn-opened";
+priv const model_settled: str = "control.agent.model-settled";
+priv const resolved: str = "control.agent.resolved";
+priv const asked: str = "control.approval.requested";
+
+pub fn call_scope(event: ControlEvent) -> Option<str> {
+    let .Some(step) = event.payload.get_view("step") else { return .None }
+    if !step.is_object() { return .None }
+    let parts: Vec<std.json.Value> = []
+    for key in ["executionId", "stepId", "attempt", "ask", "retry", "scope", "generation"] {
+        parts.push(child(step, key))
+    }
+    .Some(std.json.encode(parts))
+}
+
+priv fn overlay(original: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let result = std.json.object()
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if extra.get_view(keys[i]).is_none() { result.push(keys[i], values[i]) }
+        }
+    }
+    if extra is .Object { keys, values } {
+        for i in 0..keys.len() { result.push(keys[i], values[i]) }
+    }
+    result.finish()
+}
+
+// The reference schemas decode into declared fields. Unknown extension
+// fields must never supply step scope or run identity to a native call.
+priv fn declared(value: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let result = std.json.object()
+    for name in names {
+        if value.get_view(name) is .Some(item) { result.push(name, item.to_owned()) }
+    }
+    result.finish()
+}
+
+priv fn lower_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn valid_envelope(event: ControlEvent) -> bool {
+    let record = event.payload
+    event.kind == "control.engine.event" && numeric(record, "version") == .Some(1) &&
+        field(record, "executionId").is_some() && numeric(record, "generation").is_some() &&
+        numeric(record, "sequence").is_some() && numeric(record, "emittedAtMs").is_some()
+}
+
+pub fn native_call_event(event: ControlEvent) -> Option<ControlEvent> {
+    let envelope = event.payload
+    if !valid_envelope(event) || field(envelope, "eventType") != .Some("flows.harness.call-fact.v1") ||
+        numeric(envelope, "sourceSequence") != .Some(0) { return .None }
+    let fact = child(envelope, "payload")
+    let id = field(fact, "callId") ?? ""
+    let phase = field(fact, "phase") ?? ""
+    let coordinates = child(fact, "identity")
+    if numeric(fact, "version") != .Some(1) || !id.starts_with("cell-call-v1:") || !lower_digest(id[13..]) ||
+        field(envelope, "sourceId") != .Some("call-fact-v1:$id:$phase") || field(fact, "flowName").is_none() ||
+        event.run_id.is_none() || field(coordinates, "runId") != event.run_id ||
+        numeric(coordinates, "frame").is_none() || numeric(coordinates, "ordinal").is_none() ||
+        field(coordinates, "cell").is_none() || field(coordinates, "declaration").is_none() { return .None }
+    let layers = child(coordinates, "layers")
+    if (try std.json.decode<Vec<str>>(std.json.encode(layers))) is .Err(_) { return .None }
+    let kind = match phase {
+        "invoked" => {
+            if fact.get_view("input").is_none() { return .None }
+            started
+        },
+        "settled" => {
+            if !(field(fact, "outcome") is .Some("success" | "failure")) || fact.get_view("value").is_none() ||
+                (fact.get_view("code").is_some() && field(fact, "code").is_none()) { return .None }
+            settled
+        },
+        _ => return .None,
+    }
+    let extra = std.json.object()
+    extra.push("identity", declared(coordinates, ["runId", "frame", "cell", "ordinal", "declaration", "layers"]))
+    extra.push("callFactVersion", std.json.Value.from_u64(1))
+    extra.push("at", child(envelope, "emittedAtMs"))
+    let out = event.clone()
+    out.kind = move kind
+    let keys: Vec<str> = if phase == "invoked" { ["version", "callId", "flowName", "phase", "input", "descriptor"] }
+        else { ["version", "callId", "flowName", "phase", "outcome", "value", "message", "code"] }
+    out.payload = overlay(declared(fact, keys), extra.finish())
+    .Some(move out)
+}
+
+pub fn native_step_event(event: ControlEvent) -> Option<ControlEvent> {
+    let envelope = event.payload
+    if !valid_envelope(event) || field(envelope, "eventType") != .Some("flows.harness.step-fact.v1") { return .None }
+    let fact = child(envelope, "payload")
+    let step = child(fact, "step")
+    let step_id = field(step, "stepId") ?? ""
+    let attempt = numeric(step, "attempt") ?? 0
+    let retry = numeric(step, "retry") ?? 0
+    let ask = if field(step, "ask") == .Some("repair") { "repair" }
+        else if numeric(step, "ask") is .Some(n) { "$n" } else { return .None }
+    let kind = field(fact, "eventType") ?? ""
+    if !kind.starts_with("control.agent.") || kind.len() <= 14 { return .None }
+    for i in 14..kind.len() {
+        if !std.text.is_ascii_lower(kind.byte(i)) && kind.byte(i) != '-' { return .None }
+    }
+    let payload = child(fact, "payload")
+    if !payload.is_object() || numeric(fact, "version") != .Some(1) || !lower_digest(step_id) ||
+        attempt == 0 || retry == 0 || field(step, "executionId") != field(envelope, "executionId") ||
+        field(step, "action").is_none() || field(step, "scope").is_none() ||
+        field(envelope, "sourceId") != .Some("step-fact-v1:$step_id:$attempt:$ask:$retry") ||
+        numeric(fact, "sourceSequence").is_none() || numeric(envelope, "sourceSequence") != numeric(fact, "sourceSequence") ||
+        (numeric(fact, "generation") ?? (safe_integer + 1)) > (numeric(envelope, "generation") ?? 0) ||
+        numeric(fact, "ordinal").is_none() || field(fact, "cell").is_none() || numeric(fact, "at").is_none() ||
+        (numeric(fact, "frame").is_none() && child(fact, "frame").as_i64() != .Some(-1)) { return .None }
+    let step_extra = std.json.object()
+    for key in ["generation", "frame", "ordinal"] { step_extra.push(key, child(fact, key)) }
+    let extra = std.json.object()
+    let coordinates = declared(step, ["stepId", "executionId", "action", "attempt", "ask", "retry", "scope"])
+    extra.push("step", overlay(coordinates, step_extra.finish()))
+    extra.push("at", child(fact, "at"))
+    let out = event.clone()
+    out.kind = move kind
+    out.payload = overlay(payload, extra.finish())
+    .Some(move out)
+}
+
+priv fn fact_event(event: ControlEvent) -> Option<ControlEvent> {
+    if event.kind != "control.engine.event" { return .None }
+    if native_step_event(event) is .Some(step) { return .Some(step.clone()) }
+    native_call_event(event)
+}
+
+priv fn event_key(event: ControlEvent, native: ControlEvent) -> Option<str> {
+    if (native.kind == started || native.kind == settled) && field(native.payload, "callId") is .Some(id) {
+        let key: Vec<Option<str>> = [.Some(native.kind.clone()), .Some(id.clone()), call_scope(native)]
+        return .Some(std.json.encode(key))
+    }
+    if event.kind == "control.engine.event" && native.kind != event.kind {
+        let key: Vec<std.json.Value> = [.Str { value: "step-fact" },
+            if event.run_id is .Some(id) { .Str { value: id.clone() } } else { .Null },
+            .Str { value: call_scope(native) ?? "" }, child(event.payload, "sourceSequence")]
+        return .Some(std.json.encode(key))
+    }
+    .None
+}
+
+pub fn call_event_key(event: ControlEvent) -> Option<str> {
+    if fact_event(event) is .Some(native) { return event_key(event, native) }
+    event_key(event, event)
+}
+
+/// One contribution per key. A native fact supersedes a legacy echo at
+/// the echo's original position, preserving call order and node IDs.
+pub fn unique_call_events(events: Vec<ControlEvent>) -> Vec<ControlEvent> {
+    let result: Vec<ControlEvent> = []
+    let positions = Map.new<str, u64>()
+    let authoritative = Set.new<str>()
+    let seen_steps = Set.new<str>()
+    for event in events {
+        let fact = fact_event(event)
+        let current = fact.clone() ?? event.clone()
+        if fact.is_some() && field(event.payload, "eventType") == .Some("flows.harness.step-fact.v1") {
+            let step_key = identity(std.json.encode(event.run_id), call_scope(current) ?? "")
+            let sequence = numeric(event.payload, "sourceSequence") ?? 0
+            if !seen_steps.insert(identity(step_key, "$sequence")) { continue }
+        }
+        if event_key(event, current) is .Some(key) {
+            if positions.lookup(key) is .Some(index) {
+                if fact.is_some() && authoritative.insert(key.clone()) {
+                    current.sequence = result[index].sequence
+                    result[index] = move current
+                }
+                continue
+            }
+            positions.insert(key.clone(), result.len())
+            if fact.is_some() { let _ = authoritative.insert(key.clone()) }
+        }
+        result.push(move current)
+    }
+    move result
+}
