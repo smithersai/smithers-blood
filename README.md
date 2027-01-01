@@ -121,7 +121,7 @@ The first slice is an offline Control flow catalog. `catalog replay` reads recor
 
 Install Blood 0.0.30, Clang 16 or newer and a current SQLite development library. The supported targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
 
-Durable workflows need SQLite with STRICT tables, `json_valid()` in CHECK constraints under `trusted_schema=OFF`, and `unixepoch('subsec')`. Debian 12’s SQLite 3.40.1 lacks the latter two features. Use a compatible library for both the executable and Python tests. The [host check](test/check_host.py) probes Python’s linked library before the suite runs. If only the CLI fails, inspect the SQLite linkage of the executable with `ldd` on Linux or `otool -L` on macOS.
+Durable workflows need SQLite with STRICT tables, `json_valid()` in CHECK constraints under `trusted_schema=OFF`, and `unixepoch('subsec')`. Debian 12’s SQLite 3.40.1 lacks the latter two features. Use a compatible library for both the executable and Python tests. The [host check](test/check_host.py) probes Python’s linked library before the suite runs. Engine migrations also check the native connection for JSON validation and subsecond timestamps before installing the ledger. A missing function or unsupported timestamp modifier returns `migration_sqlite version 20`. If only the CLI fails, inspect the SQLite linkage of the executable with `ldd` on Linux or `otool -L` on macOS.
 
 ```sh
 mkdir -p dist
@@ -380,7 +380,7 @@ The command returns an `allow`, `ask`, or `deny` decision for an exact capabilit
 
 ## Run Blood Code Mode
 
-Code Mode compiles and runs one Blood source file in a fresh Linux gVisor container. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
+The agent’s Blood cell runtime compiles and runs one Blood 0.0.30 source file in a fresh Linux gVisor container. The separate read-only [CI query commands](packages/codemode/README.md) use Anomaly Code Mode by default. It requires a Docker daemon with `runsc` and the cgroup v2 CPU, memory, swap, and PID controls enabled. The operator supplies an absolute Docker executable, a local Unix socket, and the ID of a trusted image built from `sandbox/Containerfile`. [gVisor Docker setup](https://gvisor.dev/docs/user_guide/quick_start/docker/)
 
 ```sh
 docker build --platform linux/amd64 -f sandbox/Containerfile -t smithers-code-mode sandbox
