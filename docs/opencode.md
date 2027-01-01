@@ -85,3 +85,19 @@ Edit the trusted Blood sources linked above and rebuild the binary. The `.config
 The historical default cutoff is 0.009109759700355323. In the original replay it missed five of nine failing file observations. Use `--threshold 0.0052743961074482185` for a less aggressive plan or `SMITHERS_PREDICTIVE_CI=off` for every eligible file. Neither mode covers unsupported packages or non-Bun checks. A selected run with no matching files launches no Bun process. A requested package with no supported script or no tests is an error.
 
 Place the matching model next to the executable, or pass `--model PATH` for another copy of the same verified bytes. Keep both together when upgrading. The derived syntax index at `$(git rev-parse --absolute-git-dir)/smithers-ci/predictive/bun-imports-blood-v1.json` can be removed to force a cold parse. It contains import names. Never restore that cache from a different trust boundary. If the previous selector stored a custom policy in that directory, migrate its mandatory patterns and disable switch into the trusted Blood workspace and archive the old policy before running.
+
+## Explore the recorded decisions locally
+
+A standalone HTML report can combine the selector's JSON and Bun log with an optional local factory inspection. In the review bundle these inputs are named `opencode-report.json`, `opencode-report.log` and `opencode-factory.json`. The generator is specific to the reference merge. It checks the pinned decision digest, result and commit identities before embedding data.
+
+```sh
+python3 examples/opencode/generate.py opencode-report.json run.html --factory opencode-factory.json
+python3 test/opencode_report.py opencode-report.json --factory opencode-factory.json
+bun --no-install --no-env-file test/opencode_report.mjs opencode-report.json
+```
+
+Open `run.html` locally. Choose **Simulate cutoff** and use the slider or **More** and **Fewer** controls. Files at exactly the threshold run. Files with identical scores move together. Edited and mandatory tests stay selected. Open **Changes** to inspect additions and removals. **Reset** restores the original view. Simulation never rewrites the exported run or invokes the test runner.
+
+The **Factory** drawer is independent. It accepts a matching `status`, `revision` and the full `checks` array across every page. Filter by blocked checks to find a hosted workflow using the runner's temporary directory, or search any path, job, unit or check ID. Required workflow checks and Bun test files have different identities. A selected-file pass cannot satisfy the factory.
+
+For a disposable local CLI demonstration, set `BLOODY_CI` to the absolute path of the executable and run `examples/opencode/demo.sh`. It creates a temporary Git repository, inspects the first commit, advances the line, replays events and removes its own fixture. The packaged tour can also query the saved report with Anomaly Code Mode when Bun is available.

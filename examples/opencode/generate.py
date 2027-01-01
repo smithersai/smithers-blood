@@ -29,11 +29,17 @@ def validate(plan):
     check(len(decisions) == plan["total"] == 1320 and len(chosen) == plan["selected"] == 5,
           "Expected five selected files from 1,320 decisions")
     check(len({d["file"] for d in decisions}) == len(decisions), "Duplicate test file")
-    check(all(type(d["run"]) is bool and isinstance(d["distance"], int) and -1 <= d["distance"] <= 6
-              and math.isfinite(d["score"]) and 0 <= d["score"] <= 0.02 for d in decisions),
+    check(all(type(d["run"]) is bool and type(d["distance"]) is int and -1 <= d["distance"] <= 6
+              and type(d["score"]) in (int, float) and math.isfinite(d["score"]) and 0 <= d["score"] <= 0.02 for d in decisions),
           "Unexpected graph distances or model scores for this snapshot")
     check(0 < plan["threshold"] < 0.02 and all(d["run"] == (d["reason"] != "predicted-skip") for d in decisions),
           "Invalid selection record")
+    # The offline simulation must reproduce the recorded selection at the
+    # original threshold. Compare the raw scores before any display rounding.
+    for d in decisions:
+        reason = ("edited" if d["distance"] == 0 else "mandatory" if d["reason"] == "mandatory"
+                  else "flagged" if d["score"] >= plan["threshold"] else "predicted-skip")
+        check(reason == d["reason"], "Recorded reason is inconsistent with the score and cutoff")
     seen = []
     for batch in plan["result"]["batches"]:
         check(batch["exitCode"] == 0, "One or more batches failed")
@@ -66,12 +72,55 @@ def parse_log(path):
     return {"version": extract(r"bun test v([0-9.]+)"), "text": text.strip(), "counts": counts}
 
 
+def parse_factory(path):
+    """Project the local, pre-verification status and every inspect page."""
+    snapshot = json.loads(path.read_text())
+    status, revision, checks = (snapshot[name] for name in ("status", "revision", "checks"))
+    decision, page = revision["originalDecision"], revision["checks"]
+    if not (status["unsafeHead"] == revision["oid"] == MERGE and status["sync"]["boundary"] == BASE
+            and revision["parents"][0] == BASE and decision["stepId"] == revision["stepId"]
+            and decision["epoch"] == revision["epoch"] == status["epoch"]
+            and page["asOf"] == status["seq"] and page["items"] and page["items"] == checks[:len(page["items"])]):
+        raise ValueError("Factory snapshot differs from the OpenCode #77775 revision or sequence")
+    if not (status["phase"] == "blocked" and status["github"]["state"] == "local" and status["safeHead"] is None
+            and decision["kind"] == "abstained" and revision["verification"] == "not_requested"
+            and revision["proof"] is None and len(status["blockers"]) == 1):
+        raise ValueError("Expected the blocked local Factory snapshot before verification")
+    counts = revision["counts"]
+    if not (len(checks) == counts["required"] == counts["incomplete"] == 280
+            and counts["passedFresh"] == counts["reused"] == counts["failed"] == 0
+            and len({d["id"] for d in checks}) == len(checks)
+            and sum(d["status"] == "blocked" for d in checks) == 1):
+        raise ValueError("Expected all 280 distinct required checks and one blocker")
+    fields = ("id", "job", "source", "unit", "status", "reason", "evidence")
+    for check in checks:
+        if not (all(isinstance(check[k], str) and check[k] for k in fields)
+                and re.fullmatch("[0-9a-f]{64}", check["id"]) and check["status"] in {"pending", "blocked"}
+                and check["evidence"] == "none" and check["attempts"] == []):
+            raise ValueError("Unrecognized or previously attempted Factory check")
+    # Keep the report independent of state directories, permissions, arbitrary
+    # commands, environment settings and raw check output.
+    blocker = status["blockers"][0]
+    hold = next(check for check in checks if check["status"] == "blocked")
+    if blocker["code"] != "hosted_directory" or hold["reason"] != "requires_hosted_runner_temp":
+        raise ValueError("Factory blocker does not match the hosted runner requirement")
+    return {
+        "repo": status["repo"], "line": status["line"], "oid": revision["oid"], "seq": status["seq"],
+        "step": revision["stepId"], "decision": decision["id"], "at": decision["at"],
+        "message": blocker["message"], "remedy": blocker["remedy"],
+        "checks": [{key: row[key] for key in fields} for row in checks],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--log", type=Path)
+    parser.add_argument("--factory", type=Path,
+                        help="Optional local status, revision and all checks from the same #77775 inspection")
     args = parser.parse_args()
+    factory = parse_factory(args.factory) if args.factory else None
     plan = validate(json.loads(args.input.read_text()))
     log_path = args.log or args.input.with_suffix(".log")
     log = parse_log(log_path)
@@ -82,7 +131,10 @@ def main():
         return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     parts = {
         "WORDMARK": asset("bloody-smithers.svg"), "MARK": asset("mark.svg"),
+        "CUTOFF": (HERE / "cutoff.mjs").read_text(),
         "CSS": (HERE / "style.css").read_text(), "JS": (HERE / "viewer.js").read_text(),
+        "FACTORY": data(factory),
+        "FACTORY_JS": (HERE / "factory.js").read_text() if factory else "",
         "PLAN": data(plan), "LOG": data(log), "BUN": html.escape(log["version"]),
         "PLAN_TIME": f'{plan["planningMs"]/1000:.2f}',
         "RUN_TIME": f'{plan["result"]["elapsedMs"]/1000:.2f}',
