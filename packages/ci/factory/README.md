@@ -78,7 +78,7 @@ The first harness compares complete verdicts and selected unit order. The second
 
 `commands.execute` accepts a line snapshot, authenticated principal, method, raw request JSON, time and request identifier. A durable host also supplies a globally unique operation ID. The [method table](../api/README.md) determines the grant. A response never includes the private settings record.
 
-The command checks the body and grant before any read or write. A repeated key with the same canonical request returns the saved operation even after settings have changed. The same key with a different body conflicts. A new key must match the current revision. Settings and hint changes publish their public update and operation event together. A dispatch belongs only to the first successful call.
+The command checks the body and grant before any read or write. A repeated key with the same canonical request returns the saved operation even after settings have changed. The same key with a different body conflicts. A new key must match the current revision. Settings and hint changes publish their public update and operation event together. A dispatch belongs only to the first successful call. For `verify`, the dispatch preserves `speculative` exactly. Reusing that key with a different value or omitting an explicit value conflicts before any worker can run.
 
 When applying a command, persist its returned store before dispatching work. `commands.project` validates the complete event batch. One invalid payload prevents publication of every event and the view change. Use `commands.settle_operation` to publish progress or completion and [local storage](../local) for transactions.
 

@@ -23,13 +23,13 @@ def digest(value):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-# Generated independently from api/Schema.ts tools(SCOPES), body() and
+# Smithers ab9230be, generated independently from api/Schema.ts tools(SCOPES), body() and
 # metadata. Compare parsed schemas so member order is immaterial.
 catalog = invoke("schema")
 assert len(catalog["tools"]) == len(catalog["methods"]) == 20
 assert len(catalog["eventTypes"]) == 22
 assert len(catalog["fixedResources"]) + len(catalog["resourceTemplates"]) == 10
-assert digest(catalog) == "c6387afc7e71af659f3b40c645a47b914295770671ca649f7dd4b134e603c0c0"
+assert digest(catalog) == "c29e1304b481ca75f5e605d9702da6297b2eed5b2d868768a8578659b2e3ce59"
 bodies = {key: invoke("schema", "body", key) for key in catalog["definitions"]}
 assert digest(bodies) == "c2e503fd1b3602eb00afa2e81f1e5f4be51d2105619b9935e4b1a5744fc0db5a"
 for name, tool in zip(catalog["methods"], catalog["tools"], strict=True):

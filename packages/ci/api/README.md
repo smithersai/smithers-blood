@@ -47,6 +47,8 @@ python3 test/wire_e2e.py dist/smithers-ci
 
 The installed test checks independently computed digests for the catalog and every named schema. To compare directly with a source tree that includes the matching Smithers factory and test fixtures, run `bun --no-install --no-env-file packages/ci/api/test/compare.ts dist/smithers-ci /path/to/smithers/packages/ci`. It compares the exported objects and complete diagnostic arrays, including invalid input, read results and events.
 
+The optional `verify.speculative` boolean requests a check that cannot advance a head. It requires the same run grant as ordinary verification. Omitting the field preserves the original contract. A host without a trusted runner must report the check as unavailable. The schema and MCP page digests were regenerated from Smithers `ab9230be`.
+
 ## Drive an MCP session
 
 Start with `mcp.Options` and a [line reader](src/mcp_lines.blood). The default grant is read-only. Pass each byte chunk to `push_bytes` and each completed line to [receive](src/mcp.blood). Write a `Reply` once with a trailing newline. A `Silent` result has no response. On `Dispatch`, run only the validated method and input on the call and return the same call with its outcome to `finish`. It validates host output and preserves notification semantics.

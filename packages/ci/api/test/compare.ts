@@ -65,6 +65,9 @@ const inputs: Record<string, any> = {
   hint: { ...write, text: "影🩸e\u0301" }, unsilenceCache: { ...write, silenceId: "sil-019", reason: "Retry" },
   detach: write,
 }
+for (const speculative of [true, false, null, "true", 1]) {
+  compare("input", "verify", { ...inputs.verify, speculative })
+}
 const principal = { id: "tester", scopes: schema.SCOPES }
 for (const name of schema.METHODS) {
   matrix("input", name, inputs[name])
