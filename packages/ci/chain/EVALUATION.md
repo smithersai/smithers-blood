@@ -1,6 +1,6 @@
 # Offline evaluation profiles
 
-`smithers-ci factory evaluate` checks a complete UTF-8 snapshot on standard input. It does not run a campaign or read a path named in a snapshot. The two optional profiles implement the Stage 7 **draft** evaluator rules. Each invocation writes one JSON verdict.
+`smithers-ci factory evaluate` checks a complete UTF-8 snapshot on standard input. It does not run a campaign or read a path named in a snapshot. The two optional profiles implement the [Stage 7 at 1737ced2](https://github.com/smithersai/smithers/tree/1737ced2cff41827520e37a5a20c4cef7bb518ce/packages/ci) evaluator rules. Each invocation writes one JSON verdict.
 
 | Command | Input rules |
 | --- | --- |
@@ -24,11 +24,11 @@ The `pins` binding still includes the ordered index, repository, commit, stratum
 | 1 | `failed` | Evidence was complete and at least one of the 14 mandatory floors failed. All floors are present. |
 | 0 | `floors_met` | Every mandatory floor was scored and held under the chosen rules. |
 
-Use the same verdict keys as the original command. `floors[].value` remains a display string. `funnel.all` and `funnel.sealed` preserve the full denominators and counts. A complete profiled result uses the draft's decimal display for bounds and percentages. Arithmetic thresholds operate on the counts or unrounded bounds. The ordered [floor list](src/campaign_floors.blood) fixes the seed, holdout minimum, safety, isolation, attachment, performance, recovery and two-review requirements.
+Use the same verdict keys as the original command. `floors[].value` remains a display string. `funnel.all` and `funnel.sealed` preserve the full denominators and counts. A complete profiled result uses the upstream evaluator's decimal display for bounds and percentages. Arithmetic thresholds operate on the counts or unrounded bounds. The ordered [floor list](src/campaign_floors.blood) fixes the seed, holdout minimum, safety, isolation, attachment, performance, recovery and two-review requirements.
 
 Both profiles use [contextual Unicode lowercase](../../canonical/CASE.md) for roster and reviewer identities. The original flagless command retains its earlier comparison rules.
 
-The Blood implementation keeps the [stricter snapshot checks](CAMPAIGN.md), including valid unique roster rows, safe unsigned integer tokens, eight distinct named documents and at most 1,000 paired repositories. It returns the first structural or report failure, or the count and first 20 bad terminal receipts. Unsafe field names are redacted. Complete release refusals include all simulated document classes in the draft order. Diagnostics may omit a raw filesystem path or repository name. Neither profile writes a receipt to disk.
+The Blood implementation keeps the [stricter snapshot checks](CAMPAIGN.md), including valid unique roster rows, safe unsigned integer tokens, eight distinct named documents and at most 1,000 paired repositories. It returns the first structural or report failure, or the count and first 20 bad terminal receipts. Unsafe field names are redacted. Complete release refusals include all simulated document classes in the upstream order. Diagnostics may omit a raw filesystem path or repository name. Neither profile writes a receipt to disk.
 
 ## Blood API
 
@@ -73,16 +73,16 @@ blood --frozen build --dev ci.main -o dist/smithers-ci
 python3 test/campaign_e2e.py dist/smithers-ci
 ```
 
-The optional Node 26 comparison needs the reviewed local Stage 7 draft files. Supply trusted paths to the script and suite. The checker verifies their SHA-256 identities before importing the script, constructs temporary synthetic files and removes them. It exercises the pure and filesystem-based **offline scoring functions only**, with no test runner, real repositories or external evidence. The branch claiming a real sandbox is an invented record used solely to test validation. No positive receipt is retained.
+The optional Node 26 comparison needs the reviewed local Stage 7 files. Supply trusted paths to the script and suite. The checker verifies their SHA-256 identities before importing the script, constructs temporary synthetic files and removes them. It exercises the pure and filesystem-based **offline scoring functions only**, with no test runner, real repositories or external evidence. The branch claiming a real sandbox is an invented record used solely to test validation. No positive receipt is retained.
 
 ```sh
 node packages/ci/chain/test/eval_reference.mjs \
-  "$DRAFT/chain-eval.mjs" "$DRAFT/ChainEval.test.ts" dist/smithers-ci
+  "$SMITHERS/packages/ci/scripts/chain-eval.mjs" "$SMITHERS/packages/ci/test/integration/ChainEval.test.ts" dist/smithers-ci
 ```
 
-The comparison normalizes Blood's existing display strings and detailed funnel to the draft's format. It checks 53 synthetic outcomes, including all 14 individually failing floors. Pinned fixtures also cover 64 case judgments, 48 TAP streams, 12 Vitest reports, the ordered floor list and exact terminal bytes.
+The comparison normalizes Blood's existing display strings and detailed funnel to the upstream evaluator's format. It checks 53 synthetic outcomes, including all 14 individually failing floors. Pinned fixtures also cover 64 case judgments, 48 TAP streams, 12 Vitest reports, the ordered floor list and exact terminal bytes.
 
-| Draft file | SHA-256 |
+| Pinned file | SHA-256 |
 | --- | --- |
 | `packages/ci/scripts/chain-eval.mjs` | `83f9ab9ad52d26e971402ac79c2e469701591521ffa18a486afd630f13bcab81` |
 | `packages/ci/test/integration/ChainEval.test.ts` | `9aa8320720ddb8b74a23e1b95bc74234df98228108870fc94daaa2718ce56ef8` |

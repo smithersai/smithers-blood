@@ -6,7 +6,7 @@ Run the installed command in any directory. It reads one UTF-8 JSON document fro
 smithers-ci factory evaluate < snapshot.json
 ```
 
-This command uses the original receipt format. For the Stage 7 draft, choose [the mechanics or release profile](EVALUATION.md). The same end-to-end fixture exercises both profiles and checks that release mode rejects simulated evidence.
+This command uses the original receipt format. For Stage 7, choose [the mechanics or release profile](EVALUATION.md). The same end-to-end fixture exercises both profiles and checks that release mode rejects simulated evidence.
 
 The snapshot has two fields. `manifest` is the original manifest as a string. `files` is an array of objects with string fields `path` and `body`. Keep original whitespace and line endings in each body. Encode the original strings once as JSON, without first reformatting their contents. The CLI never opens a path from the input. A malformed or oversized stream returns an incomplete verdict.
 

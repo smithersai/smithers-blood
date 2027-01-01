@@ -1,0 +1,88 @@
+namespace ci.chain.heads;
+
+priv fn line_scope(required: bool = true) -> ci.chain.proof.LineSigning {
+    ci.chain.proof.LineSigning {
+        required, keys: [ci.chain.proof.LineKey { issuer: "host", key_id: "line-key-1" }],
+    }
+}
+
+test "Stage 7 recorded signing policy is public, strict, and leaves legacy checkpoints byte exact" {
+    let init = ci.chain.core.LineInit { tenant: "t", repo: "r", line: "l", issuers: [] }
+    let before = ci.chain.core.initial_state(init)?
+    let legacy = ci.chain.core.state_json(before)?
+    assert !legacy.contains("\"signing\"")
+    init.signing = .Some(line_scope())
+    let state = ci.chain.core.initial_state(init)?
+    let encoded = ci.chain.core.state_json(state)?
+    assert encoded.contains(r#""signing":{"keys":[{"issuer":"host","keyId":"line-key-1"}],"required":true}"#)
+    assert !encoded.contains("secret") && !encoded.contains("material")
+    assert state.lineage == before.lineage && state.signing == init.signing
+    let restored = ci.chain.decode_wire<ci.chain.core.State>(encoded, ["signing"])?
+    assert restored.signing == state.signing && ci.chain.core.state_json(restored)? == encoded
+    for bad in [
+        encoded.replace(",\"keyId\":\"line-key-1\"", ""),
+        encoded.replace("\"keyId\":", "\"secret\":"),
+        encoded.replace("\"keyId\":", "\"material\":\"synthetic\",\"keyId\":"),
+        encoded.replace("\"required\":true", "\"required\":null"),
+    ] {
+        assert (try ci.chain.decode_wire<ci.chain.core.State>(bad, ["signing"])) is .Err(.Invalid)
+    }
+    let invalid = line_scope()
+    invalid.keys[0].key_id = ""
+    init.signing = .Some(invalid.clone())
+    assert (try ci.chain.core.initial_state(init)) is .Err(.Invalid)
+    state.signing = .Some(move invalid)
+    assert (try ci.chain.core.state_json(state)) is .Err(.Invalid)
+}
+
+test "Stage 7 recorded policy intersects the host keyring on promotion, replay and direct admission" {
+    let line = incident_line()?
+    line.signing = .Some(line_scope())
+    let unsigned = attested(line, 2, .None)?
+    let signed = ci.chain.proof.sign(unsigned, signing_key()?)?
+    let other = ci.chain.proof.SigningKey.new("host", "other", std.Redacted.new(std.text.repeat("a", 64)))?
+    let unlisted = ci.chain.proof.sign(unsigned, other)?
+    let host = ci.chain.proof.ProofSigning.new(false, [signing_key()?, move other])?
+    let .Some(context) = current_for(line, "c2") else { fail ci.chain.EncodingError.Invalid }
+    assert context.signing == line.signing
+    assert !ci.chain.proof.complete(unsigned, context)?
+    assert !ci.chain.proof.complete(unsigned, context, host)?
+    assert !ci.chain.proof.complete(unlisted, context, host)?
+    assert ci.chain.proof.complete(signed, context, host)?
+    assert promote(line, unlisted, host)?.refused == ["issuer_authenticated:unknown_key"]
+    assert promote(line, unsigned)?.refused == ["issuer_authenticated:missing_signature"]
+    assert promote(line, signed)?.refused == ["issuer_authenticated:unknown_key"]
+    let pending = schedule(line)?.state
+    let held = ci.chain.derive.reduce(pending, measurement_event(pending, unlisted)?, host)?
+    assert held.facts == ["denied:issuer_authenticated:unknown_key"]
+    assert held.state.safe_head.is_none() && held.state.proofs.is_empty() && held.state.incident.is_none()
+    let wire = ci.chain.canonical_json(measurement_event(pending, signed)?)?
+    let passed = ci.chain.derive.reduce_wire(pending, wire, host)?
+    assert passed.facts == ["promoted:c2"] && passed.state.signing == line.signing
+    assert passed.state.safe_head is .Some(anchor) && anchor.proof == signed.id
+    line.signing = .Some(line_scope(false))
+    assert promote(line, unsigned, host)?.refused.is_empty()
+    assert promote(line, unsigned, require_signature()?)?.refused == ["issuer_authenticated:missing_signature"]
+    let foreign = line_scope()
+    foreign.keys[0].issuer = "other"
+    line.signing = .Some(move foreign)
+    assert promote(line, signed, host)?.refused == ["issuer_authenticated:unknown_key"]
+}
+
+test "Stage 7 red observations cannot open an incident under an unrelated line policy" {
+    let line = incident_line()?
+    let scope = line_scope()
+    scope.keys.clear()
+    line.signing = .Some(move scope)
+    let pending = schedule(line)?.state
+    let failure = attested(line, 2, .None)?
+    failure.rows[0].status = .Failed
+    failure.rows[0].tries = [.Fail]
+    failure.rows[0].failure.value = .Some("observed")
+    failure.coverage = ci.chain.proof.coverage_of(failure.rows)?
+    let proof = ci.chain.proof.sign(failure, signing_key()?)?
+    let denied = ci.chain.derive.reduce(pending, measurement_event(pending, proof)?, require_signature()?)?
+    assert denied.facts[0] == "denied:issuer_authenticated:unknown_key"
+    assert denied.requests.is_empty() && denied.state.incident.is_none()
+    assert denied.state.safe_head.is_none() && denied.state.proofs.is_empty()
+}

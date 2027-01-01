@@ -10,14 +10,14 @@ import sys
 import tempfile
 
 TEST = Path(__file__).resolve().parent
-# Stage 7 working draft. This is a separate snapshot from the support modules.
-DRAFT = {
+# Stage 7 at 1737ced2cff41827520e37a5a20c4cef7bb518ce.
+STAGE7 = {
     "Math.ts": "d1c2e7e14a41ac0e579513520735754142b3afebab47834da63943b0b8dc4558",
-    "ModelProof.ts": "28cd05c62778a14fc15e3b0627fe9228d1900ee1c54202686033069f7f3df37d",
+    "ModelProof.ts": "40baaa96dc00e7fa5c319a58643d402a291a25ae05f5b0becd68464658a3dad1",
     "Proof.ts": "44b8dbc58feeb794aba84086b4a123cd05467d1c515618e87f6b5e8346125771",
-    "Proof.test.ts": "f7feebeaa108239ce47f8a0646d3bd8bf14e929fd5a73ac76104854db3978893",
+    "Proof.test.ts": "98c387bfc5e04b186dea106c1565b6c723baf5a8bb517a6acfa29f864fd8576a",
 }
-# Smithers ab9230be5db134584945d7306f01fb7b9ed36cc0 at packages/ci/src/chain.
+# Unchanged since ab9230be5db134584945d7306f01fb7b9ed36cc0.
 SUPPORT = {
     "ModelCore.ts": "0c8ba3605a52f67e945d905728c0b6f0ad306f01b97fffef3796e0cec1f523b4",
     "Obligations.ts": "41c12afe4c1b43de4fe3b9942ccc031545173b9d84a573eb7ba1e3bf60951a57",
@@ -60,12 +60,17 @@ def build(root):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit("Expected directories for the Stage 7 draft and pinned packages/ci")
-    draft, ci = map(Path, sys.argv[1:])
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("Expected [flat Stage 7 sources] /path/to/smithers/packages/ci")
+    ci = Path(sys.argv[-1])
     with tempfile.TemporaryDirectory(prefix="attest7-") as temporary:
         root = Path(temporary)
-        stage(root, draft, DRAFT)
+        if len(sys.argv) == 3:
+            stage(root, Path(sys.argv[1]), STAGE7)
+        else:
+            for name, digest in STAGE7.items():
+                source = ci / ("test" if name.endswith(".test.ts") else "src") / "chain"
+                stage(root, source, {name: digest})
         stage(root, ci / "src/chain", SUPPORT)
         effect = (ci / "node_modules/effect").resolve(strict=True)
         if json.loads((effect / "package.json").read_text())["version"] != "4.1.1":

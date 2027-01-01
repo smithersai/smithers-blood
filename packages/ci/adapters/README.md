@@ -61,7 +61,7 @@ The host supplies any authenticated cache witness digest to `tap_output`. This l
 
 An omitted target `attempts` list preserves legacy status-only projection. A present list must be nonempty, numbered from one, and agree with the settled status. The `exitCode` member is required and can be null when no exit was observed. A fresh pass requires zero. A failure requires a nonzero or unknown exit. Cancellations become infrastructure tries and skips contribute no try. The last exit reaches the proof, with one for an unknown failure and zero otherwise.
 
-[The offline oracle](test/stage7_reference.py) verifies the pinned Stage 7 draft checksums before extracting pure TypeScript functions. Run the two commands in its header with a local copy of the listed sources. [Synthetic vectors](test/stage7_vectors.ts) cover [225 retry histories](src/build_attempt_tests.blood), warm and cold proof IDs, the seven cache paths and a [six-target ledger](src/build_ledger_tests.blood). They use plain JSON outputs and exercise no repository execution, external authority or signing.
+[The offline oracle](test/stage7_reference.py) verifies the checksums from [Stage 7 at 1737ced2](https://github.com/smithersai/smithers/tree/1737ced2cff41827520e37a5a20c4cef7bb518ce/packages/ci) before extracting pure TypeScript functions. Run the two commands in its header with a local copy of the listed sources. [Synthetic vectors](test/stage7_vectors.ts) cover [225 retry histories](src/build_attempt_tests.blood), warm and cold proof IDs, the seven cache paths and a [six-target ledger](src/build_ledger_tests.blood). They use plain JSON outputs and exercise no repository execution, external authority or signing.
 
 ### Cache evidence
 
