@@ -32,6 +32,12 @@ The [deterministic utility build](../packages/build-cli) runs one isolated Bun p
 
 The [Code Mode adapter](../packages/codemode) lets callers inspect CI selection reports through Anomaly’s provider or an injected Blood service. Its projection exposes the summary and selected files only.
 
+## Read a decision
+
+On a clean checkout, the selector binds the current tree, ordered parents, model generation, changed paths, timestamp, eligible files, distances, scores and rules to one local decision. Read `factory.heads.unsafeHead` for the scored commit. Its pending full verification is unfulfilled. `safeHead` stays null, including after a successful subset or audit run. On a dirty checkout the selector still analyzes the working copy and reports `factory.status` as `dirty` without any commit heads.
+
+To repeat a plan, pass `--at-ms` with its `scoredAtMs` value, keeping the same checkout, binary, model, base, targets and options. Cache hits and measured times may differ. Compare `factory.heads.chain` and the ordered decisions. Each CLI invocation starts a local preview. The [pure library](../packages/ci/chain) can instead consume a sequence of commits, retain a busy verification snapshot and reduce authenticated evidence. This CLI never writes a Git ref or reports an authenticated build.
+
 ## Reproduce the five files
 
 Follow the [build instructions](../README.md#try-the-opencode-selector) and keep the selector outside the test repository. A trusted maintainer can replay the merge in a disposable environment with no production credentials.
@@ -43,7 +49,7 @@ git fetch --depth=2 origin 025b02e3367c01a4de32f6bcf8242af75e1123e2
 git checkout --detach FETCH_HEAD
 git rev-parse HEAD^1
 bun install --frozen-lockfile --ignore-scripts --filter '@opencode/core'
-"$BLOODY_CI" opencode --base HEAD^1 --run > ../opencode-report.json
+"$BLOODY_CI" opencode --base HEAD^1 --at-ms 1798784243054 --run > ../opencode-report.json 2> ../opencode-report.log
 ```
 
 The first parent is `89dabb2182e3c1d0c6db460d43a7e27b9a978121`. The local comparison used the merge's tracked sources, package manifests, Bun and TypeScript configs, and the core workspace dependencies. Compare the actual list before assuming the selection remains identical over time.
@@ -55,6 +61,14 @@ The first parent is `89dabb2182e3c1d0c6db460d43a7e27b9a978121`. The local compar
 | session-project-fallback.test.ts | 4 | flagged |
 | tool-shell.test.ts | 3 | flagged |
 | tool-subagent.test.ts | 3 | flagged |
+
+## Check the reference and build the offline report
+
+Run this command in the Bloody Smithers checkout. Use the JSON and matching stderr log from the same clean run above. The generator checks all 1,320 ordered file, project, distance, reason and run tuples against the original portable TypeScript selector, as well as the classifier, cutoff, executed paths and Bun counts. It accepts only this reference PR. It embeds the report and test log in one offline HTML file, so review the log before sharing it.
+
+```sh
+python3 examples/opencode/generate.py /path/to/opencode-report.json dist/OpenCode-77775.html
+```
 
 ## Configure and recover
 

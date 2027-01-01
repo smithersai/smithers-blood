@@ -1,0 +1,105 @@
+namespace smithers.markdown;
+
+test "placement tags and optional remote targeting round trip" {
+    let local: smithers.placement.Placement = .Local
+    assert std.json.encode(local) == r#"{"_tag":"flows/core/Placement/Local"}"#
+    let remote: smithers.placement.Placement = .Remote { target: .Some("plane") }
+    let wire = std.json.encode(remote)
+    assert wire == r#"{"_tag":"flows/core/Placement/Remote","target":"plane"}"#
+    let decoded = try std.json.decode<smithers.placement.Placement>(wire)
+    assert decoded is .Ok(.Remote { target: .Some(t), .. }) && t == "plane"
+}
+
+test "skill grammar, quoted tools, aliases and prompt bytes" {
+    assert is_skill_name(std.text.repeat("x", 64))
+    assert !is_skill_name(std.text.repeat("x", 65))
+    for bad in ["x--y", "x-", "-x", "A", "x_y", "", "π"] { assert !is_skill_name(bad) }
+    let parsed = try parse_skill("\u{feff}--- \r\nname: x-42\r\nsummary: &s 'Test'\r\ndescription: *s\r\nallowed-tools: Read   Bash(pdfinfo:*)\r\nmetadata: {a: 1}\r\n---\t\r\n\r\nHi!\r\n")
+    let .Ok(skill) = parsed else { assert false; return }
+    assert skill.name == "x-42" && skill.description == "Test"
+    assert skill.allowed_tools.len() == 2 && skill.allowed_tools[1] == "Bash(pdfinfo:*)"
+    assert skill.body == "\r\nHi!\r\n"
+}
+
+test "skill errors preserve codes without reflecting source text" {
+    assert std.json.encode(Error.SkillInvalidMetadata) == "\"skill_invalid_metadata\""
+    assert (try parse_skill("text")) is .Err(.SkillMissingFrontmatter)
+    assert (try parse_skill("---\nname: {}\n---")) is .Err(.SkillInvalidName)
+    assert (try parse_skill("---\nname: valid\ndescription:\n---")) is .Err(.SkillMissingDescription)
+    assert (try parse_skill("---\nname: valid\ndescription: okay\nallowed-tools: [Read]\n---")) is .Err(.SkillInvalidAllowedTools)
+    assert (try parse_skill("---\nname: valid\ndescription: okay\nmetadata: {bad: []}\n---")) is .Err(.SkillInvalidMetadata)
+    assert (try parse_skill("---\nname: valid\ndescription: okay\nlicense: [MIT]\n---")) is .Err(.SkillInvalidLicense)
+    for bad in ["extra: {constructor: bad}", "extra: &loop [*loop]", "name: duplicate", "extra: *missing"] {
+        assert (try parse_skill("---\nname: valid\ndescription: okay\n$bad\n---")) is .Err(.SkillInvalidFrontmatter)
+    }
+}
+
+test "skill limits count code points" {
+    let desc = std.text.repeat("🌱", 1024)
+    let compat = std.text.repeat("🌱", 500)
+    assert (try parse_skill("---\nname: x\ndescription: $desc\ncompatibility: $compat\n---")) is .Ok
+    assert (try parse_skill("---\nname: x\ndescription: $desc!\n---")) is .Err(.SkillInvalidDescription)
+    assert (try parse_skill("---\nname: x\ndescription: ok\ncompatibility: $compat!\n---")) is .Err(.SkillInvalidCompatibility)
+}
+
+test "untrusted skill extras cannot grant access or change placement" {
+    let parsed = try lower_skill("---\nname: agent\ndescription: Demo\nallowed-tools: run check\nmodel: custom\ncapabilities: [spawn]\nplacement: remote\n---\nPrompt")
+    let .Ok(flow) = parsed else { assert false; return }
+    assert flow.models.len() == 1 && flow.models[0] == "smart"
+    assert flow.flows.len() == 2 && flow.flows[0] == "run" && flow.flows[1] == "check"
+    assert flow.placement is .None && flow.capabilities is .None && flow.model_invocable
+    assert flow.prompt == "Prompt"
+}
+
+test "MDX respects path names, ordered model seats, deduplicated effects and explicit capability denial" {
+    let parsed = try lower_markdown("---\nname: ignored\nmodel: [pro, smart]\nflows: [z, a]\ncapabilities: []\nmodelInvocable: false\neffects: {writes: [z, a, z], tier: sealed}\n---\nBody", "team/review")
+    let .Ok(flow) = parsed else { assert false; return }
+    assert flow.name == "team/review" && flow.models[0] == "pro" && flow.models[1] == "smart"
+    assert flow.flows[0] == "z" && flow.flows[1] == "a" && !flow.model_invocable
+    assert flow.capabilities is .Some(ceiling) && ceiling.is_empty()
+    let .Some(declared) = flow.effects else { assert false; return }
+    assert declared.mode == .Hermetic && declared.on_conflict == .Serialize && declared.tier == .Some(.Sealed)
+    assert declared.reads.is_empty() && declared.writes.len() == 2 && declared.writes[0] == "a"
+    let defaulted = try lower_markdown("---\nname: test\n---")
+    assert defaulted is .Ok(f) && f.capabilities is .None && f.model_invocable && f.effects is .None
+}
+
+test "MDX keeps budget ceilings separate from the deadline and derives sandbox placement" {
+    let parsed = try lower_markdown("---\nname: isolated\ncapabilities: [read, exec, read]\nbudget: {tokens: 20, deadline: 300, usd: 2.5, onExceeded: park}\ndeadline: 30 minutes\nsandbox: {provider: container, cpus: 0.5, memoryMib: 2048, network: {allow: [example.org]}}\n---")
+    let .Ok(flow) = parsed else { assert false; return }
+    assert flow.capabilities is .Some(c) && c.len() == 2 && c[0] == "exec"
+    assert flow.placement is .Some(.Sandbox) && flow.deadline_ms == .Some(1800000)
+    assert flow.budget is .Some(b) && b.tokens == .Some(20) && b.on_exceeded == .Some(.Park) && b.usd == .Some(2.5)
+    let .Some(box) = flow.sandbox else { assert false; return }
+    assert box.provider == .Container && box.cpus == .Some(0.5) && box.memory_mib == .Some(2048)
+    assert box.network is .Some(.Allow { hosts }) && hosts.len() == 1 && hosts[0] == "example.org"
+}
+
+test "MDX rejects invalid, missing and misspelled limits" {
+    for spec in ["tokens: 0", "tokens: '2'", "tokens: 9007199254740992", "milliseconds: 1.5", "deadline: 4", "usd: .inf", "usd: -1", "tokens: 5, millseconds: 2", "tokens: 3, onExceeded: ignore"] {
+        assert (try lower_markdown("---\nname: x\nbudget: {$spec}\n---")) is .Err(.InvalidBudget)
+    }
+    for spec in ["provider: docker", "provider: container, cpus: 0", "provider: aws, memoryMiB: 3", "provider: directory, network: {allow: [true]}"] {
+        assert (try lower_markdown("---\nname: x\nsandbox: {$spec}\n---")) is .Err(.InvalidSandbox)
+    }
+    assert (try lower_markdown("---\nname: x\nplacement: client\nsandbox: {provider: aws}\n---")) is .Err(.InvalidPlacement)
+    assert (try lower_markdown("---\nname: x\ndeadline: 0\n---")) is .Err(.InvalidDeadline)
+    assert (try lower_markdown("---\nname: x\neffects: {write: [src]}\n---")) is .Err(.InvalidEffects)
+    assert (try lower_markdown("---\nname: x\nmodel: []\n---")) is .Err(.InvalidModel)
+    assert (try lower_markdown("---\nname: x\nmodelInvocable: 'true'\n---")) is .Err(.InvalidModelInvocable)
+}
+
+test "loading a selected catalog entry uses the catalog name without executing modules" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("SKILL.md", "---\nname: from-yaml\ndescription: greet\n---\nHi")?
+        std.sys.write_text("flow.mdx", "---\nplacement: remote\ndeadline: 600\n---\nHi")?
+        let skill = load("SKILL.md", "tools/greet")?
+        let flow = load("flow.mdx", "tools/send")?
+        assert skill.name == "tools/greet" && skill.prompt == "Hi"
+        assert flow.name == "tools/send" && flow.placement is .Some(.Remote) && flow.deadline_ms == .Some(600)
+        let refused = try { let _ = load("flow.ts", "tools/send")?; false } catch {
+            Error.UnsupportedEntry => true, _ => ?,
+        }
+        assert refused
+    }
+}

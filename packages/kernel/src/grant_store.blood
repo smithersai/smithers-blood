@@ -1,0 +1,192 @@
+namespace smithers.grants;
+
+priv const max_rules: u64 = 1024;
+priv const max_pending: u64 = 1024;
+priv const max_event_bytes: u64 = 256 * 1024;
+
+pub struct Options {
+    pub workspace_root: str,
+    pub run_id: str,
+    pub plan_digest: Option<str> = .None,
+    pub attended: bool = true,
+    pub ceiling: smithers.capability.CapabilitySet = smithers.capability.CapabilitySet.unrestricted(),
+    pub rules: Vec<smithers.permission.Rule> = [],
+}
+
+pub struct StoreConfig {
+    priv root: str,
+    priv run_id: str,
+    priv plan_digest: Option<str>,
+    priv attended: bool,
+    priv ceiling: smithers.capability.CapabilitySet,
+    priv configured: smithers.permission.Policy,
+    priv configured_count: u64,
+}
+
+priv fn valid_identity(value: str) -> bool {
+    smithers.capability.resource_within_limit(value) && !value.trim().is_empty()
+}
+
+pub fn StoreConfig.prepare(move options: Options) -> StoreConfig fails { GrantError } {
+    if !valid_identity(options.run_id) || !valid_identity(options.workspace_root) ||
+        !options.workspace_root.starts_with("/") || !smithers.capability.literal_resource(options.workspace_root) ||
+        options.workspace_root.contains("\\") { fail GrantError.InvalidResolution }
+    if options.plan_digest is .Some(id) {
+        if !valid_identity(id) { fail GrantError.InvalidResolution }
+    }
+    let count = options.rules.len()
+    let policy: Option<smithers.permission.Policy> = try smithers.permission.Policy.prepare([move options.rules])
+    let .Some(configured) = policy else { fail GrantError.InvalidResolution }
+    StoreConfig { root: std.path.normalize_in(.Posix, options.workspace_root), run_id: move options.run_id,
+        plan_digest: move options.plan_digest, attended: options.attended, ceiling: move options.ceiling,
+        configured: move configured, configured_count: count }
+}
+
+priv struct Entry {
+    request: PendingRequest,
+    ceiling: smithers.capability.CapabilitySet,
+}
+
+priv struct State {
+    config: StoreConfig,
+    next_id: u64 = 1,
+    pending: Vec<Entry> = [],
+    grants: Vec<smithers.capability.CapabilitySet> = [],
+    signatures: Map<str, bool> = Map.new(),
+    closed: bool = false,
+}
+
+priv fn effective(state: State, narrow: smithers.capability.CapabilitySet)
+    -> smithers.capability.CapabilitySet fails { GrantError } {
+    if state.closed { fail GrantError.StoreClosed }
+    let combined: Option<smithers.capability.CapabilitySet> = try state.config.ceiling.intersect(narrow)
+    let .Some(bound) = combined else { fail GrantError.Limit }
+    move bound
+}
+
+priv fn pattern_set(pattern: smithers.capability.CapabilityPattern)
+    -> smithers.capability.CapabilitySet fails { GrantError } {
+    let candidate: Option<smithers.capability.CapabilitySet> =
+        try smithers.capability.CapabilitySet.from_patterns([pattern.clone()])
+    let .Some(set) = candidate else { fail GrantError.InvalidResolution }
+    move set
+}
+
+priv fn preview(state: State, bound: smithers.capability.CapabilitySet, request: smithers.capability.Capability)
+    -> smithers.permission.RuleEffect {
+    let work = smithers.capability.SetBudget.init()
+    if !bound.allows_bounded(request, mut work) { return .Deny }
+    let budget = smithers.permission.WorkBudget.init()
+    let configured = state.config.configured.evaluate(request, mut budget) ?? smithers.permission.RuleEffect.Deny
+    if configured != .Ask { return configured }
+    for grant in state.grants {
+        if grant.allows_bounded(request, mut work) { return .Allow }
+    }
+    .Ask
+}
+
+priv fn check_request(mut state: State, request: smithers.capability.Capability, narrow: smithers.capability.CapabilitySet)
+    fails { GrantError } {
+    let bound = effective(state, narrow)?
+    match preview(state, bound, request) {
+        .Deny => fail GrantError.PermissionDenied,
+        .Allow => return,
+        .Ask => {},
+    }
+    if state.pending.len() >= max_pending { fail GrantError.Limit }
+    let pending = PendingRequest { request_id: "permission-${state.next_id}",
+        capability: request.clone(), tier: tier_of(request, state.config.root) }
+    state.next_id += 1
+    if state.config.attended { state.pending.push(Entry { request: pending.clone(), ceiling: move bound }) }
+    fail GrantError.PermissionRequired(move pending)
+}
+
+priv fn visible(state: State, narrow: smithers.capability.CapabilitySet) -> Vec<PendingRequest> fails { GrantError } {
+    let bound = effective(state, narrow)?
+    let result: Vec<PendingRequest> = []
+    let work = smithers.capability.SetBudget.init()
+    for entry in state.pending {
+        if bound.allows_bounded(entry.request.capability, mut work) { result.push(entry.request.clone()) }
+    }
+    move result
+}
+
+priv fn prepare_event(config: StoreConfig, entry: Entry, resolution: Resolution,
+    pattern: smithers.capability.CapabilityPattern) -> GrantEvent fails { GrantError } {
+    let request_id = entry.request.request_id.clone()
+    let run_id = config.run_id.clone()
+    let capability = entry.request.capability.clone()
+    let tier = entry.request.tier
+    match resolution {
+        .Once => .Once { request_id: move request_id, run_id: move run_id, plan_digest: config.plan_digest.clone(),
+            capability: move capability, pattern: pattern.clone(), tier },
+        .Deny => .Denied { request_id: move request_id, run_id: move run_id, plan_digest: config.plan_digest.clone(),
+            capability: move capability, pattern: pattern.clone(), tier },
+        .Run => {
+            let .Some(digest) = config.plan_digest else { fail GrantError.InvalidResolution }
+            .Run { request_id: move request_id, run_id: move run_id, plan_digest: digest.clone(),
+                capability: move capability, pattern: pattern.clone(), ceiling: entry.ceiling.snapshot(), tier }
+        },
+        .Remembered => .Remembered { request_id: move request_id, run_id: move run_id, plan_digest: config.plan_digest.clone(),
+            capability: move capability, pattern: pattern.clone(), tier },
+    }
+}
+
+priv fn answer(mut state: State, request_id: str, resolution: Resolution,
+    supplied: Option<smithers.capability.CapabilityPattern>, narrow: smithers.capability.CapabilitySet)
+    -> GrantEvent fails { GrantError } {
+    let bound = effective(state, narrow)?
+    let index = 0u64
+    while index < state.pending.len() && state.pending[index].request.request_id != request_id { index += 1 }
+    if index == state.pending.len() { fail GrantError.RequestNotFound }
+    let entry = state.pending[index].clone()
+    if !bound.allows(entry.request.capability) { fail GrantError.RequestNotFound }
+    let pattern = smithers.capability.CapabilityPattern { action: entry.request.capability.action.clone(),
+        resource: entry.request.capability.resource.clone() }
+    let grant: Option<smithers.capability.CapabilitySet> = .None
+    if resolution is .Run || resolution is .Remembered {
+        if supplied is .Some(value) { pattern = value.clone() }
+        let set = pattern_set(pattern)?
+        if !set.within(bound) || !set.allows(entry.request.capability) ||
+            !valid_pattern(pattern, entry.request, state.config.root) { fail GrantError.InvalidResolution }
+        if state.config.configured_count + state.grants.len() >= max_rules { fail GrantError.Limit }
+        if resolution is .Run {
+            grant = try set.intersect(entry.ceiling)
+            if grant.is_none() { fail GrantError.Limit }
+        } else { grant = .Some(move set) }
+    }
+    let event = prepare_event(state.config, entry, resolution, pattern)?
+    if std.json.encode(event).len() > max_event_bytes { fail GrantError.Limit }
+    let removed: Option<Entry> = try state.pending.remove(index)
+    if removed.is_none() { fail GrantError.RequestNotFound }
+    if grant is .Some(value) { state.grants.push(move value) }
+    move event
+}
+
+priv fn install(mut state: State, plan_digest: str, scope: EnvelopeScope,
+    input: Vec<smithers.capability.CapabilityPattern>, narrow: smithers.capability.CapabilitySet)
+    -> Option<GrantEvent> fails { GrantError } {
+    let bound = effective(state, narrow)?
+    if input.is_empty() { return .None }
+    if input.len() > 256 { fail GrantError.Limit }
+    if state.config.plan_digest != .Some(plan_digest.clone()) { fail GrantError.InvalidResolution }
+    let values: Option<Vec<smithers.capability.CapabilityPattern>> = try smithers.capability.canonical_patterns(input)
+    let .Some(patterns) = values else { fail GrantError.InvalidResolution }
+    let staged: Vec<smithers.capability.CapabilitySet> = []
+    for pattern in patterns {
+        let set = pattern_set(pattern)?
+        if !smithers.capability.is_action(pattern.action) || !set.within(bound) { fail GrantError.InvalidResolution }
+        if pattern.action == "fs:write" && !smithers.capability.literal_resource(pattern.resource) &&
+            !write_inside(pattern, state.config.root) { fail GrantError.InvalidResolution }
+        staged.push(move set)
+    }
+    let event = GrantEvent.Envelope { run_id: state.config.run_id.clone(), plan_digest: plan_digest.clone(),
+        patterns: move patterns, scope }
+    let signature = std.json.encode(event)
+    if signature.len() > max_event_bytes { fail GrantError.Limit }
+    if state.signatures.contains_str(signature) { return .None }
+    if state.config.configured_count + state.grants.len() + staged.len() > max_rules { fail GrantError.Limit }
+    state.signatures.insert(move signature, true)
+    for grant in staged { state.grants.push(grant.clone()) }
+    .Some(move event)
+}

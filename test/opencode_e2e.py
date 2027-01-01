@@ -53,6 +53,12 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     preview = run(*flags)
     assert preview["total"] == 2 and preview["selected"] == 1 and "result" not in preview
     assert [d["reason"] for d in preview["decisions"]] == ["edited", "predicted-skip"]
+    assert preview["factory"]["status"] == "speculative"
+    heads = preview["factory"]["heads"]
+    assert heads["unsafeHead"] == heads["pending"] == preview["commit"]
+    assert heads.get("safeHead") is None and heads["seq"] == 1 and len(heads["chain"]) == 64
+    replay = run(*flags, "--at-ms", str(preview["scoredAtMs"]))
+    assert replay["decisions"] == preview["decisions"] and replay["factory"] == preview["factory"]
     result = run(*flags, "--run", "--audit", code=1)
     assert result["syntaxHits"] == 3 and result["syntaxMisses"] == 0, result
     assert not result["result"]["failed"] and result["audit"]["failed"] and result["falseGreen"]
@@ -61,7 +67,9 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     disabled = run(*flags, "--run", code=1, SMITHERS_PREDICTIVE_CI="OFF")
     assert disabled["disabled"] and disabled["selected"] == 2 and disabled["result"]["failed"]
     (src / "new.test.ts").write_text('throw Error("only plan")')
-    assert run(*flags)["selected"] == 2
+    dirty = run(*flags)
+    assert dirty["selected"] == 2 and dirty["factory"]["status"] == "dirty"
+    assert dirty["factory"].get("heads") is None
     (src / "new.test.ts").unlink()
     git("restore", "--source=HEAD^", "--worktree", "packages/util")
     empty = run(*flags, "--run")
@@ -73,6 +81,7 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     run("--model", str(p / "flag.json"), code=2)
     run("--targets", "packages/missing", code=2)
     run("--threshold", "-1", code=2)
+    run("--at-ms", "9007199254740992", code=2)
     run("--audit", code=2)
     run("--base", "nonexistent", code=2)
 print("OpenCode selector passed preview, filters, cache, false green, failure, mandatory, kill switch and invalid requests.")

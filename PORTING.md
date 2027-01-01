@@ -7,12 +7,16 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
 | [flow](packages/flow), [patterns](packages/patterns) | Planned bindings, nested calls, branching, timers, approvals, race/quorum, bounded composition and replay | Complete TypeScript schema and authoring parity |
-| [flows](packages/flows) | Injected actions, bounded parallel batches and audit results | Full engine re-export and runtime parity |
+| [flows](packages/flows) | Single-package typed declarations, registry, plan preflight, local execution, submission export and bounded Bun batches | Local host runs one attempt. Durable submission requires a store and action registry |
+| [core](packages/core) | Strict skill and Markdown metadata, model seats, placement, budgets and discovery | Markdown graph execution and enforcement on a remote host |
+| [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped in-memory grants, request handling, tagged events | Durable grants, asynchronous replies and dispatch integration |
+| [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
+| [ci.chain](packages/ci/chain) | Resumable local analysis, verifier snapshots, proof-gated heads and rollback | Durable serialization, authenticated recorder, remote refs and reorg execution |
 | [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Public store and journal services with shared SQLite implementation | Remote backends and distributed conformance |
 | [merge-queue](packages/merge-queue), [sync](packages/sync) | Queue reducer, replay, scheduling, interval validation, UTF-16 edits | Live JJ, RPC and hosted adapters |
 | [platform-bun](packages/platform-bun), [platform-node](packages/platform-node) | Host processes, file updates, timers, environment | Complete JavaScript host interoperation |
 | [platform-browser](packages/platform-browser), [platform-cloudflare](packages/platform-cloudflare), [sandbox](packages/sandbox) | In-memory storage and injected interpreter, worker and container contracts | Vendor integration and live deployment |
-| [secrets](packages/secrets), [observability](packages/observability) | Scoped bindings, whole-message masking and local telemetry | Streaming and external transport |
+| [secrets](packages/secrets), [observability](packages/observability) | Scoped bindings, policy validation, arbitrary byte-stream redaction and local telemetry | HTTP forwarding, key rotation, audit persistence and external telemetry |
 | [smithers-ci](packages/ci), [targets](packages/targets) | [OpenCode selector](docs/opencode.md), cache triage and deterministic proof validation | End-to-end authenticated evidence, training, hosted execution and settlement |
 | [build](packages/build), [build-cli](packages/build-cli) | Explicit Bun targets, isolated inputs, content-addressed local cache, regression replay | General rule graph, remote workers and remote cache |
 | [codemode](packages/codemode) | Read-only plan queries through the Anomaly runtime or an injected Blood provider | No guest access to mutation tools |

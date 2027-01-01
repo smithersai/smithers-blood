@@ -28,7 +28,18 @@ In an OpenCode Git checkout, preview the previous commit's changes. The first co
 
 Add `--audit` to the second command to also run the omitted files. A failure in either phase exits 1. Bad input or setup exits 2. If the selection passes and the omissions fail, the report records `falseGreen: true`. A prediction never supplies a verified build result.
 
-[OpenCode API and replay](docs/opencode.md) · [Package coverage](PORTING.md) · [Authored flows](packages/flow/src/flow_tests.blood) · [Proof checks](packages/targets/src/proof_tests.blood)
+[OpenCode API and replay](docs/opencode.md) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
+
+## Write a workflow in Blood
+
+The [example application](examples/hello-flow) depends on `flows`. It declares a typed input, binds the name to an action and provides that action through an interpreter layer. It needs no database or subprocess permission.
+
+```sh
+blood build hello_flow.main -o dist/hello-flow
+dist/hello-flow Ada
+```
+
+The interpreter logs the action to stderr and prints `Hello, Ada!` to stdout. An empty name exercises a typed failure. [Declaration, planning and execution](packages/flows/README.md)
 
 ## Query a plan in Code Mode
 

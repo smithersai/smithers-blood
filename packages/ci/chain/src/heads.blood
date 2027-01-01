@@ -1,0 +1,166 @@
+namespace ci.chain;
+
+/// Hosts supply authenticated identities, never fields decoded from guest code.
+/// This core has no filesystem, task scheduler, network, policy knobs or clock.
+@derive(Eq, std.Json)
+pub struct Line {
+    pub tenant: str, pub repo: str, pub lineage: str, pub epoch: u64,
+    pub generation: str, pub analyzer: str,
+}
+
+@derive(Copy, Eq)
+pub enum Refusal { Malformed, Stale, Untrusted, Blocked, Busy, Idle, Incomplete, Exhausted }
+
+pub fn digest(data: str) -> str {
+    let raw = std.crypto.sha256(std.bytes.of_str(data))
+    let out = ""
+    std.enc.push_hex(mut out, raw, 32)
+    move out
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub before: str, pub subject: targets.proof.Subject, pub attempt: str,
+}
+
+pub struct Need { pub key: str, pub frame: Frame }
+pub struct Answer { pub key: str, pub issuer: str, pub value: str }
+
+@derive(Eq)
+pub struct Tip { pub seq: u64, pub subject: targets.proof.Subject }
+priv struct Anchor { tip: Tip, proof: targets.proof.Proof }
+
+pub struct State {
+    priv line: Line,
+    priv cursor: Option<str>,
+    priv chain: str,
+    priv seq: u64 = 0,
+    priv seen: Map<str, bool> = Map.new(),
+    priv pending: Option<Tip> = .None,
+    priv active: Option<Tip> = .None,
+    priv anchors: Vec<Anchor> = [],
+    priv blocked: bool = false,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Heads {
+    pub seq: u64, pub chain: str,
+    pub unsafe_head: Option<str>, pub safe_head: Option<str>,
+    pub pending: Option<str>, pub verifying: Option<str>, pub blocked: bool,
+}
+
+priv fn valid(id: str) -> bool { !id.trim().is_empty() && !id.contains("\0") }
+
+pub fn begin(line: Line, parent: Option<str>) -> State fails { Refusal } {
+    if !valid(line.tenant) || !valid(line.repo) || !valid(line.lineage) || !valid(line.generation) ||
+        !valid(line.analyzer) { fail Refusal.Malformed }
+    let seen = Map.new<str, bool>()
+    if parent is .Some(oid) {
+        if !valid(oid) { fail Refusal.Malformed }
+        seen.insert(oid.clone(), true)
+    }
+    let chain = digest("ci.chain.v1\n${std.json.encode(line)}\n${std.json.encode(parent)}")
+    State { line: line.clone(), cursor: parent.clone(), chain, seen: move seen }
+}
+
+priv fn oid(tip: Option<Tip>) -> Option<str> {
+    if tip is .Some(t) { return .Some(t.subject.oid.clone()) }
+    .None
+}
+
+pub fn heads(state: State) -> Heads {
+    let last = state.anchors.len()
+    let safe_head: Option<str> = if last == 0 { .None } else { .Some(state.anchors[last-1].tip.subject.oid.clone()) }
+    Heads { seq: state.seq, chain: state.chain.clone(),
+        unsafe_head: if state.seq == 0 { .None } else { state.cursor.clone() },
+        safe_head, pending: oid(state.pending), verifying: oid(state.active), blocked: state.blocked }
+}
+
+/// Phase one binds the integrated commit, complete subject, previous chain,
+/// analyzer generation, phase and attempt. A root requires an empty parent list.
+pub fn derive(state: State, subject: targets.proof.Subject, attempt: str) -> Need fails { Refusal } {
+    if state.blocked { fail Refusal.Blocked }
+    if !valid(subject.oid) || !valid(subject.tree) || !valid(subject.plan) || !valid(attempt) ||
+        !valid(subject.obligations) || !valid(subject.graph) || !valid(subject.inputs) ||
+        !valid(subject.platform) || !valid(subject.env) || !valid(subject.tools) ||
+        !valid(subject.trust) || !valid(subject.rules) ||
+        (subject.parents.any { p => p == subject.oid || !valid(p) }) { fail Refusal.Malformed }
+    if subject.epoch != state.line.epoch || subject.lineage != state.line.lineage ||
+        state.seen.contains_str(subject.oid) { fail Refusal.Stale }
+    if state.cursor is .Some(parent) {
+        if subject.parents.is_empty() || subject.parents[0] != parent { fail Refusal.Stale }
+    } else if !subject.parents.is_empty() { fail Refusal.Stale }
+    let frame = Frame { before: state.chain.clone(), subject: subject.clone(), attempt: attempt.clone() }
+    let key = digest("analyze.v1\n${std.json.encode(frame)}")
+    Need { key, frame: move frame }
+}
+
+/// Caller verifies the analyzer's identity. No partial update on refusals.
+/// A busy verifier keeps its snapshot. Pending always points at the latest tip.
+pub fn resume(mut state: State, frame: Frame, answer: Answer) fails { Refusal } {
+    if state.chain != frame.before { fail Refusal.Stale }
+    let expected = derive(state, frame.subject, frame.attempt)?
+    if expected.key != answer.key || answer.value != frame.subject.plan { fail Refusal.Stale }
+    if state.line.analyzer != answer.issuer { fail Refusal.Untrusted }
+    if state.seq == std.u64.MAX { fail Refusal.Exhausted }
+    state.seq += 1
+    state.chain = digest("decision.v1\n${answer.key}\n${answer.value}")
+    state.cursor = .Some(frame.subject.oid.clone())
+    state.seen.insert(frame.subject.oid.clone(), true)
+    state.pending = .Some(Tip { seq: state.seq, subject: frame.subject.clone() })
+}
+
+pub fn start_verification(mut state: State) -> Tip fails { Refusal } {
+    if state.blocked { fail Refusal.Blocked }
+    if state.active.is_some() { fail Refusal.Busy }
+    let .Some(tip) = state.pending else { fail Refusal.Idle }
+    let snapshot = tip.clone()
+    state.active = .Some(snapshot.clone())
+    state.pending = .None
+    move snapshot
+}
+
+pub enum CoreEvent {
+    Verified { proof: targets.proof.Proof },
+    Invalidated,
+    Block,
+    Release,
+}
+
+/// Authority is supplied independently by the recorder. Invalidating a source
+/// also withdraws every anchor whose cache proof depends on that source.
+pub fn reduce(mut state: State, event: CoreEvent, authority: targets.proof.Authority) fails { Refusal } {
+    match event {
+        .Verified(proof) => {
+            if state.blocked { fail Refusal.Blocked }
+            let .Some(tip) = state.active else { fail Refusal.Idle }
+            let n = state.anchors.len()
+            if proof.subject != tip.subject || (n > 0 && state.anchors[n-1].tip.seq >= tip.seq) { fail Refusal.Stale }
+            if !targets.proof.complete(proof, tip.subject, authority) { fail Refusal.Incomplete }
+            state.anchors.push(Anchor { tip: tip.clone(), proof: proof.clone() })
+            state.active = .None
+        },
+        .Invalidated => {
+            let kept: Vec<Anchor> = []
+            for anchor in state.anchors {
+                if targets.proof.complete(anchor.proof, anchor.tip.subject, authority) {
+                    kept.push(anchor.clone())
+                }
+            }
+            state.anchors = move kept
+        },
+        .Block => {
+            if state.blocked { fail Refusal.Blocked }
+            state.blocked = true
+            state.chain = digest("block.v1\n${state.chain}")
+            if state.pending.is_none() { state.pending = state.active.clone() }
+            state.active = .None
+        },
+        .Release => {
+            if !state.blocked { fail Refusal.Stale }
+            state.blocked = false
+            state.chain = digest("release.v1\n${state.chain}")
+        },
+    }
+}

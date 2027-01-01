@@ -1,0 +1,164 @@
+namespace smithers.grants;
+
+priv fn test_pattern(action: str, resource: str) -> smithers.capability.CapabilityPattern {
+    smithers.capability.CapabilityPattern { action: action.clone(), resource: resource.clone() }
+}
+
+priv fn test_request(action: str, resource: str) -> smithers.capability.Capability {
+    smithers.capability.Capability { action: action.clone(), resource: resource.clone() }
+}
+
+priv fn test_config() -> StoreConfig fails { GrantError } {
+    StoreConfig.prepare(Options { workspace_root: "/repo", run_id: "ci", plan_digest: .Some("plan") })?
+}
+
+test "grant store consumes once and denied replies exactly once, without installing authority" {
+    let config = test_config()?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    let request = test_request("fs:read", "src/file")
+    provide { GrantStore.Memory(move config) } {
+        assert GrantStore.evaluate(request, all)? == .Ask
+        assert GrantStore.list(all)?.is_empty()
+        assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+        let pending = GrantStore.list(all)?
+        assert pending.len() == 1 && pending[0].request_id == "permission-1" && pending[0].tier == .Sealed
+        let once = GrantStore.reply(pending[0].request_id, .Once, .Some(test_pattern("*", "**")), all)?
+        assert once is .Once
+        let wire = std.json.encode(once)
+        assert wire.contains("@smthrs/kernel/GrantEvent/OnceGrant") && wire.contains("flows.kernel.grant.once.v1")
+        assert !wire.contains("**")
+        assert std.json.decode<GrantEvent>(wire)? is .Once
+        assert (try GrantStore.reply("permission-1", .Once, .None, all)) is .Err(.RequestNotFound)
+        assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+        assert GrantStore.reply("permission-2", .Deny, .None, all)? is .Denied
+        assert GrantStore.evaluate(request, all)? == .Ask
+        assert GrantStore.list(all)?.is_empty()
+    }
+}
+
+test "grant store captures the requesting ceiling and hides requests outside the approver ceiling" {
+    let config = test_config()?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    let none = smithers.capability.CapabilitySet.none()
+    let narrow = smithers.capability.CapabilitySet.from_patterns([test_pattern("fs:read", "src/file")])?
+    let request = test_request("fs:read", "src/file")
+    let wide = test_pattern("fs:read", "src/**")
+    provide { GrantStore.Memory(move config) } {
+        assert (try GrantStore.check(request, narrow)) is .Err(.PermissionRequired)
+        assert GrantStore.list(none)?.is_empty()
+        assert (try GrantStore.reply("permission-1", .Run, .None, none)) is .Err(.RequestNotFound)
+        assert (try GrantStore.reply("permission-1", .Run, .Some(wide.clone()), narrow)) is .Err(.InvalidResolution)
+        assert GrantStore.list(all)?.len() == 1
+        let event = GrantStore.reply("permission-1", .Run, .Some(wide.clone()), all)?
+        assert event is .Run
+        let wire = std.json.encode(event)
+        assert wire.contains("flows.kernel.grant.run.v2") && wire.contains("\"ceiling\":[[")
+        assert std.json.decode<GrantEvent>(wire)? is .Run
+        GrantStore.check(request, all)?
+        assert GrantStore.evaluate(test_request("fs:read", "src/outside"), all)? == .Ask
+        assert (try GrantStore.check(request, none)) is .Err(.PermissionDenied)
+    }
+}
+
+test "grant store checks grant patterns, scope, workspace write tier and plan binding" {
+    let config = StoreConfig.prepare(Options { workspace_root: "/repo", run_id: "ci" })?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    provide { GrantStore.Memory(move config) } {
+        let request = test_request("fs:write", "/repo/file")
+        assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+        assert GrantStore.list(all)?[0].tier == .Compensable
+        assert (try GrantStore.reply("permission-1", .Run, .None, all)) is .Err(.InvalidResolution)
+        let bad = [test_pattern("fs:write", "**"), test_pattern("fs:*", "/repo/**"),
+            test_pattern("fs:write", "/repo/other"), test_pattern("fs:write", "/repo/../**")]
+        for pattern in bad {
+            assert (try GrantStore.reply("permission-1", .Remembered, .Some(pattern.clone()), all)) is .Err(.InvalidResolution)
+        }
+        let event = GrantStore.reply("permission-1", .Remembered, .Some(test_pattern("fs:write", "/repo/**")), all)?
+        assert event is .Remembered
+        assert !std.json.encode(event).contains("planDigest")
+        GrantStore.check(test_request("fs:write", "/repo/sibling"), all)?
+        assert (try GrantStore.check(test_request("fs:write", "/tmp/file"), all)) is .Err(.PermissionRequired)
+        assert GrantStore.list(all)?[0].tier == .Irreversible
+        assert (try GrantStore.reply("permission-2", .Remembered, .Some(test_pattern("fs:write", "/tmp/**")), all)) is .Err(.InvalidResolution)
+        assert GrantStore.reply("permission-2", .Remembered, .None, all)? is .Remembered
+    }
+}
+
+test "grant store bulk approval is atomic, plan-bound, deduplicated and subordinate to configured denial" {
+    let policy = smithers.permission.Rule { effect: .Deny, pattern: test_pattern("fs:read", "src/secret") }
+    let config = StoreConfig.prepare(Options { workspace_root: "/repo", run_id: "ci",
+        plan_digest: .Some("plan"), rules: [move policy] })?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    let folder = test_pattern("fs:read", "src/**")
+    let network = test_pattern("net:get", "host")
+    let narrow = smithers.capability.CapabilitySet.from_patterns([folder.clone()])?
+    provide { GrantStore.Memory(move config) } {
+        assert GrantStore.grant_envelope("wrong", .Run, [], all)?.is_none()
+        assert (try GrantStore.grant_envelope("wrong", .Run, [folder.clone()], all)) is .Err(.InvalidResolution)
+        assert (try GrantStore.grant_envelope("plan", .Run, [folder.clone(), network.clone()], narrow)) is .Err(.InvalidResolution)
+        assert (try GrantStore.grant_envelope("plan", .Run, [folder.clone(), test_pattern("fs:write", "**")], all)) is .Err(.InvalidResolution)
+        assert (try GrantStore.grant_envelope("plan", .Run, [test_pattern("net:*", "**")], all)) is .Err(.InvalidResolution)
+        assert GrantStore.evaluate(test_request("fs:read", "src/file"), all)? == .Ask
+        let first = GrantStore.grant_envelope("plan", .Run, [network.clone(), folder.clone(), folder.clone()], all)?
+        let .Some(event) = first else { assert false; return }
+        assert event is .Envelope
+        assert std.json.decode<GrantEvent>(std.json.encode(event))? is .Envelope
+        assert GrantStore.grant_envelope("plan", .Run, [folder.clone(), network.clone()], all)?.is_none()
+        assert GrantStore.grant_envelope("plan", .Remembered, [folder.clone(), network.clone()], all)?.is_some()
+        GrantStore.check(test_request("fs:read", "src/file"), all)?
+        GrantStore.check(test_request("net:get", "host"), all)?
+        assert (try GrantStore.check(test_request("fs:read", "src/secret"), all)) is .Err(.PermissionDenied)
+        assert GrantStore.list(all)?.is_empty()
+    }
+}
+
+test "grant store unattended asks do not enqueue and the root bound cannot be widened" {
+    let narrow = smithers.capability.CapabilitySet.from_patterns([test_pattern("net:get", "host")])?
+    let config = StoreConfig.prepare(Options { workspace_root: "/repo", run_id: "ci", attended: false,
+        plan_digest: .Some("plan"), ceiling: move narrow })?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    provide { GrantStore.Memory(move config) } {
+        let request = test_request("net:get", "host")
+        assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+        assert (try GrantStore.check(test_request("net:get", "other"), all)) is .Err(.PermissionDenied)
+        assert GrantStore.list(all)?.is_empty()
+        assert (try GrantStore.reply("permission-1", .Once, .None, all)) is .Err(.RequestNotFound)
+        assert (try GrantStore.grant_envelope("plan", .Run, [test_pattern("net:get", "**")], all)) is .Err(.InvalidResolution)
+        GrantStore.close()
+        assert (try GrantStore.check(request, all)) is .Err(.StoreClosed)
+        assert (try GrantStore.grant_envelope("plan", .Run, [], all)) is .Err(.StoreClosed)
+        assert (try GrantStore.list(all)) is .Err(.StoreClosed)
+    }
+}
+
+test "grant store permission view narrows live decisions and fails closed" {
+    let config = test_config()?
+    let narrow = smithers.capability.CapabilitySet.from_patterns([test_pattern("net:get", "host")])?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    provide { GrantStore.Memory(move config), smithers.permission.Permission.Grants(move narrow) } {
+        let request = test_request("net:get", "host")
+        assert smithers.permission.Permission.evaluate(request)? == .Ask
+        assert GrantStore.list(all)?.is_empty()
+        assert GrantStore.grant_envelope("plan", .Run, [test_pattern("net:get", "**")], all)?.is_some()
+        assert smithers.permission.Permission.evaluate(request)? == .Allow
+        assert smithers.permission.Permission.evaluate(test_request("net:get", "other"))? == .Deny
+        GrantStore.close()
+        assert smithers.permission.Permission.evaluate(request)? == .Deny
+    }
+}
+
+test "grant store rejects ambiguous patterns without consuming unresolved requests" {
+    let config = test_config()?
+    let all = smithers.capability.CapabilitySet.unrestricted()
+    provide { GrantStore.Memory(move config) } {
+        let request = test_request("proc:spawn", "cat ?")
+        assert (try GrantStore.check(request, all)) is .Err(.PermissionRequired)
+        assert (try GrantStore.reply("permission-1", .Run, .None, all)) is .Err(.InvalidResolution)
+        assert (try GrantStore.reply("permission-1", .Remembered, .Some(test_pattern("proc:spawn", "cat ?")), all)) is .Err(.InvalidResolution)
+        assert GrantStore.reply("permission-1", .Once, .None, all)? is .Once
+        assert (try GrantStore.check(test_request("proc:spawn", "cat x"), all)) is .Err(.PermissionRequired)
+        assert GrantStore.list(all)?.len() == 1
+        GrantStore.close()
+        assert (try GrantStore.reply("permission-2", .Once, .None, all)) is .Err(.StoreClosed)
+    }
+}

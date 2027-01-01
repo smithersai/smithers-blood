@@ -1,0 +1,156 @@
+namespace smithers.capability;
+
+/// Inner groups are unions. Every group must hold. Only validated constructors
+/// can build a set, and callers receive an owned snapshot of its groups.
+pub struct CapabilitySet { priv groups: Vec<Vec<CapabilityPattern>> }
+
+@derive(Copy, Eq)
+pub enum SetError { InvalidPattern, Limit }
+
+pub fn CapabilitySet.unrestricted() -> CapabilitySet { CapabilitySet { groups: [] } }
+pub fn CapabilitySet.none() -> CapabilitySet { CapabilitySet { groups: [[]] } }
+
+pub fn CapabilitySet.snapshot(set: CapabilitySet) -> Vec<Vec<CapabilityPattern>> { set.groups.clone() }
+
+priv fn pattern_order(a: CapabilityPattern, b: CapabilityPattern) -> Ordering {
+    if a.action != b.action { return std.text.cmp(a.action, b.action) }
+    if std.text.is_ascii(a.resource) || std.text.is_ascii(b.resource) {
+        return std.text.cmp(a.resource, b.resource)
+    }
+    std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a.resource), std.utf16.utf8_to_utf16(b.resource))
+}
+
+priv fn group_order(a: Vec<CapabilityPattern>, b: Vec<CapabilityPattern>) -> Ordering {
+    for i in 0..a.len() {
+        if i >= b.len() { return .Greater }
+        let order = pattern_order(a[i], b[i])
+        if !(order is .Equal) { return order }
+    }
+    a.len().cmp(b.len())
+}
+
+pub fn canonical_patterns(patterns: Vec<CapabilityPattern>) -> Vec<CapabilityPattern> fails { SetError } {
+    if patterns.len() > 1024 { fail SetError.Limit }
+    for pattern in patterns {
+        if !is_pattern_action(pattern.action) || !resource_within_limit(pattern.resource) {
+            fail SetError.InvalidPattern
+        }
+    }
+    let sorted = patterns.clone()
+    sorted.sort_by { a, b => pattern_order(a, b) }
+    let output: Vec<CapabilityPattern> = []
+    for i in 0..sorted.len() {
+        if i == 0 || !(pattern_order(sorted[i - 1], sorted[i]) is .Equal) {
+            output.push(sorted[i].clone())
+        }
+    }
+    move output
+}
+
+priv fn normalized(move groups: Vec<Vec<CapabilityPattern>>) -> CapabilitySet fails { SetError } {
+    groups.sort_by { a, b => group_order(a, b) }
+    if !groups.is_empty() && groups[0].is_empty() { return CapabilitySet.none() }
+    let output: Vec<Vec<CapabilityPattern>> = []
+    let count = 0u64
+    for i in 0..groups.len() {
+        if i > 0 && group_order(groups[i - 1], groups[i]) is .Equal { continue }
+        count += groups[i].len()
+        if count > 1024 || output.len() >= 64 { fail SetError.Limit }
+        output.push(groups[i].clone())
+    }
+    CapabilitySet { groups: move output }
+}
+
+pub fn CapabilitySet.from_groups(groups: Vec<Vec<CapabilityPattern>>) -> CapabilitySet fails { SetError } {
+    if groups.len() > 64 { fail SetError.Limit }
+    let sorted: Vec<Vec<CapabilityPattern>> = []
+    let count = 0u64
+    for group in groups {
+        count += group.len()
+        if count > 1024 { fail SetError.Limit }
+        sorted.push(canonical_patterns(group)?)
+    }
+    normalized(move sorted)?
+}
+
+pub fn CapabilitySet.from_patterns(patterns: Vec<CapabilityPattern>) -> CapabilitySet fails { SetError } {
+    CapabilitySet { groups: [canonical_patterns(patterns)?] }
+}
+
+pub fn CapabilitySet.intersect(left: CapabilitySet, right: CapabilitySet) -> CapabilitySet fails { SetError } {
+    if right.groups.is_empty() { return left.clone() }
+    if left.groups.is_empty() { return right.clone() }
+    let groups = left.groups.clone()
+    for group in right.groups { groups.push(group.clone()) }
+    normalized(move groups)?
+}
+
+pub fn CapabilitySet.equals(left: CapabilitySet, right: CapabilitySet) -> bool {
+    if left.groups.len() != right.groups.len() { return false }
+    for i in 0..left.groups.len() {
+        if !(group_order(left.groups[i], right.groups[i]) is .Equal) { return false }
+    }
+    true
+}
+
+priv fn group_within(inner: Vec<CapabilityPattern>, outer: Vec<CapabilityPattern>) -> bool {
+    for claim in inner {
+        let .Some(forms) = resource_forms(claim.action, claim.resource) else { return false }
+        let covered = false
+        for pattern in outer {
+            if covers(pattern, claim, forms) { covered = true; break }
+        }
+        if !covered { return false }
+    }
+    true
+}
+
+/// Conservative containment proof. An outer group needs one complete
+/// witness group, rather than a different witness for each inner pattern.
+pub fn CapabilitySet.within(inner: CapabilitySet, outer: CapabilitySet) -> bool {
+    for group in outer.groups {
+        let found = false
+        for witness in inner.groups {
+            if group_within(witness, group) { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// A caller checking several captured grants can share one bounded budget.
+priv const max_set_work: u64 = 64 * 1024 * 1024;
+pub struct SetBudget { priv remaining: u64 = max_set_work }
+pub fn SetBudget.init() -> SetBudget { SetBudget {} }
+
+pub fn CapabilitySet.allows_bounded(set: CapabilitySet, request: Capability, mut budget: SetBudget) -> bool {
+    if !is_action(request.action) || !resource_within_limit(request.resource) { return false }
+    let .Some(forms) = resource_forms(request.action, request.resource) else { return false }
+    let first = std.utf16.utf8_to_utf16(request.resource)
+    let second: Option<Vec<u16>> = if forms.alternate is .Some(s) { .Some(std.utf16.utf8_to_utf16(s)) } else { .None }
+    let length = first.len() + if second is .Some(s) { s.len() } else { 0u64 }
+    for group in set.groups {
+        let found = false
+        for pattern in group {
+            if !action_selects(pattern.action, request.action) { continue }
+            let selector = std.utf16.utf8_to_utf16(pattern.resource)
+            let passes = if pattern.resource.ends_with(" *") { 2u64 } else { 1u64 }
+            let cost = passes * (1 + selector.len()) * (1 + length)
+            if cost > budget.remaining { budget.remaining = 0; return false }
+            budget.remaining -= cost
+            if !(match_units(selector, first) ?? false) { continue }
+            if second is .Some(s) {
+                if !(match_units(selector, s) ?? false) { continue }
+            }
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn CapabilitySet.allows(set: CapabilitySet, request: Capability) -> bool {
+    let budget = SetBudget.init()
+    set.allows_bounded(request, mut budget)
+}

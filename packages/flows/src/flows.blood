@@ -42,7 +42,7 @@ pub fn fields(report: Report) -> str {
 }
 
 /// Only the action can launch a process. The flow can be run with a test layer.
-pub shareable service Action {
+pub shareable service BatchAction {
     fn execute(project: Project, files: Vec<str>) -> u8 fails { std.sys.IoError };
 }
 
@@ -70,12 +70,13 @@ priv fn elapsed(start: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - start).to_f64() / 1000000.0
 }
 
-priv fn run_project(project: Project, completed: std.sync.Mutex<Vec<Batch>>)
-    needs { Action, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run_project(project: Project, completed: std.sync.Mutex<Vec<Batch>>,
+    perform: |Project, Vec<str>| -> Result<u8, std.sys.IoError>)
+    needs { std.sys.Clock } fails { std.sys.IoError } {
     let groups = arguments(project.files)
     for files in move groups {
         let start = std.sys.Clock.now()
-        let code = Action.execute(project, files)?
+        let code = perform(project, files)?
         let ms = elapsed(start)
         completed.with { mut batches =>
             batches.push(Batch { project: project.project.clone(), files: files.clone(), exit_code: code, elapsed_ms: ms })
@@ -83,14 +84,13 @@ priv fn run_project(project: Project, completed: std.sync.Mutex<Vec<Batch>>)
     }
 }
 
-priv fn run_batches(projects: Vec<Project>) -> Phase
-    needs { Action, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_batches(projects: Vec<Project>,
+    launch: |Vec<Project>, std.sync.Mutex<Vec<Batch>>| -> Vec<Result<(), std.sys.IoError>>) -> Phase
+    needs { std.sys.Clock } fails { std.sys.IoError } {
     let start = std.sys.Clock.now()
     let completed = std.sync.Mutex.new<Vec<Batch>>([])
     // Retain completion order. Never overlap two batches of the same package.
-    let workers = std.tasks.for_n_bounded<Result<(), std.sys.IoError>>(projects.len(), 3) { i =>
-        try run_project(projects[i], completed)
-    }
+    let workers = launch(projects, completed)
     let batches = std.sync.Mutex.into_inner(move completed)
     for status in move workers { let _ = status? }
     let failed = batches.any { batch => batch.exit_code != 0 }
@@ -99,15 +99,26 @@ priv fn run_batches(projects: Vec<Project>) -> Phase
 
 /// A nonzero test result still allows the independent audit to run.
 /// Infrastructure errors propagate after the running workers have joined.
-pub fn execute(selected: Vec<Project>, audit: Option<Vec<Project>>) -> Report
-    needs { Action, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let result = run_batches(selected)?
+priv fn dispatch(selected: Vec<Project>, audit: Option<Vec<Project>>,
+    launch: |Vec<Project>, std.sync.Mutex<Vec<Batch>>| -> Vec<Result<(), std.sys.IoError>>) -> Report
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let result = run_batches(selected, launch)?
     let checked: Option<Phase> = match audit {
-        .Some(skipped) => .Some(run_batches(skipped)?),
+        .Some(skipped) => .Some(run_batches(skipped, launch)?),
         .None => .None,
     }
     let failed = checked is .Some(phase) && phase.failed
     let false_green: Option<bool> = if checked.is_some() && !result.failed { .Some(failed) } else { .None }
     let exit_code: u8 = if result.failed || failed { 1 } else { 0 }
     Report { result: move result, audit: move checked, false_green, exit_code }
+}
+
+/// Run with an injected batch effect, without requesting process access.
+pub fn execute(selected: Vec<Project>, audit: Option<Vec<Project>>) -> Report
+    needs { BatchAction, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    dispatch(selected, audit) { projects, completed =>
+        std.tasks.for_n_bounded<Result<(), std.sys.IoError>>(projects.len(), 3) { i =>
+            try run_project(projects[i], completed) { project, files => try BatchAction.execute(project, files) }
+        }
+    }?
 }
