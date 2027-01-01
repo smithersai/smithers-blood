@@ -1,0 +1,193 @@
+namespace ci.adapters.github;
+
+priv const base: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const tip: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const other: str = "cccccccccccccccccccccccccccccccccccccccc"
+
+@derive(Copy, Eq)
+priv enum Gate {
+    Ready, Missing, Offline, Paused, Denied, Disputed, Recovering, NoProof, Revoked, DifferentEpoch,
+    AuditDue, Reviews, MergeCommit, Ancestry, DifferentDestination, DifferentBase, DifferentId,
+    DifferentTip, MissingBranch, BadOid, EmptyId, UpToDate,
+}
+
+priv fn approval() -> ci.factory.settlement.Proof {
+    ci.factory.settlement.Proof { id: "verified-proof", oid: tip, epoch: 2, revoked: false }
+}
+
+priv layer Policy(fault: Gate, at: Phase): Authority needs { Trace } {
+    fn snapshot(destination: Destination, phase: Phase, observed: Option<str>) -> Option<Snapshot> {
+        assert destination == main_branch()
+        match phase {
+            .Start => { assert observed.is_none(); Trace.add("S") },
+            .BeforeUpdate => { assert observed == .Some(base); Trace.add("B") },
+            .Confirm => { assert observed == .Some(tip); Trace.add("C") },
+        }
+        let actual = if phase == .Confirm { tip } else { base }
+        let dest = destination.clone()
+        let proof = approval()
+        let input = ci.factory.settlement.SettleInput {
+            actual: .Some(move actual), proof: .None, preference: .Safe,
+            connected: true, access_ok: true, epoch: 2, descends: true, audit_current: true,
+            reviews_satisfied: true, mints_new_sha: false, recovering: false, disputed: .None,
+        }
+        let mode = if phase == at { fault } else { Gate.Ready }
+        match mode {
+            .Ready | .NoProof => (),
+            .Missing => return .None,
+            .Offline => input.connected = false,
+            .Paused => input.preference = .Paused,
+            .Denied => input.access_ok = false,
+            .Disputed => input.disputed = .Some(tip),
+            .Recovering => input.recovering = true,
+            .Revoked => proof.revoked = true,
+            .DifferentEpoch => input.epoch += 1,
+            .AuditDue => input.audit_current = false,
+            .Reviews => input.reviews_satisfied = false,
+            .MergeCommit => input.mints_new_sha = true,
+            .Ancestry => input.descends = false,
+            .DifferentDestination => dest.branch = "other",
+            .DifferentBase => input.actual = .Some(other),
+            .DifferentId => proof.id = "other-proof",
+            .DifferentTip => proof.oid = other,
+            .MissingBranch => input.actual = .None,
+            .BadOid => proof.oid = "short",
+            .EmptyId => proof.id = "",
+            .UpToDate => input.actual = .Some(tip),
+        }
+        if mode != .NoProof { input.proof = .Some(move proof) }
+        .Some(Snapshot { destination: move dest, input: move input })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum History {
+    Advanced, Already, Stale, Missing, BeforeUnavailable, BeforeMalformed,
+    RefusedAdvanced, LostAdvanced, LostUnchanged, AckUnchanged, AckMoved,
+    AckDeleted, FinalUnavailable, FinalMalformed, RefusedUnavailable,
+}
+
+priv fn response(oid: str) -> Option<Response> {
+    .Some(Response { status: 200, body: "{\"ref\":\"refs/heads/main\",\"object\":{\"sha\":\"$oid\",\"type\":\"commit\"}}" })
+}
+
+// Pure transport. Distinct traces make a blind retry or a skipped
+// authorization boundary observable even if the final ref matches.
+priv layer FakeRest(history: History): Transport needs { Trace } {
+    fn send(request: Request) -> Option<Response> {
+        let calls = Trace.calls()
+        if request.method == .Patch {
+            assert calls == "SRB"
+            assert request.url == "https://fixture.invalid/repos/team/checks/git/refs/heads/main"
+            assert request.body == .Some("{\"sha\":\"$tip\",\"force\":false}")
+            Trace.add("W")
+            return match history {
+                .RefusedAdvanced | .RefusedUnavailable => .Some(Response { status: 422 }),
+                .LostAdvanced | .LostUnchanged => .None,
+                _ => .Some(Response { status: 200, body: "{}" }),
+            }
+        }
+        assert request.method == .Get && request.body.is_none()
+        assert request.url == "https://fixture.invalid/repos/team/checks/git/ref/heads/main"
+        Trace.add("R")
+        if calls == "S" {
+            return match history {
+                .Already => response(tip), .Stale => response(other), .Missing => .Some(Response { status: 404 }),
+                .BeforeUnavailable => .None, .BeforeMalformed => response("bad"), _ => response(base),
+            }
+        }
+        assert calls == "SRBW"
+        match history {
+            .AckMoved => response(other), .AckDeleted => .Some(Response { status: 404 }),
+            .AckUnchanged | .LostUnchanged => response(base),
+            .FinalUnavailable => .None, .RefusedUnavailable => .Some(Response { status: 503 }),
+            .FinalMalformed => response("short"), _ => response(tip),
+        }
+    }
+}
+
+test "settlement confirms exactly the current proof after reading back each kind of delivery" {
+    for history in [History.Advanced, History.Already, History.LostAdvanced, History.RefusedAdvanced] {
+        provide { Log, Policy(.Ready, .Start), FakeRest(history), RefApi.Rest } {
+            let delivery: Delivery = match history {
+                .Advanced => .Acknowledged, .Already => .NotSent, _ => .Unacknowledged,
+            }
+            assert settle(main_branch()) == .Confirmed { delivery, proof: approval() }
+            assert Trace.calls() == (if history == .Already { "SRC" } else { "SRBWRC" })
+        }
+    }
+    // The policy's equality shortcut is only a hint until a fresh GET.
+    provide { Log, Policy(.UpToDate, .Start), FakeRest(.Stale), RefApi.Rest } {
+        assert settle(main_branch()) == .Diverged { delivery: .NotSent, actual: .Some(other) }
+        assert Trace.calls() == "SR"
+    }
+}
+
+test "all policy holds prevent dispatch and a withdrawn authorization prevents even one PATCH" {
+    for mode in [Gate.Missing, Gate.Offline, Gate.Paused, Gate.Denied, Gate.Disputed, Gate.Recovering,
+        Gate.NoProof, Gate.Revoked, Gate.DifferentEpoch, Gate.AuditDue, Gate.Reviews, Gate.MergeCommit,
+        Gate.Ancestry, Gate.DifferentDestination, Gate.MissingBranch, Gate.BadOid, Gate.EmptyId] {
+        for phase in [Phase.Start, Phase.BeforeUpdate] {
+            provide { Log, Policy(mode, phase), FakeRest(.Advanced), RefApi.Rest } {
+                let result = settle(main_branch())
+                if mode == .Missing { assert result is .Unverified { delivery: .NotSent, .. } }
+                else { assert result is .Held { .. } }
+                assert Trace.calls() == (if phase == .Start { "S" } else { "SRB" })
+            }
+        }
+    }
+    for mode in [Gate.DifferentId, Gate.DifferentTip, Gate.DifferentBase] {
+        provide { Log, Policy(mode, .BeforeUpdate), FakeRest(.Advanced), RefApi.Rest } {
+            assert settle(main_branch()) is .Held { state: .Waiting, .. }
+            assert Trace.calls() == "SRB"
+        }
+    }
+}
+
+test "an acknowledged write cannot confirm a revoked, changed or unavailable proof" {
+    for mode in [Gate.Missing, Gate.Denied, Gate.Offline, Gate.Disputed, Gate.Revoked, Gate.DifferentEpoch,
+        Gate.DifferentId, Gate.DifferentTip, Gate.DifferentDestination, Gate.DifferentBase, Gate.NoProof] {
+        provide { Log, Policy(mode, .Confirm), FakeRest(.Advanced), RefApi.Rest } {
+            let result = settle(main_branch())
+            if mode == .Revoked || mode == .Disputed {
+                assert result == .Contested { delivery: .Acknowledged, actual: tip }
+            } else { assert result is .Unverified { delivery: .Acknowledged, .. } }
+            assert Trace.calls() == "SRBWRC"
+        }
+    }
+}
+
+test "failure to observe the verified oid cannot trigger a second attempt or a confirmation" {
+    for history in [History.Stale, History.Missing, History.BeforeUnavailable, History.BeforeMalformed,
+        History.LostUnchanged, History.AckUnchanged, History.AckMoved, History.AckDeleted,
+        History.FinalUnavailable, History.FinalMalformed, History.RefusedUnavailable] {
+        provide { Log, Policy(.Ready, .Start), FakeRest(history), RefApi.Rest } {
+            let result = settle(main_branch())
+            match history {
+                .Stale => assert result == .Diverged { delivery: .NotSent, actual: .Some(other) },
+                .Missing => assert result == .Diverged { delivery: .NotSent, actual: .None },
+                .BeforeUnavailable | .BeforeMalformed => assert result is .Unverified { delivery: .NotSent, .. },
+                .AckMoved => assert result == .Diverged { delivery: .Acknowledged, actual: .Some(other) },
+                .AckDeleted => assert result == .Diverged { delivery: .Acknowledged, actual: .None },
+                .LostUnchanged | .RefusedUnavailable => assert result is .Unverified { delivery: .Unacknowledged, .. },
+                _ => assert result is .Unverified { delivery: .Acknowledged, .. },
+            }
+            let initial = history == .Stale || history == .Missing || history == .BeforeUnavailable || history == .BeforeMalformed
+            assert Trace.calls() == (if initial { "SR" } else { "SRBWR" })
+        }
+    }
+}
+
+test "invalid settlement destinations cannot acquire authority or use the injected transport" {
+    provide { Log, Policy(.Ready, .Start), FakeRest(.Advanced), RefApi.Rest } {
+        for branch in ["bad name", "a..b", "HEAD", "a/.dot", "x.lock", "x@{1}", "../other", "-option"] {
+            let dest = main_branch()
+            dest.branch = branch.clone()
+            assert settle(dest) is .Held { .. }
+        }
+        let dest = main_branch()
+        dest.endpoint = "http://fixture.invalid"
+        assert settle(dest) is .Held { .. }
+        assert Trace.calls().is_empty()
+    }
+}

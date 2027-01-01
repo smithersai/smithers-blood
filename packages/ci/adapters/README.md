@@ -60,3 +60,7 @@ A normal probe rebuilds the historically frozen graph from a clean detached chec
 An unplannable or blocked graph, conflicting tree, missing engine result, warm hit, skipped or missing target, or contradictory verdict yields `infra`. It assigns no blame. Dispose of the private directory after each call, including failures. These adapters never edit the original checkout or publish refs.
 
 [Git regressions](src/git_probe_tests.blood) compare resulting trees to real commit trees. [Probe regressions](src/build_probe_tests.blood) exercise the entire request, private checkout, test interpreter and incident reducer. The interpreter inspects fixture files and never evaluates repository code.
+
+## GitHub branch settlement
+
+The optional [GitHub adapter](github/GITHUB.md) separates REST request construction, read-after-write reconciliation and proof authorization. The host must inject the transport and authority. Local inspection installs neither.

@@ -1,0 +1,119 @@
+namespace ci.adapters.github;
+
+@derive(Copy, Eq, std.Json)
+pub enum Method { @std.Json(rename: "GET") Get, @std.Json(rename: "PATCH") Patch }
+
+/// No credentials or automatic retries. The transport owns endpoint
+/// authorization, identity, confinement and the freshness of each read.
+@derive(Eq)
+pub struct Request {
+    pub method: Method, pub url: str,
+    pub accept: str = "application/vnd.github+json", pub content_type: str = "application/json",
+    pub body: Option<str> = .None,
+}
+
+pub struct Response { pub status: u16, pub body: str = "" }
+
+pub service Transport {
+    fn send(request: Request) -> Option<Response>;
+}
+
+priv fn text_part(text: str) -> bool {
+    if text.is_empty() || text.len() > 4096 { return false }
+    for byte in std.bytes.of_str(text) { if byte < 32 || byte == 127 { return false } }
+    true
+}
+
+priv fn component(text: str) -> bool { text_part(text) && text != "." && text != ".." }
+
+// Encode each UTF-8 byte exactly like encodeURIComponent. The JS safe
+// set includes !, apostrophe, (, ), and *, unlike RFC 3986 unreserved.
+priv fn escaped(text: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(text)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '!' ||
+            b == '~' || b == '*' || b == 39 || b == '(' || b == ')' {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            std.enc.push_hex_in(mut out, bytes[i..i+1], 1, .Upper)
+        }
+    }
+    move out
+}
+
+priv fn base_url(destination: Destination) -> str fails { ProviderError } {
+    let raw = destination.endpoint
+    if !text_part(raw) || raw.contains("@") || raw.contains("\\") || raw.contains(" ") ||
+        !component(destination.owner) || !component(destination.repo) || !text_part(destination.branch) {
+        fail refused("invalid destination")
+    }
+    let parsed = try { std.url.parse(raw)? } catch { _ => fail refused("invalid endpoint") }
+    if (parsed.scheme != "https" && parsed.scheme != "http") || !parsed.userinfo.is_empty() ||
+        parsed.host.is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
+        fail refused("invalid endpoint")
+    }
+    let end = raw.len()
+    while end > 0 && raw.byte(end-1) == '/' { end -= 1 }
+    let endpoint = raw[..end].clone()
+    "$endpoint/repos/${escaped(destination.owner)}/${escaped(destination.repo)}/git"
+}
+
+priv fn ref_url(destination: Destination, resource: str) -> str fails { ProviderError } {
+    let base = base_url(destination)?
+    let url = "$base/$resource/heads"
+    for part in destination.branch.split("/") {
+        if !component(part) { fail refused("invalid branch path") }
+        url.push("/")
+        url.push(escaped(part))
+    }
+    move url
+}
+
+pub fn read_request(destination: Destination) -> Request fails { ProviderError } {
+    Request { method: .Get, url: ref_url(destination, "ref")? }
+}
+
+@derive(std.Json)
+priv struct Update { sha: str, force: bool }
+
+pub fn update_request(destination: Destination, sha: str) -> Request fails { ProviderError } {
+    if !text_part(sha) { fail refused("invalid sha") }
+    let body = std.json.encode(Update { sha: sha.clone(), force: false })
+    Request { method: .Patch, url: ref_url(destination, "refs")?, body: .Some(move body) }
+}
+
+pub fn decode_read(destination: Destination, response: Response) -> Option<str> fails { ProviderError } {
+    if response.status == 404 { return .None }
+    if response.status != 200 { fail unavailable("HTTP ${response.status}") }
+    if response.body.len() > 262144 { fail unavailable("oversized ref response") }
+    let body = try { ci.chain.decode_wire<std.json.Value>(response.body)? }
+        catch { _ => fail unavailable("invalid ref response") }
+    if body.get_view("ref") is .Some(name) && name.as_str() != .Some("refs/heads/${destination.branch}") {
+        fail unavailable("wrong ref")
+    }
+    let .Some(object) = body.get_view("object") else { fail unavailable("no sha") }
+    if object.get_view("type") is .Some(kind) && kind.as_str() != .Some("commit") { fail unavailable("not a commit") }
+    let .Some(field) = object.get_view("sha") else { fail unavailable("no sha") }
+    let .Some(sha) = field.as_str() else { fail unavailable("no sha") }
+    if !text_part(sha) { fail unavailable("no sha") }
+    .Some(move sha)
+}
+
+pub fn decode_update(response: Response) fails { ProviderError } {
+    if response.status != 200 { fail refused("HTTP ${response.status}") }
+}
+
+pub layer RefApi.Rest: RefApi needs { Transport } {
+    fn read(destination: Destination) -> Option<str> fails { ProviderError } {
+        let .Some(reply) = Transport.send(read_request(destination)?) else { fail unavailable("transport unavailable") }
+        decode_read(destination, reply)?
+    }
+
+    fn update(destination: Destination, sha: str) fails { ProviderError } {
+        let .Some(reply) = Transport.send(update_request(destination, sha)?) else { fail unavailable("transport unavailable") }
+        decode_update(reply)?
+    }
+}

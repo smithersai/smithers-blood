@@ -1,0 +1,150 @@
+namespace ci.adapters.github;
+
+priv fn main_branch() -> Destination {
+    Destination { endpoint: "https://fixture.invalid", owner: "team", repo: "checks", branch: "main" }
+}
+
+priv service Trace {
+    fn add(letter: str);
+    fn calls() -> str;
+}
+
+priv layer Log: Trace {
+    let data: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn add(letter: str) { data.with { mut trace => trace.push(letter) } }
+    fn calls() -> str { data.with { mut trace => trace.clone() } }
+}
+
+priv layer Script(first: u64, update_kind: u64, last: u64): RefApi needs { Trace } {
+    fn read(destination: Destination) -> Option<str> fails { ProviderError } {
+        assert destination == main_branch()
+        let initial = Trace.calls().is_empty()
+        Trace.add("R")
+        let value = if initial { first } else { last }
+        match value {
+            0 => .Some("a"), 1 => .Some("b"), 2 => .Some(if initial { "x" } else { "z" }),
+            3 => .None, _ => fail unavailable("read"),
+        }
+    }
+    fn update(destination: Destination, sha: str) fails { ProviderError } {
+        assert destination == main_branch() && sha == "b" && Trace.calls() == "R"
+        Trace.add("W")
+        if update_kind == 1 { fail unavailable("lost") }
+        if update_kind == 2 { fail refused("refused") }
+    }
+}
+
+// test/github_reference.ts records both the exact Effect results and
+// every observation and attempted write in the original provider.
+test "75 GitHub provider histories match upstream outcomes and exactly-once update attempts" {
+    let rows = std.json.Writer.new()
+    rows.begin_array()
+    for first in 0u64..5 {
+        for update in 0u64..3 {
+            for last in 0u64..5 {
+                provide { Log, Script(first, update, last) } {
+                    let result = try fast_forward(main_branch(), "a", "b")
+                    let trace = Trace.calls()
+                    assert trace == "R" || trace == "RW" || trace == "RWR"
+                    rows.begin_array()
+                    rows.str(trace)
+                    match result {
+                        .Ok(done) => rows.value(done), .Err(error) => rows.value(error),
+                    }
+                    rows.end_array()
+                }
+            }
+        }
+    }
+    rows.end_array()
+    assert ci.chain.digest(rows.finish()) == "36341bceb034ffd89dff4b44c80513ff842a8f096677154148e302945c781fb3"
+}
+
+priv fn capture(mut writer: std.json.Writer, request: Request) {
+    writer.begin_array()
+    writer.value(request.method)
+    writer.str(request.url)
+    writer.str(request.accept)
+    writer.str(request.content_type)
+    writer.value(request.body)
+    writer.end_array()
+}
+
+test "GET and non-force PATCH preserve encoded component and branch boundaries" {
+    let dest = Destination {
+        endpoint: "https://fixture.invalid/api/v3///", owner: "team /#? 雪", repo: "demo !'~*()%",
+        branch: "topic/π %?#/leaf!$()*",
+    }
+    let get = read_request(dest)?
+    let patch = update_request(dest, "b")?
+    assert get.method == .Get && get.body.is_none() && get.url.contains("/git/ref/heads/topic/")
+    assert patch.method == .Patch && patch.url.contains("/git/refs/heads/topic/")
+    assert patch.body == .Some(r#"{"sha":"b","force":false}"#)
+    let rows = std.json.Writer.new()
+    rows.begin_array()
+    capture(mut rows, get)
+    capture(mut rows, patch)
+    rows.end_array()
+    assert ci.chain.digest(rows.finish()) == "7fecc7887abcc7f57f85c0f6f98b76f72f087aea7d52299488b8af156c44bdb3"
+}
+
+test "GET absence, unavailable reads and refused updates match all 11 reference status pairs" {
+    let rows = std.json.Writer.new()
+    rows.begin_array()
+    for status in [200u16, 201, 204, 301, 403, 404, 409, 422, 429, 500, 503] {
+        let response = Response { status, body: r#"{"object":{"sha":"a"}}"# }
+        rows.begin_array()
+        match try decode_read(main_branch(), response) {
+            .Ok(oid) => rows.value(oid), .Err(error) => rows.value(error),
+        }
+        match try decode_update(response) {
+            .Ok(_) => rows.null(), .Err(error) => rows.value(error),
+        }
+        rows.end_array()
+    }
+    rows.end_array()
+    assert ci.chain.digest(rows.finish()) == "2a8a37307e1d87b584b746244cc7f655471093b79de77c3d54818749bd81200e"
+}
+
+test "malformed and ambiguous responses cannot supply an authoritative read" {
+    let dest = main_branch()
+    for body in [r#"{}"#, r#"{"object":{}}"#, r#"{"object":{"sha":false}}"#] {
+        assert (try decode_read(dest, Response { status: 200, body: body.clone() })) is .Err(error) &&
+            error == unavailable("no sha")
+    }
+    for body in [
+        "{", r#"{"object":{"sha":""}}"#, r#"{"object":{"sha":"a","sh\u0061":"b"}}"#,
+        r#"{"object":{"sha":"a"},"object":{"sha":"b"}}"#, r#"{"object":{"sha":"b","type":"tag"}}"#,
+        r#"{"object":{"sha":"b"},"ref":"refs/heads/another"}"#, r#"{"object":{"sha":"\ud800"}}"#,
+    ] {
+        assert (try decode_read(dest, Response { status: 200, body: body.clone() })) is .Err(error) &&
+            error.reason == .Unavailable
+    }
+    for branch in ["", ".", "..", "topic//leaf", "/absolute", "a/../b", "line\nbreak"] {
+        let target = main_branch()
+        target.branch = branch.clone()
+        assert (try read_request(target)) is .Err(e) && e.reason == .Refused
+        assert (try update_request(target, "a")) is .Err(_)
+    }
+    for url in ["file:///tmp/blocked", "https://fixture.invalid?q=x", "https://fixture.invalid/#f", "https://bad@fixture.invalid"] {
+        let target = main_branch()
+        target.endpoint = url.clone()
+        assert (try read_request(target)) is .Err(_)
+    }
+}
+
+test "wire limits and object-id widths reject oversized or partial provider evidence" {
+    let json = r#"{"object":{"sha":"a"}}"#
+    let body = json.clone()
+    body.push(std.text.repeat(" ", 262144 - json.len()))
+    assert decode_read(main_branch(), Response { status: 200, body: body.clone() })? == .Some("a")
+    body.push(" ")
+    assert (try decode_read(main_branch(), Response { status: 200, body: move body })) is .Err(error) &&
+        error == unavailable("oversized ref response")
+    for size in [40u64, 64] {
+        assert full_oid(std.text.repeat("a", size))
+        assert !full_oid(std.text.repeat("0", size))
+        assert !full_oid(std.text.repeat("A", size))
+        assert !full_oid(std.text.repeat("a", size - 1))
+    }
+}

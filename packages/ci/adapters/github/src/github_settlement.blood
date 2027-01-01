@@ -1,0 +1,156 @@
+namespace ci.adapters.github;
+
+/// Start loads a trusted line snapshot. BeforeUpdate and Confirm obtain
+/// a fresh authorization over the exact destination and observed ref.
+@derive(Copy, Eq)
+pub enum Phase { Start, BeforeUpdate, Confirm }
+
+@derive(Eq)
+pub struct Snapshot { pub destination: Destination, pub input: ci.factory.settlement.SettleInput }
+
+/// The host owns policy, line identity, authenticated proof membership,
+/// ancestry, reviews and the audit clock. Absence means unavailable.
+pub service Authority {
+    fn snapshot(destination: Destination, phase: Phase, observed: Option<str>) -> Option<Snapshot>;
+}
+
+@derive(Copy, Eq)
+pub enum Delivery { NotSent, Acknowledged, Unacknowledged }
+
+/// Only Confirmed carries a proof. Delivery describes the acknowledgement,
+/// never who moved the ref. Even an acknowledged write can be Unverified.
+@derive(Eq)
+pub enum Decision {
+    Held { state: ci.factory.settlement.State, reason: str },
+    Diverged { delivery: Delivery, actual: Option<str> },
+    Unverified { delivery: Delivery, reason: str },
+    Contested { delivery: Delivery, actual: str },
+    Confirmed { delivery: Delivery, proof: ci.factory.settlement.Proof },
+}
+
+priv fn full_oid(oid: str) -> bool {
+    if (oid.len() != 40 && oid.len() != 64) || !std.enc.is_lower_hex(oid) { return false }
+    for byte in std.bytes.of_str(oid) { if byte != '0' { return true } }
+    false
+}
+
+priv fn branch_name(branch: str) -> bool {
+    if branch == "@" || branch == "HEAD" || branch.starts_with("-") || branch.ends_with(".") ||
+        branch.contains("..") || branch.contains("@{") { return false }
+    for part in branch.split("/") {
+        if !component(part) || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    for b in std.bytes.of_str(branch) {
+        if b == ' ' || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == 92 { return false }
+    }
+    true
+}
+
+priv fn suitable(destination: Destination) -> bool {
+    if !destination.endpoint.starts_with("https://") || (try read_request(destination)) is .Err(_) ||
+        !branch_name(destination.branch) { return false }
+    for part in destination.endpoint.split("/") {
+        if part == "." || part == ".." || part.contains("%") { return false }
+    }
+    for name in [destination.owner.clone(), destination.repo.clone()] {
+        for b in std.bytes.of_str(name) {
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+        }
+    }
+    true
+}
+
+priv fn unverified(delivery: Delivery, reason: str) -> Decision {
+    .Unverified { delivery, reason: reason.clone() }
+}
+
+priv fn waiting(reason: str) -> Decision { .Held { state: .Waiting, reason: reason.clone() } }
+
+priv fn current(snapshot: Snapshot, destination: Destination, oid: str) -> bool {
+    snapshot.destination == destination && snapshot.input.actual == .Some(oid.clone())
+}
+
+priv fn same_proof(left: ci.factory.settlement.Proof, right: ci.factory.settlement.Proof) -> bool {
+    left.id == right.id && left.oid == right.oid && left.epoch == right.epoch
+}
+
+// Equality alone carries no proof authority. In particular a revoked or
+// replaced proof cannot be confirmed after a successful PATCH.
+priv fn confirm(destination: Destination, proof: ci.factory.settlement.Proof, delivery: Delivery)
+    -> Decision needs { Authority } {
+    let .Some(now) = Authority.snapshot(destination, .Confirm, .Some(proof.oid.clone())) else {
+        return unverified(delivery, "Proof authority unavailable")
+    }
+    if !current(now, destination, proof.oid) { return unverified(delivery, "Confirmation snapshot changed") }
+    if now.input.disputed == .Some(proof.oid.clone()) ||
+        (now.input.proof is .Some(actual) && actual.revoked && same_proof(proof, actual)) {
+        return .Contested { delivery, actual: proof.oid.clone() }
+    }
+    if now.input.proof != .Some(proof.clone()) {
+        return unverified(delivery, "Verified proof changed")
+    }
+    let decision = ci.factory.settlement.decide(now.input)
+    if decision is .None { state: .Settled, .. } {
+        return .Confirmed { delivery, proof: proof.clone() }
+    }
+    unverified(delivery, "Settlement no longer authorized")
+}
+
+priv fn observe(destination: Destination, width: u64) -> Option<str> needs { RefApi } fails { ProviderError } {
+    let result = RefApi.read(destination)?
+    if result is .Some(oid) && (oid.len() != width || !full_oid(oid)) { fail unavailable("invalid observed oid") }
+    move result
+}
+
+priv fn send_once(destination: Destination, base: str, proof: ci.factory.settlement.Proof)
+    -> Decision needs { Authority, RefApi } {
+    let .Some(fresh) = Authority.snapshot(destination, .BeforeUpdate, .Some(base.clone())) else {
+        return unverified(.NotSent, "Proof authority unavailable")
+    }
+    if !current(fresh, destination, base) { return waiting("External base or destination changed") }
+    let action = ci.factory.settlement.decide(fresh.input)
+    if action is .None { state, reason } && state != .Settled {
+        return .Held { state, reason: reason.clone() }
+    }
+    if fresh.input.proof != .Some(proof.clone()) { return waiting("Verified proof changed") }
+    let .FastForward { from, to } = action else { return waiting("No authorized update") }
+    if from != .Some(base.clone()) || to != proof.oid { return waiting("Authorized update changed") }
+    let delivery: Delivery = if (try RefApi.update(destination, proof.oid)) is .Ok(_) {
+        .Acknowledged
+    } else { .Unacknowledged }
+    let .Ok(after) = try observe(destination, base.len()) else {
+        return unverified(delivery, "Final ref read unavailable")
+    }
+    match reconcile(base, proof.oid, after) {
+        .Settled => confirm(destination, proof, delivery),
+        .Retry => unverified(delivery, "Ref still names the previous base"),
+        .Conflict => .Diverged { delivery, actual: move after },
+    }
+}
+
+/// Coordinate one existing branch and at most one non-force write.
+/// Reconciliation always reads the remote again, including after a 200.
+/// A changed base or uncertain result requires fresh host review.
+pub fn settle(destination: Destination) -> Decision needs { Authority, RefApi } {
+    if !suitable(destination) { return waiting("Invalid settlement destination") }
+    let .Some(start) = Authority.snapshot(destination, .Start, .None) else {
+        return unverified(.NotSent, "Proof authority unavailable")
+    }
+    if start.destination != destination { return waiting("Different settlement destination") }
+    let input = start.input
+    let action = ci.factory.settlement.decide(input)
+    if action is .None { state, reason } && state != .Settled {
+        return .Held { state, reason: reason.clone() }
+    }
+    let .Some(proof) = input.proof else { return waiting("No verified safe head") }
+    let .Some(base) = input.actual else { return waiting("No existing branch to advance") }
+    if !text_part(proof.id) || !full_oid(base) || !full_oid(proof.oid) || base.len() != proof.oid.len() {
+        return waiting("Invalid proof or ref identity")
+    }
+    let .Ok(before) = try observe(destination, base.len()) else {
+        return unverified(.NotSent, "Initial ref read unavailable")
+    }
+    if before == .Some(proof.oid.clone()) { return confirm(destination, proof, .NotSent) }
+    if before != .Some(base.clone()) { return .Diverged { delivery: .NotSent, actual: move before } }
+    send_once(destination, base, proof)
+}
