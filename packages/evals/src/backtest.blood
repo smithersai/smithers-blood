@@ -1,0 +1,182 @@
+namespace smithers.evals;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EstimateUnit { Turns, Tokens, WallSeconds }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EstimateKey { pub run_id: str, pub launch_id: str, pub attempt: u64 }
+
+@derive(std.Json)
+pub struct EstimateContext { pub provider: str, pub prompt: str }
+
+@derive(std.Json)
+pub struct Strategy { pub name: str, pub unit: EstimateUnit }
+
+/// Predictors see only data that was available at launch.
+@derive(std.Json)
+pub struct ForecastInput {
+    pub context: EstimateContext,
+    pub request: std.json.Value,
+    pub strategies: Vec<Strategy>,
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct ReplayInput { pub key: EstimateKey, @std.Json(flatten) pub input: ForecastInput }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status { Completed, Failed, Stopped, Running }
+
+@derive(Copy, std.Json)
+pub struct Actuals {
+    @std.Json(omit_empty) pub turns: Option<f64> = .None,
+    @std.Json(omit_empty) pub tokens: Option<f64> = .None,
+    @std.Json(omit_empty) pub wall_seconds: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct OutcomeRecord { pub key: EstimateKey, pub status: Status, pub actuals: Actuals }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct VariantSettings {
+    pub name: str,
+    pub prompt: str,
+    pub model_id: str,
+    pub provider: str,
+    pub unit: EstimateUnit,
+    pub budget: f64,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Miss { ProviderMismatch, PredictionError, NoPrediction, InvalidPrediction }
+
+@derive(std.Json)
+pub struct PredictionFailure { pub key: str, pub code: Miss }
+
+@derive(std.Json)
+pub struct VariantReport {
+    pub variant: str,
+    pub unit: EstimateUnit,
+    pub mae: Option<f64> = .None,
+    pub eligible: u64 = 0,
+    pub missing: u64 = 0,
+    pub coverage: f64 = 0.0,
+    pub failed: u64 = 0,
+    pub censored: u64 = 0,
+    pub tp: u64 = 0,
+    pub fp: u64 = 0,
+    pub tn: u64 = 0,
+    @std.Json(rename: "fn") pub false_negatives: u64 = 0,
+    pub failures: Vec<PredictionFailure> = [],
+}
+
+@derive(std.Json)
+pub struct Backtest { pub variants: Vec<VariantReport> }
+
+@derive(Copy)
+pub struct PredictionError {}
+
+pub service Predictor {
+    fn predict(input: ForecastInput, settings: VariantSettings) -> Option<f64>
+        fails { PredictionError, EvalError, smithers.scorers.Interrupted };
+}
+
+priv fn launch_id(key: EstimateKey) -> str fails { EvalError } {
+    if key.attempt > 9007199254740991 { fail error(.InvalidSuite, "Invalid launch attempt", "launch") }
+    "[${std.json.encode(key.run_id)},${std.json.encode(key.launch_id)},${key.attempt}]"
+}
+
+priv fn observed(row: OutcomeRecord, unit: EstimateUnit) -> Option<f64> {
+    match unit {
+        .Turns => row.actuals.turns,
+        .Tokens => row.actuals.tokens,
+        .WallSeconds => row.actuals.wall_seconds,
+    }
+}
+
+priv fn forecast(input: ForecastInput, variant: VariantSettings) -> Result<f64, Miss> needs { Predictor }
+    fails { EvalError, smithers.scorers.Interrupted } {
+    if input.context.provider != variant.provider { return .Err(.ProviderMismatch) }
+    let prediction = try { Predictor.predict(input, variant)? } catch {
+        PredictionError {} => return .Err(.PredictionError),
+        _ => ?,
+    }
+    let .Some(value) = prediction else { return .Err(.NoPrediction) }
+    if !std.f64.is_finite(value) || value < 0.0 { return .Err(.InvalidPrediction) }
+    .Ok(value)
+}
+
+priv fn assess(mut row: VariantReport, key: str, actuals: Vec<OutcomeRecord>, index: Map<str, u64>,
+    prediction: Result<f64, Miss>, budget: f64, mut total: f64) fails { EvalError } {
+    let .Some(position) = index.get_view(key) else { row.censored += 1; return }
+    let outcome = actuals[position]
+    if outcome.status != .Completed { row.censored += 1; return }
+    let .Some(actual) = observed(outcome, row.unit) else { row.missing += 1; return }
+    if !std.f64.is_finite(actual) { row.missing += 1; return }
+    row.eligible += 1
+    match prediction {
+        .Err(code) => {
+            row.failed += 1
+            row.failures.push(PredictionFailure { key: key.clone(), code })
+        },
+        .Ok(value) => {
+            total += if value < actual { actual - value } else { value - actual }
+            if !std.f64.is_finite(total) { fail error(.InvalidSuite, "Forecast error sum overflowed", "launch") }
+            if value > budget {
+                if actual > budget { row.tp += 1 } else { row.fp += 1 }
+            } else if actual > budget { row.false_negatives += 1 }
+            else { row.tn += 1 }
+        },
+    }
+}
+
+/// A stopped or unrecorded launch is censored. A completed run lacking
+/// this unit is missing. Only eligible rows decide prediction coverage.
+pub fn backtest(inputs: Vec<ReplayInput>, outcomes: Vec<OutcomeRecord>, variants: Vec<VariantSettings>) -> Backtest
+    needs { Predictor } fails { EvalError, smithers.scorers.Interrupted } {
+    let identifiers = Set.new<str>()
+    let keys: Vec<str> = []
+    for item in inputs {
+        let key = launch_id(item.key)?
+        if !identifiers.insert(key.clone()) { fail error(.InvalidSuite, "Duplicate identity", "launch") }
+        keys.push(move key)
+        check_data(item.input.request, error(.InvalidSuite, "Invalid replay request", "launch"))?
+    }
+    let names = Set.new<str>()
+    for variant in variants {
+        if !names.insert(variant.name.clone()) { fail error(.InvalidSuite, "Duplicate identity", "launch") }
+        if trim(variant.name).is_empty() || !std.f64.is_finite(variant.budget) || variant.budget < 0.0 {
+            fail error(.InvalidRunOptions, "Each variant needs a name and a finite non-negative budget", "launch")
+        }
+    }
+    let index = Map.new<str, u64>()
+    for i in 0..outcomes.len() {
+        let key = launch_id(outcomes[i].key)?
+        if index.contains(key) { fail error(.InvalidSuite, "Duplicate outcome key", "launch") }
+        index.insert(move key, i)
+    }
+    if inputs.is_empty() { fail error(.InvalidSuite, "Suite must contain at least one case", "cases") }
+    if inputs.len() > max_cases { fail case_limit(inputs.len()) }
+    if variants.len() > max_cells / inputs.len() { fail error(.InvalidSuite, "Too many replay predictions", "launch") }
+    let reports: Vec<VariantReport> = []
+    for variant in variants {
+        let row = VariantReport { variant: variant.name.clone(), unit: variant.unit }
+        let total = 0.0
+        for i in 0..inputs.len() {
+            // Predict before looking up status, so stopped or missing outcomes
+            // never determine which launch data reaches the predictor.
+            let value = forecast(inputs[i].input, variant)?
+            assess(mut row, keys[i], outcomes, index, value, variant.budget, mut total)?
+        }
+        let scored = row.eligible - row.failed
+        if scored > 0 { row.mae = .Some(total / scored.to_f64()) }
+        if row.eligible > 0 { row.coverage = scored.to_f64() / row.eligible.to_f64() }
+        reports.push(move row)
+    }
+    Backtest { variants: move reports }
+}

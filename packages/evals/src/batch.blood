@@ -1,0 +1,172 @@
+namespace smithers.evals;
+
+pub struct BatchResult {
+    pub identity: str,
+    pub observation: smithers.scorers.Observation,
+    pub recorded: Option<smithers.scorers.Recorded> = .None,
+}
+
+/// Duplicate deliveries need the original ledger snapshot. A freshly
+/// evaluated score alone cannot establish what was recorded earlier.
+pub struct Batch {
+    pub results: Vec<BatchResult>,
+    pub ledger: Option<smithers.scorers.Ledger> = .None,
+}
+
+/// Only the correlated protocol is accepted. Two cases can share both
+/// scorer and step keys, making order-only attribution ambiguous.
+pub service ScoreBatch {
+    fn run(jobs: Vec<smithers.scorers.Job>, concurrency: u64) -> Batch fails { EvalError, smithers.scorers.Interrupted };
+}
+
+priv fn native_batch(jobs: Vec<smithers.scorers.Job>, concurrency: u64, stored: bool) -> Batch
+    needs { smithers.scorers.Evaluator, smithers.scorers.Redactor, smithers.scorers.ScoreStore, std.tasks.Tasks }
+    fails { EvalError, smithers.scorers.Interrupted } {
+    let outcomes = smithers.scorers.run_batch_correlated(jobs, concurrency)?
+    let results: Vec<BatchResult> = []
+    let duplicate = false
+    for item in outcomes {
+        if item.recorded == .Duplicate { duplicate = true }
+        let status: Option<smithers.scorers.Recorded> =
+            if stored || item.recorded != .Persisted { .Some(item.recorded) } else { .None }
+        results.push(BatchResult { identity: item.identity.clone(), observation: item.observation.clone(), recorded: status })
+    }
+    let batch = Batch { results: move results }
+    if duplicate {
+        let ledger = try { smithers.scorers.ScoreStore.read()? } catch {
+            _ => fail error(.ScorerUnavailable, "Could not verify a duplicate scorer observation", "runBatchCorrelated"),
+        }
+        batch.ledger = .Some(move ledger)
+    }
+    move batch
+}
+
+// Equivalent to the in-process no-op store. The caller sees no persisted
+// status and never pays ledger size or identity limits for an inline run.
+priv layer Ephemeral: smithers.scorers.ScoreStore {
+    fn record_once(_identity: str, _row: smithers.scorers.Observation) -> bool fails { smithers.scorers.ScorerError } { true }
+    fn read() -> smithers.scorers.Ledger fails { smithers.scorers.ScorerError } { smithers.scorers.empty() }
+}
+
+pub layer ScoreBatch.Inline: ScoreBatch needs { smithers.scorers.Evaluator, smithers.scorers.Redactor, std.tasks.Tasks } {
+    fn run(jobs: Vec<smithers.scorers.Job>, concurrency: u64) -> Batch fails { EvalError, smithers.scorers.Interrupted } {
+        provide { Ephemeral } {
+            native_batch(jobs, concurrency, false)?
+        }
+    }
+}
+
+pub layer ScoreBatch.Recorded: ScoreBatch
+    needs { smithers.scorers.Evaluator, smithers.scorers.Redactor, smithers.scorers.ScoreStore, std.tasks.Tasks } {
+    fn run(jobs: Vec<smithers.scorers.Job>, concurrency: u64) -> Batch fails { EvalError, smithers.scorers.Interrupted } {
+        native_batch(jobs, concurrency, true)?
+    }
+}
+
+pub layer ScoreBatch.Unavailable: ScoreBatch {
+    fn run(jobs: Vec<smithers.scorers.Job>, _concurrency: u64) -> Batch fails { EvalError, smithers.scorers.Interrupted } {
+        let results: Vec<BatchResult> = []
+        for job in jobs {
+            let row = smithers.scorers.Observation.Inconclusive { target_step_key: job.target_step_key.clone(),
+                scorer_key: job.scorer.scorer_key(), at: job.at, code: .Inconclusive,
+                reason: "Scorer execution was inconclusive: No scorer batch runner is available" }
+            results.push(BatchResult { identity: job.identity.clone(), observation: move row })
+        }
+        Batch { results: move results }
+    }
+}
+
+priv fn bounded_reason(value: str) -> str {
+    if text_length(value) <= 2048 { return value.clone() }
+    "${prefix(value, 2048)}[truncated]"
+}
+
+priv fn verified_replay(batch: Batch, result: BatchResult) -> bool {
+    let .Some(ledger) = batch.ledger else { return false }
+    let .Some(original) = ledger.observation_for(result.identity) else { return false }
+    std.json.encode(original) == std.json.encode(result.observation)
+}
+
+// Reject a whole broken protocol before attributing any returned scores.
+// The index vector always follows submission order, even for shuffled replies.
+priv fn correlate(jobs: Vec<smithers.scorers.Job>, batch: Batch) -> Vec<u64> fails { EvalError } {
+    let count = batch.results.len()
+    if count != jobs.len() {
+        fail error(.ScorerProtocol, "Correlated scorer batch returned $count results for ${jobs.len()} jobs; a batch runner must return exactly one result per job identity",
+            "runBatchCorrelated")
+    }
+    let index = Map.new<str, u64>()
+    let order: Vec<u64> = []
+    for i in 0..jobs.len() {
+        index.insert(jobs[i].identity.clone(), i)
+        order.push(count)
+    }
+    let unknown: Option<u64> = .None
+    for i in 0..count {
+        let item = batch.results[i]
+        let path = "runBatchCorrelated[$i]"
+        if item.recorded == .Some(.Failed) { fail error(.ScorerUnavailable, "Scorer observation could not be persisted", path) }
+        let identity = item.identity
+        let .Some(position) = index.get_view(identity) else { unknown = .Some(i); continue }
+        if order[position] != count {
+            fail error(.ScorerProtocol, "Correlated scorer batch returned duplicate identity '$identity' for job $position at result index $i", path)
+        }
+        if item.recorded == .Some(.Duplicate) && !verified_replay(batch, item) {
+            fail error(.ScorerUnavailable, "Duplicate observation differs from the stored evidence or cannot be verified", path)
+        }
+        order[position] = i
+    }
+    if unknown is .Some(i) {
+        let id = batch.results[i].identity
+        for j in 0..order.len() {
+            if order[j] == count {
+                let absent = jobs[j].identity
+                fail error(.ScorerProtocol, "Correlated scorer batch returned unknown identity '$id' at result index $i; job $j identity '$absent' is absent",
+                    "runBatchCorrelated[$i]")
+            }
+        }
+        fail error(.ScorerProtocol, "Unknown score identity", "runBatchCorrelated[$i]")
+    }
+    move order
+}
+
+priv fn measurement(job: smithers.scorers.Job, item: BatchResult, name: str, at: str, index: u64) -> Observation
+    fails { EvalError } {
+    let key = job.scorer.scorer_key()
+    let scorer_name = job.scorer.describe().name
+    let source = Source { case_name: name.clone(), scorer: key.clone(), scorer_name: scorer_name.clone(),
+        step_key: job.target_step_key.clone(), at: at.clone() }
+    let matching = match item.observation {
+        .Score { target_step_key, scorer_key, .. } => target_step_key == job.target_step_key && scorer_key == key,
+        .Inconclusive { target_step_key, scorer_key, .. } => target_step_key == job.target_step_key && scorer_key == key,
+    }
+    if !matching || item.observation.at() != job.at {
+        fail error(.ScorerProtocol, "Correlated scorer result differs from job $index in step key, scorer key or timestamp",
+            "runBatchCorrelated[$index]")
+    }
+    let display = label(key, scorer_name)
+    match item.observation {
+        .Inconclusive { reason, .. } => {
+            let detail = if reason.is_empty() { "Scorer $display returned an inconclusive observation with no reason" }
+                else { reason.clone() }
+            .Inconclusive { source: move source, reason: bounded_reason(detail) }
+        },
+        .Score { score, reason, meta_json, .. } => {
+            if !valid_score(score) {
+                let message = "Scorer $display returned a score outside [0, 1]: ${decimal(score)}"
+                return .Inconclusive { source: move source, reason: bounded_reason(message) }
+            }
+            if !meta_json.is_empty() {
+                let valid = try {
+                    smithers.scorers.validate_observation(item.observation)?
+                    true
+                } catch { smithers.scorers.ScorerError { .. } => false }
+                if !valid || meta_json.len() > smithers.scorers.max_metadata_bytes {
+                    return .Inconclusive { source: move source, reason: "Scorer $display returned invalid metadata" }
+                }
+            }
+            let detail: Option<str> = if reason is .Some(value) { .Some(bounded_reason(value)) } else { .None }
+            .Score { source: move source, score, reason: move detail, meta_json: meta_json.clone() }
+        },
+    }
+}

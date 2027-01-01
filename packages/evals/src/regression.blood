@@ -1,0 +1,174 @@
+namespace smithers.evals;
+
+@derive(Copy)
+pub struct Tolerances { pub absolute: f64 = 0.0, pub relative: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct Regression {
+    @std.Json(rename: "case") pub case_name: str,
+    pub scorer: str,
+    pub baseline: BaselineRecord,
+    pub actual: u64,
+    pub drop: f64,
+}
+
+@derive(std.Json)
+pub struct Nondeterminism {
+    @std.Json(rename: "case") pub case_name: str,
+    pub scorer: str,
+    pub baseline: BaselineRecord,
+    pub actual: u64,
+    pub delta: f64,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Side { Baseline, Run }
+
+@derive(std.Json)
+pub struct Missing {
+    pub side: Side,
+    @std.Json(rename: "case") pub case_name: str,
+    pub scorer: str,
+    @std.Json(rename: "scorerName", omit_empty) pub scorer_name: Option<str>,
+    @std.Json(rename: "stepKey") pub step_key: str,
+}
+
+@derive(std.Json)
+pub struct ReportData {
+    @std.Json(rename: "reportVersion") pub version: u64 = 1,
+    pub suite: str,
+    pub baseline: Baseline,
+    pub run: RunResult,
+    pub regressions: Vec<Regression> = [],
+    pub nondeterminism: Vec<Nondeterminism> = [],
+    pub missing: Vec<Missing> = [],
+}
+
+/// Only compare constructs a report. Mutating the exported wire snapshot
+/// cannot remove a finding before a gate sees it.
+pub struct Report { priv data: ReportData }
+
+pub fn Report.data(report: Report) -> ReportData { report.data.clone() }
+
+priv fn valid_tolerance(name: str, value: f64) fails { EvalError } {
+    if !std.f64.is_finite(value) || value < 0.0 {
+        fail error(.InvalidTolerance, "Regression tolerance '$name' must be finite and non-negative, got ${decimal(value)}",
+            "tolerances.$name")
+    }
+}
+
+priv fn exceeds(value: f64, tolerance: f64) -> bool {
+    if tolerance == 0.0 { return value > 0.0 }
+    let scale = if tolerance > 1.0 { tolerance } else { 1.0 }
+    value - tolerance > 1.7763568394002505e-15 * scale
+}
+
+priv struct Point { pub step: str, pub score: f64, pub position: u64 }
+priv struct Group { pub expected: Vec<Point> = [], pub actual: Vec<Point> = [] }
+
+priv fn group_index(mut index: Map<str, u64>, mut groups: Vec<Group>, name: str, scorer: str) -> u64 {
+    let pair: Vec<str> = [name.clone(), scorer.clone()]
+    let key = std.json.encode(pair)
+    if index.get_view(key) is .Some(position) { return position }
+    let position = groups.len()
+    groups.push(Group {})
+    index.insert(move key, position)
+    position
+}
+
+priv fn grouped(baseline: Baseline, run: RunResult) -> Vec<Group> {
+    let index = Map.new<str, u64>()
+    let groups: Vec<Group> = []
+    for i in 0..baseline.records.len() {
+        let row = baseline.records[i]
+        let at = group_index(mut index, mut groups, row.case_name, row.scorer)
+        groups[at].expected.push(Point { step: row.step_key.clone(), score: row.score, position: i })
+    }
+    for i in 0..run.observations.len() {
+        if run.observations[i] is .Score { source, score, .. } {
+            let at = group_index(mut index, mut groups, source.case_name, source.scorer)
+            groups[at].actual.push(Point { step: source.step_key.clone(), score, position: i })
+        }
+    }
+    move groups
+}
+
+priv fn point_order(a: Point, b: Point) -> Ordering {
+    let order = compare_text(a.step, b.step)
+    if !(order is .Equal) { return order }
+    if a.score < b.score { return .Less }
+    if a.score > b.score { return .Greater }
+    a.position.cmp(b.position)
+}
+
+priv fn compare_pair(mut report: ReportData, expected: Point, actual: Point, tolerances: Tolerances) {
+    let delta = actual.score - expected.score
+    let distance = if delta < 0.0 { -delta } else { delta }
+    let denominator = if expected.score < 1e-12 { 1e-12 } else { expected.score }
+    if !exceeds(distance, tolerances.absolute) || !exceeds(distance / denominator, tolerances.relative) { return }
+    let basis = report.baseline.records[expected.position]
+    if expected.step == actual.step {
+        report.nondeterminism.push(Nondeterminism { case_name: basis.case_name.clone(), scorer: basis.scorer.clone(),
+            baseline: basis.clone(), actual: actual.position, delta })
+    } else if delta < 0.0 {
+        report.regressions.push(Regression { case_name: basis.case_name.clone(), scorer: basis.scorer.clone(),
+            baseline: basis.clone(), actual: actual.position, drop: -delta })
+    }
+}
+
+// Sorted merge pairs equal steps first, with scores ascending inside each
+// step. The unmatched tails remain in step/score order for the second pass.
+// This keeps repeated observations distinct without quadratic pair searches.
+priv fn compare_group(mut report: ReportData, mut group: Group, tolerances: Tolerances) {
+    group.expected.sort_by { a, b => point_order(a, b) }
+    group.actual.sort_by { a, b => point_order(a, b) }
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let i = 0u64
+    let j = 0u64
+    while i < group.expected.len() && j < group.actual.len() {
+        match compare_text(group.expected[i].step, group.actual[j].step) {
+            .Equal => {
+                compare_pair(mut report, group.expected[i], group.actual[j], tolerances)
+                i += 1
+                j += 1
+            },
+            .Less => { left.push(i); i += 1 },
+            .Greater => { right.push(j); j += 1 },
+        }
+    }
+    for tail in i..group.expected.len() { left.push(tail) }
+    for tail in j..group.actual.len() { right.push(tail) }
+    let paired = std.num.min(left.len(), right.len())
+    for at in 0..paired { compare_pair(mut report, group.expected[left[at]], group.actual[right[at]], tolerances) }
+    for at in paired..left.len() {
+        let row = report.baseline.records[group.expected[left[at]].position]
+        report.missing.push(Missing { side: .Run, case_name: row.case_name.clone(), scorer: row.scorer.clone(),
+            scorer_name: row.scorer_name.clone(), step_key: row.step_key.clone() })
+    }
+    for at in paired..right.len() {
+        let source = report.run.observations[group.actual[right[at]].position].source()
+        report.missing.push(Missing { side: .Baseline, case_name: source.case_name.clone(), scorer: source.scorer.clone(),
+            scorer_name: source.scorer_name.clone(), step_key: source.step_key.clone() })
+    }
+}
+
+pub fn compare(baseline: Baseline, result: RunResult, tolerances: Tolerances = Tolerances {}) -> Report fails { EvalError } {
+    valid_tolerance("absolute", tolerances.absolute)?
+    valid_tolerance("relative", tolerances.relative)?
+    if baseline.suite != result.suite {
+        fail error(.InvalidBaseline, "Baseline belongs to suite '${baseline.suite}', but the run is suite '${result.suite}'", "baseline.suite")
+    }
+    for row in baseline.records {
+        if row.suite != result.suite {
+            fail error(.InvalidBaseline, "Baseline holds records for suite '${row.suite}', but the run is suite '${result.suite}'", "baseline.records")
+        }
+    }
+    check_baseline(baseline)?
+    validate_evidence(result)?
+    let report = ReportData { suite: result.suite.clone(), baseline: baseline.clone(), run: result.clone() }
+    let groups = grouped(baseline, result)
+    for group in mut groups { compare_group(mut report, mut group, tolerances) }
+    Report { data: move report }
+}

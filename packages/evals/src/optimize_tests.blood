@@ -1,0 +1,120 @@
+namespace smithers.evals;
+
+priv layer Guess: PromptExecutor {
+    fn evaluate(prompt: str, item: Case, trial: u64) -> Executed fails { EvalError, smithers.scorers.Interrupted } {
+        if prompt == "interrupted" { fail smithers.scorers.Interrupted {} }
+        if prompt == "partial" && item.name == "b" { fail error(.Executor, "case failed") }
+        let correct = prompt == "yes" || (prompt != "no" && item.name == "a")
+        let output: std.json.Value = .Str { value: if correct { "default" } else { "different" } }
+        return Executed { target_id: 7,
+            execution: Execution { output: move output, target: Target { name: "target" },
+                step_key: item.name.clone(), latency_ms: trial.to_f64() } }
+    }
+}
+
+priv layer Sequence(move proposals: Vec<str>): Proposer {
+    fn propose(best: CandidateAttempt, current: CandidateAttempt, history: Vec<CandidateAttempt>) -> str
+        fails { EvalError, smithers.scorers.Interrupted } {
+        if history.len() != current.iteration || current.score > best.score || current.run.observations.len() != 2 {
+            fail error(.Executor, "Invalid proposal context")
+        }
+        if current.iteration > proposals.len() { fail error(.Executor, "No proposed candidate") }
+        proposals[current.iteration - 1].clone()
+    }
+}
+
+priv fn optimization(prompt: str, budget: u64, target: Option<f64> = .None) -> OptimizeOptions {
+    OptimizeOptions { initial_prompt: prompt.clone(), max_iterations: budget, target_score: target, run_id_prefix: "try", at: at }
+}
+
+test "optimization stops on equality or zero target and never proposes after the last run" {
+    let suite = make(suite_options([exact_binding()?]), [item("a"), item("b")])?
+    provide { std.tasks.PoolTasks, Guess, Sequence(["half"]), smithers.scorers.Redactor.Conservative,
+        smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let done = optimize(suite, optimization("no", 4, .Some(0.5)))?
+        assert done.tag == .Converged && done.history.len() == 2
+        assert done.best_prompt == "half" && done.best_score == 0.5 && done.best_run.run_id == "try-2"
+        assert done.history[0].score == 0.0 && done.history[0].run.run_id == "try-1"
+        let zero = optimize(suite, optimization("no", 4, .Some(0.0)))?
+        assert zero.tag == .Converged && zero.history.len() == 1
+    }
+}
+
+test "exhaustion retains the earliest tie, respects strict target policy and does not hide partial execution faults" {
+    let suite = make(suite_options([exact_binding()?]), [item("a"), item("b")])?
+    provide { std.tasks.PoolTasks, Guess, Sequence(["no", "tie"]), smithers.scorers.Redactor.Conservative,
+        smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let opts = optimization("half", 3)
+        let done = optimize(suite, opts)?
+        assert done.tag == .Exhausted && done.history.len() == 3 && done.best_prompt == "half" && done.best_run.run_id == "try-1"
+        opts.on_max_reached = .Fail
+        let invalid = try { let _ = optimize(suite, opts)?; false } catch {
+            EvalError { code, .. } => code == .InvalidRunOptions,
+            _ => ?,
+        }
+        assert invalid
+        opts.target_score = .Some(1.0)
+        let failed = try { let _ = optimize(suite, opts)?; false } catch {
+            EvalError { code, .. } => code == .TargetNotReached,
+            _ => ?,
+        }
+        assert failed
+        let partial = try { let _ = optimize(suite, optimization("partial", 2, .Some(1.0)))?; false } catch {
+            EvalError { code, message, .. } => code == .Executor && message.contains("case failed"),
+            _ => ?,
+        }
+        assert partial
+    }
+}
+
+test "no-score candidates, proposal failures and cancellation propagate through distinct channels" {
+    let suite = make(suite_options([exact_binding()?]), [item("a"), item("b")])?
+    provide { std.tasks.PoolTasks, Guess, Sequence([]), smithers.scorers.Redactor.Conservative,
+        smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let unbound = make(suite_options([]), [item("a")])?
+        let empty = try { let _ = optimize(unbound, optimization("yes", 2))?; false } catch {
+            EvalError { code, .. } => code == .NoScores,
+            _ => ?,
+        }
+        assert empty
+        let failed = try { let _ = optimize(suite, optimization("no", 2))?; false } catch {
+            EvalError { code, message, .. } => code == .Executor && message == "No proposed candidate",
+            _ => ?,
+        }
+        assert failed
+        let interrupted = try { let _ = optimize(suite, optimization("interrupted", 2))?; false } catch {
+            smithers.scorers.Interrupted {} => true,
+            _ => ?,
+        }
+        assert interrupted
+    }
+}
+
+priv fn optimize_snapshot(done: Optimization) -> std.json.Value fails { std.json.Bad } {
+    let rows = "[${std.json.encode(done.tag)},${std.json.encode(done.best_prompt)},${decimal(done.best_score)},${std.json.encode(done.best_run.run_id)},["
+    for step in done.history {
+        if step.iteration > 1 { rows.push(",") }
+        rows.push("[${step.iteration},${std.json.encode(step.prompt)},${decimal(step.score)},${std.json.encode(step.run.run_id)}]")
+    }
+    rows.push("]]")
+    std.json.Value.parse(rows)?
+}
+
+test "Smithers Optimize matches selected prompts, run identities and scored attempts across four budgets" {
+    let suite = make(suite_options([exact_binding()?]), [item("a"), item("b")])?
+    let rows: Vec<std.json.Value> = []
+    provide { std.tasks.PoolTasks, Guess, smithers.scorers.Redactor.Conservative,
+        smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        provide { Sequence(["half", "yes"]) } {
+            rows.push(optimize_snapshot(optimize(suite, optimization("no", 4, .Some(0.5)))?)?)
+            rows.push(optimize_snapshot(optimize(suite, optimization("no", 4, .Some(0.0)))?)?)
+        }
+        provide { Sequence(["no", "tie"]) } {
+            rows.push(optimize_snapshot(optimize(suite, optimization("half", 3))?)?)
+        }
+        provide { Sequence(["half", "yes"]) } {
+            rows.push(optimize_snapshot(optimize(suite, optimization("no", 3, .Some(1.0)))?)?)
+        }
+    }
+    assert fingerprint(rows) == "274526307fc075d89c7c187f3630bfe589d40ef9988c4b854dc4056d6d609478"
+}

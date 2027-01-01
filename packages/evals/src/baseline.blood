@@ -1,0 +1,178 @@
+namespace smithers.evals;
+
+pub const max_baseline_length: u64 = 16777216;
+
+@derive(std.Json)
+pub struct BaselineRecord {
+    pub suite: str,
+    @std.Json(rename: "case") pub case_name: str,
+    pub scorer: str,
+    @std.Json(rename: "scorerName", omit_empty) pub scorer_name: Option<str> = .None,
+    @std.Json(rename: "stepKey") pub step_key: str,
+    pub score: f64,
+}
+
+@derive(std.Json)
+pub struct Baseline { pub version: u64 = 1, pub suite: str, pub records: Vec<BaselineRecord> }
+
+priv fn check_field(text: str, name: str, location: str) fails { EvalError } {
+    if control_code(text) is .Some(code) {
+        fail error(.InvalidBaseline, "Baseline record field '$name' must not contain the control character $code", "$location.$name")
+    }
+}
+
+priv fn check_baseline(value: Baseline) fails { EvalError } {
+    if value.version != 1 {
+        fail error(.InvalidBaseline, "Baseline version must be 1, got ${value.version}", "version")
+    }
+    if control_code(value.suite) is .Some(code) {
+        fail error(.InvalidBaseline, "Baseline field 'suite' must not contain the control character $code", "suite")
+    }
+    let length = 36u64 + text_length(std.json.encode(value.suite))
+    if length > max_baseline_length { fail error(.InvalidBaseline, "Baseline suite exceeds the size limit", "suite") }
+    for i in 0..value.records.len() {
+        let row = value.records[i]
+        let location = "records[$i]"
+        check_field(row.suite, "suite", location)?
+        check_field(row.case_name, "case", location)?
+        check_field(row.scorer, "scorer", location)?
+        check_field(row.step_key, "stepKey", location)?
+        if !valid_score(row.score) {
+            let score = decimal(row.score)
+            fail error(.InvalidBaseline, "Baseline record field 'score' must be a finite number in [0, 1], got $score", "$location.score")
+        }
+        if row.scorer_name is .Some(name) { check_field(name, "scorerName", location)? }
+        length += text_length(record_json(row))
+        if i > 0 { length += 1 }
+        if length > max_baseline_length {
+            fail error(.InvalidBaseline, "Baseline must write at most 16777216 characters, got $length", "records")
+        }
+    }
+}
+
+pub fn make_baseline(suite: str, records: Vec<BaselineRecord>) -> Baseline fails { EvalError } {
+    let baseline = Baseline { suite: suite.clone(), records: records.clone() }
+    check_baseline(baseline)?
+    move baseline
+}
+
+pub fn from_run(result: RunResult) -> Baseline fails { EvalError } {
+    validate_evidence(result)?
+    let records: Vec<BaselineRecord> = []
+    for row in result.observations {
+        if row is .Score { source, score, .. } {
+            records.push(BaselineRecord { suite: result.suite.clone(), case_name: source.case_name.clone(),
+                scorer: source.scorer.clone(), scorer_name: source.scorer_name.clone(), step_key: source.step_key.clone(), score })
+        }
+    }
+    let baseline = Baseline { suite: result.suite.clone(), records: move records }
+    check_baseline(baseline)?
+    move baseline
+}
+
+priv fn record_field(item: std.json.Value, field: str, path: str) -> str fails { EvalError } {
+    if item.get_view(field) is .Some(value) && value.as_str() is .Some(text) { return text.clone() }
+    fail error(.InvalidBaseline, "Baseline record field '$field' must be a string", "$path.$field")
+}
+
+priv fn read_record(item: std.json.Value, i: u64) -> BaselineRecord fails { EvalError } {
+    let path = "records[$i]"
+    if !item.is_object() { fail error(.InvalidBaseline, "Baseline record must be an object", path) }
+    let suite = record_field(item, "suite", path)?
+    let name = record_field(item, "case", path)?
+    let scorer = record_field(item, "scorer", path)?
+    let step = record_field(item, "stepKey", path)?
+    let .Some(number) = item.get_view("score") else {
+        fail error(.InvalidBaseline, "Missing baseline score", "$path.score")
+    }
+    let .Some(score) = number.as_f64() else {
+        let detail = if number.is_null() { "null" } else { "non-number" }
+        fail error(.InvalidBaseline, "Baseline record field 'score' must be a finite number in [0, 1], got $detail", "$path.score")
+    }
+    let display: Option<str> = if item.get_view("scorerName").is_some() {
+        .Some(record_field(item, "scorerName", path)?)
+    } else { .None }
+    BaselineRecord { suite: move suite, case_name: move name, scorer: move scorer, step_key: move step,
+        scorer_name: move display, score: if score == 0.0 { 0.0 } else { score } }
+}
+
+/// Legacy version-one artifacts may omit the suite only when every record
+/// uniquely identifies the same suite. Null is not an omitted string.
+pub fn load(text: str) -> Baseline fails { EvalError } {
+    let length = text_length(text)
+    if length > max_baseline_length {
+        fail error(.InvalidBaseline, "Baseline must be at most 16777216 characters, got $length", "text")
+    }
+    let doc = strict_doc(text, error(.InvalidBaseline, "Baseline is not valid JSON"))?
+    let source = try { doc.decode<std.json.Value>()? } catch { _ => fail error(.InvalidBaseline, "Invalid baseline") }
+    if !source.is_object() { fail error(.InvalidBaseline, "Baseline must be an object") }
+    let .Some(version) = source.get_view("version") else {
+        fail error(.InvalidBaseline, "Baseline version must be 1, got undefined", "version")
+    }
+    if version.as_f64() != .Some(1.0) { fail error(.InvalidBaseline, "Baseline version must be 1", "version") }
+    if source.get_view("suite") is .Some(name) && name.as_str().is_none() {
+        fail error(.InvalidBaseline, "Baseline field 'suite' must be a string", "suite")
+    }
+    let .Some(.List(values)) = source.get_view("records") else {
+        fail error(.InvalidBaseline, "Baseline records must be an array", "records")
+    }
+    let records: Vec<BaselineRecord> = []
+    for i in 0..values.len() { records.push(read_record(values[i], i)?) }
+    let suite = if source.get_view("suite") is .Some(name) { (name.as_str() ?? "").clone() } else {
+        if records.is_empty() {
+            fail error(.InvalidBaseline, "Cannot infer baseline suite: legacy artifact has no records", "suite")
+        }
+        let first = records[0].suite
+        for row in records {
+            if row.suite != first { fail error(.InvalidBaseline, "Cannot infer baseline suite: legacy records name multiple suites", "suite") }
+        }
+        first.clone()
+    }
+    let baseline = Baseline { suite: move suite, records: move records }
+    check_baseline(baseline)?
+    move baseline
+}
+
+priv struct SortKey { pub key: str, pub index: u64 }
+
+priv fn compare_records(a: BaselineRecord, b: BaselineRecord) -> Ordering {
+    if a.score < b.score { return .Less }
+    if b.score < a.score { return .Greater }
+    let text = compare_text(a.scorer_name ?? "", b.scorer_name ?? "")
+    if !(text is .Equal) { return text }
+    if a.scorer_name.is_some() == b.scorer_name.is_some() { .Equal }
+    else if a.scorer_name.is_some() { .Greater } else { .Less }
+}
+
+// All record keys are known strings. Emit them directly in canonical order
+// and charge the same UTF-16 length for validation and for the on-disk artifact.
+priv fn record_json(row: BaselineRecord) -> str {
+    let name = std.json.encode(row.case_name)
+    let scorer = std.json.encode(row.scorer)
+    let score = decimal(row.score)
+    let out = "{\"case\":$name,\"score\":$score,\"scorer\":$scorer"
+    if row.scorer_name is .Some(display) { out.push(",\"scorerName\":${std.json.encode(display)}") }
+    out.push(",\"stepKey\":${std.json.encode(row.step_key)},\"suite\":${std.json.encode(row.suite)}}")
+    move out
+}
+
+pub fn write(value: Baseline) -> str fails { EvalError } {
+    check_baseline(value)?
+    let order: Vec<SortKey> = []
+    for i in 0..value.records.len() {
+        let row = value.records[i]
+        let parts: Vec<str> = [row.suite.clone(), row.case_name.clone(), row.scorer.clone(), row.step_key.clone()]
+        order.push(SortKey { key: std.json.encode(parts), index: i })
+    }
+    order.sort_by { a, b =>
+        let order = compare_text(a.key, b.key)
+        if order is .Equal { compare_records(value.records[a.index], value.records[b.index]) } else { order }
+    }
+    let out = "{\"records\":["
+    for i in 0..order.len() {
+        if i > 0 { out.push(",") }
+        out.push(record_json(value.records[order[i].index]))
+    }
+    out.push("],\"suite\":${std.json.encode(value.suite)},\"version\":1}\n")
+    move out
+}

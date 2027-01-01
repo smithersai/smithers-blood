@@ -1,0 +1,96 @@
+namespace smithers.evals;
+
+priv fn input_for(attempt: u64) -> ReplayInput {
+    let key = EstimateKey { run_id: "r:π", launch_id: "x:y", attempt }
+    let context = EstimateContext { provider: if attempt == 7 { "offline" } else { "local" }, prompt: "fixed" }
+    ReplayInput { key: move key, input: ForecastInput { context: move context, request: .Str { value: "$attempt" }, strategies: [], version: "1" } }
+}
+
+priv fn setting(unit: EstimateUnit) -> VariantSettings {
+    let name = match unit { .Turns => "turns", .Tokens => "tokens", .WallSeconds => "wall_seconds" }
+    VariantSettings { name: move name, prompt: "fixed", model_id: "fixture", provider: "local", unit, budget: 5.0 }
+}
+
+priv layer ReplayFixture: Predictor {
+    fn predict(input: ForecastInput, settings: VariantSettings) -> Option<f64>
+        fails { PredictionError, EvalError, smithers.scorers.Interrupted } {
+        if input.context.provider != settings.provider || std.json.encode(input).contains("\"key\"") {
+            fail error(.Executor, "Unexpected forecast input")
+        }
+        match input.request.as_str() ?? "" {
+            "0" => .Some(8.0), "1" => .Some(9.0), "2" => .Some(5.0), "3" => .Some(2.0),
+            "4" => fail PredictionError {}, "5" => .None, "6" => .Some(-1.0), "8" => .Some(3.0),
+            "13" => fail smithers.scorers.Interrupted {},
+            "14" => fail error(.Executor, "Host unavailable"),
+            _ => .Some(0.0),
+        }
+    }
+}
+
+test "Smithers estimate replay agrees across three units including coverage denominators, failure keys and budget ties" {
+    let sources: Vec<ReplayInput> = []
+    for i in 0..13 { sources.push(input_for(i)) }
+    let actuals: Vec<f64> = [7.0, 4.0, 5.0, 9.0, 1.0, 1.0, 1.0, 1.0]
+    let outcomes: Vec<OutcomeRecord> = []
+    for offset in 0..12 {
+        let i = 11 - offset
+        let status: Status = match i { 11 => .Stopped, 10 => .Running, 9 => .Failed, _ => .Completed }
+        let values = if i == 8 { Actuals { tokens: .Some(3.0) } } else if i < 8 { Actuals { turns: .Some(actuals[i]) } } else { Actuals {} }
+        outcomes.push(OutcomeRecord { key: sources[i].key.clone(), status, actuals: move values })
+    }
+    let variants: Vec<VariantSettings> = [setting(.Turns), setting(.Tokens), setting(.WallSeconds)]
+    let table = provide { ReplayFixture } { backtest(sources, outcomes, variants)? }
+    let row = table.variants[0]
+    assert row.eligible == 8 && row.missing == 1 && row.censored == 4 && row.failed == 4
+    assert row.mae == .Some(3.25) && row.coverage == 0.5
+    assert row.tp == 1 && row.fp == 1 && row.tn == 1 && row.false_negatives == 1
+    assert row.failures[0].code == .PredictionError && row.failures[1].code == .NoPrediction
+    assert row.failures[2].code == .InvalidPrediction && row.failures[3].code == .ProviderMismatch
+    assert row.failures[3].key == "[\"r:π\",\"x:y\",7]"
+    assert table.variants[1].eligible == 1 && table.variants[1].coverage == 1.0
+    assert table.variants[2].eligible == 0 && table.variants[2].mae.is_none()
+    let rows: Vec<str> = []
+    for value in table.variants {
+        let text = smithers.canonical.encode(std.json.Value.parse(std.json.encode(value))?)?
+        text.push("\n")
+        rows.push(move text)
+    }
+    assert fingerprint(rows) == "78e0c6eab8260c1940ebcb6f550869435c9243076b993ef1497dd9478ada3100"
+}
+
+test "ambiguous launch, variant and outcome keys fail validation before prediction, even for stopped rows" {
+    provide { ReplayFixture } {
+        let row = input_for(13)
+        let stopped = OutcomeRecord { key: row.key.clone(), status: .Stopped, actuals: Actuals {} }
+        let bad_inputs = try { let _ = backtest([row.clone(), row.clone()], [], [setting(.Turns)])?; false } catch {
+            EvalError { code, .. } => code == .InvalidSuite,
+            _ => ?,
+        }
+        assert bad_inputs
+        let bad_outcomes = try { let _ = backtest([row.clone()], [stopped.clone(), stopped.clone()], [setting(.Turns)])?; false } catch {
+            EvalError { code, .. } => code == .InvalidSuite,
+            _ => ?,
+        }
+        assert bad_outcomes
+        let bad_variants = try { let _ = backtest([row.clone()], [], [setting(.Turns), setting(.Turns)])?; false } catch {
+            EvalError { code, .. } => code == .InvalidSuite,
+            _ => ?,
+        }
+        assert bad_variants
+    }
+}
+
+test "cancellation and executor failure remain fatal even when a launch lacks an outcome" {
+    provide { ReplayFixture } {
+        let cancelled = try { let _ = backtest([input_for(13)], [], [setting(.Turns)])?; false } catch {
+            smithers.scorers.Interrupted {} => true,
+            _ => ?,
+        }
+        assert cancelled
+        let failed = try { let _ = backtest([input_for(14)], [], [setting(.Turns)])?; false } catch {
+            EvalError { code, .. } => code == .Executor,
+            _ => ?,
+        }
+        assert failed
+    }
+}

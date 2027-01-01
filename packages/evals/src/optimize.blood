@@ -1,0 +1,117 @@
+namespace smithers.evals;
+
+@derive(std.Json)
+pub struct CandidateAttempt {
+    pub iteration: u64,
+    pub prompt: str,
+    pub score: f64,
+    pub run: RunResult,
+}
+
+@derive(Copy, Eq)
+pub enum OnMaxReached { ReturnBest, Fail }
+
+pub struct OptimizeOptions {
+    pub initial_prompt: str,
+    pub max_iterations: u64,
+    pub target_score: Option<f64> = .None,
+    pub on_max_reached: OnMaxReached = .ReturnBest,
+    pub run_id_prefix: str,
+    pub at: str,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Stop { Converged, Exhausted }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Optimization {
+    @std.Json(rename: "_tag") pub tag: Stop,
+    pub best_prompt: str,
+    pub best_score: f64,
+    pub best_run: RunResult,
+    pub history: Vec<CandidateAttempt>,
+}
+
+/// Execution and proposal are separate authorities. Neither implies a model,
+/// process or network capability.
+pub shareable service PromptExecutor {
+    fn evaluate(prompt: str, item: Case, trial: u64) -> Executed fails { EvalError, smithers.scorers.Interrupted };
+}
+
+pub service Proposer {
+    fn propose(best: CandidateAttempt, current: CandidateAttempt, history: Vec<CandidateAttempt>) -> str
+        fails { EvalError, smithers.scorers.Interrupted };
+}
+
+priv layer Candidate(move prompt: str): CaseExecutor needs { PromptExecutor } {
+    fn run(item: Case, trial: u64) -> Executed fails { EvalError, smithers.scorers.Interrupted } {
+        PromptExecutor.evaluate(prompt, item, trial)?
+    }
+}
+
+pub fn mean_score(result: RunResult) -> Option<f64> {
+    let sum = 0.0
+    let count = 0u64
+    for row in result.observations {
+        if row is .Score { score, .. } { sum += score; count += 1 }
+    }
+    if count == 0 { .None } else { .Some(sum / count.to_f64()) }
+}
+
+priv fn check_optimization(options: OptimizeOptions) fails { EvalError } {
+    if options.max_iterations == 0 || options.max_iterations > 9007199254740991 {
+        fail error(.InvalidRunOptions, "maxIterations must be a positive safe integer", "options.maxIterations")
+    }
+    if options.target_score is .Some(limit) && !valid_score(limit) {
+        fail error(.InvalidRunOptions, "targetScore must be finite and between 0 and 1", "options.targetScore")
+    }
+    if options.on_max_reached == .Fail && options.target_score.is_none() {
+        fail error(.InvalidRunOptions, "onMaxReached 'fail' requires a targetScore", "options.onMaxReached")
+    }
+    if trim(options.initial_prompt).is_empty() {
+        fail error(.InvalidRunOptions, "initialPrompt must be non-empty", "options.initialPrompt")
+    }
+    if trim(options.run_id_prefix).is_empty() {
+        fail error(.InvalidRunOptions, "runIdPrefix must be non-empty", "options.runIdPrefix")
+    }
+}
+
+/// Maximize the mean of measured scores. Keep the first tie. Convergence
+/// does not replace a release gate over the complete best run.
+pub fn optimize(suite: Suite, options: OptimizeOptions) -> Optimization
+    needs { PromptExecutor, Proposer, ScoreBatch, std.tasks.Tasks }
+    fails { EvalError, smithers.scorers.Interrupted } {
+    check_optimization(options)?
+    let history: Vec<CandidateAttempt> = []
+    let prompt = options.initial_prompt.clone()
+    let best = 0u64
+    let bytes = 0u64
+    let iteration = 1u64
+    loop {
+        reserve(mut bytes, prompt.len())?
+        let config = RunOptions { run_id: "${options.run_id_prefix}-$iteration", at: options.at.clone() }
+        let result = provide { Candidate(prompt.clone()) } { run(suite, config)? }
+        let .Some(score) = mean_score(result) else {
+            fail error(.NoScores, "Iteration $iteration produced no scored observations")
+        }
+        for item in result.cases { if item.error is .Some(fault) { fail fault.clone() } }
+        reserve(mut bytes, std.json.encode(result).len())?
+        let current = history.len()
+        history.push(CandidateAttempt { iteration, prompt: prompt.clone(), score, run: move result })
+        if score > history[best].score { best = current }
+        let converged = options.target_score is .Some(target) && score >= target
+        if converged || iteration == options.max_iterations {
+            let winner = history[best]
+            if !converged && options.on_max_reached == .Fail && options.target_score is .Some(goal) {
+                let actual = decimal(winner.score)
+                let expected = decimal(goal)
+                fail error(.TargetNotReached, "Best score $actual fell short of targetScore $expected after $iteration iterations")
+            }
+            return Optimization { tag: if converged { .Converged } else { .Exhausted },
+                best_prompt: winner.prompt.clone(), best_score: winner.score, best_run: winner.run.clone(), history: move history }
+        }
+        prompt = Proposer.propose(history[best], history[current], history)?
+        iteration += 1
+    }
+}

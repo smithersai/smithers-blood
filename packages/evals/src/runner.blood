@@ -1,0 +1,215 @@
+namespace smithers.evals;
+
+priv const max_run_bytes: u64 = 33554432;
+priv const max_cells: u64 = 100000;
+
+priv struct Attempt {
+    pub executed: Option<Executed> = .None,
+    pub error: Option<EvalError> = .None,
+    pub observations: Vec<Observation> = [],
+    pub matched: bool = false,
+}
+
+priv struct Accumulator {
+    pub result: CaseResult,
+    pub rows: Vec<Observation> = [],
+    pub outcomes: Vec<bool> = [],
+}
+
+priv fn check_execution(done: Executed, path: str) fails { EvalError } {
+    let execution = done.execution
+    if execution.step_key.is_empty() { fail error(.Executor, "executor returned an empty stepKey", "$path.stepKey") }
+    if control_code(execution.step_key) is .Some(code) {
+        fail error(.Executor, "executor returned a stepKey containing the control character $code", "$path.stepKey")
+    }
+    if !std.f64.is_finite(execution.latency_ms) || execution.latency_ms < 0.0 {
+        let ms = decimal(execution.latency_ms)
+        fail error(.Executor, "executor returned a latencyMs that is not a finite non-negative number ($ms)", "$path.latencyMs")
+    }
+    check_data(execution.output, error(.Executor, "executor returned an invalid JSON output", "$path.output"))?
+}
+
+priv fn run_case(item: Case, trial: u64) -> Attempt needs { CaseExecutor } fails { smithers.scorers.Interrupted } {
+    let name = item.name
+    let default_path = "cases['$name']"
+    try {
+        let done = CaseExecutor.run(item, trial)?
+        check_execution(done, default_path)?
+        Attempt { executed: .Some(move done) }
+    } catch {
+        EvalError { code, message, path, .. } => {
+            let failure = error(code, "Target failed for case '$name': $message", path ?? default_path)
+            Attempt { error: .Some(move failure) }
+        },
+        _ => ?,
+    }
+}
+
+priv fn reserve(mut used: u64, count: u64) fails { EvalError } {
+    if count > max_run_bytes - used {
+        fail error(.InvalidRunOptions, "Evaluation exceeds the native 32 MiB evidence budget", "options")
+    }
+    used += count
+}
+
+priv fn execute_trial(suite: Suite, trial: u64) -> Vec<Attempt> needs { CaseExecutor, std.tasks.Tasks }
+    fails { EvalError, smithers.scorers.Interrupted } {
+    let width = std.num.min(suite.options.concurrency, 64u64)
+    let batch: Vec<Attempt> = []
+    let offset = 0u64
+    let used = 0u64
+    while offset < suite.cases.len() {
+        let size = std.num.min(width, suite.cases.len() - offset)
+        let wave = std.tasks.for_n_bounded<Result<Attempt, smithers.scorers.Interrupted>>(size, width) { i =>
+            try run_case(suite.cases[offset + i], trial)
+        }
+        for entry in move wave {
+            let attempt = entry?
+            if attempt.executed is .Some(value) { reserve(mut used, std.json.encode(value.execution).len())? }
+            if attempt.error is .Some(fault) { reserve(mut used, std.json.encode(fault).len())? }
+            batch.push(move attempt)
+        }
+        offset += size
+    }
+    move batch
+}
+
+priv struct TrialContext {
+    pub run_id: str,
+    pub at: str,
+    pub millis: u64,
+    pub sample_id: str,
+}
+
+priv fn make_job(suite: Suite, item: Case, execution: Execution, binding_index: u64,
+    context: TrialContext, index: u64) -> Option<smithers.scorers.Job> fails { EvalError } {
+    let binding = suite.options.bindings[binding_index].binding
+    let key = binding.scorer.scorer_key()
+    let selected = try { smithers.scorers.decide(binding.sampling, execution.step_key, key)? } catch {
+        _ => {
+            let name = label(key, binding.scorer.describe().name)
+            fail error(.InvalidSuite, "Invalid sampling policy for scorer $name", "bindings[$binding_index].sampling")
+        },
+    }
+    if !selected { return .None }
+    let parts: Vec<str> = [suite.options.name.clone(), context.run_id.clone(), context.sample_id.clone(),
+        item.name.clone(), execution.step_key.clone(), key.clone(), "$index"]
+    let truth = if item.expected.is_some() { item.expected.clone() } else { binding.ground_truth.clone() }
+    let input = smithers.scorers.Input { input: item.input.clone(), output: execution.output.clone(),
+        ground_truth: move truth, context: binding.context.clone(), latency_ms: .Some(execution.latency_ms) }
+    .Some(smithers.scorers.Job { identity: std.json.encode(parts), target_step_key: execution.step_key.clone(),
+        scorer: binding.scorer.clone(), input: move input, at: context.millis })
+}
+
+priv fn score_trial(suite: Suite, mut attempts: Vec<Attempt>, context: TrialContext)
+    needs { ScoreBatch } fails { EvalError, smithers.scorers.Interrupted } {
+    let jobs: Vec<smithers.scorers.Job> = []
+    let owners: Vec<u64> = []
+    let used = 0u64
+    for i in 0..attempts.len() {
+        let .Some(done) = attempts[i].executed else { continue }
+        let matched = false
+        for j in 0..suite.options.bindings.len() {
+            let entry = suite.options.bindings[j]
+            if entry.target_id != done.target_id || entry.binding.applies_to != done.execution.target.name { continue }
+            matched = true
+            let selected = make_job(suite, suite.cases[i], done.execution, j, context, jobs.len())?
+            if selected is .Some(job) {
+                reserve(mut used, job.identity.len() + std.json.encode(job.input).len())?
+                jobs.push(job.clone())
+                owners.push(i)
+            }
+        }
+        attempts[i].matched = matched
+    }
+    if jobs.is_empty() { return }
+    let batch = ScoreBatch.run(jobs, suite.options.concurrency)?
+    let order = correlate(jobs, batch)?
+    for i in 0..jobs.len() {
+        let owner = owners[i]
+        let row = measurement(jobs[i], batch.results[order[i]], suite.cases[owner].name, context.at, i)?
+        attempts[owner].observations.push(move row)
+    }
+}
+
+priv fn collect(mut state: Accumulator, item: Attempt, trial: u64, mut bytes: u64) fails { EvalError } {
+    if trial == 0 && item.executed is .Some(value) {
+        reserve(mut bytes, std.json.encode(value.execution).len())?
+        state.result.execution = .Some(value.execution.clone())
+    }
+    if item.error.is_some() {
+        if state.result.error.is_none() {
+            reserve(mut bytes, std.json.encode(item.error).len())?
+            state.result.error = item.error.clone()
+        }
+        state.outcomes.push(false)
+        return
+    }
+    if item.observations.is_empty() {
+        if !item.matched {
+            state.result.ungraded = .Some(.Unbound)
+            state.outcomes.push(false)
+        }
+        // Deliberately sampled out is neither a pass nor a failed trial.
+        return
+    }
+    let passed = true
+    for row in item.observations {
+        reserve(mut bytes, std.json.encode(row).len())?
+        if !(row is .Score { score, .. } && score == 1.0) { passed = false }
+        state.rows.push(row.clone())
+    }
+    state.outcomes.push(passed)
+}
+
+priv fn finish(suite: Suite, options: RunOptions, move states: Vec<Accumulator>) -> RunResult fails { EvalError } {
+    let cases: Vec<CaseResult> = []
+    let rows: Vec<Observation> = []
+    let trials: Vec<CaseTrials> = []
+    for state in move states {
+        let result = state.result.clone()
+        if state.outcomes.is_empty() { result.ungraded = .Some(.SampledOut) }
+        else {
+            result.trials = .Some(summarize(state.outcomes, std.num.min(options.k, state.outcomes.len()))?)
+            trials.push(CaseTrials { name: result.case_name.clone(), outcomes: state.outcomes.clone() })
+        }
+        for row in state.rows {
+            result.observations.push(rows.len())
+            rows.push(row.clone())
+        }
+        cases.push(move result)
+    }
+    RunResult { run_id: options.run_id.clone(), suite: suite.options.name.clone(), cases: move cases,
+        observations: move rows, trials: .Some(aggregate(trials, options.k)?), k: .Some(options.k) }
+}
+
+/// Trials are sequential. Each trial joins all target results before
+/// scoring, and case order determines every job ordinal and report row.
+pub fn run(suite: Suite, options: RunOptions) -> RunResult needs { CaseExecutor, ScoreBatch, std.tasks.Tasks }
+    fails { EvalError, smithers.scorers.Interrupted } {
+    if trim(options.run_id).is_empty() {
+        fail error(.InvalidRunOptions, "Deterministic runs require a non-empty runId", "options.runId")
+    }
+    let millis = timestamp(options.at)?
+    let n = options.trials ?? suite.options.trials
+    let bad_trials = n == 0 || n > max_trials
+    if bad_trials || options.k < 1 || options.k > n {
+        fail error(.InvalidTrials, "trials must be an integer from 1 to 1000 and k must be an integer from 1 to trials",
+            if bad_trials { "options.trials" } else { "options.k" })
+    }
+    if std.num.max(1u64, suite.options.bindings.len()) > max_cells / n / suite.cases.len() {
+        fail error(.InvalidRunOptions, "Evaluation exceeds 100000 case, trial and binding combinations", "options")
+    }
+    let states: Vec<Accumulator> = []
+    for item in suite.cases { states.push(Accumulator { result: CaseResult { case_name: item.name.clone() } }) }
+    let bytes = 0u64
+    for trial in 0..n {
+        let attempts = execute_trial(suite, trial)?
+        let parts: Vec<str> = [options.sample_id.clone(), "$trial"]
+        let sample_id = if n == 1 { options.sample_id.clone() } else { std.json.encode(parts) }
+        let context = TrialContext { run_id: options.run_id.clone(), at: options.at.clone(), millis, sample_id: move sample_id }
+        score_trial(suite, mut attempts, context)?
+        for i in 0..attempts.len() { collect(mut states[i], attempts[i], trial, mut bytes)? }
+    }
+    finish(suite, options, move states)?
+}

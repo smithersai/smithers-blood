@@ -1,0 +1,123 @@
+namespace smithers.evals;
+
+priv layer Shuffled: ScoreBatch {
+    fn run(jobs: Vec<smithers.scorers.Job>, concurrency: u64) -> Batch fails { EvalError, smithers.scorers.Interrupted } {
+        if jobs.len() != 2 || concurrency != 3 { fail error(.ScorerProtocol, "Unexpected fixture") }
+        let results: Vec<BatchResult> = []
+        let mode = jobs[0].input.output.as_str() ?? ""
+        for j in 0..jobs.len() {
+            let i = jobs.len() - j - 1
+            if mode == "short" && i == 0 { continue }
+            let job = jobs[i]
+            let identity = match mode {
+                "duplicate" => jobs[0].identity.clone(),
+                "unknown" => "other",
+                _ => job.identity.clone(),
+            }
+            let score = if i == 1 { 0.0 } else if mode == "bad" { 1.1 } else { 1.0 }
+            let recorded: Option<smithers.scorers.Recorded> = match mode {
+                "lost" => .Some(.Failed), "replayed" => .Some(.Duplicate), _ => .None,
+            }
+            let row = smithers.scorers.Observation.Score {
+                target_step_key: if mode == "step" { "other" } else { job.target_step_key.clone() },
+                scorer_key: if mode == "key" { "other" } else { job.scorer.scorer_key() },
+                score, at: if mode == "stale" { job.at + 1 } else { job.at },
+                meta_json: if mode == "malformed" { "null,[]" } else { "" },
+                reason: if mode == "large" { .Some(std.text.repeat("🧭", 1200)) } else { .None },
+            }
+            results.push(BatchResult { identity: move identity, observation: move row, recorded })
+        }
+        Batch { results: move results }
+    }
+}
+
+test "equal step and scorer keys use full identities and reject corrupt, missing or unwritten batch receipts" {
+    provide { std.tasks.PoolTasks, Fixture, Shuffled } {
+        let config = suite_options([exact_binding()?])
+        let result = run(make(config, [item("a"), item("b")])?, options())?
+        assert result.observations[0] is .Score { score: first, .. } && first == 1.0
+        assert result.observations[1] is .Score { score: second, .. } && second == 0.0
+        let modes: Vec<str> = ["duplicate", "unknown", "short", "step", "key", "stale", "lost", "replayed"]
+        for mode in modes {
+            let expected: Code = if mode == "lost" || mode == "replayed" { .ScorerUnavailable } else { .ScorerProtocol }
+            let suite = make(config, [item("a", mode), item("b")])?
+            let refused = try { let _ = run(suite, options())?; false } catch {
+                EvalError { code, .. } => code == expected,
+                _ => ?,
+            }
+            assert refused
+        }
+    }
+}
+
+test "unusable scores and metadata become inconclusive and reasons are bounded in UTF-16" {
+    provide { std.tasks.PoolTasks, Fixture, Shuffled } {
+        let config = suite_options([exact_binding()?])
+        let modes: Vec<str> = ["bad", "malformed"]
+        for mode in modes {
+            let result = run(make(config, [item("a", mode), item("b")])?, options())?
+            assert result.observations[0] is .Inconclusive { .. }
+            assert result.cases[0].trials is .Some(summary) && summary.passes == 0
+            assert ci_grade(check(compare(from_run(result)?, result)?)?).exit_code == 5
+        }
+        let large = run(make(config, [item("a", "large"), item("b")])?, options())?
+        let prefix = std.text.repeat("🧭", 1024)
+        assert large.observations[0] is .Score { reason: .Some(text), .. } && text == "${prefix}[truncated]"
+    }
+}
+
+test "a restored scorer ledger admits exact replay and rejects changed evidence under the same identity" {
+    let config = suite_options([exact_binding()?])
+    let suite = make(config, [item("case", "wrong")])?
+    let changed = make(config, [item("case")])?
+    provide { std.tasks.PoolTasks, Fixture, smithers.scorers.Redactor.Conservative, smithers.scorers.Evaluator.BuiltinsOnly } {
+        let checkpoint = provide { smithers.scorers.ScoreStore.Memory(smithers.scorers.empty()), ScoreBatch.Recorded } {
+            let result = run(suite, options())?
+            assert result.observations[0] is .Score { score, .. } && score == 0.0
+            smithers.scorers.ScoreStore.read()?.checkpoint()?
+        }
+        let restored = smithers.scorers.restore(checkpoint)?
+        provide { smithers.scorers.ScoreStore.Memory(move restored), ScoreBatch.Recorded } {
+            let replay = run(suite, options())?
+            assert replay.observations[0] is .Score { score, .. } && score == 0.0
+            let refused = try { let _ = run(changed, options())?; false } catch {
+                EvalError { code, .. } => code == .ScorerUnavailable,
+                _ => ?,
+            }
+            assert refused && smithers.scorers.ScoreStore.read()?.checkpoint()? == checkpoint
+            let next = options()
+            next.sample_id = "another"
+            let fresh = run(changed, next)?
+            assert fresh.observations[0] is .Score { score, .. } && score == 1.0
+            assert smithers.scorers.ScoreStore.read()?.observations("shared")?.len() == 2
+        }
+    }
+}
+
+test "an unavailable scorer leaves explicit unresolved evidence" {
+    provide { std.tasks.PoolTasks, Fixture, ScoreBatch.Unavailable } {
+        let suite = make(suite_options([exact_binding()?]), [item("case")])?
+        let result = run(suite, options())?
+        let grade = ci_grade(check(compare(from_run(result)?, result)?)?)
+        assert grade.exit_code == 5 && grade.summary.contains("No scorer batch runner")
+    }
+}
+
+test "an incompatible redaction policy cannot reassert a prior observation from its job key alone" {
+    let suite = make(suite_options([exact_binding()?]), [item("case")])?
+    provide { std.tasks.PoolTasks, Fixture, smithers.scorers.Evaluator.BuiltinsOnly } {
+        let original = provide { smithers.scorers.Redactor.Conservative,
+            smithers.scorers.ScoreStore.Memory(smithers.scorers.empty()), ScoreBatch.Recorded } {
+            let _ = run(suite, options())?
+            smithers.scorers.ScoreStore.read()?.checkpoint()?
+        }
+        let restored = provide { smithers.scorers.Redactor.Conservative } { smithers.scorers.restore(original)? }
+        provide { smithers.scorers.Redactor.Withhold, smithers.scorers.ScoreStore.Memory(move restored), ScoreBatch.Recorded } {
+            let refused = try { let _ = run(suite, options())?; false } catch {
+                EvalError { code, .. } => code == .ScorerUnavailable,
+                _ => ?,
+            }
+            assert refused && smithers.scorers.ScoreStore.read()?.checkpoint()? == original
+        }
+    }
+}

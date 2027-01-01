@@ -1,0 +1,121 @@
+namespace smithers.evals;
+
+priv const at: str = "2026-01-01T00:00:00.000Z";
+
+priv fn options(trials: u64 = 1) -> RunOptions {
+    RunOptions { run_id: "r", trials: .Some(trials), at: at }
+}
+
+priv fn exact_binding(id: u64 = 7, policy: smithers.scorers.Sampling = .All)
+    -> Binding fails { smithers.scorers.ScorerError } {
+    Binding { target_id: id, binding: smithers.scorers.Binding { scorer: smithers.scorers.exact()?,
+        applies_to: "target", ground_truth: .Some(.Str { value: "default" }), sampling: policy.clone() } }
+}
+
+priv fn item(name: str, text: str = "default") -> Case {
+    Case { name: name.clone(), input: .Str { value: text.clone() } }
+}
+
+priv fn suite_options(bindings: Vec<Binding>) -> SuiteOptions {
+    SuiteOptions { name: "fixed", concurrency: 3, bindings: bindings.clone() }
+}
+
+priv layer Fixture: CaseExecutor {
+    fn run(input: Case, trial: u64) -> Executed fails { EvalError, smithers.scorers.Interrupted } {
+        if input.name == "cancel" { fail smithers.scorers.Interrupted {} }
+        if input.name == "error" || (input.name == "later" && trial == 1) {
+            fail EvalError { code: .TargetNotReached, message: "fixture\nerror", path: .Some("case.source") }
+        }
+        let target_id = if input.name == "unbound" { 8u64 } else { 7u64 }
+        let step = match input.name {
+            "bad-key" => "control\tkey",
+            "vary-step" => "trial-$trial",
+            _ => "shared",
+        }
+        let ms = if input.name == "bad-time" { -1.0 } else { 3.0 }
+        let output = if input.name == "flaky" && trial == 1 { std.json.Value.Str { value: "different" } } else { input.input.clone() }
+        Executed { target_id, execution: Execution { output: move output, step_key: move step, latency_ms: ms,
+            target: Target { name: "target" } } }
+    }
+}
+
+test "JSON lines freeze cases, handle BOM and CRLF, and preserve supplied null overrides" {
+    provide { std.tasks.PoolTasks, Fixture, smithers.scorers.Redactor.Conservative, smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let fixture = "﻿\r\n{\"name\":\"a\",\"input\":\"A\",\"expected\":\"A\"}\r\n\n{\"name\":\"b\",\"input\":\"default\",\"expected\":null}\n{\"name\":\"c\",\"input\":\"default\"}"
+        let config = suite_options([exact_binding()?])
+        let suite = from_json_lines(fixture, config)?
+        config.bindings = []
+        let cases = suite.cases()
+        assert cases.len() == 3 && cases[1].expected is .Some(value) && value.is_null()
+        assert cases[2].expected.is_none()
+        cases[0].expected = .None
+        let result = run(suite, options())?
+        assert result.observations.len() == 3
+        assert result.observations[0] is .Score { score: first, .. } && first == 1.0
+        assert result.observations[1] is .Inconclusive { .. }
+        assert result.observations[2] is .Score { score: third, .. } && third == 1.0
+        let output = std.json.Value.parse(std.json.encode(result))?
+        let row = output.get("observations")?.at(0)?
+        assert row.get("kind")?.as_str() == .Some("score") && row.get("case")?.as_str() == .Some("a")
+        assert std.json.encode(output.get("trials")?.get("perCase")?.get("b")?.get("passes")?) == "0"
+    }
+}
+
+test "trial order and shared step keys retain owner, first execution, later error and pass statistics" {
+    provide { std.tasks.PoolTasks, Fixture, smithers.scorers.Redactor.Conservative, smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let suite = make(suite_options([exact_binding()?]), [item("flaky"), item("later"), item("__proto__")])?
+        let config = options(3)
+        config.k = 2
+        let result = run(suite, config)?
+        assert result.cases.len() == 3 && result.observations.len() == 8
+        assert std.json.encode(result.cases[0].observations) == "[0,1,2]"
+        assert std.json.encode(result.cases[1].observations) == "[3,4]"
+        assert std.json.encode(result.cases[2].observations) == "[5,6,7]"
+        assert result.cases[0].trials is .Some(flaky) && flaky.passes == 2 && flaky.n == 3 && flaky.pass_at_k == 1.0
+        assert result.cases[1].execution.is_some()
+        assert result.cases[1].error is .Some(fault) && fault.code == .TargetNotReached &&
+            fault.message == "Target failed for case 'later': fixture error" && fault.path == .Some("case.source")
+        assert result.trials is .Some(total) && total.cases == 3 && total.per_case.contains("__proto__")
+        assert std.json.encode(result) == std.json.encode(run(suite, config)?)
+    }
+}
+
+test "same target name alone cannot select another slot, and sampled-out attempts have no trials" {
+    provide { std.tasks.PoolTasks, Fixture, smithers.scorers.Redactor.Conservative, smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let suite = make(suite_options([exact_binding(7, .None)?]), [item("skipped"), item("unbound"), item("error")])?
+        let result = run(suite, options(2))?
+        assert result.observations.is_empty()
+        assert result.cases[0].ungraded == .Some(.SampledOut) && result.cases[0].trials.is_none()
+        assert result.cases[1].ungraded == .Some(.Unbound)
+        assert result.cases[1].trials is .Some(summary) && summary.n == 2 && summary.passes == 0
+        assert result.cases[2].error.is_some() && result.cases[2].execution.is_none()
+        assert result.trials is .Some(total) && total.cases == 2 && !total.per_case.contains("skipped")
+    }
+}
+
+test "invalid executor output stays local to its case, interruption stops the evaluation" {
+    provide { std.tasks.PoolTasks, Fixture, smithers.scorers.Redactor.Conservative, smithers.scorers.Evaluator.BuiltinsOnly, ScoreBatch.Inline } {
+        let config = suite_options([exact_binding()?])
+        let result = run(make(config, [item("bad-time"), item("good"), item("bad-key")])?, options())?
+        assert result.observations.len() == 1 && result.observations[0].source().case_name == "good"
+        assert result.cases[0].error is .Some(timing) && timing.path == .Some("cases['bad-time'].latencyMs")
+        assert result.cases[2].error is .Some(key) && key.path == .Some("cases['bad-key'].stepKey")
+        let cancelled = make(config, [item("cancel")])?
+        let stopped = try { let _ = run(cancelled, options())?; false }
+            catch { smithers.scorers.Interrupted {} => true, _ => ? }
+        assert stopped
+    }
+}
+
+test "canonical UTC time rejects normalized dates, offsets, invalid clock fields and pre-epoch scores" {
+    assert timestamp(at)? == 1767225600000
+    assert timestamp("1970-01-01T00:00:00.000Z")? == 0
+    assert timestamp("2000-02-29T00:00:00.001Z")? == 951782400001
+    let invalid: Vec<str> = ["2026-02-29T00:00:00.000Z", "2100-02-29T00:00:00.000Z",
+        "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000+00:00", "2026-01-01T24:00:00.000Z",
+        "2026-01-01T00:00:60.000Z", "1969-01-01T00:00:00.000Z", "2026-🧭-01T00:00:00.000Z"]
+    for text in invalid {
+        let refused: Option<u64> = try timestamp(text)
+        assert refused.is_none()
+    }
+}

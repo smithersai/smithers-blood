@@ -1,0 +1,164 @@
+namespace smithers.evals;
+
+priv fn basis(step: str = "before", score: f64 = 0.8) -> BaselineRecord {
+    BaselineRecord { suite: "s", case_name: "a|b", scorer: "abcdefgh1234", step_key: step.clone(), score }
+}
+
+priv fn measured(step: str, score: f64) -> RunResult {
+    RunResult { run_id: "r", suite: "s", cases: [CaseResult { case_name: "a|b", observations: [0] }],
+        observations: [.Score { source: generated_source(step), score }] }
+}
+
+test "legacy v1 needs a single inferable suite, normalizes negative zero and drops unknown fields" {
+    let saved = load(r#"{"version":1,"records":[{"case":"a|b","score":-0,"suite":"s","stepKey":"k","scorer":"v","extra":true}]}"#)?
+    assert saved.suite == "s" && saved.records[0].score == 0.0
+    let written = write(saved)?
+    assert written == "{\"records\":[{\"case\":\"a|b\",\"score\":0,\"scorer\":\"v\",\"stepKey\":\"k\",\"suite\":\"s\"}],\"suite\":\"s\",\"version\":1}\n"
+    assert write(load(written)?)? == written
+    let mixed = r#"{"version":1,"records":[{"suite":"s","case":"a","stepKey":"t","scorer":"k","score":1},{"suite":"x","case":"b","stepKey":"t","scorer":"k","score":1}]}"#
+    let invalid: Vec<str> = [move mixed, "{}", "null", "[]", r#"{"records":[],"version":1}"#,
+        r#"{"records":[],"version":2,"suite":"s"}"#, r#"{"version":1,"suite":null,"records":[]}"#,
+        r#"{"suite":"a","suite":"b","records":[],"version":1}"#, r#"{"version":1,"records":[],"suite":"x\u202Ey"}"#]
+    for text in invalid {
+        let refused: Option<Baseline> = try load(text)
+        assert refused.is_none()
+    }
+}
+
+test "malformed or ambiguous baseline fields fail with indexed paths" {
+    let invalid: Vec<str> = ["null", "\"1\"", "true", "-0.01", "1.1", "1e500"]
+    for value in invalid {
+        let raw = "{\"version\":1,\"records\":[{\"suite\":\"s\",\"case\":\"x\",\"scorer\":\"m\",\"stepKey\":\"k\",\"score\":$value}]}"
+        let problem = try { let _ = load(raw)?; false } catch {
+            EvalError { code, path, .. } => code == .InvalidBaseline && path == .Some("records[0].score"),
+        }
+        assert problem
+    }
+    let raw = r#"{"version":1,"records":[{"suite":"s","case":"x","scorer":"k","stepKey":"p","score":1,"scorerName":null}]}"#
+    let problem = try { let _ = load(raw)?; false } catch { EvalError { path, .. } => path == .Some("records[0].scorerName") }
+    assert problem
+    let rows: Vec<BaselineRecord> = [basis()]
+    rows[0].step_key = "unsafe\nname"
+    let refused: Option<Baseline> = try make_baseline("s", rows)
+    assert refused.is_none()
+}
+
+test "missing and blank scorer names have a stable tie-break and delimiters cannot alias unrelated tuple keys" {
+    let a = basis()
+    let b = basis()
+    b.scorer_name = .Some("")
+    let c = basis()
+    c.case_name = "a"
+    c.scorer = "b|abcdefgh1234"
+    let saved = write(make_baseline("s", [a.clone(), b.clone(), c.clone()])?)?
+    assert write(make_baseline("s", [c.clone(), b.clone(), a.clone()])?)? == saved
+    assert write(load(saved)?)? == saved
+    let report = compare(make_baseline("s", [c.clone()])?, measured("before", 0.8))?
+    assert report.data.missing.len() == 2 && report.data.missing[0].side == .Run && report.data.missing[1].side == .Baseline
+    assert ci_grade(check(report)?).exit_code == 5
+}
+
+test "changed steps can improve while either direction at the same step is nondeterminism" {
+    let base = make_baseline("s", [basis()])?
+    let improved = compare(base, measured("after", 0.9))?
+    assert ci_grade(check(improved)?).exit_code == 0
+    let moved = compare(base, measured("before", 0.9))?
+    assert moved.data.nondeterminism.len() == 1 && moved.data.regressions.is_empty()
+    assert ci_grade(check(moved)?).summary == "failed: nondeterminism for a|b/top_1 (abcdefgh)"
+    let lower = compare(base, measured("after", 0.7))?
+    assert lower.data.regressions.len() == 1 && lower.data.nondeterminism.is_empty()
+    let snapshot = lower.data()
+    snapshot.regressions = []
+    assert snapshot.regressions.is_empty()
+    assert ci_grade(check(lower)?).summary == "failed: regression for a|b/top_1 (abcdefgh)"
+    assert ci_grade(check(compare(base, measured("after", 0.7), Tolerances { absolute: 0.1 })?)?).exit_code == 0
+    assert ci_grade(check(compare(base, measured("before", 0.7), Tolerances { relative: 0.125 })?)?).exit_code == 0
+    let zero = make_baseline("s", [basis("before", 0.0)])?
+    let jitter = measured("before", 1e-15)
+    assert compare(zero, jitter)?.data.nondeterminism.len() == 1
+    assert compare(zero, jitter, Tolerances { relative: 0.1 })?.data.nondeterminism.is_empty()
+}
+
+test "broken evidence ownership, tolerance misuse and foreign baselines cannot become a gate" {
+    let base = make_baseline("s", [basis()])?
+    let good = measured("before", 0.8)
+    let ownership: Option<Report> = try compare(make_baseline("foreign", [])?, good)
+    assert ownership.is_none()
+    let row = basis()
+    row.suite = "foreign"
+    let foreign: Option<Report> = try compare(make_baseline("s", [move row])?, good)
+    assert foreign.is_none()
+    let tolerance: Option<Report> = try compare(base, good, Tolerances { relative: -0.01 })
+    assert tolerance.is_none()
+    let invalid: Option<smithers.scorers.Verdict> = try check(compare(base, good)?, GateOptions { min: .Some(2.0) })
+    assert invalid.is_none()
+    let bad = good.clone()
+    bad.cases[0].observations = [1]
+    let unowned: Option<Report> = try compare(base, bad)
+    assert unowned.is_none()
+    bad.cases[0].observations = [0, 0]
+    let duplicate: Option<Baseline> = try from_run(bad)
+    assert duplicate.is_none()
+    bad.cases[0].observations = [0]
+    bad.cases[0].case_name = "other"
+    let wrong: Option<Report> = try compare(base, bad)
+    assert wrong.is_none()
+    let out_of_range: Option<Report> = try compare(base, measured("step", 1.01))
+    assert out_of_range.is_none()
+}
+
+test "CI requires a measurement and retains decisive failures alongside unresolved evidence" {
+    let no_data = RunResult { suite: "s", run_id: "r", observations: [], cases: [] }
+    let blank = make_baseline("s", [])?
+    let empty = compare(blank, no_data)?
+    assert ci_grade(check(empty)?).exit_code == 5
+    assert ci_grade(check(empty, GateOptions { per_case: .Some([]) })?).exit_code == 5
+    let result = measured("step", 0.5)
+    result.cases.push(CaseResult { case_name: "other", ungraded: .Some(.Unbound) })
+    result.cases.push(CaseResult { case_name: "skipped", ungraded: .Some(.SampledOut) })
+    result.cases.push(CaseResult { case_name: "failed", error: .Some(EvalError { code: .Executor, message: "line\nnext\rline" }) })
+    let report = compare(blank, result)?
+    let unresolved = ci_grade(check(report)?)
+    assert unresolved.exit_code == 5 && unresolved.summary.contains("failed: executor: line next line")
+    assert unresolved.summary.contains("no scorer binding") && !unresolved.summary.contains("skipped")
+    assert unresolved.summary.contains("missing baseline observation for a|b/top_1 (abcdefgh)/step")
+    let failed = ci_grade(check(report, GateOptions { min: .Some(0.75) })?)
+    assert failed.exit_code == 1 && failed.summary.contains("min_below_threshold") && failed.summary.contains("unresolved:")
+    assert !failed.summary.contains("\n") && !failed.summary.contains("\r")
+}
+
+test "JSON presentation caps long strings and preserves index key order and prototype-named data" {
+    let result = measured("now", 0.25)
+    let details = r#"{"10":true,"2":false,"__proto__":null}"#
+    let verbose = std.text.repeat("🧭", 4097)
+    result.observations[0] = .Score { source: generated_source("now"), score: 0.25, reason: .Some(verbose.clone()), meta_json: move details }
+    let report = compare(from_run(result)?, result)?
+    let output = report_json(report)?
+    assert output.contains(r#"{"2":false,"10":true,"__proto__":null}"#) && output.contains("[truncated 2 chars]")
+    assert report.data.run.observations[0] is .Score { reason: .Some(original), .. } && original == verbose
+    let prefix = std.text.repeat("🧭", 120)
+    assert cell(std.text.repeat("🧭", 121)) == "$prefix…"
+    assert cell("a|b\r\n@user") == "a\\|b  \\@user"
+    assert fixed(-0.125) == "-0.125000" && fixed(0.0000005) == "0.000000" && fixed(0.0000015) == "0.000002"
+}
+
+test "a reconstructed run cannot mix observation clocks, inject invalid JSON numbers or claim an impossible trial rate" {
+    let result = measured("observed", 1.0)
+    let baseline = from_run(result)?
+    let source = generated_source("other")
+    source.at = "2026-01-01T00:00:00.001Z"
+    result.cases[0].observations.push(1)
+    result.observations.push(.Score { source: source.clone(), score: 1.0 })
+    let stale: Option<Report> = try compare(baseline, result)
+    assert stale.is_none()
+    source.at = at
+    result.observations[1] = .Score { source: source.clone(), score: 1.0, meta_json: "1e500" }
+    let invalid: Option<Report> = try compare(baseline, result)
+    assert invalid.is_none()
+    result.observations[1] = .Score { source: source.clone(), score: 1.0 }
+    let metrics = aggregate([CaseTrials { name: "a|b", outcomes: [true, true] }], 1)?
+    metrics.pass_at1 = 4.0
+    result.trials = .Some(move metrics)
+    let impossible: Option<Report> = try compare(baseline, result)
+    assert impossible.is_none()
+}
