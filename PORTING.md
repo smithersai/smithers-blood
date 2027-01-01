@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [Resident frames](packages/ci/chain/FRAMES.md) | Rolling spine identity and content-checked pending rows on an owned line | Optional frame protocol. Durable checkpoints and the legacy API retain their identities. |
 | [Workspace checks](packages/ci/WORKSPACE.md) | Blood file and package planners, shared input invalidation and a literal glob matcher | Advisory only. Supply the full manifest graph and both sides of a rename. |
 | [Line signing](packages/ci/chain/SIGNING.md) | Persist public issuer IDs across checkpoints, intersect them with host keys and check resumed measurements | Verifier material stays with the trusted host. Summary-only replay is refused. |
 | [Local store compatibility](packages/ci/local/README.md) | Migrates unstamped factory stores and checks schema versions on open and in transactions | Refuses newer databases before writer access. Incomplete SQLite copies require recovery. |

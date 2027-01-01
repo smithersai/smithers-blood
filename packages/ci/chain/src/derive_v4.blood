@@ -49,16 +49,45 @@ pub fn derive_wire(state: ci.chain.core.State, text: str) -> ci.chain.core.Resul
     derive(state, commit)?
 }
 
+// Both frame protocols run exactly the same admission checks against the
+// whole line. Only after those checks may a transition construct a new head.
+priv enum Action {
+    Need { key: str, demand: ci.chain.core.Demand, resume: ci.chain.core.Frame },
+    Refused { reason: str },
+    Hold { commit: ci.chain.classifier.Commit },
+    Accept { commit: ci.chain.classifier.Commit, parts: Inspected, analysis: ci.chain.classifier.Analysis },
+}
+
+priv fn realize(state: ci.chain.core.State, move action: Action, known: Option<str> = .None)
+    -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    match move action {
+        .Need { key, demand, resume: frame } => .Need { key: move key, demand: move demand, resume: move frame },
+        .Refused { reason } => {
+            if known is .Some(digest) { .Refused { reason: move reason, unchanged: digest.clone() } }
+            else { refuse(state, reason)? }
+        },
+        .Hold { commit } => held(state, commit)?,
+        .Accept { commit, parts, analysis } => finish(state, commit, parts, analysis)?,
+    }
+}
+
+/// Legacy callers retain the full state digest in Frame.before.
 pub fn derive(state: ci.chain.core.State, commit: ci.chain.classifier.Commit)
     -> ci.chain.core.Result fails { ci.chain.EncodingError } {
-    if !ci.chain.commit.valid_commit(commit) { return refuse(state, "invalid_commit")? }
-    if must_hold(state) { return held(state, commit)? }
-    if ci.chain.commit.succession_refusal(state, commit) is .Some(reason) { return refuse(state, reason)? }
+    realize(state, begin(state, commit, .None)?)?
+}
+
+priv fn begin(state: ci.chain.core.State, commit: ci.chain.classifier.Commit, rolling: Option<str>)
+    -> Action fails { ci.chain.EncodingError } {
+    if !ci.chain.commit.valid_commit(commit) { return .Refused("invalid_commit") }
+    if must_hold(state) { return .Hold(commit.clone()) }
+    if ci.chain.commit.succession_refusal(state, commit) is .Some(reason) { return .Refused(reason.clone()) }
+    let before = if rolling is .Some(id) { id.clone() } else { ci.chain.core.state_digest(state)? }
     .Need {
         key: inspect_key(state, commit)?,
         demand: .Inspect { tree: commit.tree.clone(), rules: state.rules.clone() },
         resume: ci.chain.core.Frame {
-            before: ci.chain.core.state_digest(state)?, commit: commit.clone(), phase: .Inspect, replies: [],
+            before: move before, commit: commit.clone(), phase: .Inspect, replies: [],
         },
     }
 }
@@ -103,34 +132,40 @@ pub fn valid_analysis(input: ci.chain.classifier.Analysis) -> bool {
 pub fn resume(state: ci.chain.core.State, frame: ci.chain.core.Frame, reply: ci.chain.core.Answer)
     -> ci.chain.core.Result fails { ci.chain.EncodingError } {
     let before = ci.chain.core.state_digest(state)?
-    if frame.before != before { return .Refused { reason: "stale_frame", unchanged: move before } }
+    let action = continuation(state, frame, reply, before)?
+    realize(state, move action, .Some(move before))?
+}
+
+priv fn continuation(state: ci.chain.core.State, frame: ci.chain.core.Frame, reply: ci.chain.core.Answer,
+    before: str) -> Action fails { ci.chain.EncodingError } {
+    if frame.before != before { return .Refused("stale_frame") }
     let commit = frame.commit
     if !ci.chain.commit.valid_commit(commit) || must_hold(state) ||
         ci.chain.commit.succession_refusal(state, commit).is_some() ||
         (frame.phase == .Inspect && !frame.replies.is_empty()) ||
         (frame.phase == .Analyze && frame.replies.len() != 1) {
-        return .Refused { reason: "corrupt_frame", unchanged: move before }
+        return .Refused("corrupt_frame")
     }
     if frame.phase == .Inspect {
         let checked = inspected(state, commit, reply)?
-        if checked is .Denied { reason } { return .Refused { reason: reason.clone(), unchanged: move before } }
+        if checked is .Denied { reason } { return .Refused(reason.clone()) }
         let .Ready { parts } = checked else { fail ci.chain.EncodingError.Invalid }
         return .Need {
             key: analyze_key(state, commit, parts.digest)?,
             demand: .Analyze { graph: parts.digest.clone(), tools: ci.chain.cache_triage.tools_of(state)? },
-            resume: ci.chain.core.Frame { before: move before, commit: commit.clone(), phase: .Analyze, replies: [reply.clone()] },
+            resume: ci.chain.core.Frame { before: before.clone(), commit: commit.clone(), phase: .Analyze, replies: [reply.clone()] },
         }
     }
     let checked = inspected(state, commit, frame.replies[0])?
-    let .Ready { parts } = checked else { return .Refused { reason: "corrupt_frame", unchanged: move before } }
+    let .Ready { parts } = move checked else { return .Refused("corrupt_frame") }
     let expected = ci.chain.evidence.Expected {
         key: analyze_key(state, commit, parts.digest)?, subject: parts.digest.clone(), capability: .Analyze,
     }
     let admission = ci.chain.evidence.admit(state, expected, reply)?
-    if admission is .Rejected { reason } { return .Refused { reason: reason.clone(), unchanged: move before } }
+    if admission is .Rejected { reason } { return .Refused(reason.clone()) }
     let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
     let analysis = try { std.json.decode<ci.chain.classifier.Analysis>(body)? }
-        catch { std.json.Bad { .. } => return .Refused { reason: "invalid_reply", unchanged: move before } }
-    if !valid_analysis(analysis) { return .Refused { reason: "invalid_reply", unchanged: move before } }
-    finish(state, commit, parts, analysis)?
+        catch { std.json.Bad { .. } => return .Refused("invalid_reply") }
+    if !valid_analysis(analysis) { return .Refused("invalid_reply") }
+    .Accept { commit: commit.clone(), parts: move parts, analysis: move analysis }
 }

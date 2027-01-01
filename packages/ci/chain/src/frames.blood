@@ -1,0 +1,97 @@
+namespace ci.chain.derive;
+
+/// Own an authenticated state and its derived index together. Only this
+/// namespace may write either one. Neither the index nor the frame identity
+/// is accepted from a checkpoint, host callback or evidence provider.
+pub struct Line {
+    priv state: ci.chain.core.State,
+    priv history: RollingSpine,
+    priv pending: Vec<PendingBytes>,
+    priv stamp: str,
+}
+
+/// The state remains in Line. A host may inspect it between operations.
+/// Persist frames with a protocol choice outside the existing frame wire.
+pub enum LineStep {
+    Need { key: str, demand: ci.chain.core.Demand, resume: ci.chain.core.Frame },
+    Done { verdict: ci.chain.core.Verdict, decision: Option<ci.chain.classifier.Decision> },
+    Refused { reason: str, unchanged: str },
+}
+
+pub fn Line.open(move state: ci.chain.core.State) -> Line fails { ci.chain.EncodingError } {
+    let entries = std.mem.take(mut state.spine)
+    let history = RollingSpine.from_entries(entries)?
+    let rows = std.mem.take(mut state.classifier.pending)
+    let pending = prepare_rows([], [], rows, 0)?
+    let stamp = bind_header(history, state, pending)?
+    state.classifier.pending = move rows
+    state.spine = move entries
+    Line { state: move state, history: move history, pending: move pending, stamp: move stamp }
+}
+
+pub fn Line.state(line: Line) -> view ci.chain.core.State from { line } { line.state }
+pub fn Line.into_state(move line: Line) -> ci.chain.core.State { move line.state }
+pub fn Line.frame_digest(line: Line) -> view str from { line } { line.stamp }
+pub fn Line.spine_digest(line: Line) -> view str from { line } { line.history.digest() }
+
+pub fn Line.derive(mut line: Line, commit: ci.chain.classifier.Commit) -> LineStep fails { ci.chain.EncodingError } {
+    let action = begin(line.state, commit, .Some(line.stamp.clone()))?
+    apply_action(mut line, move action)?
+}
+
+pub fn Line.resume(mut line: Line, frame: ci.chain.core.Frame, reply: ci.chain.core.Answer)
+    -> LineStep fails { ci.chain.EncodingError } {
+    let action = continuation(line.state, frame, reply, line.stamp)?
+    apply_action(mut line, move action)?
+}
+
+// The admitted Hold and Accept transitions read only the header and append
+// zero or one entry. Keep the old history out of the reducer's state clone.
+// Capture the result before propagating any failure so the owner is whole
+// again even on a generation overflow or a rejected classifier input.
+priv fn on_header(mut line: Line, move action: Action) -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    let entries = std.mem.take(mut line.state.spine)
+    let result = try realize(line.state, move action)
+    line.state.spine = move entries
+    match move result {
+        .Ok(value) => move value,
+        .Err(error) => fail error,
+    }
+}
+
+// Prepare the candidate index while the previous state is still intact.
+// No fallible operation follows the first write to the owner.
+priv fn publish(mut line: Line, move head: ci.chain.core.State, appended: Option<u64>) fails { ci.chain.EncodingError } {
+    let history = line.history.clone()
+    let entry: Option<ci.chain.core.SpineEntry> = try head.spine.pop()
+    if !head.spine.is_empty() || entry.is_some() != appended.is_some() { fail ci.chain.EncodingError.Invalid }
+    if entry is .Some(item) { history.append(item)? }
+    let rows = std.mem.take(mut head.classifier.pending)
+    let pending = prepare_rows(line.state.classifier.pending, line.pending, rows, appended ?? 0)?
+    let stamp = bind_header(history, head, pending)?
+    head.classifier.pending = move rows
+    head.spine = std.mem.take(mut line.state.spine)
+    if move entry is .Some(item) { head.spine.push(move item) }
+    line.state = move head
+    line.history = move history
+    line.pending = move pending
+    line.stamp = move stamp
+}
+
+priv fn apply_action(mut line: Line, move action: Action) -> LineStep fails { ci.chain.EncodingError } {
+    let out = if action is .Accept { .. } || action is .Hold { .. } {
+        on_header(mut line, move action)?
+    } else {
+        // A refusal reports the full unchanged checkpoint digest.
+        realize(line.state, move action)?
+    }
+    match move out {
+        .Need { key, demand, resume: frame } => .Need { key: move key, demand: move demand, resume: move frame },
+        .Refused { reason, unchanged } => .Refused { reason: move reason, unchanged: move unchanged },
+        .Done { state, verdict, decision } => {
+            let count: Option<u64> = if decision is .Some(value) { .Some(value.scores.len()) } else { .None }
+            publish(mut line, move state, count)?
+            .Done { verdict: move verdict, decision: move decision }
+        },
+    }
+}

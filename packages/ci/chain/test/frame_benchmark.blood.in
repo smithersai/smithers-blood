@@ -1,0 +1,132 @@
+namespace consumer;
+
+// Only synthetic, unverified observations. The read-only factory functions
+// are used here in a separate consumer. ci.chain never depends on ci.factory.
+priv fn visible(state: ci.chain.core.State, decision: ci.chain.classifier.Decision, input: Change)
+    -> bool fails { ci.chain.EncodingError } {
+    let eligible = ci.factory.Eligibility {
+        omit: true, reason: .Eligible, confidence_bps: 9900, effective_bps: 9950, threshold_ppm: 5000,
+        support: 300, support_required: 268, message: "synthetic candidate",
+    }
+    let count = state.spine.len()
+    let at = 1798588800000i64
+    let rows: Vec<ci.factory.projection.Row> = []
+    let selected = input.touched.len()
+    for score in decision.scores {
+        let status = if score.rank >= selected { "skipped" }
+            else if score.unit == input.touched[0] { "failed" }
+            else { "passed_fresh" }
+        rows.push(ci.factory.projection.Row { status })
+    }
+    let counts = ci.factory.projection.counts_of(rows)
+    try {
+        let view = ci.factory.projection.decision_view(ci.factory.projection.DecisionFacts {
+            decision: ci.factory.projection.CoreDecision {
+                id: decision.id.clone(), step_id: decision.step_id.clone(), epoch: decision.epoch,
+                generation: decision.generation.clone(), abstain: decision.abstain.clone(), missing: decision.missing.clone(),
+                scores: Vec.filled(rows.len(), ci.factory.projection.Record {}),
+            },
+            at, selected: selected.to_i64(), blocked: false, held: false, history: false, eligibility: eligible.clone(),
+        })?
+        let core = ci.factory.projection.CoreState {
+            repo: state.repo.clone(), line: state.line.clone(), epoch: state.epoch,
+            spine: Vec.filled(count, ci.factory.projection.Record {}), unsafe_head: state.unsafe_head.clone(),
+            safe_head: .None, head_lock: .None, incident: .None, held: [],
+        }
+        let ledger = ci.chain.cache.empty(state.tenant, state.repo, state.line, state.epoch)?
+        let facts = ci.factory.projection.StatusFacts {
+            rev: 1, seq: state.seq, scopes: [.Read], detached: false, offline: false,
+            sync: ci.factory.projection.Sync { done: count, total: .Some(count), boundary: .None, gap: 0 },
+            safe_proof: .None, lock_since: .None, blockers: [], updated_at: at,
+            github: ci.factory.projection.provider_view(ci.factory.settlement.local_settlement(), .None)?,
+            cache_health: ci.factory.cache_control.health(ledger, [], [], at),
+            pace: ci.factory.projection.pace_view(ci.factory.projection.PaceInput {
+                mode: ci.factory.schedule.Mode {
+                    state: ci.factory.schedule.ModeState { active: false, since: .None },
+                    pace: .Idle, reason: "Idle", max_width: 1,
+                },
+                usage: ci.factory.budget.usage(ci.factory.budget.empty_ledger(), at, .None)?,
+                eligibility: move eligible, ready: 0, model: .Some(decision.generation.clone()),
+                budget_minutes: .None, next_audit: .None,
+            })?,
+        }
+        let status = ci.factory.projection.status_view(core, facts)?
+        status.phase == .Live && status.unsafe_head == .Some(input.commit.oid.clone()) &&
+            view is .EarlyDispatched { .. } && counts.required == 100 && counts.incomplete == 100 - selected &&
+            counts.passed_fresh + counts.failed == selected
+    } catch { _ => fail ci.chain.EncodingError.Invalid }
+}
+
+priv fn teach(line: ci.chain.derive.Line, decision: ci.chain.classifier.Decision, input: Change)
+    -> ci.chain.derive.Line fails { ci.chain.EncodingError } {
+    let outcomes: Vec<ci.chain.classifier.Outcome> = []
+    for score in decision.scores {
+        let failed = input.touched[0] == score.unit || (input.touched.len() > 1 && input.touched[1] == score.unit)
+        outcomes.push(ci.chain.classifier.Outcome {
+            unit: score.unit.clone(), status: if failed { .Failed } else { .PassedFresh },
+            tries: if failed { [.Fail] } else { [.Pass] },
+        })
+    }
+    let event = ci.chain.core.CoreEvent.Verified { record: ci.chain.classifier.VerificationRecord {
+        decision_id: decision.id.clone(), oid: decision.oid.clone(), outcomes: move outcomes,
+    } }
+    let result = ci.chain.derive.reduce(line.state(), event)?
+    ci.chain.derive.Line.open(move result.state)?
+}
+
+@derive(std.Json)
+priv struct Probes {
+    depth: u64, bytes: u64, positives: u64, pending: u64,
+    resident_ns: Vec<u64> = [], legacy_ns: Vec<u64> = [],
+}
+
+// Use the identical tip for every successor, like the draft's probeAt.
+// Branch creation and fixture generation are outside the measured interval.
+priv fn probes(line: ci.chain.derive.Line, world: ci.chain.graph.Inspection, mut seed: u32)
+    -> Probes fails { ci.chain.EncodingError, std.json.Bad } {
+    if line.frame_digest() != ci.chain.core.frame_digest(line.state())? { fail ci.chain.EncodingError.Invalid }
+    let depth = line.state().spine.len()
+    let times = Probes {
+        depth, bytes: ci.chain.core.state_json(line.state())?.len(),
+        positives: line.state().classifier.positives, pending: line.state().classifier.pending.len(),
+    }
+    for i in 0..9 {
+        let input = change(world, line.state(), "probe-$depth-$i", mut seed)?
+        let branch = line.clone()
+        let start = std.perf.now_ns()
+        let accepted = fold(mut branch, input)?
+        if !visible(branch.state(), accepted.decision, input)? { fail ci.chain.EncodingError.Invalid }
+        times.resident_ns.push(std.perf.now_ns() - start)
+        if i < 3 {
+            let begin = std.perf.now_ns()
+            let old = legacy(line.state(), input)?
+            if !visible(old.state, old.decision, input)? { fail ci.chain.EncodingError.Invalid }
+            times.legacy_ns.push(std.perf.now_ns() - begin)
+            if ci.chain.core.state_digest(old.state)? != ci.chain.core.state_digest(branch.state())? ||
+                branch.frame_digest() != ci.chain.core.frame_digest(old.state)? {
+                fail ci.chain.EncodingError.Invalid
+            }
+        }
+    }
+    move times
+}
+
+priv fn benchmark(policy: bool) -> Vec<Probes> fails { ci.chain.EncodingError, std.json.Bad } {
+    let world = inspect(100)?
+    let line = ci.chain.derive.Line.open(initial(policy)?)?
+    let warm = 6301u32
+    for i in 0..20 {
+        let sample = change(world, line.state(), "c$i", mut warm)?
+        let accepted = fold(mut line, sample)?
+        line = teach(line, accepted.decision, sample)?
+    }
+    let saved = line.clone()
+    let seed = 6302u32
+    for i in 0..80 {
+        let next = change(world, line.state(), "g$i", mut seed)?
+        let _ = fold(mut line, next)?
+    }
+    let shallow = probes(saved, world, mut seed)?
+    let deep = probes(line, world, mut seed)?
+    [move shallow, move deep]
+}

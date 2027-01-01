@@ -1,0 +1,194 @@
+namespace consumer;
+
+// A deterministic, in-memory inspection and 62 host signals per target.
+// The benchmark uses the draft's Mulberry32 generator, tree and window sizes.
+priv fn draw(mut seed: u32) -> f64 {
+    seed = seed.wrapping_add(0x6d2b79f5u32)
+    let t = (seed ^ (seed >> 15)).wrapping_mul(1u32 | seed)
+    t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61u32 | t)) ^ t
+    (t ^ (t >> 14)).to_u64().to_f64() / 4294967296.0
+}
+
+priv fn initial(policy: bool) -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    if policy {
+        let wire = r#"{"tenant":"tenant","repo":"repo","line":"main","issuers":[{"id":"host","capabilities":["inspect","analyze"]}],"signing":{"required":true,"keys":[{"issuer":"host","keyId":"synthetic-public-id"}]}}"#
+        return ci.chain.core.initial_state(ci.chain.decode_wire<ci.chain.core.LineInit>(wire)?)?
+    }
+    ci.chain.core.initial_state(ci.chain.core.LineInit {
+        tenant: "tenant", repo: "repo", line: "main",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Inspect, .Analyze] }],
+    })?
+}
+
+priv fn name(i: u64) -> str {
+    if i < 10 { "t00$i" } else if i < 100 { "t0$i" } else { "t$i" }
+}
+
+priv fn inspect(count: u64) -> ci.chain.graph.Inspection fails { ci.chain.EncodingError } {
+    let ids: Vec<str> = []
+    let units: Vec<ci.chain.graph.Unit> = []
+    for i in 0..count {
+        let id = name(i)
+        ids.push(id.clone())
+        units.push(ci.chain.graph.Unit {
+            id: id.clone(), rule: "vitest", attrs: ci.chain.canonical_digest(("attrs", id.clone(), ""))?,
+            deps: if i == 0 { [] } else { [name((i - 1) / 4)] },
+            inputs: ci.chain.canonical_digest(("inputs", id.clone(), ""))?,
+            outputs: ci.chain.canonical_digest(("outputs", id.clone()))?, boundary: .Hard,
+            capabilities: ci.chain.canonical_digest(("caps", move id))?,
+        })
+    }
+    let none = ci.chain.graph.Nullable { value: .None }
+    let workflow = ci.chain.graph.Workflow {
+        origin: ci.chain.graph.Origin {
+            source: ".github/workflows/ci.yml", job: "test", event: "push", step: "run",
+            matrix_typed: ci.chain.canonical_digest(("matrix", "test"))?,
+            machine: "ubuntu-latest", required_by: ["branch-protection"],
+        },
+        condition: .Yes, condition_proof: none.clone(), units: move ids, equivalence: none.clone(), blocker: move none,
+    }
+    ci.chain.graph.Inspection {
+        inventory: "initial", labels: ci.chain.canonical_digest("labels")?,
+        platform: ci.chain.canonical_digest("linux-x64")?, env: ci.chain.canonical_digest("env")?,
+        declarations: [], units: move units, workflows: [move workflow], removals: [],
+    }
+}
+
+priv struct Change {
+    commit: ci.chain.classifier.Commit,
+    inspection: std.json.Value,
+    analysis: std.json.Value,
+    touched: Vec<str>,
+}
+
+priv fn change(world: ci.chain.graph.Inspection, state: ci.chain.core.State, oid: str, mut seed: u32)
+    -> Change fails { ci.chain.EncodingError, std.json.Bad } {
+    let order = state.spine.len()
+    let commit = ci.chain.classifier.Commit {
+        oid: oid.clone(), tree: "tree-$oid", parents: if state.cursor is .Some(tip) { [tip.clone()] } else { [] },
+        order, diff: .Some(ci.chain.canonical_digest(("diff", oid.clone()))?),
+    }
+    let inventory = world.clone()
+    inventory.inventory = ci.chain.canonical_digest(("inventory", commit.tree.clone()))?
+    let count = world.units.len()
+    let touched = Set.new<str>()
+    let size = std.num.min(count, 1u64 + (draw(mut seed) * 20.0).to_u64())
+    while touched.len() < size { let _ = touched.insert(name((draw(mut seed) * count.to_f64()).to_u64())) }
+    let files: Vec<str> = []
+    let names: Vec<str> = []
+    let units: Vec<ci.chain.classifier.UnitAnalysis> = []
+    for item in world.units {
+        let near = touched.contains_str(item.id)
+        if near { files.push("src/${item.id}.ts"); names.push(item.id.clone()) }
+        let values: Vec<Option<f64>> = []
+        for _ in 0..ci.chain.classifier.host_feature_count {
+            let x = draw(mut seed)
+            let feature = if near { 0.4 + x * 0.6 } else { x * 0.5 }
+            values.push(.Some((feature * 10000.0 + 0.5).floor() / 10000.0))
+        }
+        units.push(ci.chain.classifier.UnitAnalysis { unit: item.id.clone(), duration_ms: 1040, values: move values })
+    }
+    let analysis = ci.chain.classifier.Analysis {
+        diff_known: true, changed_files: move files, units: move units, assumptions: [],
+    }
+    Change {
+        commit: move commit, inspection: std.json.decode<std.json.Value>(std.json.encode(inventory))?,
+        analysis: std.json.decode<std.json.Value>(std.json.encode(analysis))?, touched: move names,
+    }
+}
+
+priv struct Fold {
+    inspect: ci.chain.core.Frame, analyze: ci.chain.core.Frame,
+    verdict: ci.chain.core.Verdict, decision: ci.chain.classifier.Decision,
+}
+
+priv fn fold(mut line: ci.chain.derive.Line, input: Change) -> Fold fails { ci.chain.EncodingError } {
+    let .Need { key, resume: first, .. } = line.derive(input.commit)? else { fail ci.chain.EncodingError.Invalid }
+    let inspect = ci.chain.evidence.answer(key, input.commit.tree, "host", input.inspection)?
+    let .Need { key: next, demand: .Analyze { graph, .. }, resume: second } =
+        line.resume(first, inspect)? else { fail ci.chain.EncodingError.Invalid }
+    let analysis = ci.chain.evidence.answer(next, graph, "host", input.analysis)?
+    let .Done { verdict, decision: .Some(result) } =
+        line.resume(second, analysis)? else { fail ci.chain.EncodingError.Invalid }
+    Fold { inspect: move first, analyze: move second, verdict: move verdict, decision: move result }
+}
+
+priv struct Legacy {
+    state: ci.chain.core.State, verdict: ci.chain.core.Verdict, decision: ci.chain.classifier.Decision,
+}
+
+priv fn legacy(state: ci.chain.core.State, input: Change) -> Legacy fails { ci.chain.EncodingError } {
+    let .Need { key, resume: first, .. } = ci.chain.derive.derive(state, input.commit)?
+        else { fail ci.chain.EncodingError.Invalid }
+    let inspect = ci.chain.evidence.answer(key, input.commit.tree, "host", input.inspection)?
+    let .Need { key: next, demand: .Analyze { graph, .. }, resume: second } =
+        ci.chain.derive.resume(state, first, inspect)? else { fail ci.chain.EncodingError.Invalid }
+    let analysis = ci.chain.evidence.answer(next, graph, "host", input.analysis)?
+    let .Done { state: accepted, verdict, decision: .Some(result) } =
+        ci.chain.derive.resume(state, second, analysis)? else { fail ci.chain.EncodingError.Invalid }
+    Legacy { state: move accepted, verdict: move verdict, decision: move result }
+}
+
+@derive(std.Json)
+priv struct Projection {
+    state: str, digest: str, frame: str, spine: str,
+    inspect: str, analyze: str, decision: str,
+}
+
+priv fn vectors(policy: bool) -> Vec<Projection> fails { ci.chain.EncodingError, std.json.Bad } {
+    let out: Vec<Projection> = []
+    let world = inspect(5)?
+    let line = ci.chain.derive.Line.open(initial(policy)?)?
+    let seed = 6301u32
+    for i in 0..8 {
+        let stamp = line.frame_digest().to_owned()
+        let prior = line.state().to_owned()
+        let input = change(world, prior, "test-🩸-$i", mut seed)?
+        let pulled = example.advance(mut line, input.commit, Map.new<str, ci.chain.core.Answer>())?
+        let .Need { resume: waiting, .. } = pulled else { fail ci.chain.EncodingError.Invalid }
+        if waiting.before != stamp { fail ci.chain.EncodingError.Invalid }
+        if policy && i == 0 {
+            let .Need { key, resume: frame, .. } = line.derive(input.commit)? else { fail ci.chain.EncodingError.Invalid }
+            let answer = ci.chain.evidence.answer(key, input.commit.tree, "host", input.inspection)?
+            let signed = ci.chain.core.state_json(prior)?
+            for checkpoint in [ci.chain.core.state_json(initial(false)?)?,
+                signed.replace("synthetic-public-id", "another-public-id"),
+                signed.replace("\"required\":true", "\"required\":false")] {
+                let altered = ci.chain.decode_wire<ci.chain.core.State>(checkpoint, ["signing"])?
+                let other = ci.chain.derive.Line.open(move altered)?
+                let .Refused { reason, unchanged } = other.resume(frame, answer)? else { fail ci.chain.EncodingError.Invalid }
+                if reason != "stale_frame" || unchanged != ci.chain.core.state_digest(other.state())? {
+                    fail ci.chain.EncodingError.Invalid
+                }
+            }
+        }
+        let expected = legacy(prior, input)?
+        let accepted = fold(mut line, input)?
+        let state = ci.chain.core.state_json(line.state())?
+        if state != ci.chain.core.state_json(expected.state)? || accepted.inspect.before != stamp ||
+            accepted.analyze.before != stamp || accepted.decision.id != expected.state.spine[i].decision ||
+            accepted.verdict != expected.verdict || std.json.encode(accepted.decision) != std.json.encode(expected.decision) ||
+            accepted.verdict.oid != input.commit.oid { fail ci.chain.EncodingError.Invalid }
+        out.push(Projection {
+            state: move state, digest: ci.chain.core.state_digest(line.state())?,
+            frame: line.frame_digest().to_owned(), spine: line.spine_digest().to_owned(),
+            inspect: move accepted.inspect.before, analyze: move accepted.analyze.before, decision: move accepted.decision.id,
+        })
+        if i == 3 {
+            let checkpoint = ci.chain.core.state_json(line.state())?
+            line = ci.chain.derive.Line.open(ci.chain.decode_wire<ci.chain.core.State>(checkpoint)?)?
+        }
+    }
+    move out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let request = std.sys.Stdio.read_all_bytes(64)?.into_str()?
+        let policy = request.ends_with("-policy")
+        let body = if request.starts_with("benchmark") { std.json.encode(benchmark(policy)?) }
+            else { std.json.encode((ci.chain.core.state_json(initial(policy)?)?, vectors(policy)?)) }
+        std.sys.Stdio.write_out_no_sigpipe(body)?
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("synthetic frame check failed"); 1 } }
+}

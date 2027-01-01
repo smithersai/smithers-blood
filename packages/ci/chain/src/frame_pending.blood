@@ -1,0 +1,95 @@
+namespace ci.chain.derive;
+
+// Growth adds thousands of unchanged numeric vectors to the header.
+// Retain only canonical bytes prepared by this module for the private
+// Line's exact pending rows. Indexes are hints, never identities.
+priv struct PendingBytes { source: u64, canonical: str, values: u64 }
+
+priv fn same_cells(a: Vec<Option<f64>>, b: Vec<Option<f64>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] is .Some(x) {
+            let .Some(y) = b[i] else { return false }
+            if x.to_bits() != y.to_bits() { return false }
+        } else if b[i].is_some() { return false }
+    }
+    true
+}
+
+priv fn same_row(a: ci.chain.classifier.Pending, b: ci.chain.classifier.Pending) -> bool {
+    let ci.chain.classifier.Pending { decision_id, oid, unit, values } = b
+    a.decision_id == decision_id && a.oid == oid && a.unit == unit && same_cells(a.values, values)
+}
+
+priv fn encode_row(row: ci.chain.classifier.Pending) -> PendingBytes fails { ci.chain.EncodingError } {
+    let source = std.json.encode(row).len()
+    let canonical = try { smithers.canonical.encode_trusted_checkpoint(row)? } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+        _ => fail ci.chain.EncodingError.Invalid,
+    }
+    let doc = checked_doc(canonical)?
+    let values = value_count(doc.root())
+    PendingBytes { source, canonical: move canonical, values }
+}
+
+// decide appends one row per score and may trim an old prefix. Check the
+// *content* of each retained row against the previous state before using
+// its bytes. A changed layout simply falls back to fresh encoding.
+priv fn prepare_rows(previous: Vec<ci.chain.classifier.Pending>, cache: Vec<PendingBytes>,
+    next: Vec<ci.chain.classifier.Pending>, appended: u64) -> Vec<PendingBytes> fails { ci.chain.EncodingError } {
+    let retained = if appended < next.len() { next.len() - appended } else { 0 }
+    let overlap = if retained <= previous.len() && previous.len() == cache.len() { retained } else { 0 }
+    let drop = previous.len() - overlap
+    let rows: Vec<PendingBytes> = []
+    let total = 0u64
+    for i in 0..next.len() {
+        let part = if i < overlap && same_row(previous[drop + i], next[i]) {
+            cache[drop + i].clone()
+        } else { encode_row(next[i])? }
+        total += part.source
+        if total > line_bytes { fail ci.chain.EncodingError.ResourceLimit }
+        rows.push(move part)
+    }
+    move rows
+}
+
+@derive(Copy)
+priv struct Cost { source: u64, canonical: u64, values: u64 }
+
+priv fn pending_cost(rows: Vec<PendingBytes>) -> Cost {
+    let commas = if rows.is_empty() { 0u64 } else { rows.len() - 1 }
+    let cost = Cost { source: commas, canonical: commas, values: 0 }
+    for part in rows {
+        cost.source += part.source
+        cost.canonical += part.canonical.len()
+        cost.values += part.values
+    }
+    cost
+}
+
+// Both sources have already been written by the canonical checkpoint
+// encoder. Insert rows only into the dedicated, empty classifier array.
+priv fn write_classifier(mut out: std.bytes.Bytes, node: std.json.DocNode, rows: Vec<PendingBytes>)
+    fails { ci.chain.EncodingError } {
+    let fields = node.fields()
+    let first = true
+    let found = false
+    out.push_byte('{')
+    while fields.next(node) is .Some(field) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode(field.key_str()))
+        out.push_byte(':')
+        if !field.key_eq("pending") { out.push_bytes(field.value.raw_bytes()); continue }
+        if found || !field.value.is_array() || field.value.len() != 0 { fail ci.chain.EncodingError.Invalid }
+        out.push_byte('[')
+        for i in 0..rows.len() {
+            if i != 0 { out.push_byte(',') }
+            out.push_str(rows[i].canonical)
+        }
+        out.push_byte(']')
+        found = true
+    }
+    if !found { fail ci.chain.EncodingError.Invalid }
+    out.push_byte('}')
+}

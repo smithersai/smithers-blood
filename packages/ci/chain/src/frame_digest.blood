@@ -1,0 +1,133 @@
+namespace ci.chain.core;
+
+pub fn spine_digest(entries: Vec<SpineEntry>) -> str fails { ci.chain.EncodingError } {
+    let spine = ci.chain.derive.RollingSpine.from_entries(entries)?
+    spine.digest().to_owned()
+}
+
+/// Rebuild directly from an authenticated snapshot without consulting
+/// resident row fragments. This is the reference path after a restart.
+pub fn frame_digest(state: State) -> str fails { ci.chain.EncodingError } {
+    let header = state.clone()
+    let entries = std.mem.take(mut header.spine)
+    ci.chain.derive.RollingSpine.from_entries(entries)?.bind(header)?
+}
+
+namespace ci.chain.derive;
+
+// Keep the exact budget of smithers.canonical.encode_trusted_checkpoint.
+// Both the initial JSON and its canonical form must fit. Parse and charge
+// each immutable entry once instead of walking all old entries on append.
+priv const line_bytes: u64 = 8 * 1024 * 1024
+priv const line_values: u64 = 750000
+
+priv fn value_count(node: std.json.DocNode) -> u64 {
+    let count = 1u64
+    if node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) { count += value_count(field.value) }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { count += value_count(item) }
+    }
+    count
+}
+
+priv fn checked_doc(bytes: str) -> std.json.Doc fails { ci.chain.EncodingError } {
+    try { std.json.Doc.parse_with(bytes, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { std.json.Bad { .. } => fail ci.chain.EncodingError.Invalid }
+}
+
+/// The private fields contain the fold and the extra cost of replacing
+/// the empty array with all its entries, excluding the brackets. There is
+/// no decoder or way to install an externally supplied digest.
+pub struct RollingSpine {
+    priv id: str,
+    priv source_bytes: u64,
+    priv canonical_bytes: u64,
+    priv values: u64,
+}
+
+pub fn RollingSpine.digest(spine: RollingSpine) -> view str from { spine } { spine.id }
+
+/// Digest an entry independently, then bind it to the entire prior prefix.
+pub fn RollingSpine.append(mut spine: RollingSpine, entry: ci.chain.core.SpineEntry) fails { ci.chain.EncodingError } {
+    let comma = if spine.values == 0 { 0u64 } else { 1u64 }
+    let raw = spine.source_bytes + comma + std.json.encode(entry).len()
+    if raw > line_bytes { fail ci.chain.EncodingError.ResourceLimit }
+    let bytes = try { smithers.canonical.encode_trusted_checkpoint(entry)? } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+        _ => fail ci.chain.EncodingError.Invalid,
+    }
+    let total = spine.canonical_bytes + comma + bytes.len()
+    if total > line_bytes { fail ci.chain.EncodingError.ResourceLimit }
+    let doc = checked_doc(bytes)?
+    let values = spine.values + value_count(doc.root())
+    if values > line_values { fail ci.chain.EncodingError.ResourceLimit }
+    let next = ci.chain.canonical_digest((spine.id.clone(), ci.chain.digest(bytes)))?
+    spine.id = move next
+    spine.source_bytes = raw
+    spine.canonical_bytes = total
+    spine.values = values
+}
+
+pub fn RollingSpine.from_entries(entries: Vec<ci.chain.core.SpineEntry>) -> RollingSpine fails { ci.chain.EncodingError } {
+    let root: Vec<str> = ["spine"]
+    let spine = RollingSpine {
+        id: ci.chain.canonical_digest(root)?, source_bytes: 0, canonical_bytes: 0, values: 0,
+    }
+    for entry in entries { spine.append(entry)? }
+    move spine
+}
+
+/// A detached header must have an empty spine. Reuse the journal writer
+/// to preserve all current and future fields, including nested "spine"
+/// keys in incident records. Only the top-level array is replaced.
+pub fn RollingSpine.bind(spine: RollingSpine, header: ci.chain.core.State) -> str fails { ci.chain.EncodingError } {
+    bind_header(spine, header, [])?
+}
+
+priv fn bind_header(spine: RollingSpine, header: ci.chain.core.State, pending: Vec<PendingBytes>)
+    -> str fails { ci.chain.EncodingError } {
+    if !header.spine.is_empty() { fail ci.chain.EncodingError.Invalid }
+    let cost = pending_cost(pending)
+    let source = std.json.encode(header)
+    if source.len() + spine.source_bytes + cost.source > line_bytes { fail ci.chain.EncodingError.ResourceLimit }
+    // A cache observation can carry raw JSON. Check membership before
+    // the ordinary canonical writer collapses duplicate object keys.
+    if !header.cache.ledger.is_empty() {
+        let raw = checked_doc(source)?
+        if !smithers.canonical.unique_members(raw.root(), 64) { fail ci.chain.EncodingError.Invalid }
+    }
+    let bytes = ci.chain.core.state_json(header)?
+    if bytes.len() + spine.canonical_bytes + cost.canonical > line_bytes { fail ci.chain.EncodingError.ResourceLimit }
+    let doc = checked_doc(bytes)?
+    let root = doc.root()
+    if value_count(root) + spine.values + cost.values > line_values { fail ci.chain.EncodingError.ResourceLimit }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"frame\",{")
+    let fields = root.fields()
+    let found = false
+    let classifier = false
+    let first = true
+    while fields.next(root) is .Some(field) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode(field.key_str()))
+        out.push_byte(':')
+        if field.key_eq("spine") {
+            if found || !field.value.is_array() || field.value.len() != 0 { fail ci.chain.EncodingError.Invalid }
+            out.push_str(std.json.encode(spine.id))
+            found = true
+        } else if field.key_eq("classifier") && !pending.is_empty() {
+            write_classifier(mut out, field.value, pending)?
+            classifier = true
+        } else {
+            out.push_bytes(field.value.raw_bytes())
+        }
+    }
+    if !found || (!pending.is_empty() && !classifier) { fail ci.chain.EncodingError.Invalid }
+    out.push_str("}]")
+    let frame = try { out.into_str()? } catch { std.Malformed { .. } => fail ci.chain.EncodingError.Invalid }
+    ci.chain.digest(frame)
+}

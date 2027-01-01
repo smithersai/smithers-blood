@@ -12,6 +12,8 @@ The Blood package `ci.chain` has no host capabilities. A host owns identity chec
 
 See the [lifecycle tests](LIFECYCLE.md) for promotion, lease recovery, cache quarantine and the limits on omitting work.
 
+For long-lived processes, [resident derivation frames](FRAMES.md) reuse the accepted prefix. Pick a frame protocol before sending the first request. Both paths write the same durable state.
+
 ## Derive a decision
 
 1. Decode a `graph.Inspection`, then call [`obligations.freeze`](src/obligations.blood) with its parent obligations. Keep the result even when the condition is unknown. An unproved removal remains a blocker. A negative condition needs an explicit witness before it can discharge work.

@@ -1,0 +1,280 @@
+namespace ci.chain.derive;
+
+// Independent outputs of the Stage 7 draft's Math.ts and ModelState.ts
+// digest functions on the same synthetic state (see test/frame_reference.py).
+priv const initial_frame: str = "805f416f18ef9a00e2f02793633c06aeccc4080e47eb12dfe46357d63b63b54f"
+priv const initial_state_id: str = "2e09385cf05a6ecc28a498869a00530d012bc40b97747df952d80b20dae2a4bc"
+priv const empty_spine: str = "e367601dd54d09253c865789bb09bb749a32265ab65b5b4abbc532785af7c5ee"
+
+test "a Stage 7 frame uses the rolling spine while durable state keeps the original identity" {
+    let state = start()?
+    assert ci.chain.core.state_digest(state)? == initial_state_id
+    let first = derive(state, incoming())?
+    let .Need { resume: frame, .. } = first else { fail ci.chain.EncodingError.Invalid }
+    assert frame.before == initial_state_id
+    assert ci.chain.core.spine_digest(state.spine)? == empty_spine
+    assert ci.chain.core.frame_digest(state)? == initial_frame
+    let line = Line.open(move state)?
+    let .Need { resume: compact, .. } = line.derive(incoming())? else { fail ci.chain.EncodingError.Invalid }
+    assert compact.before == initial_frame && line.frame_digest() == initial_frame
+    assert line.spine_digest() == empty_spine
+}
+
+priv fn successor(state: ci.chain.core.State) -> ci.chain.classifier.Commit {
+    let order = (state.order ?? 0) + 1
+    ci.chain.classifier.Commit {
+        oid: "c$order", tree: "tree$order", parents: [state.cursor.clone() ?? "before"], diff: .Some("diff"), order,
+    }
+}
+
+priv fn same_need(legacy: ci.chain.core.Result, move step: LineStep, stamp: str)
+    -> ci.chain.core.Frame fails { ci.chain.EncodingError } {
+    let .Need { key, demand, resume: before } = legacy else { fail ci.chain.EncodingError.Invalid }
+    let .Need { key: next, demand: request, resume: frame } = move step else { fail ci.chain.EncodingError.Invalid }
+    assert frame.before == stamp && before.before != stamp
+    assert key == next && std.json.encode(demand) == std.json.encode(request)
+    let migrated = before.clone()
+    migrated.before = stamp.clone()
+    assert std.json.encode(migrated) == std.json.encode(frame)
+    move frame
+}
+
+// Re-run both real folds and compare each intermediate demand, all frozen
+// entries, verdicts, decisions and complete canonical checkpoint bytes.
+priv fn advance_both(mut line: Line) fails { ci.chain.EncodingError, std.json.Bad } {
+    let state = line.state().to_owned()
+    let before = ci.chain.core.state_digest(state)?
+    let stamp = ci.chain.core.frame_digest(state)?
+    let commit = successor(state)
+    let first = derive(state, commit)?
+    let inspect = same_need(first, line.derive(commit)?, stamp)?
+    let evidence = reply_for(first, inspection_value()?)?
+    let second = continued(state, first, evidence)?
+    let analyze = same_need(second, line.resume(inspect, evidence)?, stamp)?
+    assert line.frame_digest() == stamp && ci.chain.core.state_digest(line.state())? == before
+    let analysis = reply_for(second, analysis_value()?)?
+    let expected = continued(state, second, analysis)?
+    let .Done { state: accepted, verdict, decision } = expected else { fail ci.chain.EncodingError.Invalid }
+    let .Done { verdict: actual, decision: scored } = line.resume(analyze, analysis)? else { fail ci.chain.EncodingError.Invalid }
+    assert actual == verdict && std.json.encode(decision) == std.json.encode(scored)
+    assert ci.chain.core.state_json(accepted)? == ci.chain.core.state_json(line.state())?
+    assert line.spine_digest() == ci.chain.core.spine_digest(accepted.spine)?
+    assert line.frame_digest() == ci.chain.core.frame_digest(accepted)?
+    assert line.resume(analyze, analysis)? is .Refused { reason, unchanged } &&
+        reason == "stale_frame" && unchanged == ci.chain.core.state_digest(accepted)?
+}
+
+test "each admitted fold matches the durable legacy transition, even across checkpoint reconstruction" {
+    let line = Line.open(start()?)?
+    for i in 0..6 {
+        advance_both(mut line)?
+        if i == 2 {
+            let stamp = line.frame_digest().to_owned()
+            let restored = ci.chain.decode_wire<ci.chain.core.State>(ci.chain.core.state_json(line.state())?)?
+            line = Line.open(move restored)?
+            assert line.frame_digest() == stamp && line.state().spine.len() == 3
+        }
+    }
+    let final = line.into_state()
+    assert final.spine.len() == 6 && final.cursor == .Some("c6") && final.unsafe_head == .Some("c6")
+}
+
+test "protocol stamps cannot be exchanged and bad replies preserve the entire line" {
+    let state = start()?
+    let legacy = derive(state, incoming())?
+    let .Need { resume: old, .. } = legacy else { fail ci.chain.EncodingError.Invalid }
+    let inspection = reply_for(legacy, inspection_value()?)?
+    let line = Line.open(state.clone())?
+    let first = same_need(legacy, line.derive(incoming())?, initial_frame)?
+    assert line.resume(old, inspection)? is .Refused { reason, unchanged } &&
+        reason == "stale_frame" && unchanged == initial_state_id
+    refused(resume(state, first, inspection)?, initial_state_id, "stale_frame")
+    let .Need { resume: second, .. } = line.resume(first, inspection)? else { fail ci.chain.EncodingError.Invalid }
+    let corrupt = second.clone()
+    corrupt.replies.clear()
+    assert line.resume(corrupt, inspection)? is .Refused { reason, unchanged } &&
+        reason == "corrupt_frame" && unchanged == initial_state_id
+    let wrong = inspection.clone()
+    wrong.issuer = "untrusted"
+    assert line.resume(first, wrong)? is .Refused { unchanged, .. } && unchanged == initial_state_id
+    assert line.resume(second, inspection)? is .Refused { reason, .. } && reason == "wrong_key"
+    assert line.frame_digest() == initial_frame && line.state().spine.is_empty()
+}
+
+test "reopening equal length histories rejects an old frame even when tip, sequence and chain are unchanged" {
+    let line = Line.open(start()?)?
+    advance_both(mut line)?
+    advance_both(mut line)?
+    let commit = successor(line.state())
+    let legacy = derive(line.state(), commit)?
+    let reply = reply_for(legacy, inspection_value()?)?
+    let .Need { resume: checkpoint, .. } = line.derive(commit)? else { fail ci.chain.EncodingError.Invalid }
+    let saved = std.json.encode(checkpoint)
+    let original = ci.chain.decode_wire<ci.chain.core.State>(ci.chain.core.state_json(line.state())?)?
+    let restored = Line.open(original.clone())?
+    let frame = ci.chain.decode_wire<ci.chain.core.Frame>(saved)?
+    assert restored.resume(frame, reply)? is .Need { .. }
+    for i in 0..8 {
+        let altered = original.clone()
+        match i {
+            0 => altered.spine[0].units[0].inputs = "changed",
+            1 => altered.spine[0].decision = "changed",
+            2 => altered.spine[0].parents.push("additional"),
+            3 => altered.spine[0].subject.env = "changed",
+            4 => altered.spine.swap(0, 1),
+            5 => altered.epoch += 1,
+            6 => altered.cache.passive += 1,
+            _ => altered.revoked.push("changed"),
+        }
+        let target = ci.chain.core.state_digest(altered)?
+        let stale = Line.open(move altered)?
+        assert stale.frame_digest() != line.frame_digest()
+        assert stale.resume(frame, reply)? is .Refused { reason, unchanged } &&
+            reason == "stale_frame" && unchanged == target
+    }
+    let duplicate = successor(original)
+    duplicate.oid = "c1"
+    assert line.derive(duplicate)? is .Refused { reason, .. } && reason == "duplicate_commit"
+}
+
+priv fn blocked_header() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    let state = start()?
+    state.incident = .Some(ci.chain.core.Incident {
+        id: "incident", trigger: .Guard, phase: .Blocked, spine: ["older", "newer"], lo: 0, hi: 1,
+        fingerprint: .None, candidate: .None, probes: [], awaiting: .None, captured: "newer", holding: true,
+        blamed: [], withdrawn: [], blocked: [], outcome: .None, intent: .None,
+    })
+    move state
+}
+
+test "holding an arrival changes only the header, including a nested incident spine" {
+    let state = blocked_header()?
+    let line = Line.open(state.clone())?
+    let prior = line.frame_digest().to_owned()
+    let .Done { state: expected, .. } = derive(state, incoming())? else { fail ci.chain.EncodingError.Invalid }
+    assert line.derive(incoming())? is .Done { decision: .None, .. }
+    assert line.frame_digest() != prior && line.spine_digest() == empty_spine
+    assert ci.chain.core.state_json(line.state())? == ci.chain.core.state_json(expected)?
+    let stamp = line.frame_digest().to_owned()
+    assert line.derive(incoming())? is .Done { decision: .None, .. }
+    assert line.state().held.len() == 1 && line.frame_digest() == stamp
+    let altered = line.into_state()
+    let .Some(open) = altered.incident else { fail ci.chain.EncodingError.Invalid }
+    let changed = open.clone()
+    changed.spine[0] = "different"
+    altered.incident = .Some(move changed)
+    assert ci.chain.core.frame_digest(altered)? != stamp
+}
+
+test "a failure during finish restores the exact owned history and the old frame key" {
+    let line = Line.open(start()?)?
+    advance_both(mut line)?
+    let state = line.into_state()
+    state.generation = 9007199254740991
+    let expected = ci.chain.core.state_json(state)?
+    let before = ci.chain.core.frame_digest(state)?
+    let commit = successor(state)
+    let legacy = derive(state, commit)?
+    let inspection = reply_for(legacy, inspection_value()?)?
+    let next = continued(state, legacy, inspection)?
+    let analysis = reply_for(next, analysis_value()?)?
+    let resident = Line.open(move state)?
+    let first = same_need(legacy, resident.derive(commit)?, before)?
+    let second = same_need(next, resident.resume(first, inspection)?, before)?
+    assert (try resident.resume(second, analysis)) is .Err(.Invalid)
+    assert ci.chain.core.state_json(resident.state())? == expected && resident.frame_digest() == before
+}
+
+test "a held update exceeding checkpoint capacity never publishes a partial header or new stamp" {
+    let resident = Line.open(blocked_header()?)?
+    let original = ci.chain.core.state_json(resident.state())?
+    let stamp = resident.frame_digest().to_owned()
+    let commit = incoming()
+    commit.tree = std.text.repeat("x", 8 * 1024 * 1024)
+    assert (try resident.derive(commit)) is .Err(.ResourceLimit)
+    assert resident.frame_digest() == stamp && ci.chain.core.state_json(resident.state())? == original
+    assert resident.derive(incoming())? is .Done { decision: .None, .. }
+    assert resident.state().held.len() == 1
+}
+
+test "history index requires a detached header and reflects the exact order of entries" {
+    let line = Line.open(start()?)?
+    let index = RollingSpine.from_entries([])?
+    let detached = start()?
+    assert index.bind(detached)? == initial_frame
+    for i in 0..3 {
+        advance_both(mut line)?
+        index.append(line.state().spine[i])?
+        assert index.digest() == line.spine_digest()
+        assert (try index.bind(line.state())) is .Err(.Invalid)
+        let head = line.state().to_owned()
+        head.spine.clear()
+        assert index.bind(head)? == line.frame_digest()
+    }
+    let different = line.state().spine.clone()
+    different.swap(1, 2)
+    assert ci.chain.core.spine_digest(different)? != line.spine_digest()
+    let invalid = start()?
+    invalid.v = 2
+    assert (try Line.open(move invalid)) is .Err(.Invalid)
+}
+
+test "an accepted step shifts the full pending window without changing the digest of any retained row" {
+    let state = start()?
+    for i in 0u64..4096 {
+        let row = ci.chain.classifier.Pending {
+            decision_id: "prior", oid: "earlier", unit: "u$i", values: Vec.filled(64, .None),
+        }
+        row.values[i % 64] = .Some(i.to_f64() / 65536.0)
+        state.classifier.pending.push(move row)
+    }
+    let line = Line.open(move state)?
+    advance_both(mut line)?
+    assert line.state().classifier.pending.len() == 4096 && line.state().classifier.pending[0].unit == "u1"
+    assert line.state().classifier.pending[4095].unit == "u"
+    let bytes = ci.chain.core.state_json(line.state())?
+    let restored = Line.open(ci.chain.decode_wire<ci.chain.core.State>(bytes)?)?
+    assert restored.frame_digest() == line.frame_digest()
+}
+
+test "fragment reuse checks the content, including presence and exact float bits" {
+    let original = ci.chain.classifier.Pending {
+        decision_id: "d", oid: "c", unit: "u", values: [.Some(0.0), .None, .Some(0.125)],
+    }
+    let older: Vec<ci.chain.classifier.Pending> = [original.clone()]
+    let known = prepare_rows([], [], older, 1)?
+    for i in 0..7 {
+        let changed = original.clone()
+        match i {
+            0 => changed.decision_id = "next",
+            1 => changed.oid = "new",
+            2 => changed.unit = "other",
+            3 => changed.values[1] = .Some(0.0),
+            4 => changed.values[2] = .Some(0.25),
+            5 => changed.values.push(.None),
+            _ => changed.values[0] = .Some(std.f64.from_bits(0x8000000000000000u64)),
+        }
+        assert !same_row(original, changed)
+        let next: Vec<ci.chain.classifier.Pending> = [changed.clone()]
+        let rebuilt = prepare_rows(older, known, next, 0)?
+        let fresh = encode_row(changed)?
+        assert rebuilt[0].source == fresh.source && rebuilt[0].canonical == fresh.canonical &&
+            rebuilt[0].values == fresh.values
+    }
+}
+
+test "ambiguous object members in cache observations cannot share a frame identity" {
+    let state = start()?
+    let record = ci.chain.core.CacheLookupRecord {
+        lineage: state.lineage.clone(), epoch: 0, oid: "c", decision_id: "d", source: .Classifier,
+        obligation: "o", target: "u", key_class: "k", input_fingerprint: "i", expected_reuse: true,
+        actual_outcome: .Miss, not_reused_reason: .None, witness_digest: "w", attempt: "a",
+        generation_json: r#"{"spine":"before","\u0073pine":"after"}"#,
+    }
+    state.cache.ledger.push(ci.chain.core.Lookup { id: "lookup", record: move record })
+    assert (try Line.open(state.clone())) is .Err(.Invalid)
+    assert (try ci.chain.core.frame_digest(state)) is .Err(.Invalid)
+    state.cache.ledger[0].record.generation_json = r#"{"spine":"after","classifier":{"pending":[1,2]}}"#
+    let line = Line.open(state.clone())?
+    assert line.frame_digest() == ci.chain.core.frame_digest(state)?
+}
