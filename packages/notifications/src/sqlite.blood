@@ -1,0 +1,151 @@
+namespace smithers.notifications;
+
+@derive(Copy, Eq)
+pub enum Transaction { Own, Join }
+
+@derive(Copy)
+pub struct Options {
+    pub capacity: u64 = default_capacity,
+    /// Use Join only inside a writer transaction owned by the host.
+    pub transaction: Transaction = .Own,
+}
+
+priv fn timestamp() -> u64 needs { std.sys.Clock } fails { NotificationError } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail unavailable("The journal clock is unavailable.") }
+    ns.to_u64() / 1000000
+}
+
+// Rebuild from the same snapshot used for the decision. Even in a host
+// transaction an invalid redacted row rolls back to the local savepoint.
+@inline
+priv fn transaction<T>(db: smithers.sqlite.Connection, options: Options, writing: bool,
+    body: smithers.sqlite.Connection -> T fails E)
+    -> T needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, E } {
+    let join = options.transaction == Transaction.Join
+    let begin = if join { "SAVEPOINT smithers_notifications" } else if writing { "BEGIN IMMEDIATE" } else { "BEGIN" }
+    smithers.sqlite.execute(db, begin)?
+    let committed = false
+    defer {
+        if !committed {
+            if join {
+                smithers.sqlite.execute(db, "ROLLBACK TO smithers_notifications")?
+                smithers.sqlite.execute(db, "RELEASE smithers_notifications")?
+            } else { smithers.sqlite.execute(db, "ROLLBACK")? }
+        }
+    }
+    let result = body(db)?
+    smithers.sqlite.execute(db, if join { "RELEASE smithers_notifications" } else { "COMMIT" })?
+    committed = true
+    move result
+}
+
+/// Borrow one migrated writer connection for the layer's lifetime. No
+/// delivery backend is installed; promotion returns data to the caller.
+pub layer NotificationQueue.Sqlite(db: smithers.sqlite.Connection, options: Options): NotificationQueue
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock } {
+    fn admit(run_id: str, notification: Notification, version: Option<u64>)
+        -> AdmissionReceipt fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+        let input = validated(run_id, notification, version)?
+        let content = fingerprint(input)?
+        let owner = identity(notification)?
+        let now = timestamp()?
+        transaction<AdmissionReceipt>(db, options, true) { writer =>
+            admit_in(writer, run_id, options.capacity, notification, input, version, content, owner, now)?
+        }?
+    }
+    fn drain(input: DrainInput) -> DrainReceipt fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+        let key = drain_id(input)?
+        let now = timestamp()?
+        transaction<DrainReceipt>(db, options, true) { writer =>
+            drain_in(writer, input, key, options.capacity, now)?
+        }?
+    }
+    fn pending(run_id: str) -> Vec<Notification> fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+        run_id_of(run_id)?
+        transaction<Vec<Notification>>(db, options, false) { reader =>
+            let loaded = load(reader, run_id, options.capacity)?
+            let items: Vec<Notification> = []
+            for item in loaded.state.items { items.push(item.notification.clone()) }
+            move items
+        }?
+    }
+}
+
+priv struct Committed {
+    seq: u64, version: u64, decision: Decision, fingerprint: Option<str>, identity: Option<str>,
+}
+
+priv struct Loaded {
+    state: State,
+    admissions: Map<str, Committed> = Map.new(),
+    promotions: Map<str, u64> = Map.new(),
+    cursor: Option<u64> = .None,
+}
+
+priv fn load(db: smithers.sqlite.Connection, run: str, capacity: u64)
+    -> Loaded needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.journal.JournalError, smithers.sqlite.Error } {
+    let loaded = Loaded { state: empty(capacity) }
+    let options = smithers.journal.EntriesOptions {
+        run_id: run.clone(), event_types: [smithers.journal.notification_admitted, smithers.journal.notification_promoted],
+        limit: 512,
+    }
+    loop {
+        let page = try { smithers.journal.read_entries_in(db, options)? } catch {
+            smithers.journal.JournalError.PageLimit => {
+                if options.limit <= 1 { fail smithers.journal.JournalError.PageLimit }
+                options.limit /= 2
+                continue
+            },
+            _ => ?,
+        }
+        for entry in page.entries {
+            loaded.cursor = .Some(entry.seq)
+            let .Some(event) = from_entry(entry) else { continue }
+            match event {
+                .Admitted { record } => {
+                    loaded.admissions.insert(record.notification.id.clone(), Committed {
+                        seq: entry.seq, version: record.version ?? 0, decision: record.decision,
+                        fingerprint: record.fingerprint.clone(), identity: record.identity_fingerprint.clone(),
+                    })
+                    apply_record(mut loaded.state, record, entry.seq)
+                },
+                .Promoted { record } => {
+                    loaded.promotions.insert(drain_key(record.target_lineage_id, record.boundary), entry.seq)
+                    loaded.state = apply_promoted(loaded.state, record.ids)
+                },
+            }
+        }
+        if !page.has_more || page.entries.is_empty() { break }
+        options.after = loaded.cursor
+    }
+    move loaded
+}
+
+priv fn entry_at(db: smithers.sqlite.Connection, run: str, seq: u64)
+    -> Option<smithers.journal.Entry> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.journal.JournalError, smithers.sqlite.Error } {
+    let page = smithers.journal.read_entries_in(db, smithers.journal.EntriesOptions {
+        run_id: run.clone(), after: if seq == 0 { .None } else { .Some(seq - 1) }, limit: 1,
+    })?
+    if page.entries.is_empty() || page.entries[0].seq != seq { return .None }
+    .Some(page.entries[0].clone())
+}
+
+priv fn at(db: smithers.sqlite.Connection, run: str, seq: u64)
+    -> Option<Event> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.journal.JournalError, smithers.sqlite.Error } {
+    let .Some(entry) = entry_at(db, run, seq)? else { return .None }
+    from_entry(entry)
+}
+
+priv fn original(db: smithers.sqlite.Connection, run: str, seq: u64, id: str)
+    -> Notification needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+    if at(db, run, seq)? is .Some(.Admitted { record }) && record.notification.id == id {
+        return record.notification.clone()
+    }
+    fail unavailable("The recorded admission cannot be read.")
+}

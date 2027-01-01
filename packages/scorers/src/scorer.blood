@@ -1,0 +1,165 @@
+namespace smithers.scorers;
+
+const max_safe: u64 = 9007199254740991;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Code {
+    InvalidDeclaration, InvalidScore, InvalidSampling, InvalidObservation,
+    InvalidRequest, Inconclusive, Constraint, Store,
+}
+
+@derive(std.Json)
+pub struct ScorerError {
+    @std.Json(rename: "_tag") pub tag: str = "flows/scorers/ScorerError",
+    pub code: Code,
+    pub message: str,
+}
+
+priv fn problem(code: Code, message: str) -> ScorerError {
+    ScorerError { code, message: message.clone() }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Input {
+    pub input: std.json.Value,
+    pub output: std.json.Value,
+    @std.Json(omit_empty) pub ground_truth: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub context: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub latency_ms: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct ScoreResult {
+    pub score: f64,
+    @std.Json(omit_empty) pub reason: Option<str> = .None,
+    @std.Json(omit_empty) pub meta: Option<std.json.Value> = .None,
+}
+
+priv fn unit(value: f64) -> bool { std.f64.is_finite(value) && value >= 0.0 && value <= 1.0 }
+
+priv fn decimal(value: f64) -> str {
+    try { smithers.json_decimal(std.json.encode(value))? } catch { smithers.JsonNumberError {} => "null" }
+}
+
+pub fn validate(result: ScoreResult) fails { ScorerError } {
+    if !unit(result.score) {
+        let value = if std.f64.is_finite(result.score) { decimal(result.score) } else { "non-finite" }
+        fail problem(.InvalidScore, "A scorer result must carry a finite score in [0, 1], received $value")
+    }
+}
+
+// Do not let duplicate members disappear during canonicalization. In
+// particular a replay record cannot carry two distinct scorer keys.
+priv fn strict_json<T: std.Json>(text: str, code: Code) -> T fails { ScorerError } {
+    if text.len() > smithers.canonical.max_input_bytes { fail problem(code, "JSON exceeds the scorer wire limit") }
+    let doc = try { std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { _ => fail problem(code, "Malformed scorer JSON") }
+    if !smithers.canonical.unique_members(doc.root(), 64) { fail problem(code, "Ambiguous or over-deep scorer JSON") }
+    try { doc.decode<T>()? } catch { _ => fail problem(code, "Invalid scorer JSON shape") }
+}
+
+priv fn canonical(value: std.json.Value, code: Code) -> str fails { ScorerError } {
+    let checked = strict_json<std.json.Value>(std.json.encode(value), code)?
+    try { smithers.canonical.encode(checked)? } catch { _ => fail problem(code, "Expected finite canonical JSON") }
+}
+
+// JavaScript trim() and /\s/ include the byte-order mark but exclude U+0085.
+priv fn space(point: u32) -> bool {
+    (point >= 9 && point <= 13) || point == 32 || point == 0xa0 || point == 0x1680 ||
+        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
+        point == 0x202f || point == 0x205f || point == 0x3000 || point == 0xfeff
+}
+
+priv fn normalized(text: str) -> str {
+    let out = ""
+    let gap = false
+    for point in text.chars() {
+        if space(point) { gap = !out.is_empty(); continue }
+        if gap { out.push(" "); gap = false }
+        std.text.push_scalar(mut out, point)
+    }
+    move out
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Declaration {
+    pub id: str,
+    pub version: str,
+    pub config: std.json.Value = .Null,
+    @std.Json(omit_empty) pub name: Option<str> = .None,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+    pub capabilities: Vec<str> = [],
+    @std.Json(omit_empty) pub effects: Option<std.json.Value> = .None,
+}
+
+@derive(Copy)
+priv enum Method {
+    Custom, Exact, Contains, Latency { max: f64, warn: f64 },
+    DiffSize { max: u64 }, TouchedFiles { max: u64 },
+}
+
+pub struct Scorer {
+    priv declaration: Declaration,
+    priv key: str,
+    priv method: Method,
+}
+
+pub fn Scorer.scorer_key(scorer: Scorer) -> str { scorer.key.clone() }
+
+pub fn Scorer.describe(scorer: Scorer) -> Declaration { scorer.declaration.clone() }
+
+priv fn declare(options: Declaration, method: Method) -> Scorer fails { ScorerError } {
+    if normalized(options.id).is_empty() { fail problem(.InvalidDeclaration, "A scorer id must not be empty") }
+    if normalized(options.version).is_empty() { fail problem(.InvalidDeclaration, "A scorer version must not be empty") }
+    let identity = std.json.object()
+    identity.push("id", .Str { value: options.id.clone() })
+    identity.push("version", .Str { value: options.version.clone() })
+    identity.push("config", options.config)
+    let text = canonical(identity.finish(), .InvalidDeclaration)?
+    let declaration = options.clone()
+    if declaration.name.is_none() { declaration.name = .Some(options.id.clone()) }
+    let seen = Set.new<str>()
+    declaration.capabilities = []
+    for item in options.capabilities {
+        if seen.insert(item.clone()) { declaration.capabilities.push(item.clone()) }
+    }
+    declaration.capabilities.sort_by { a, b =>
+        std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a), std.utf16.utf8_to_utf16(b))
+    }
+    Scorer { declaration: move declaration, key: smithers.crypto.digest_sync(text), method }
+}
+
+/// Only id, version and config affect the scorer key. The host owns the
+/// implementation and must bump the version if behavior changes.
+pub fn make(options: Declaration) -> Scorer fails { ScorerError } { declare(options, .Custom)? }
+
+pub fn decode_declaration(text: str) -> Scorer fails { ScorerError } {
+    make(strict_json<Declaration>(text, .InvalidDeclaration)?)?
+}
+
+// In Schema.optionalKey(Unknown), a present null is different from an
+// omitted field. Restore it explicitly after decoding optional members.
+pub fn decode_input(text: str) -> Input fails { ScorerError } {
+    let wire = strict_json<std.json.Value>(text, .InvalidRequest)?
+    let input = strict_json<Input>(text, .InvalidRequest)?
+    if wire.get_view("groundTruth") is .Some(value) && value.is_null() { input.ground_truth = .Some(.Null) }
+    if wire.get_view("context") is .Some(context) && context.is_null() { input.context = .Some(.Null) }
+    if wire.get_view("latencyMs").is_some() && input.latency_ms.is_none() {
+        fail problem(.InvalidRequest, "latencyMs must be a finite number")
+    }
+    move input
+}
+
+pub fn decode_result(text: str) -> ScoreResult fails { ScorerError } {
+    let wire = strict_json<std.json.Value>(text, .InvalidScore)?
+    let result = strict_json<ScoreResult>(text, .InvalidScore)?
+    if wire.get_view("meta") is .Some(value) && value.is_null() { result.meta = .Some(.Null) }
+    if wire.get_view("reason").is_some() && result.reason.is_none() {
+        fail problem(.InvalidScore, "A scorer reason must be a string")
+    }
+    validate(result)?
+    move result
+}

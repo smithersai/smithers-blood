@@ -1,0 +1,227 @@
+namespace smithers.scorers;
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+pub enum ScoreSample {
+    Score { @std.Json(rename: "case") case_name: str, @std.Json(rename: "stepKey") step_key: str,
+        scorer: str, value: f64, @std.Json(omit_empty) reason: Option<str> = .None },
+    Inconclusive { @std.Json(rename: "case") case_name: str, @std.Json(rename: "stepKey") step_key: str,
+        scorer: str, reason: str },
+}
+
+@derive(std.Json)
+pub struct InvalidScoreSample {
+    @std.Json(rename: "case") pub case_name: str,
+    @std.Json(rename: "stepKey") pub step_key: str,
+    pub scorer: str,
+    pub value: f64,
+}
+
+@derive(std.Json)
+pub struct ScoreGateError {
+    @std.Json(rename: "_tag") pub tag: str = "ScoreGateError",
+    pub code: str,
+    @std.Json(omit_empty) pub threshold: Option<f64> = .None,
+    @std.Json(omit_empty) pub actual: Option<f64> = .None,
+    @std.Json(omit_empty) pub samples: Option<Vec<InvalidScoreSample>> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag: "_tag")
+pub enum Verdict {
+    Passed { inconclusive: Vec<str> },
+    Failed { reasons: Vec<str>, inconclusive: Vec<str> },
+    Inconclusive { reasons: Vec<str> },
+}
+
+@derive(std.Json)
+pub struct Grade {
+    @std.Json(rename: "exitCode") pub exit_code: u64,
+    pub summary: str,
+}
+
+pub struct Threshold { pub case_name: str, pub threshold: f64 }
+
+priv fn validate_threshold(value: f64) fails { ScoreGateError } {
+    if !unit(value) { fail ScoreGateError { code: "invalid_threshold", threshold: .Some(value) } }
+}
+
+pub fn validate_samples(samples: Vec<ScoreSample>) fails { ScoreGateError } {
+    let invalid: Vec<InvalidScoreSample> = []
+    for sample in samples {
+        if sample is .Score { case_name, step_key, scorer, value, .. } && !unit(value) {
+            invalid.push(InvalidScoreSample { case_name: case_name.clone(), step_key: step_key.clone(),
+                scorer: scorer.clone(), value })
+        }
+    }
+    if !invalid.is_empty() {
+        let first = invalid[0].value
+        fail ScoreGateError { code: "invalid_score", actual: .Some(first), samples: .Some(move invalid) }
+    }
+}
+
+priv fn unique(values: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for value in values { if seen.insert(value.clone()) { out.push(value.clone()) } }
+    move out
+}
+
+priv fn faults(samples: Vec<ScoreSample>) -> Vec<str> {
+    let result: Vec<str> = []
+    for sample in samples {
+        if sample is .Inconclusive { reason, .. } { result.push(reason.clone()) }
+    }
+    move result
+}
+
+// Keep full precision for decisions. Six significant figures are only for
+// display. If they hide the breach, show the unrounded actual value.
+priv fn rounded(value: f64) -> f64 {
+    if value == 0.0 || value == 1.0 { return value }
+    let scaled = value
+    let digits = 0u64
+    while scaled < 100000.0 {
+        scaled *= 10.0
+        digits += 1
+    }
+    let whole = std.f64.floor(scaled + 0.5).to_u64()
+    try { std.num.parse_f64("${whole}e-$digits")? } catch { std.Malformed { .. } => value }
+}
+
+priv fn breach(name: str, threshold: f64, actual: f64) -> str {
+    let expected = rounded(threshold)
+    let result = rounded(actual)
+    let limit = decimal(expected)
+    let shown = decimal(if result == expected { actual } else { result })
+    "$name threshold $limit, actual $shown"
+}
+
+priv fn gate(samples: Vec<ScoreSample>, threshold: f64, use_mean: bool) -> Verdict fails { ScoreGateError } {
+    validate_threshold(threshold)?
+    validate_samples(samples)?
+    let missed = faults(samples)
+    let count = 0u64
+    let total = 0.0
+    let lowest = 1.0
+    for sample in samples {
+        if sample is .Score { value, .. } {
+            total += value
+            count += 1
+            if value < lowest { lowest = value }
+        }
+    }
+    let kind = if use_mean { "mean" } else { "min" }
+    if count == 0 {
+        missed.push("No score samples for $kind gate")
+        return .Inconclusive { reasons: unique(missed) }
+    }
+    let actual = if use_mean { total / count.to_f64() } else { lowest }
+    let cutoff = if use_mean { threshold - 1e-9 } else { threshold }
+    if actual < cutoff {
+        let reason = breach("${kind}_below_threshold:", threshold, actual)
+        return .Failed { reasons: [move reason], inconclusive: unique(missed) }
+    }
+    .Passed { inconclusive: unique(missed) }
+}
+
+pub fn mean(samples: Vec<ScoreSample>, threshold: f64) -> Verdict fails { ScoreGateError } {
+    gate(samples, threshold, true)?
+}
+
+pub fn min(samples: Vec<ScoreSample>, threshold: f64) -> Verdict fails { ScoreGateError } {
+    gate(samples, threshold, false)?
+}
+
+/// Thresholds are ordered like Object.entries. Only the minimum measured
+/// value for a given case can decide its gate.
+pub fn per_case(samples: Vec<ScoreSample>, thresholds: Vec<Threshold>) -> Verdict fails { ScoreGateError } {
+    for item in thresholds { validate_threshold(item.threshold)? }
+    validate_samples(samples)?
+    let lowest = Map.new<str, f64>()
+    for sample in samples {
+        if sample is .Score { case_name, value, .. } {
+            if lowest.get_view(case_name) is .Some(previous) && previous <= value { continue }
+            lowest.insert(case_name.clone(), value)
+        }
+    }
+    let missed = faults(samples)
+    let reasons: Vec<str> = []
+    let measured = false
+    for item in thresholds {
+        let name = item.case_name
+        let .Some(value) = lowest.get_view(name) else {
+            missed.push("No score samples for case $name")
+            continue
+        }
+        measured = true
+        if value < item.threshold {
+            reasons.push(breach("case_below_threshold: case '$name',", item.threshold, value))
+        }
+    }
+    if !measured && !thresholds.is_empty() { return .Inconclusive { reasons: unique(missed) } }
+    if !reasons.is_empty() { return .Failed { reasons: move reasons, inconclusive: unique(missed) } }
+    .Passed { inconclusive: unique(missed) }
+}
+
+priv fn append_all(mut result: Vec<str>, values: Vec<str>) {
+    for value in values { result.push(value.clone()) }
+}
+
+/// Severity comes from the tag, even when a gate has lost its diagnostic.
+pub fn combine(verdicts: Vec<Verdict>, environment_faults: Vec<str> = []) -> Verdict {
+    let observed = environment_faults.clone()
+    let failed = false
+    let unresolved = false
+    let findings: Vec<str> = []
+    let undecided: Vec<str> = []
+    for verdict in verdicts {
+        match verdict {
+            .Passed { inconclusive } => append_all(mut observed, inconclusive),
+            .Failed { reasons, inconclusive } => {
+                failed = true
+                append_all(mut findings, reasons)
+                append_all(mut observed, inconclusive)
+            },
+            .Inconclusive { reasons } => {
+                unresolved = true
+                append_all(mut undecided, reasons)
+            },
+        }
+    }
+    if failed {
+        if findings.is_empty() { findings.push("A gate failed without a stated reason") }
+        append_all(mut observed, undecided)
+        return .Failed { reasons: unique(findings), inconclusive: unique(observed) }
+    }
+    if unresolved || (verdicts.is_empty() && !observed.is_empty()) {
+        append_all(mut undecided, observed)
+        if undecided.is_empty() { undecided.push("A gate was undecidable without a stated reason") }
+        return .Inconclusive { reasons: unique(undecided) }
+    }
+    .Passed { inconclusive: unique(observed) }
+}
+
+priv fn summary(values: Vec<str>) -> str {
+    let out = ""
+    for i in 0..values.len() {
+        if i > 0 { out.push("; ") }
+        out.push(values[i])
+    }
+    move out
+}
+
+pub fn grade(verdict: Verdict) -> Grade {
+    match verdict {
+        .Failed { reasons, inconclusive } => {
+            let lines = reasons.clone()
+            if !inconclusive.is_empty() { lines.push("unresolved: ${summary(inconclusive)}") }
+            Grade { exit_code: 1, summary: "failed: ${summary(lines)}" }
+        },
+        .Inconclusive { reasons } => Grade { exit_code: 5, summary: "inconclusive: ${summary(reasons)}" },
+        .Passed { inconclusive } => {
+            if inconclusive.is_empty() { return Grade { exit_code: 0, summary: "passed" } }
+            Grade { exit_code: 5, summary: "passed every gate with unresolved: ${summary(inconclusive)}" }
+        },
+    }
+}

@@ -1,0 +1,167 @@
+namespace smithers.scorers;
+
+pub const max_reason_bytes: u64 = 1024;
+pub const max_metadata_bytes: u64 = 65536;
+pub const max_identity_bytes: u64 = 512;
+pub const max_observations: u64 = 1000;
+
+// Raw JSON for metadata distinguishes an absent field ("") from a present
+// null ("null"). Only validated canonical strings enter the ledger.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase", deny_unknown_fields: true)
+pub enum Observation {
+    Score {
+        @std.Json(rename: "targetStepKey") target_step_key: str,
+        @std.Json(rename: "scorerKey") scorer_key: str,
+        score: f64,
+        @std.Json(omit_empty) reason: Option<str> = .None,
+        @std.Json(raw: true, rename: "meta", omit_empty) meta_json: str = "",
+        at: u64,
+    },
+    Inconclusive {
+        @std.Json(rename: "targetStepKey") target_step_key: str,
+        @std.Json(rename: "scorerKey") scorer_key: str,
+        reason: str,
+        code: Code,
+        at: u64,
+    },
+}
+
+pub fn Observation.at(row: Observation) -> u64 {
+    match row { .Score { at, .. } => at, .Inconclusive { at, .. } => at }
+}
+
+pub fn Observation.sample(row: Observation, case_name: str) -> ScoreSample {
+    match row {
+        .Score { target_step_key, scorer_key, score, reason, .. } =>
+            .Score { case_name: case_name.clone(), step_key: target_step_key.clone(), scorer: scorer_key.clone(),
+                value: score, reason: reason.clone() },
+        .Inconclusive { target_step_key, scorer_key, reason, .. } =>
+            .Inconclusive { case_name: case_name.clone(), step_key: target_step_key.clone(), scorer: scorer_key.clone(),
+                reason: reason.clone() },
+    }
+}
+
+priv fn valid_keys(target: str, key: str, at: u64) -> bool {
+    !target.is_empty() && !key.is_empty() && at <= max_safe
+}
+
+pub fn validate_observation(row: Observation) fails { ScorerError } {
+    match row {
+        .Score { target_step_key, scorer_key, at, score, meta_json, .. } => {
+            if !valid_keys(target_step_key, scorer_key, at) || !unit(score) {
+                fail problem(.InvalidObservation, "A score observation does not match the durable observation contract")
+            }
+            if !meta_json.is_empty() {
+                let meta = strict_json<std.json.Value>(meta_json, .InvalidObservation)?
+                let _ = canonical(meta, .InvalidObservation)?
+            }
+        },
+        .Inconclusive { target_step_key, scorer_key, at, reason, .. } => {
+            if !valid_keys(target_step_key, scorer_key, at) || reason.is_empty() {
+                fail problem(.InvalidObservation, "An inconclusive observation does not match the durable observation contract")
+            }
+        },
+    }
+}
+
+pub fn decode_observation(text: str) -> Observation fails { ScorerError } {
+    let row = strict_json<Observation>(text, .InvalidObservation)?
+    validate_observation(row)?
+    move row
+}
+
+/// The host must choose an explicit, idempotent diagnostic policy. Secrets
+/// must never be used as scorer keys or job identities.
+pub shareable service Redactor {
+    fn reason(text: str) -> str;
+    fn metadata(value: std.json.Value) -> std.json.Value;
+}
+
+/// For untrusted diagnostics where preserving any text is inappropriate.
+pub layer Redactor.Withhold: Redactor {
+    fn reason(text: str) -> str { if text.is_empty() { "" } else { "[REDACTED]" } }
+    fn metadata(_value: std.json.Value) -> std.json.Value { .Str { value: "[REDACTED]" } }
+}
+
+priv fn sensitive(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    lower.contains("authorization") || lower.contains("bearer") || lower.contains("password") ||
+        lower.contains("secret") || lower.contains("cookie") || lower.contains("token") ||
+        lower.contains("private key") || lower.contains("api_key") || lower.contains("apikey") ||
+        lower.contains("api-key") || lower.contains("sk-") || lower.contains("ghp_") ||
+        (lower.contains("://") && lower.contains("@"))
+}
+
+priv fn scrub(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if sensitive(keys[i]) { out.push(keys[i], .Str { value: "[REDACTED]" }) }
+                else { out.push(keys[i], scrub(values[i])) }
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { std.buf.push(mut out, scrub(items[i])) }
+            .List { items: move out }
+        },
+        .Str { value: text } => if sensitive(text) { .Str { value: "[REDACTED]" } } else { value.clone() },
+        _ => value.clone(),
+    }
+}
+
+/// For controlled fixtures and trusted emitters. Hide whole suspect strings
+/// and named values. Arbitrary unlabelled secrets require a host policy.
+pub layer Redactor.Conservative: Redactor {
+    fn reason(text: str) -> str { if sensitive(text) { "[REDACTED]" } else { text.clone() } }
+    fn metadata(value: std.json.Value) -> std.json.Value { scrub(value) }
+}
+
+priv fn truncate(text: str) -> str {
+    if text.len() <= max_reason_bytes { return text.clone() }
+    let end = max_reason_bytes
+    while end > 0 && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn bounded(text: str) -> str needs { Redactor } {
+    truncate(Redactor.reason(truncate(Redactor.reason(text))))
+}
+
+priv fn metadata(value: std.json.Value) -> str needs { Redactor } fails { ScorerError } {
+    let raw = canonical(value, .InvalidObservation)?
+    let checked = strict_json<std.json.Value>(raw, .InvalidObservation)?
+    let encoded = canonical(Redactor.metadata(checked), .InvalidObservation)?
+    if encoded.len() > max_metadata_bytes {
+        fail problem(.InvalidObservation, "Score observation metadata exceeds 65536 UTF-8 bytes")
+    }
+    move encoded
+}
+
+priv fn stored_reason(reason: str) -> str needs { Redactor } fails { ScorerError } {
+    if reason.len() > max_reason_bytes { fail problem(.InvalidObservation, "An observation reason exceeds 1024 UTF-8 bytes") }
+    bounded(reason)
+}
+
+// Validate and redact before any mutation, even on the duplicate path.
+priv fn prepare(row: Observation) -> Observation needs { Redactor } fails { ScorerError } {
+    validate_observation(row)?
+    match row {
+        .Score { target_step_key, scorer_key, score, reason, meta_json, at } => {
+            let detail: Option<str> = if reason is .Some(text) { .Some(stored_reason(text)?) } else { .None }
+            let meta = if meta_json.is_empty() { "" }
+                else { metadata(strict_json<std.json.Value>(meta_json, .InvalidObservation)?)? }
+            .Score { target_step_key: target_step_key.clone(), scorer_key: scorer_key.clone(),
+                score, reason: move detail, meta_json: move meta, at }
+        },
+        .Inconclusive { target_step_key, scorer_key, reason, code, at } => {
+            let safe = stored_reason(reason)?
+            if safe.is_empty() { fail problem(.InvalidObservation, "An inconclusive observation requires a reason") }
+            .Inconclusive { target_step_key: target_step_key.clone(), scorer_key: scorer_key.clone(),
+                reason: move safe, code, at }
+        },
+    }
+}

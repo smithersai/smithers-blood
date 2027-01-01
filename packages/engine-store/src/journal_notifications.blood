@@ -1,0 +1,118 @@
+namespace smithers.journal;
+
+// The type and source are derived together. No caller-selected arbitrary
+// event, owner, source sequence or workflow lifecycle record is accepted.
+pub const notification_admitted: str = "flows/notifications/Admitted"
+pub const notification_promoted: str = "flows/notifications/Promoted"
+pub const admission_prefix: str = "/notifications/admission/"
+pub const drain_prefix: str = "/notifications/drain/"
+
+pub enum NotificationWrite {
+    Admit { notification: std.json.Value, coalesced: bool,
+        fingerprint: str, identity_fingerprint: str, version: Option<u64> },
+    Promote { target_lineage_id: str, boundary: str, ids: Vec<str> },
+}
+
+priv fn uri_part(value: str) -> str {
+    let alphabet = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(value) {
+        if std.text.is_ascii_alnum(b) || b is '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(alphabet.byte(b.to_u64() / 16))
+            out.push_byte(alphabet.byte(b.to_u64() % 16))
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn notification_drain_key(lineage: str, boundary: str) -> str {
+    "${uri_part(lineage)}/${uri_part(boundary)}"
+}
+
+priv fn addressed(value: std.json.Value, key: str) -> str fails { JournalError } {
+    let .Some(part) = value.get_view(key) else { fail JournalError.InvalidEvent }
+    let .Some(text) = part.as_str() else { fail JournalError.InvalidEvent }
+    if !smithers.run_store.durable_identifier(text) { fail JournalError.InvalidEvent }
+    move text
+}
+
+priv fn notification_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for b in std.bytes.of_str(value) {
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
+    }
+    true
+}
+
+priv fn notification_input(write: NotificationWrite) -> EventInput fails { JournalError } {
+    let payload = std.json.object()
+    match write {
+        .Admit { notification, coalesced, fingerprint, identity_fingerprint, version } => {
+            let id = addressed(notification, "id")?
+            let lineage = addressed(notification, "targetLineageId")?
+            let tag = addressed(notification, "_tag")?
+            let delivery = addressed(notification, "delivery")?
+            let steer = tag == "human-steer" && delivery == "steer"
+            let queued = (tag is "human-followup" | "system-event") && delivery == "queue"
+            if (!steer && !queued) || !notification_digest(fingerprint) || !notification_digest(identity_fingerprint) ||
+                version == .Some(0) || !smithers.run_store.durable_identifier("$drain_prefix${notification_drain_key(lineage, "x")}") {
+                fail JournalError.InvalidEvent
+            }
+            if notification.get_view("coalescingKey") is .Some(key) &&
+                (tag != "system-event" || key.as_str_view().is_none()) { fail JournalError.InvalidEvent }
+            let .Some(body) = notification.get_view("payload") else { fail JournalError.InvalidEvent }
+            if body.get_view("kind") is .Some(kind) && kind.as_str_view() == .Some("outside_change") {
+                fail JournalError.InvalidEvent
+            }
+            let .Some(origin) = notification.get_view("provenance") else { fail JournalError.InvalidEvent }
+            for name in ["sourceRunId", "sourceLineageId", "sourceActor"] {
+                if !(origin.get_view(name) is .Some(text) && text.as_str_view().is_some()) { fail JournalError.InvalidEvent }
+            }
+            if origin.get_view("attribution") is .Some(fields) {
+                let .Object { values, .. } = fields else { fail JournalError.InvalidEvent }
+                for value in std.buf.view_of(values) {
+                    if value.as_str_view().is_none() { fail JournalError.InvalidEvent }
+                }
+            }
+            let .Some(turn) = origin.get_view("sourceTurn") else { fail JournalError.InvalidEvent }
+            if (turn.as_u64() ?? (max_seq + 1)) > max_seq { fail JournalError.InvalidEvent }
+            payload.push("notification", notification)
+            payload.push("decision", .Str(if coalesced { "coalesced" } else { "admitted" }))
+            payload.push("fingerprint", .Str(fingerprint.clone()))
+            payload.push("identityFingerprint", .Str(identity_fingerprint.clone()))
+            if version is .Some(n) { payload.push("version", std.json.Value.from_u64(n)) }
+            EventInput { source_id: "$admission_prefix$id", source_seq: .Some(version ?? 0),
+                event_type: notification_admitted, payload: payload.finish(), dedupe: "identity" }
+        },
+        .Promote { target_lineage_id, boundary, ids } => {
+            if !smithers.run_store.durable_identifier(target_lineage_id) ||
+                !smithers.run_store.durable_identifier(boundary) { fail JournalError.InvalidEvent }
+            let key = notification_drain_key(target_lineage_id, boundary)
+            let list = std.buf.new<std.json.Value>()
+            for id in ids {
+                if id.is_empty() || !smithers.run_store.durable_identifier("$admission_prefix$id") { fail JournalError.InvalidEvent }
+                std.buf.push(mut list, std.json.Value.Str(id.clone()))
+            }
+            payload.push("boundary", .Str(boundary.clone()))
+            payload.push("targetLineageId", .Str(target_lineage_id.clone()))
+            payload.push("ids", .List(move list))
+            EventInput { source_id: "$drain_prefix$key", source_seq: .Some(0), event_type: notification_promoted,
+                payload: payload.finish(), dedupe: "identity" }
+        },
+    }
+}
+
+/// The queue holds a writer transaction over its read, decision and write.
+/// Scope this unfenced append to the same two source families as Smithers.
+pub fn append_notification_in(db: smithers.sqlite.Connection, run: str, write: NotificationWrite, now: u64)
+    -> DurableReceipt needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, JournalError } {
+    if now >= max_seq { fail JournalError.InvalidEvent }
+    let input = notification_input(write)?
+    let event = provide { Redaction.Durable } { prepare_event(run, input)? }
+    require_append_schema(db)?
+    append_in(db, event, now)?
+}

@@ -1,0 +1,151 @@
+namespace smithers.notifications;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Code {
+    NotificationUnavailable, NotificationClosed, NotificationFull,
+    NotificationIdReused, NotificationInvalid, NotificationRefused,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NotificationError {
+    pub code: Code,
+    pub message: str,
+    @std.Json(omit_empty) pub notification_id: Option<str> = .None,
+    @std.Json(omit_empty) pub path: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AdmissionReceipt {
+    pub notification_id: str,
+    pub decision: Decision,
+    @std.Json(omit_empty) pub seq: Option<u64> = .None,
+    pub duplicate: bool,
+    @std.Json(omit_empty) pub consumed: Option<bool> = .None,
+    @std.Json(omit_empty) pub consumed_notification: Option<Notification> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DrainInput {
+    pub run_id: str, pub target_lineage_id: str, pub boundary: str, pub would_idle: bool,
+    @std.Json(omit_empty) pub cutoff_seq: Option<u64> = .None,
+    @std.Json(omit_empty) pub ids: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+pub struct DrainReceipt { pub notifications: Vec<Notification>, pub boundary: str, pub duplicate: bool }
+
+pub service NotificationQueue {
+    fn admit(run_id: str, notification: Notification, version: Option<u64>)
+        -> AdmissionReceipt fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error };
+    fn drain(input: DrainInput) -> DrainReceipt fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error };
+    fn pending(run_id: str) -> Vec<Notification> fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error };
+}
+
+priv fn unavailable(message: str) -> NotificationError {
+    NotificationError { code: .NotificationUnavailable, message: message.clone() }
+}
+
+priv fn invalid(path: str) -> NotificationError {
+    NotificationError { code: .NotificationInvalid, message: "Invalid notification input.", path: .Some(path.clone()) }
+}
+
+priv fn conflict(id: str) -> NotificationError {
+    NotificationError { code: .NotificationIdReused, notification_id: .Some(id.clone()),
+        message: "The notification ID is already bound to different content." }
+}
+
+pub layer NotificationQueue.Noop: NotificationQueue {
+    fn admit(_run_id: str, _notification: Notification, _version: Option<u64>)
+        -> AdmissionReceipt fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+        fail unavailable("admit is unavailable")
+    }
+    fn drain(_input: DrainInput) -> DrainReceipt fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+        fail unavailable("drain is unavailable")
+    }
+    fn pending(_run_id: str) -> Vec<Notification> fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+        fail unavailable("pending is unavailable")
+    }
+}
+
+priv fn run_id_of(id: str) fails { NotificationError } {
+    if !smithers.run_store.durable_identifier(id) { fail invalid("runId") }
+}
+
+priv fn drain_id(input: DrainInput) -> str fails { NotificationError } {
+    if (input.cutoff_seq ?? 0) > 9007199254740991 { fail invalid("cutoffSeq") }
+    run_id_of(input.run_id)?
+    if !smithers.run_store.durable_identifier(input.target_lineage_id) ||
+        drain_source(input.target_lineage_id, "x").is_none() { fail invalid("targetLineageId") }
+    if !smithers.run_store.durable_identifier(input.boundary) ||
+        drain_source(input.target_lineage_id, input.boundary).is_none() { fail invalid("boundary") }
+    drain_key(input.target_lineage_id, input.boundary)
+}
+
+priv fn units(text: str) -> u64 {
+    let size = 0u64
+    for ch in text.chars() { size += if ch > 65535 { 2 } else { 1 } }
+    size
+}
+
+// Respect the shared native journal's 64-level and 100,000-value limits
+// before recursively encoding. Reserve the enclosing admission record.
+priv fn bounded(value: std.json.Value, depth: u64, mut count: u64, mut size: u64) fails { NotificationError } {
+    count += 1
+    if depth > 64 || count > 100000 { fail invalid("payload") }
+    if value is .Str { value: text } { size += units(text) } else { size += 1 }
+    if size > 1048576 { fail invalid("payload") }
+    match value {
+        .List { items } => {
+            for child in std.buf.view_of(items) { bounded(child, depth + 1, mut count, mut size)? }
+        },
+        .Object { keys, values } => {
+            let names = Set.new<str>()
+            for i in 0..keys.len() {
+                if !names.insert(keys[i].clone()) { fail invalid("payload") }
+                size += units(keys[i])
+                bounded(values[i], depth + 1, mut count, mut size)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn fingerprint(value: std.json.Value) -> str fails { NotificationError } {
+    let canonical = try { smithers.canonical.encode(value)? } catch { _ => fail invalid("payload") }
+    smithers.crypto.digest_sync(canonical)
+}
+
+priv fn as_value(notification: Notification) -> std.json.Value fails { NotificationError } {
+    try { smithers.canonical.parse(std.json.encode(notification))? } catch { _ => fail invalid("notification") }
+}
+
+priv fn identity(notification: Notification) -> str fails { NotificationError } {
+    let neutral = notification.clone()
+    neutral.payload = .Null
+    fingerprint(as_value(neutral)?)?
+}
+
+priv fn validated(run: str, notification: Notification, version: Option<u64>) -> std.json.Value fails { NotificationError } {
+    if version == .Some(0) || (version ?? 0) >= 9007199254740991 { fail invalid("version") }
+    run_id_of(run)?
+    if notification.id.is_empty() || admission_source(notification.id).is_none() { fail invalid("id") }
+    if !smithers.run_store.durable_identifier(notification.target_lineage_id) ||
+        drain_source(notification.target_lineage_id, "x").is_none() { fail invalid("targetLineageId") }
+    if !valid_shape(notification) { fail invalid("notification") }
+    if outside_change(notification) {
+        fail NotificationError { code: .NotificationRefused, notification_id: .Some(notification.id.clone()),
+            message: "Outside-change delivery requires authenticated watcher facts and stale-write enforcement." }
+    }
+    let count = 0u64
+    let size = 0u64
+    bounded(notification.payload, 2, mut count, mut size)?
+    let value = as_value(notification)?
+    count = 0
+    size = 0
+    bounded(value, 1, mut count, mut size)?
+    move value
+}

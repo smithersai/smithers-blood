@@ -1,0 +1,89 @@
+namespace smithers.notifications;
+
+test "addresses respect the journal UTF-16 bound and encode slashes without collisions" {
+    let room = 1024u64 - smithers.journal.admission_prefix.len()
+    let id = "${std.text.repeat("x", room - 2)}🚀"
+    assert admission_source(id).is_some() && admission_source("${id}x").is_none()
+    assert admission_source("bad\0id").is_none()
+    assert drain_key("a/b", "c") == "a%2Fb/c" && drain_key("a", "b/c") == "a/b%2Fc"
+    assert drain_key("!~*'()", "雪 /%") == "!~*'()/%E9%9B%AA%20%2F%25"
+    assert drain_source(std.text.repeat("雪", 112), "x").is_none()
+}
+
+test "steering payloads round trip only for human sources, including legacy body-only messages" {
+    let values: Vec<steer.Payload> = [
+        .Message { body: "say 🩸" }, .Seat { seat: "editor" },
+        .Thinking { thinking: .Xhigh }, .Tools { tool_names: ["review", "inspect"] },
+    ]
+    for value in values {
+        let payload = steer.encode(value)?
+        let note = human_steer("r", "id", "human:owner", payload)
+        assert steer.decode(note) == .Some(value.clone())
+        let machine = generated(2)
+        machine.payload = payload.clone()
+        assert steer.decode(machine).is_none()
+    }
+    assert steer.decode(test_steer("a", "old")) == .Some(.Message { body: "old" })
+    let follow = generated(1)
+    follow.payload = std.json.Value.parse(r#"{"kind":"Tools","toolNames":["a",""]}"#)?
+    assert steer.decode(follow).is_none()
+    assert (try steer.encode(.Seat { seat: "" })) is .Err(.Invalid)
+    assert (try steer.encode(.Tools { tool_names: [] })) is .Err(.Invalid)
+}
+
+test "projection ignores malformed and foreign sources and never reapplies current capacity" {
+    let entry = smithers.journal.Entry {
+        run_id: "run", event_id: "e", seq: 2, source_seq: 0, source_id: "not-ours",
+        event_type: smithers.journal.notification_admitted, emitted_at_ms: 3,
+        payload: std.json.encode(Admitted { notification: test_steer("old", "a"), decision: .Admitted }), meta: "null",
+    }
+    assert from_entry(entry).is_none()
+    entry.source_id = "/notifications/admission/old"
+    let full = reduce(empty(0), entry)
+    assert full.items.len() == 1 && full.items[0].seq == 2
+    entry.payload = entry.payload.replace(r#""delivery":"steer""#, r#""delivery":"queue""#)
+    assert from_entry(entry).is_none()
+    entry.payload = "{}"
+    assert from_entry(entry).is_none()
+    entry.payload = std.json.encode(Promoted { boundary: "turn", target_lineage_id: "run", ids: ["old"] })
+    entry.event_type = smithers.journal.notification_promoted
+    assert from_entry(entry).is_none()
+    entry.source_id = "/notifications/drain/turn"
+    assert reduce(full, entry).items.is_empty()
+    let rejected = apply_admission(full, generated(2), 3, .RejectedFull)
+    assert rejected.items.len() == 1
+    let retained = apply_admission(full, generated(2), 4, .Coalesced)
+    assert retained.items.len() == 2 && retained.items[1].seq == 4
+}
+
+test "raising, reading, dismissing and hiding act on separate versions" {
+    let notice = inbox.Versions { version: 5 }
+    assert inbox.raises(.None, .Working) && inbox.raises(.Some(.Waiting), .NeedsYou)
+    assert !inbox.raises(.Some(.Working), .Waiting) && !inbox.raises(.Some(.Done), .Done)
+    assert inbox.is_open(notice) && inbox.is_unread(notice) && !inbox.is_hidden(notice)
+    let prior = inbox.ack(notice, .Read, 4)
+    assert inbox.is_unread(prior) && inbox.ack(prior, .Read, 3) == prior
+    assert inbox.ack(prior, .Read, 9007199254740992) == prior
+    let read = inbox.ack(prior, .Read, 100)
+    assert !inbox.is_unread(read) && read.read_version == 5 && inbox.is_open(read)
+    let hidden = inbox.ack(read, .Hide, 5)
+    assert inbox.is_hidden(hidden) && inbox.is_open(hidden)
+    let dismissed = inbox.ack(hidden, .Dismiss, 5)
+    assert !inbox.is_open(dismissed)
+    dismissed.version = 6
+    assert inbox.is_open(dismissed) && inbox.is_unread(dismissed) && !inbox.is_hidden(dismissed)
+    let fact = inbox.RunFact { state: .Done, watchers: [inbox.Watcher { principal: "guest" }] }
+    assert inbox.route(fact, inbox.everyone)[0].quiet
+}
+
+test "a missing backend cannot acknowledge writes or produce a false empty inbox" {
+    provide { NotificationQueue.Noop } {
+        let rejected = try { let _ = NotificationQueue.admit("run", test_steer("id", "body"), .None)?; false }
+            catch { NotificationError { code: .NotificationUnavailable, .. } => true, _ => ? }
+        let refused = try { let _ = NotificationQueue.drain(test_boundary("turn"))?; false }
+            catch { NotificationError { code: .NotificationUnavailable, .. } => true, _ => ? }
+        let absent = try { let _ = NotificationQueue.pending("run")?; false }
+            catch { NotificationError { code: .NotificationUnavailable, .. } => true, _ => ? }
+        assert rejected && refused && absent
+    }
+}

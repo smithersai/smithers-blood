@@ -1,0 +1,144 @@
+namespace smithers.scorers;
+
+priv fn observation(score: f64, at: u64, key: str = "s", meta: str = "") -> Observation {
+    .Score { target_step_key: "target", scorer_key: key.clone(), score, meta_json: meta.clone(), at }
+}
+
+priv fn offline(at: u64) -> Observation {
+    .Inconclusive { target_step_key: "target", scorer_key: "unavailable", at,
+        code: .Inconclusive, reason: "judge offline" }
+}
+
+test "observations preserve absent and explicit null metadata on the public wire and after replay" {
+    provide { Redactor.Conservative } {
+        let ledger = empty()
+        ledger.record(observation(0.5, 1))?
+        ledger.record(observation(0.5, 1, "s", "null"))?
+        ledger.record(offline(1))?
+        let loaded = restore(ledger.checkpoint()?)?
+        let rows = loaded.observations("target")?
+        assert rows.len() == 3
+        assert std.json.encode(rows[0]) == r#"{"kind":"score","targetStepKey":"target","scorerKey":"s","score":0.5,"at":1}"#
+        assert std.json.encode(rows[1]) == r#"{"kind":"score","targetStepKey":"target","scorerKey":"s","score":0.5,"meta":null,"at":1}"#
+        assert std.json.encode(rows[2]) == r#"{"kind":"inconclusive","targetStepKey":"target","scorerKey":"unavailable","reason":"judge offline","code":"inconclusive","at":1}"#
+        assert std.json.encode(decode_observation(std.json.encode(rows[1]))?) == std.json.encode(rows[1])
+        assert loaded.checkpoint()? == ledger.checkpoint()?
+    }
+}
+
+test "the first claim wins across restart, invalid duplicates still fail and pruning releases only older identities" {
+    provide { Redactor.Conservative } {
+        let ledger = empty()
+        assert ledger.record_once("once", observation(0.5, 5))?
+        let replay = restore(ledger.checkpoint()?)?
+        assert !replay.record_once("once", observation(1.0, 8))?
+        assert replay.observation_for("Once").is_none()
+        assert replay.observation_for("once") is .Some(.Score { score, at, .. }) && score == 0.5 && at == 5
+        let invalid: Option<bool> = try replay.record_once("once", observation(2.0, 8))
+        assert invalid.is_none()
+        replay.record(observation(0.2, 1))?
+        assert replay.record_once("other", offline(6))?
+        let removed = replay.prune(5)?
+        assert removed.jobs == 0 && removed.observations == 1
+        assert !replay.record_once("once", observation(0.0, 8))?
+        let before = replay.aggregate("target") ?? Aggregate { count: 0, mean: .None, min: .None, inconclusive: 0 }
+        assert before.count == 1 && before.mean == .Some(0.5) && before.inconclusive == 1
+        let past = replay.prune(6)?
+        assert past.jobs == 1 && past.observations == 1
+        assert replay.observation_for("once").is_none()
+        assert replay.observation_for("other") is .Some(.Inconclusive { at, .. }) && at == 6
+        assert replay.record_once("once", observation(1.0, 8))?
+        assert replay.observation_for("once") is .Some(.Score { score, at, .. }) && score == 1.0 && at == 8
+        assert !replay.record_once("other", observation(0.0, 8))?
+        assert replay.observations("target")?.len() == 2
+    }
+}
+
+test "score history pages use time then insertion order, exclusive before and offset" {
+    provide { Redactor.Conservative } {
+        let ledger = empty()
+        ledger.record(observation(0.5, 5))?
+        ledger.record(observation(0.2, 1))?
+        ledger.record(offline(3))?
+        ledger.record(observation(0.4, 3))?
+        ledger.record(observation(0.75, 3))?
+        let page = Page { before: .Some(5), offset: 1, limit: 2 }
+        let rows = ledger.observations("target", .Some("s"), page)?
+        assert rows.len() == 2 && rows[0] is .Score { score: a, .. } && a == 0.4
+        assert rows[1] is .Score { score: b, .. } && b == 0.75
+        assert ledger.observations("target", .None, Page { before: .Some(3) })?.len() == 1
+        assert ledger.observations("target", .None, Page { offset: max_safe })?.is_empty()
+        assert ledger.aggregate("missing").is_none()
+        assert ledger.aggregate("target", .Some("unavailable")) is .Some(unscored) &&
+            unscored.count == 0 && unscored.inconclusive == 1 && unscored.mean.is_none() && unscored.min.is_none()
+        assert ledger.aggregate("target") is .Some(all) && all.count == 4 && all.inconclusive == 1 && all.min == .Some(0.2)
+        let invalid: Vec<Page> = [Page { limit: 0 }, Page { limit: 1001 },
+            Page { before: .Some(max_safe + 1) }, Page { offset: max_safe + 1 }]
+        for request in invalid {
+            let refused: Option<Vec<Observation>> = try ledger.observations("target", .None, request)
+            assert refused.is_none()
+        }
+    }
+}
+
+test "aggregate spans pages and excludes unavailable rows from the numeric denominator" {
+    provide { Redactor.Withhold } {
+        let ledger = empty()
+        for i in 0u64..1001 { ledger.record(observation(if i == 1000 { 0.0 } else { 1.0 }, i))? }
+        ledger.record(offline(1002))?
+        assert ledger.observations("target")?.len() == 1000
+        assert ledger.observations("target", .None, Page { offset: 1000 })?.len() == 2
+        assert ledger.aggregate("target") is .Some(result) && result.count == 1001 && result.min == .Some(0.0) &&
+            result.mean == .Some(1000.0 / 1001.0) && result.inconclusive == 1
+    }
+}
+
+test "invalid, ambiguous and tampered observations cannot create replay claims" {
+    provide { Redactor.Conservative } {
+        let ledger = empty()
+        let bad: Vec<Observation> = [
+            observation(-0.1, 1), observation(1.01, 1), observation(1.0, max_safe + 1), observation(0.0, 0, ""),
+            observation(1.0, 1, "s", "bad"), observation(1.0, 1, "s", r#"{"a":false,"a":true}"#),
+            .Inconclusive { target_step_key: "t", scorer_key: "s", at: 1, reason: "", code: .Store },
+            .Inconclusive { target_step_key: "t", scorer_key: "s", at: 1,
+                reason: std.text.repeat("🧭", 257), code: .Store },
+        ]
+        for row in bad {
+            let refused: Option<bool> = try ledger.record_once("claim", row)
+            assert refused.is_none()
+        }
+        let blank: Option<bool> = try ledger.record_once("  ", observation(1.0, 1))
+        let long: Option<bool> = try ledger.record_once(std.text.repeat("🧭", 129), observation(1.0, 1))
+        assert blank.is_none() && long.is_none()
+        assert ledger.record_once("claim", observation(1.0, 1))?
+        let saved = ledger.checkpoint()?
+        let entry = std.json.encode(ledger.entries[0])
+        let duplicate = saved.replace(entry, "$entry,$entry")
+        let broken: Vec<str> = [duplicate, saved.replace("v1", "v2"),
+            saved.replace("\"claim\"", "\"claim\",\"identity\":\"two\""), saved.replace("\"score\":1", "\"score\":2")]
+        for text in broken {
+            let rejected: Option<Ledger> = try restore(text)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "redaction happens before checkpointing, including nested JSON, and UTF8 byte limits do not split a character" {
+    provide { Redactor.Conservative } {
+        let ledger = empty()
+        let secret: Observation = .Score { target_step_key: "t", scorer_key: "s", score: 0.5, at: 2,
+            reason: .Some("Bearer sample-only"),
+            meta_json: r#"{"nested":[{"authorization":"sample-only","url":"https://reader:sample-only@example.test"}],"safe":"control"}"# }
+        ledger.record(secret)?
+        let text = ledger.checkpoint()?
+        assert !text.contains("sample-only") && text.contains("[REDACTED]") && text.contains("control")
+        assert restore(text)?.checkpoint()? == text
+        let exact_size = std.text.repeat("a", max_metadata_bytes - 2)
+        assert ledger.record_once("size", observation(1.0, 1, "s", std.json.encode(exact_size)))?
+        let too_long = std.json.encode("$exact_size!")
+        let refused: Option<bool> = try ledger.record_once("limit", observation(1.0, 1, "s", too_long))
+        assert refused.is_none()
+        let prefix = std.text.repeat("a", 1023)
+        assert bounded("$prefix🧭") == prefix
+    }
+}

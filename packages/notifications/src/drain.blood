@@ -1,0 +1,74 @@
+namespace smithers.notifications;
+
+priv fn decimal(value: str) -> bool {
+    if value.is_empty() { return false }
+    for b in std.bytes.of_str(value) { if !std.text.is_ascii_digit(b) { return false } }
+    true
+}
+
+priv fn park(boundary: str) -> bool {
+    let parts = std.text.split(boundary, ":")
+    if parts.len() != 4 || parts[2] != "park" || parts[1].len() != 64 ||
+        !decimal(parts[0]) || !decimal(parts[3]) { return false }
+    for b in std.bytes.of_str(parts[1]) {
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
+    }
+    true
+}
+
+priv fn choose(loaded: Loaded, input: DrainInput) -> Vec<Pending> {
+    let target = Option.Some(input.target_lineage_id.clone())
+    let visible = if park(input.boundary) {
+        let safe = empty(loaded.state.capacity)
+        for item in loaded.state.items {
+            if !outside_change(item.notification) { safe.items.push(item.clone()) }
+        }
+        move safe
+    } else { loaded.state.clone() }
+    if input.ids is .Some(ids) { return promote_ids(visible, ids, target).promoted }
+    let cutoff = input.cutoff_seq ?? (loaded.cursor ?? 0)
+    let steers = promote_steers(visible, cutoff, target)
+    if !steers.promoted.is_empty() || !input.would_idle { return move steers.promoted }
+    promote_queued(visible, target).promoted
+}
+
+priv fn repeat_drain(db: smithers.sqlite.Connection, loaded: Loaded, input: DrainInput, seq: u64)
+    -> DrainReceipt needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+    let .Some(.Promoted { record }) = at(db, input.run_id, seq)? else {
+        fail unavailable("The recorded promotion cannot be read.")
+    }
+    let notifications: Vec<Notification> = []
+    for id in record.ids {
+        let .Some(prior) = loaded.admissions.get_cloned_str(id) else {
+            fail unavailable("The delivered notification cannot be read.")
+        }
+        let original = original(db, input.run_id, prior.seq, id)?
+        if original.target_lineage_id != input.target_lineage_id { fail unavailable("Invalid promotion lineage.") }
+        notifications.push(move original)
+    }
+    DrainReceipt { notifications: move notifications, boundary: input.boundary.clone(), duplicate: true }
+}
+
+priv fn drain_in(db: smithers.sqlite.Connection, input: DrainInput, key: str, capacity: u64, now: u64)
+    -> DrainReceipt needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+    let loaded = load(db, input.run_id, capacity)?
+    if loaded.promotions.get_cloned_str(key) is .Some(seq) { return repeat_drain(db, loaded, input, seq)? }
+    let ids: Vec<str> = []
+    let notifications: Vec<Notification> = []
+    for item in choose(loaded, input) {
+        ids.push(item.notification.id.clone())
+        notifications.push(item.notification.clone())
+    }
+    // Even an empty promotion consumes its exact lineage/boundary identity.
+    let receipt = smithers.journal.append_notification_in(db, input.run_id, .Promote {
+        target_lineage_id: input.target_lineage_id.clone(), boundary: input.boundary.clone(), ids: ids.clone(),
+    }, now)?
+    let .Some(.Promoted { record }) = at(db, input.run_id, receipt.seq)? else {
+        fail unavailable("The drain source belongs to another record.")
+    }
+    if receipt.tag != "Accepted" || record.ids != ids || record.target_lineage_id != input.target_lineage_id ||
+        record.boundary != input.boundary { fail unavailable("The promotion cannot be replayed exactly.") }
+    DrainReceipt { notifications: move notifications, boundary: input.boundary.clone(), duplicate: false }
+}

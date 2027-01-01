@@ -1,0 +1,141 @@
+namespace smithers.scorers;
+
+priv layer Scripted: Evaluator {
+    fn score(declaration: Declaration, input: Input) -> ScoreResult fails { ScorerError, Interrupted } {
+        if declaration.id != "fixture" { fail problem(.InvalidDeclaration, "Unexpected fixture id") }
+        match input.output.as_str() ?? "" {
+            "stop" => fail Interrupted {},
+            "offline" => fail problem(.Inconclusive, "Bearer sample-only"),
+            "invalid" => ScoreResult { score: 2.0 },
+            "too-large" => ScoreResult { score: 0.9, meta: .Some(.Str { value: std.text.repeat("a", 65536) }) },
+            "zero" => ScoreResult { score: 0.0, meta: .Some(.Null) },
+            _ => ScoreResult { score: 1.0, reason: .Some(std.text.repeat("🧭", 257)), meta: .Some(input.input.clone()) },
+        }
+    }
+}
+
+priv fn job(id: str, command: str) -> Job fails { ScorerError } {
+    let scorer = make(Declaration { id: "fixture", version: "1" })?
+    let input = Input { input: .Bool(true), output: .Str { value: command.clone() } }
+    Job { identity: id.clone(), target_step_key: "task", scorer: move scorer, input: move input, at: 4 }
+}
+
+test "binding filters before dispatch and carries only a snapshot of the requested occurrence" {
+    let binding = Binding { scorer: exact()?, applies_to: "answer", ground_truth: .Some(.Str { value: "yes" }) }
+    let target = Target { flow: "other", step_key: "k", input: .Null, output: .Str { value: "yes" }, at: 1 }
+    assert binding.bind("skipped", target)?.is_none()
+    target.flow = "answer"
+    binding.sampling = .None
+    assert binding.bind("skipped", target)?.is_none()
+    binding.sampling = .All
+    let .Some(request) = binding.bind(job_identity(["k", "0"]), target)? else { fail Interrupted {} }
+    target.output = .Null
+    binding.ground_truth = .None
+    provide { Redactor.Conservative, Evaluator.BuiltinsOnly, ScoreStore.Memory(empty()) } {
+        let outcome = run(request)?
+        assert outcome.recorded == .Persisted && outcome.observation is .Score { score, .. } && score == 1.0
+        assert grade(mean([outcome.observation.sample("smoke")], 1.0)?).exit_code == 0
+        assert ScoreStore.read()?.observations("k")?.len() == 1
+    }
+}
+
+test "correlated batches preserve input order and keep invalid score, metadata and fault evidence distinct" {
+    provide { Redactor.Conservative, Scripted, ScoreStore.Memory(empty()), std.tasks.PoolTasks } {
+        let jobs: Vec<Job> = [job("first", "ok")?, job("second", "invalid")?, job("third", "offline")?,
+            job("fourth", "too-large")?, job("fifth", "zero")?]
+        let results = run_batch_correlated(jobs, 3)?
+        assert results.len() == jobs.len()
+        for i in 0..results.len() {
+            assert jobs[i].identity == results[i].identity && results[i].recorded == .Persisted
+            validate_observation(results[i].observation)?
+        }
+        assert results[0].observation is .Score { reason: .Some(text), .. } && text.len() == 1024
+        assert results[1].observation is .Inconclusive { code: .InvalidScore, .. }
+        assert results[2].observation is .Inconclusive { code: .Inconclusive, reason, .. } && reason == "[REDACTED]"
+        assert results[3].observation is .Inconclusive { code: .InvalidObservation, .. }
+        assert results[4].observation is .Score { score: zero, meta_json, .. } && zero == 0.0 && meta_json == "null"
+        let ledger = ScoreStore.read()?
+        assert ledger.aggregate("task") is .Some(a) && a.mean == .Some(0.5) && a.inconclusive == 3 && a.count == 2
+        assert !ledger.checkpoint()?.contains("sample-only")
+        let repeated = run(job("first", "zero")?)?
+        assert repeated.recorded == .Duplicate && repeated.observation is .Score { score: value, .. } && value == 0.0
+        assert ScoreStore.read()?.checkpoint()? == ledger.checkpoint()?
+    }
+}
+
+test "concurrent duplicate scoring claims persist exactly one observation" {
+    provide { Redactor.Withhold, Scripted, ScoreStore.Memory(empty()), std.tasks.PoolTasks } {
+        let jobs: Vec<Job> = []
+        for _ in 0..12 { jobs.push(job("same", "ok")?) }
+        let rows = run_batch_correlated(jobs, 4)?
+        let writes = 0u64
+        let duplicates = 0u64
+        for result in rows {
+            if result.recorded == .Persisted { writes += 1 }
+            if result.recorded == .Duplicate { duplicates += 1 }
+        }
+        assert writes == 1 && duplicates == 11
+        assert ScoreStore.read()?.observations("task")?.len() == 1
+    }
+}
+
+test "interruption produces no synthetic observation and prevents subsequent serial work" {
+    provide { Redactor.Conservative, Scripted, ScoreStore.Memory(empty()), std.tasks.PoolTasks } {
+        let jobs: Vec<Job> = [job("before", "zero")?, job("cancelled", "stop")?, job("after", "ok")?]
+        let aborted: Option<Vec<Observation>> = try run_batch(jobs, 0)
+        assert aborted.is_none()
+        let rows = ScoreStore.read()?.observations("task")?
+        assert rows.len() == 1 && rows[0] is .Score { score: zero, .. } && zero == 0.0
+        let retry = run(job("cancelled", "ok")?)?
+        assert retry.recorded == .Persisted
+    }
+}
+
+priv shareable service Disk {
+    fn read() -> str;
+    fn publish(previous: str, next: str) -> bool;
+}
+
+priv layer FixtureDisk(move initial: str): Disk {
+    let state: std.sync.Mutex<str> = std.sync.Mutex.new(move initial)
+    fn read() -> str { state.with { mut saved => saved.clone() } }
+    fn publish(previous: str, next: str) -> bool {
+        state.with { mut saved =>
+            if saved == previous { saved = next.clone(); true } else { false }
+        }
+    }
+}
+
+priv layer Atomic: Checkpoint needs { Disk } {
+    fn replace(previous: str, next: str) fails { ScorerError } {
+        if next.contains("unwritable") { fail problem(.Store, "Fixture write failure") }
+        if !Disk.publish(previous, next) { fail problem(.Constraint, "Stale checkpoint") }
+    }
+}
+
+test "a failed journal replace rolls back the claim, a stale writer cannot overwrite, and a restart deduplicates" {
+    let initial = empty().checkpoint()?
+    provide { FixtureDisk(initial.clone()), Atomic, Redactor.Conservative, Scripted } {
+        provide { ScoreStore.Journal(empty()) } {
+            let refused = run(job("unwritable", "ok")?)?
+            assert refused.recorded == .Failed && refused.observation is .Score { .. }
+            assert ScoreStore.read()?.checkpoint()? == initial && Disk.read() == initial
+            assert run(job("saved", "zero")?)?.recorded == .Persisted
+            assert ScoreStore.read()?.checkpoint()? == Disk.read()
+        }
+        let persisted = Disk.read()
+        provide { ScoreStore.Journal(empty()) } {
+            assert run(job("stale", "ok")?)?.recorded == .Failed
+            assert ScoreStore.read()?.checkpoint()? == initial && Disk.read() == persisted
+        }
+        let recovered = restore(persisted)?
+        provide { ScoreStore.Journal(move recovered) } {
+            assert run(job("saved", "ok")?)?.recorded == .Duplicate
+            assert run(job("next", "ok")?)?.recorded == .Persisted
+            let rows = restore(Disk.read())?.observations("task")?
+            assert rows.len() == 2
+            assert rows[0] is .Score { score: first, .. } && first == 0.0
+            assert rows[1] is .Score { score: second, .. } && second == 1.0
+        }
+    }
+}

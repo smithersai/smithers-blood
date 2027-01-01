@@ -1,0 +1,119 @@
+namespace smithers.scorers;
+
+@derive(Copy)
+pub struct Interrupted {}
+
+/// Only the injected host can implement a custom scorer. A cancelled job
+/// must signal Interrupted so that no observation is minted for cancellation.
+pub shareable service Evaluator {
+    fn score(declaration: Declaration, input: Input) -> ScoreResult fails { ScorerError, Interrupted };
+}
+
+pub layer Evaluator.BuiltinsOnly: Evaluator {
+    fn score(_declaration: Declaration, _input: Input) -> ScoreResult fails { ScorerError, Interrupted } {
+        fail problem(.InvalidDeclaration, "No custom scorer is installed")
+    }
+}
+
+pub struct Job {
+    pub identity: str,
+    pub target_step_key: str,
+    pub scorer: Scorer,
+    pub input: Input,
+    pub at: u64,
+}
+
+pub struct Binding {
+    pub scorer: Scorer,
+    pub applies_to: str,
+    pub sampling: Sampling = .All,
+    pub ground_truth: Option<std.json.Value> = .None,
+    pub context: Option<std.json.Value> = .None,
+}
+
+pub struct Target {
+    pub flow: str,
+    pub step_key: str,
+    pub input: std.json.Value,
+    pub output: std.json.Value,
+    pub latency_ms: Option<f64> = .None,
+    pub at: u64,
+}
+
+/// A skipped binding allocates no job, writes no claim and is never graded.
+/// The caller supplies a stable identity for this *occurrence*, allowing
+/// independent repetitions of one target and scorer to coexist.
+pub fn Binding.bind(binding: Binding, identity: str, target: Target) -> Option<Job> fails { ScorerError } {
+    if target.flow != binding.applies_to || !decide(binding.sampling, target.step_key, binding.scorer.key)? { return .None }
+    let input = Input { input: target.input.clone(), output: target.output.clone(), latency_ms: target.latency_ms,
+        ground_truth: binding.ground_truth.clone(), context: binding.context.clone() }
+    .Some(Job { identity: identity.clone(), target_step_key: target.step_key.clone(), scorer: binding.scorer.clone(),
+        input: move input, at: target.at })
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Recorded { Persisted, Duplicate, Failed }
+
+@derive(std.Json)
+pub struct Outcome {
+    pub identity: str,
+    pub observation: Observation,
+    pub recorded: Recorded,
+}
+
+pub fn inconclusive(job: Job, error: ScorerError) -> Observation needs { Redactor } {
+    let message = error.message
+    let text = bounded("Scorer execution was inconclusive: $message")
+    let reason = if text.is_empty() { "Scorer execution was inconclusive" } else { move text }
+    .Inconclusive { target_step_key: job.target_step_key.clone(), scorer_key: job.scorer.key.clone(),
+        code: error.code, reason: move reason, at: job.at }
+}
+
+priv fn evaluate(job: Job) -> Observation needs { Evaluator, Redactor } fails { ScorerError, Interrupted } {
+    let result = if job.scorer.method is .Custom { Evaluator.score(job.scorer.declaration, job.input)? }
+        else { job.scorer.score(job.input)? }
+    validate(result)?
+    let reason: Option<str> = if result.reason is .Some(text) { .Some(bounded(text)) } else { .None }
+    let meta_json = if result.meta is .Some(meta) { metadata(meta)? } else { "" }
+    .Score { target_step_key: job.target_step_key.clone(), scorer_key: job.scorer.key.clone(),
+        score: result.score, reason: move reason, meta_json: move meta_json, at: job.at }
+}
+
+/// Duplicate identifies a fresh evaluation whose identity was already
+/// recorded. Its returned value is not necessarily the stored value.
+pub fn run(job: Job) -> Outcome needs { Evaluator, Redactor, ScoreStore } fails { Interrupted } {
+    let observation = try { evaluate(job)? } catch {
+        ScorerError { code, message, .. } => inconclusive(job, problem(code, message)),
+        _ => ?,
+    }
+    let recorded: Recorded = try {
+        if ScoreStore.record_once(job.identity, observation)? { .Persisted } else { .Duplicate }
+    } catch { ScorerError { .. } => .Failed }
+    Outcome { identity: job.identity.clone(), observation: move observation, recorded }
+}
+
+/// Bounded waves keep submission order in the returned vector. An
+/// interruption stops later waves. Already admitted siblings may settle.
+pub fn run_batch_correlated(jobs: Vec<Job>, concurrency: u64 = 1) -> Vec<Outcome>
+    needs { Evaluator, Redactor, ScoreStore, std.tasks.Tasks } fails { Interrupted } {
+    let width = if concurrency == 0 || concurrency > max_safe { 1u64 } else { std.num.min(64u64, concurrency) }
+    let outcomes: Vec<Outcome> = []
+    let offset = 0u64
+    while offset < jobs.len() {
+        let count = std.num.min(width, jobs.len() - offset)
+        let wave = std.tasks.for_n_bounded<Result<Outcome, Interrupted>>(count, width) { i =>
+            try run(jobs[offset + i])
+        }
+        for item in move wave { outcomes.push(item?) }
+        offset += count
+    }
+    move outcomes
+}
+
+pub fn run_batch(jobs: Vec<Job>, concurrency: u64 = 1) -> Vec<Observation>
+    needs { Evaluator, Redactor, ScoreStore, std.tasks.Tasks } fails { Interrupted } {
+    let rows: Vec<Observation> = []
+    for outcome in run_batch_correlated(jobs, concurrency)? { rows.push(outcome.observation.clone()) }
+    move rows
+}

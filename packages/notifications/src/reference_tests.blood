@@ -1,0 +1,134 @@
+namespace smithers.notifications;
+
+// Expected digests come from test/reference.ts against pinned Smithers.
+priv fn signature<T: std.Json>(data: T) -> str fails { smithers.canonical.CanonicalError } {
+    let value = smithers.canonical.parse(std.json.encode(data))?
+    smithers.crypto.digest_sync(smithers.canonical.encode(value)?)
+}
+
+priv fn test_line(i: u64) -> str { if i % 2 == 0 { "root/雪" } else { "branch 🚀" } }
+
+priv fn generated(i: u64) -> Notification {
+    let payload = std.json.object()
+    payload.push("turn", std.json.Value.from_u64(i))
+    Notification {
+        kind: match i % 3 { 0 => .HumanSteer, 1 => .HumanFollowup, _ => .SystemEvent },
+        delivery: if i % 3 == 0 { .Steer } else { .Queue },
+        id: "n$i", target_lineage_id: test_line(i),
+        provenance: Provenance { source_run_id: "run", source_lineage_id: "run", source_turn: 0, source_actor: "agent" },
+        payload: payload.finish(), coalescing_key: if i % 3 == 2 { .Some("job") } else { .None },
+    }
+}
+
+test "128 state transitions reproduce upstream ordering, lineage filters, capacity and replacement sequences" {
+    let state = empty(7)
+    let rows: Vec<Vec<str>> = []
+    for i in 0..128 {
+        let step = admit(state, generated(i), i)
+        state = move step.state
+        if i % 5 == 0 { state = promote_steers(state, i, .Some(test_line(i))).state }
+        if i % 7 == 0 {
+            let before = if i > 0 { i - 1 } else { 0 }
+            state = promote_ids(state, ["n$i", "n$before"]).state
+        }
+        if i % 4 == 0 { state = promote_queued(state, .Some(test_line(i))).state }
+        let tag = std.json.decode<str>(std.json.encode(step.decision))?
+        let trace: Vec<str> = [move tag]
+        for item in state.items { trace.push("${item.notification.id}/${item.seq}") }
+        rows.push(move trace)
+    }
+    assert signature(rows)? == "94783d1685db6aebf0dfa6354a52c67b637d5f9cc770f61cc119c11f8c8af9cc"
+}
+
+priv fn record<T: std.Json>(mut rows: Vec<std.json.Value>, data: T) fails { std.json.Bad } {
+    rows.push(std.json.Value.parse(std.json.encode(data))?)
+}
+
+test "45 inbox routes match watcher precedence, launcher state and authorization in the TypeScript model" {
+    let rows: Vec<std.json.Value> = []
+    let levels: Vec<inbox.Level> = [.All, .Attention, .Muted]
+    let states: Vec<inbox.RunState> = [.Working, .Waiting, .NeedsYou, .Failed, .Done]
+    for state in states {
+        for first in levels {
+            for second in levels {
+                let fact = inbox.RunFact { state, launcher: .Some("owner"), watchers: [
+                    inbox.Watcher { principal: "owner", level: .Muted },
+                    inbox.Watcher { principal: "guest", level: first },
+                    inbox.Watcher { principal: "guest", level: second },
+                    inbox.Watcher { principal: "hidden", level: .All },
+                    inbox.Watcher { principal: "reader", level: second },
+                ] }
+                let delivery = inbox.route(fact) { id => id != "hidden" }
+                let recipients = inbox.audience(fact.watchers) { id => id != "hidden" }
+                let pair: Vec<std.json.Value> = []
+                record(mut pair, delivery)?
+                record(mut pair, recipients)?
+                record(mut rows, pair)?
+            }
+        }
+    }
+    assert signature(rows)? == "c57f8e2fdbb0f94869820d0117faa6edc04cd459c38bc3d784c2e9bd14137d8e"
+}
+
+priv fn trace_round(mut rows: Vec<std.json.Value>, i: u64) needs { NotificationQueue }
+    fails { std.json.Bad, NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+    let line = test_line(i)
+    let original = test_steer("s$i", "a", line)
+    record(mut rows, NotificationQueue.admit("run", original, .Some(1))?)?
+    record(mut rows, NotificationQueue.admit("run", test_steer("s$i", "b", line), .Some(2))?)?
+    record(mut rows, NotificationQueue.admit("run", original, .Some(1))?)?
+    for n in [2u64, 5, 1, 4] {
+        let note = generated(n + i * 12)
+        note.target_lineage_id = line.clone()
+        record(mut rows, NotificationQueue.admit("run", note, .None)?)?
+    }
+    let none = test_boundary("empty/$i", line, true)
+    none.ids = .Some([])
+    record(mut rows, NotificationQueue.drain(none)?)?
+    let batch = test_boundary("batch/$i", line, true)
+    batch.ids = .Some(["s$i"])
+    record(mut rows, NotificationQueue.drain(batch)?)?
+    batch.ids = .None
+    record(mut rows, NotificationQueue.drain(batch)?)?
+    record(mut rows, NotificationQueue.admit("run", test_steer("s$i", "too late", line), .Some(3))?)?
+    let retry = generated(4 + i * 12)
+    retry.target_lineage_id = line.clone()
+    record(mut rows, NotificationQueue.admit("run", retry, .None)?)?
+    record(mut rows, NotificationQueue.pending("run")?)?
+    for key in ["a", "b", "c"] {
+        record(mut rows, NotificationQueue.drain(test_boundary("idle/$key/$i", line, true))?)?
+    }
+}
+
+test "64 queue receipts plus all 44 committed records and projection prefixes match the TypeScript journal" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "notify-oracle", |dir| {
+            let path = "$dir/queue.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let rows: Vec<std.json.Value> = []
+            for i in 0..4 {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                provide { NotificationQueue.Sqlite(db, Options { capacity: 3 }) } { trace_round(mut rows, i)? }
+            }
+            assert rows.len() == 64
+            assert signature(rows)? == "0a10f85e1f1f095421a9b0b3665fc86b28ade5a44adb45ec536ff43e4f675298"
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let page = smithers.journal.read_entries_in(db, smithers.journal.EntriesOptions { run_id: "run" })?
+            let entries: Vec<Vec<str>> = []
+            let snapshots: Vec<State> = []
+            let state = empty()
+            for item in page.entries {
+                entries.push([item.source_id.clone(), "${item.source_seq}", item.event_type.clone(),
+                    signature(std.json.Value.parse(item.payload)?)?])
+                state = reduce(state, item)
+                snapshots.push(state.clone())
+            }
+            assert entries.len() == 44
+            assert signature(entries)? == "2106f5003657668237878ee1e86df5a07bbddacb87c9ba5bb14b2ee33b65f3eb"
+            assert signature(snapshots)? == "66333d1e2087dce187ae1f267f1f95e450dfe7b3d7bf19deab5e4784c8d50423"
+        })?
+    }
+}

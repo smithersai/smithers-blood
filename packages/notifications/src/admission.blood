@@ -1,0 +1,57 @@
+namespace smithers.notifications;
+
+priv fn retry(id: str, prior: Committed) -> AdmissionReceipt {
+    AdmissionReceipt { notification_id: id.clone(), decision: prior.decision, seq: .Some(prior.seq), duplicate: true }
+}
+
+priv fn admit_in(db: smithers.sqlite.Connection, run: str, capacity: u64, incoming: Notification,
+    input: std.json.Value, version: Option<u64>, content: str, owner: str, now: u64)
+    -> AdmissionReceipt needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { NotificationError, smithers.journal.JournalError, smithers.sqlite.Error } {
+    let loaded = load(db, run, capacity)?
+    let id = incoming.id
+    let decision = decision_for(loaded.state, incoming)
+    if loaded.admissions.get_cloned_str(id) is .Some(prior) {
+        if version is .Some(value) && value < prior.version { return retry(id, prior) }
+        if (version ?? 0) <= prior.version {
+            let previous = if prior.fingerprint is .Some(hash) { hash.clone() }
+                else { fingerprint(as_value(original(db, run, prior.seq, id)?)?)? }
+            if content != previous { fail conflict(id) }
+            return retry(id, prior)
+        }
+        let previous = if prior.identity is .Some(hash) { hash.clone() }
+            else { identity(original(db, run, prior.seq, id)?)? }
+        if owner != previous { fail conflict(id) }
+        for item in loaded.state.items { if item.notification.id == id { break } } else {
+            let receipt = retry(id, prior)
+            receipt.consumed = .Some(true)
+            receipt.consumed_notification = .Some(original(db, run, prior.seq, id)?)
+            return move receipt
+        }
+        decision = .Coalesced
+    }
+    // No event means the same ID is still admissible after a drain.
+    if decision == Decision.RejectedFull {
+        return AdmissionReceipt { notification_id: id.clone(), decision, duplicate: false }
+    }
+    let write = smithers.journal.NotificationWrite.Admit {
+        notification: input.clone(), coalesced: decision == Decision.Coalesced,
+        fingerprint: content.clone(), identity_fingerprint: owner.clone(), version,
+    }
+    let receipt = smithers.journal.append_notification_in(db, run, write, now)?
+    if receipt.tag != "Accepted" { fail conflict(id) }
+    let .Some(entry) = entry_at(db, run, receipt.seq)? else { fail unavailable("The admission cannot be read.") }
+    let decoded: Option<Admitted> = try std.json.decode<Admitted>(entry.payload)
+    let .Some(record) = decoded else { fail invalid("notification") }
+    let stored = record.notification
+    if stored.id != id { fail invalid("id") }
+    if stored.target_lineage_id != incoming.target_lineage_id { fail invalid("targetLineageId") }
+    if stored.coalescing_key != incoming.coalescing_key { fail invalid("coalescingKey") }
+    if entry.event_type != smithers.journal.notification_admitted || admission_source(id) != .Some(entry.source_id.clone()) ||
+        entry.source_seq != (version ?? 0) || !valid_shape(stored) || stored.kind != incoming.kind ||
+        record.decision != decision || record.version != version ||
+        record.fingerprint != .Some(content.clone()) || record.identity_fingerprint != .Some(owner.clone()) {
+        fail invalid("notification")
+    }
+    AdmissionReceipt { notification_id: id.clone(), decision, seq: .Some(receipt.seq), duplicate: false }
+}

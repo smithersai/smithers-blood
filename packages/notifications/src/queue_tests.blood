@@ -1,0 +1,182 @@
+namespace smithers.notifications;
+
+priv fn test_steer(id: str, body: str, lineage: str = "run") -> Notification {
+    let payload = std.json.object()
+    payload.push("body", .Str(body.clone()))
+    human_steer(lineage, id, "human:owner", payload.finish())
+}
+
+priv fn test_boundary(boundary: str, lineage: str = "run", would_idle: bool = false) -> DrainInput {
+    DrainInput { run_id: "run", target_lineage_id: lineage.clone(), boundary: boundary.clone(), would_idle }
+}
+
+test "edits preserve position, outlive a restart, and stop at the consumed boundary" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "notices", |dir| {
+            let path = "$dir/queue.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let original = test_steer("first", "original")
+            let edited = test_steer("first", "edited")
+            let later = test_steer("second", "later")
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                provide { NotificationQueue.Sqlite(db, Options { capacity: 2 }) } {
+                    let first = NotificationQueue.admit("run", original, .Some(1))?
+                    assert !first.duplicate && first.decision == Decision.Admitted && first.seq == .Some(0)
+                    assert NotificationQueue.admit("run", later, .Some(1))?.seq == .Some(1)
+                    let change = NotificationQueue.admit("run", edited, .Some(2))?
+                    assert change.decision == Decision.Coalesced && !change.duplicate && change.seq == .Some(2)
+                    assert NotificationQueue.admit("run", edited, .Some(2))?.duplicate
+                    assert NotificationQueue.admit("run", original, .Some(1))?.duplicate
+                }
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            provide { NotificationQueue.Sqlite(db, Options { capacity: 1 }) } {
+                let pending = NotificationQueue.pending("run")?
+                assert pending.len() == 2 && pending[0].payload.get("body")?.as_str() == .Some("edited")
+                assert pending[1].id == "second"
+                let drain = NotificationQueue.drain(test_boundary("turn"))?
+                assert !drain.duplicate && std.json.encode(drain.notifications) == std.json.encode(pending)
+                let result = NotificationQueue.admit("run", test_steer("first", "too late"), .Some(3))?
+                assert result.consumed == .Some(true) && result.duplicate && result.consumed_notification is .Some(item) &&
+                    std.json.encode(item) == std.json.encode(edited)
+                assert NotificationQueue.pending("run")?.is_empty()
+                let replay = NotificationQueue.drain(test_boundary("turn"))?
+                assert replay.duplicate && std.json.encode(replay.notifications) == std.json.encode(pending)
+            }
+            let page = smithers.journal.read_entries_in(db, smithers.journal.EntriesOptions { run_id: "run" })?
+            assert page.entries.len() == 4 && page.entries[0].source_seq == 1 && page.entries[2].source_seq == 2
+            assert page.entries[0].event_type == "flows/notifications/Admitted"
+            assert page.entries[3].source_id == "/notifications/drain/run/turn"
+            assert page.entries[3].event_type == "flows/notifications/Promoted"
+            assert derive(page.entries).items.is_empty()
+        })?
+    }
+}
+
+test "two connections see only committed data and keep independent boundary receipts for each lineage" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "lineages", |dir| {
+            let path = "$dir/state.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let a = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move a)?
+            let b = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move b)?
+            smithers.sqlite.execute(a, "BEGIN IMMEDIATE")?
+            let first = test_steer("one", "child", "run/x")
+            provide { NotificationQueue.Sqlite(a, Options { transaction: .Join }) } {
+                assert !NotificationQueue.admit("run", first, .None)?.duplicate
+            }
+            provide { NotificationQueue.Sqlite(b, Options {}) } {
+                assert NotificationQueue.pending("run")?.is_empty()
+            }
+            smithers.sqlite.execute(a, "COMMIT")?
+            provide { NotificationQueue.Sqlite(b, Options {}) } {
+                assert NotificationQueue.admit("run", first, .None)?.duplicate
+                assert !NotificationQueue.admit("run", test_steer("two", "owner"), .None)?.duplicate
+                let other = NotificationQueue.drain(test_boundary("turn", "run/x"))?
+                assert other.notifications.len() == 1 && other.notifications[0].id == "one"
+            }
+            provide { NotificationQueue.Sqlite(a, Options {}) } {
+                let later = test_steer("three", "new")
+                assert !NotificationQueue.admit("run", later, .None)?.duplicate
+                let fence = test_boundary("turn")
+                fence.cutoff_seq = .Some(1)
+                let own = NotificationQueue.drain(fence)?
+                assert !own.duplicate && own.notifications.len() == 1 && own.notifications[0].id == "two"
+                assert NotificationQueue.drain(test_boundary("turn", "run/x"))?.notifications[0].id == "one"
+                assert NotificationQueue.drain(test_boundary("x/turn"))?.notifications[0].id == "three"
+                assert NotificationQueue.pending("run")?.is_empty()
+                assert NotificationQueue.pending("other")?.is_empty()
+            }
+        })?
+    }
+}
+
+test "legacy rows keep their stored identity and outside changes wait through parks" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "legacy", |dir| {
+            let path = "$dir/state.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let item = generated(2)
+            item.target_lineage_id = "run"
+            let steer = test_steer("text", "old")
+            provide { NotificationQueue.Sqlite(db, Options {}) } {
+                assert NotificationQueue.admit("run", steer, .None)?.seq == .Some(0)
+                assert NotificationQueue.admit("run", item, .None)?.seq == .Some(1)
+            }
+            // Old writers had no fingerprints and could persist watcher facts.
+            smithers.sqlite.execute(db, """
+                UPDATE flows_journal_events SET payload_json =
+                    json_remove(payload_json,'$.fingerprint','$.identityFingerprint')
+                """)?
+            smithers.sqlite.execute(db, """
+                UPDATE flows_journal_events SET payload_json =
+                    json_set(payload_json,'$.notification.payload.kind','outside_change') WHERE seq=1
+                """)?
+            provide { NotificationQueue.Sqlite(db, Options {}) } {
+                assert NotificationQueue.admit("run", steer, .None)?.duplicate
+                let edit = test_steer("text", "new")
+                assert !NotificationQueue.admit("run", edit, .Some(1))?.duplicate
+                let boundary = "0:${std.text.repeat("a", 64)}:park:12"
+                let parked = NotificationQueue.drain(test_boundary(boundary, "run", true))?
+                assert parked.notifications.len() == 1 && parked.notifications[0].id == "text"
+                assert NotificationQueue.pending("run")?.len() == 1
+                let ordinary = NotificationQueue.drain(test_boundary("ordinary"))?
+                assert ordinary.notifications.len() == 1 && ordinary.notifications[0].id == item.id
+            }
+        })?
+    }
+}
+
+test "invalid input and reserved watcher facts cannot consume a queue slot" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed,
+        smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "invalid", |dir| {
+            let path = "$dir/state.db"
+            let _ = smithers.migrations.run(path, .Engine)?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            provide { NotificationQueue.Sqlite(db, Options { capacity: 1 }) } {
+                let item = test_steer("zero", "data")
+                let outside = item.clone()
+                outside.payload = std.json.Value.parse(r#"{"kind":"outside_change"}"#)?
+                let refused = try { let _ = NotificationQueue.admit("run", outside, .None)?; false }
+                    catch { NotificationError { code: .NotificationRefused, .. } => true, _ => ? }
+                assert refused
+                for i in 0..8 {
+                    let invalid = item.clone()
+                    let version: Option<u64> = .None
+                    match i {
+                        0 => invalid.id = "",
+                        1 => invalid.id = "bad\0id",
+                        2 => invalid.target_lineage_id = std.text.repeat("雪", 120),
+                        3 => invalid.delivery = .Queue,
+                        4 => version = .Some(0),
+                        5 => version = .Some(9007199254740992),
+                        6 => invalid.payload = .Str(std.text.repeat("x", 1048577)),
+                        _ => {
+                            let text = "${std.text.repeat("[", 68)}0${std.text.repeat("]", 68)}"
+                            invalid.payload = smithers.canonical.parse(text)?
+                        },
+                    }
+                    let bad = try { let _ = NotificationQueue.admit("run", invalid, version)?; false }
+                        catch { NotificationError { code: .NotificationInvalid, .. } => true, _ => ? }
+                    assert bad
+                }
+                assert NotificationQueue.admit("run", item, .None)?.seq == .Some(0)
+                let rejected = NotificationQueue.admit("run", test_steer("later", "capacity"), .None)?
+                assert rejected.decision == Decision.RejectedFull && rejected.seq.is_none() && !rejected.duplicate
+                assert NotificationQueue.pending("run")?.len() == 1
+            }
+        })?
+    }
+}

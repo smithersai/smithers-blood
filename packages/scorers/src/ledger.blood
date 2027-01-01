@@ -1,0 +1,169 @@
+namespace smithers.scorers;
+
+@derive(Copy, std.Json)
+pub struct Page {
+    pub limit: u64 = 1000,
+    @std.Json(omit_empty) pub before: Option<u64> = .None,
+    pub offset: u64 = 0,
+}
+
+@derive(Copy, std.Json)
+pub struct Aggregate {
+    pub count: u64,
+    @std.Json(omit_empty) pub mean: Option<f64>,
+    @std.Json(omit_empty) pub min: Option<f64>,
+    pub inconclusive: u64,
+}
+
+@derive(Copy, std.Json)
+pub struct Pruned { pub observations: u64, pub jobs: u64 }
+
+// A claim and its row are a single entry. Pruning cannot detach the claim,
+// and a failed append cannot leave an orphaned deduplication key.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Entry {
+    @std.Json(omit_empty) pub identity: Option<str> = .None,
+    pub observation: Observation,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Snapshot { pub format: str, pub entries: Vec<Entry> }
+
+pub struct Ledger {
+    priv entries: Vec<Entry>,
+    priv claims: Set<str>,
+}
+
+pub fn empty() -> Ledger { Ledger { entries: [], claims: Set.new<str>() } }
+
+priv fn check_identity(identity: str) fails { ScorerError } {
+    if normalized(identity).is_empty() { fail problem(.InvalidRequest, "A scorer job identity must not be empty") }
+    if identity.len() > max_identity_bytes { fail problem(.InvalidRequest, "A scorer job identity exceeds 512 UTF-8 bytes") }
+}
+
+priv fn append(mut ledger: Ledger, identity: str, move row: Observation) -> bool {
+    if !ledger.claims.insert(identity.clone()) { return false }
+    ledger.entries.push(Entry { identity: .Some(identity.clone()), observation: move row })
+    true
+}
+
+pub fn Ledger.record(mut ledger: Ledger, row: Observation) needs { Redactor } fails { ScorerError } {
+    ledger.entries.push(Entry { observation: prepare(row)? })
+}
+
+pub fn Ledger.record_once(mut ledger: Ledger, identity: str, row: Observation) -> bool
+    needs { Redactor } fails { ScorerError } {
+    check_identity(identity)?
+    append(mut ledger, identity, prepare(row)?)
+}
+
+/// Retrieve the first persisted, redacted observation for a job. A
+/// deduplication hit on its own says nothing about the proposed score.
+pub fn Ledger.observation_for(ledger: Ledger, identity: str) -> Option<Observation> {
+    if !ledger.claims.contains(identity) { return .None }
+    for entry in ledger.entries {
+        if entry.identity is .Some(id) && id == identity { return .Some(entry.observation.clone()) }
+    }
+    .None
+}
+
+priv fn matches(row: Observation, target: str, key: Option<str>) -> bool {
+    match row {
+        .Score { target_step_key, scorer_key, .. } =>
+            target == target_step_key && (key.is_none() || key == .Some(scorer_key.clone())),
+        .Inconclusive { target_step_key, scorer_key, .. } =>
+            target == target_step_key && (key.is_none() || key == .Some(scorer_key.clone())),
+    }
+}
+
+@derive(Copy)
+priv struct Position { pub at: u64, pub ordinal: u64 }
+
+/// Order by timestamp, then insertion order. Apply the exclusive cutoff
+/// before offset and limit, including when many rows share a timestamp.
+pub fn Ledger.observations(ledger: Ledger, target: str, key: Option<str> = .None, page: Page = Page {})
+    -> Vec<Observation> fails { ScorerError } {
+    if page.limit == 0 || page.limit > max_observations || page.offset > max_safe || (page.before ?? 0) > max_safe {
+        fail problem(.InvalidRequest, "Page requires limit in [1, 1000] and safe integer offset and before")
+    }
+    let selected: Vec<Position> = []
+    for i in 0..ledger.entries.len() {
+        let row = ledger.entries[i].observation
+        let at = row.at()
+        if page.before is .Some(before) && at >= before { continue }
+        if matches(row, target, key) { selected.push(Position { at, ordinal: i }) }
+    }
+    selected.sort_by { a, b => if a.at == b.at { a.ordinal.cmp(b.ordinal) } else { a.at.cmp(b.at) } }
+    let rows: Vec<Observation> = []
+    let start = std.num.min(selected.len(), page.offset)
+    let stop = std.num.min(selected.len(), start + page.limit)
+    for i in start..stop { rows.push(ledger.entries[selected[i].ordinal].observation.clone()) }
+    move rows
+}
+
+/// Aggregation is over the entire selection, never just the first page.
+/// Distinguish an empty selection from one with only inconclusive rows.
+pub fn Ledger.aggregate(ledger: Ledger, target: str, key: Option<str> = .None) -> Option<Aggregate> {
+    let count = 0u64
+    let unresolved = 0u64
+    let total = 0.0
+    let lowest = 1.0
+    for entry in ledger.entries {
+        if !matches(entry.observation, target, key) { continue }
+        match entry.observation {
+            .Score { score, .. } => {
+                count += 1
+                total += score
+                if score < lowest { lowest = score }
+            },
+            .Inconclusive { .. } => { unresolved += 1 },
+        }
+    }
+    if count == 0 && unresolved == 0 { return .None }
+    .Some(Aggregate { count, inconclusive: unresolved,
+        mean: if count == 0 { .None } else { .Some(total / count.to_f64()) },
+        min: if count == 0 { .None } else { .Some(lowest) } })
+}
+
+pub fn Ledger.prune(mut ledger: Ledger, older_than: i64) -> Pruned fails { ScorerError } {
+    if older_than < -9007199254740991 || older_than > 9007199254740991 {
+        fail problem(.InvalidRequest, "A prune cutoff must be a safe integer")
+    }
+    let kept = empty()
+    let removed = Pruned { observations: 0, jobs: 0 }
+    for entry in ledger.entries {
+        if entry.observation.at().to_i64() < older_than {
+            removed.observations += 1
+            if entry.identity.is_some() { removed.jobs += 1 }
+        } else {
+            if entry.identity is .Some(id) { let _ = kept.claims.insert(id.clone()) }
+            kept.entries.push(entry.clone())
+        }
+    }
+    ledger = move kept
+    removed
+}
+
+const format: str = "smithers-blood/scores/v1";
+
+pub fn Ledger.checkpoint(ledger: Ledger) -> str fails { ScorerError } {
+    let text = std.json.encode(Snapshot { format: format, entries: ledger.entries.clone() })
+    let _ = strict_json<Snapshot>(text, .Store)?
+    move text
+}
+
+/// Checkpoints are trusted application data. Parsing rejects duplicate
+/// claims, invalid observations and ambiguous JSON before returning any row.
+pub fn restore(text: str) -> Ledger needs { Redactor } fails { ScorerError } {
+    let snapshot = strict_json<Snapshot>(text, .Store)?
+    if snapshot.format != format { fail problem(.Store, "Unsupported scorer checkpoint format") }
+    let ledger = empty()
+    for entry in snapshot.entries {
+        if entry.identity is .Some(id) {
+            if !ledger.record_once(id, entry.observation)? { fail problem(.Store, "Duplicate scorer claim in checkpoint") }
+        } else { ledger.record(entry.observation)? }
+    }
+    move ledger
+}
