@@ -27,13 +27,17 @@ printf '%s\n' '[{"_tag":"Summary"},{"_tag":"Tests","limit":10}]' |
 
 | Query | Report | Arguments |
 | --- | --- | --- |
-| `Summary` | Both | None |
+| `Summary` | All | None |
 | `Selected` | Bun | Optional `offset` and `limit` |
 | `Explain` | Bun | `file` with its repository-relative path |
+| `History` | Bun coverage | `file` with its repository-relative path |
+| `Batches` | Bun coverage | Optional `offset` and `limit` |
 | `Tests` | Blood | Optional `offset` and `limit` |
 | `Test` | Blood | `target` with the exact qualified test identity |
 
 Send a JSON array of 1–64 objects. Each has the indicated `_tag` and only the fields listed. Pages start at offset 0 and default to 50 records. Limits range from 1 to 100. Omitted files remain hidden. An unavailable identity returns null. A page beyond the end returns an empty array. Queries must fit in 64 KiB and the report in 16 MiB. Each provider response, including the tool receipt, must fit in 256 KiB.
+
+For [coverage JSON](../../../docs/opencode.md#audit-coverage-across-runs), use `[{"_tag":"Batches"},{"_tag":"History","file":"packages/core/test/plugin/warming.test.ts"}]`. The chain sees selected batches only. Use the [direct query](../../codemode/README.md#inspect-batch-history) for a one-time review of omitted files.
 
 A successful response is `{"_tag":"Done","value":[...]}`. The values follow input order. Standard output stays empty on failure.
 

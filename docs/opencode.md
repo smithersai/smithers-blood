@@ -77,6 +77,8 @@ Both commands use the same exit codes. A partial example like the one above exit
 
 **Review packages** opens the packages with failed batches first. Filter the explorer by phase, outcome or path. Open a file for every recorded attempt and a command to repeat its package audit. **Export view** includes every matching file across pages. A file counts once even after several runs. A file in a failed batch may have passed or never started. Use the Bun logs for individual assertions.
 
+The file dialog includes a [Code Mode history query](../packages/codemode/README.md#inspect-batch-history). Use the coverage JSON with the matching provider. Pass `--include-excluded` to make omitted paths visible to the provider.
+
 In `smithers.opencode.coverage.v1`, `falseGreen` is true when selected batches passed and an audit failed. It is false after a fully passing audit and null when the selection failed or passing results are incomplete. Compare failures with a first-parent replay before attributing them to a change. The report measures the supplied plan, cannot authenticate an input, and always leaves `safeHead` null.
 
 For a browser regression, append the local #77775 audit page to the two reference files from the [selection example](#review-a-bun-selection).

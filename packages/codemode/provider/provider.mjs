@@ -10,7 +10,7 @@ for (const [name, expected] of [
 const { CodeMode, Tool } = await import("@opencode/codemode")
 const { Effect, Schema } = await import("effect")
 const request = JSON.parse(await Bun.stdin.text())
-const { commit, base, total, selected, excluded, suite } = request.report
+const { commit, base, total, selected, excluded, suite, timeline } = request.report
 const fields = {
   file: Schema.String,
   project: Schema.String,
@@ -25,8 +25,8 @@ const summary = Tool.make({
   output: Schema.Struct({ commit: Schema.String, base: Schema.String, total: Schema.Int, selected: Schema.Int }),
   execute: () => Effect.succeed({ commit, base, total, selected: selected.length }),
 })
-const page = (rows, label, item = row) => Tool.make({
-  description: "Return " + label + " tests in report order. Offset starts at zero. Limit defaults to 50 and cannot exceed 100.",
+const page = (rows, label, item = row, unit = "tests") => Tool.make({
+  description: "Return " + label + " " + unit + " in report order. Offset starts at zero. Limit defaults to 50 and cannot exceed 100.",
   input: Schema.Struct({
     offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
     limit: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100))),
@@ -49,7 +49,35 @@ const explain = Tool.make({
 function fileTools() {
   const ci = { summary, selected: page(selected, "selected"), explain }
   if (excluded !== undefined) ci.excluded = page(excluded, "excluded")
+  if (timeline !== undefined) addTimeline(ci, timeline)
   return ci
+}
+
+// Only phase-local indices and summaries cross the Blood host boundary.
+// The guest cannot enumerate raw reports, process output or hidden names.
+function addTimeline(ci, timeline) {
+  const attempt = Schema.Struct({
+    report: Schema.Int,
+    phase: Schema.String,
+    project: Schema.String,
+    exitCode: Schema.Int,
+    batchSize: Schema.Int,
+  })
+  const visible = new Map(selected.map(row => [row.file, []]))
+  for (const row of excluded ?? []) visible.set(row.file, [])
+  const batches = []
+  for (const { attempt, indices } of timeline) {
+    batches.push(attempt)
+    const rows = attempt.phase === "selected" ? selected : excluded
+    for (const index of indices) visible.get(rows[index].file).push(attempt)
+  }
+  ci.batches = page(batches, "visible", attempt, "batches")
+  ci.history = Tool.make({
+    description: "Look up batch attempts for one exact test file. Null if unavailable, empty if pending. A batch exit code does not identify a failing test.",
+    input: Schema.Struct({ file: Schema.String }),
+    output: Schema.NullOr(Schema.Array(attempt)),
+    execute: ({ file }) => Effect.succeed(visible.get(file) ?? null),
+  })
 }
 
 function suiteTools({ packageRoot, sourceFiles, base, tests, executed, passed, failed }) {

@@ -120,7 +120,9 @@ try {
       }
       await page.locator('.row').first().click()
       assert.equal(await page.locator('#body .attempt').count(), failed.files[0].attempts.filter(a => a.exitCode).length)
-      const command = await page.locator('textarea').inputValue()
+      const command = await page.getByLabel('Audit command').inputValue()
+      const query = await page.getByLabel('Code Mode query').inputValue()
+      assert.equal(query, 'return await tools.ci.history({file:' + JSON.stringify(failed.files[0].file) + '})')
       assert.ok(command.includes('--base ' + c.base + ' --at-ms ' + c.scoredAtMs))
       assert.ok(command.endsWith('--targets ' + failed.files[0].project + ' --run --audit'))
       await page.keyboard.press('Escape')

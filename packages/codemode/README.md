@@ -63,6 +63,23 @@ The program limit is 64 KiB. The default runtime allows two seconds of guest exe
 
 Success writes the Code Mode JSON result and exits 0. Guest failures write the diagnostic JSON and exit 1. Bad input, a missing dependency, failed transport or invalid response exits 2. Check the installed versions and repeat the locked install in a fresh directory if the provider cannot start. For upgrades, switch the trusted directory only after the smoke test passes. Remove the temporary provider directory when finished. No database migration is involved.
 
+## Inspect batch history
+
+Build a [coverage report](../../docs/opencode.md#audit-coverage-across-runs) from one or more compatible runs. Use the resulting `coverage.json` as the report. Keep the original JSONL and Bun logs separately.
+
+```sh
+smithers-ci codemode --runtime "$runtime" --report coverage.json \
+  --code 'return await tools.ci.history({file:"packages/core/test/plugin/warming.test.ts"})'
+smithers-ci codemode --runtime "$runtime" --report coverage.json --include-excluded \
+  --code 'const page = await tools.ci.batches({offset:0,limit:100}); return page.filter(b => b.exitCode !== 0)'
+```
+
+`ci.batches` returns one page in recorded order. Increase the offset by the page length until the next page is empty. `ci.history` returns every visible attempt for one exact file path. A hidden or unknown file returns `null`. A visible file waiting for its audit returns `[]`. Each item includes the report number, phase, package, exit code and batch size. All files in one process share its exit code. Look in the Bun log for individual results.
+
+By default, only selected attempts cross the host boundary. `--include-excluded` also sends omitted rows and their audit memberships to the chosen provider. The host checks ownership, report order, unique contributions, package completeness and derived outcome totals. The provider receives no raw logs, elapsed times or unrecognized fields. `codemode.batches` and `codemode.history` provide the same read operations to native Blood consumers.
+
+Run `python3 packages/codemode/test/history.py /absolute/path/to/smithers-ci "$runtime"` to check the installed tools, including a replay with the runtime unavailable. Use a fresh copy of the provider bridge from this revision when upgrading an installation.
+
 ## Resume a list of queries
 
 Both installed commands support [typed chains](../chain/cli/README.md). Supply a saved report, a private journal path and a JSON query list. The normal command resumes with the next unsettled read. Use `--replay-only` to require a complete journal and prevent provider dispatch.
