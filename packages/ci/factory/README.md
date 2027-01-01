@@ -1,6 +1,6 @@
 # CI factory
 
-Use `ci.factory` to decide which checks can run early, given a trusted history of failing changes. It is a Blood library with no host capabilities. The [OpenCode selector](../../../docs/opencode.md) retains its pinned model. A factory simulation cannot alter your branch, certify a release or promote the safe head.
+Use `ci.factory` to decide which checks can run early, given a trusted history of failing changes. It is a Blood library with no host capabilities. The [wire contract](../api) describes the operational API. The [OpenCode selector](../../../docs/opencode.md) retains its pinned model. A factory simulation cannot alter your branch, certify a release or promote the safe head.
 
 ## Replay an early decision
 
@@ -48,7 +48,7 @@ The installed test uses an independent exhaustive threshold search. If you also 
 
 ## Show the state of a line
 
-[Projection](src/projection_status.blood) turns the analysis state, queue and latest evidence into public status. Only the matching verified commit can appear as the safe head. A private hint, the classifier's pending vectors and unpublished review data stay out of this view. [Decision views](src/projection_decision.blood) explain holds, full runs, abstentions and approved groups.
+[Projection](src/projection_status.blood) turns the analysis state, queue and latest evidence into public status. Only the matching verified commit can appear as the safe head. A missing classifier signal produces the `missing_signals` explanation and keeps all checks in the plan. A private hint, the classifier's pending vectors and unpublished review data stay out of this view. [Decision views](src/projection_decision.blood) explain holds, full runs, abstentions and approved groups.
 
 [Cache control](src/cache_control.blood) tracks active silence rules and their expiry. A manual action requires the managing grant. A catastrophic signal still reaches triage. The host supplies scope-filtered rules, passes revocation events to `apply_revocations` and persists the resulting ledger and metadata together. A revoked case starts over on the next distinct observation. An earlier ticket cannot close its replacement. Graph-wide invalidation and reconciliation of previously published results remain host responsibilities.
 

@@ -1,0 +1,155 @@
+namespace ci.api;
+
+priv fn number(value: u64) -> std.json.Value { .Number(std.json.Number { text: "$value" }) }
+
+priv fn single(move value: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, move value)
+    .List(move items)
+}
+
+priv fn pattern_of(pattern: Pattern) -> str {
+    match pattern {
+        .Text => "",
+        .Identifier => r#"^[A-Za-z0-9][A-Za-z0-9_-]*$"#,
+        .Oid => r#"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"#,
+        .Digest => r#"^[0-9a-f]{64}$"#,
+        .Timestamp => r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}Z$"#,
+        .Cursor => r#"^[A-Za-z0-9_-]+$"#,
+    }
+}
+
+priv fn render(rule: Rule, mut pending: Vec<str>) -> std.json.Value {
+    let schema = std.json.object()
+    match rule {
+        .Named(name) => {
+            let prefix = r#"#/$defs/"#
+            schema.push(r#"$ref"#, .Str("$prefix$name"))
+            pending.push(name.clone())
+        },
+        .Variants(options) => {
+            let items = std.buf.new<std.json.Value>()
+            for variant in options { std.buf.push(mut items, render(variant, mut pending)) }
+            schema.push("oneOf", .List(move items))
+        },
+        .Allowed(values) => {
+            let items = std.buf.new<std.json.Value>()
+            for option in values { std.buf.push(mut items, std.json.Value.Str(option.clone())) }
+            schema.push("enum", .List(move items))
+        },
+        .Truth(value) => schema.push("enum", single(.Bool(value))),
+        .Exact(value) => schema.push("enum", single(number(value))),
+        .Null => schema.push("type", .Str("null")),
+        .Boolean => schema.push("type", .Str("boolean")),
+        .Number => schema.push("type", .Str("number")),
+        .Integer { low, high } => {
+            schema.push("type", .Str("integer"))
+            schema.push("minimum", number(low))
+            schema.push("maximum", number(high))
+        },
+        .Text { limit, pattern } => {
+            schema.push("type", .Str("string"))
+            schema.push("minLength", number(1))
+            schema.push("maxLength", number(limit))
+            if pattern != .Text { schema.push("pattern", .Str(pattern_of(pattern))) }
+            if pattern == .Timestamp { schema.push("format", .Str("date-time")) }
+        },
+        .Array { items, limit } => {
+            schema.push("type", .Str("array"))
+            schema.push("items", render(items[0], mut pending))
+            schema.push("maxItems", number(limit))
+        },
+        .Record { fields, minimum, maximum } => {
+            let properties = std.json.object()
+            let required = std.buf.new<std.json.Value>()
+            for (raw, shape) in fields {
+                if !raw.ends_with("?") { std.buf.push(mut required, std.json.Value.Str(raw.clone())) }
+                properties.push(field_name(raw), render(shape, mut pending))
+            }
+            schema.push("type", .Str("object"))
+            schema.push("additionalProperties", .Bool(false))
+            schema.push("properties", properties.finish())
+            schema.push("required", .List(move required))
+            if minimum > 0 { schema.push("minProperties", number(minimum)) }
+            if maximum < max_safe { schema.push("maxProperties", number(maximum)) }
+        },
+        .Details => {
+            schema.push("type", .Str("object"))
+            schema.push("maxProperties", number(32))
+            schema.push("additionalProperties", render(variants([text(256), .Number, .Boolean, .Null]), mut pending))
+        },
+    }
+    schema.finish()
+}
+
+// A standalone tool has an object root and the transitive closure of its
+// definitions. Reference cycles are harmless because each name is emitted once.
+priv fn rooted(rule: Rule) -> Option<std.json.Value> {
+    let pending: Vec<str> = []
+    let root = if rule is .Named(name) && definition(name) is .Some(target) && target is .Record { .. } {
+        render(target, mut pending)
+    } else { render(rule, mut pending) }
+    let .Object { keys, values } = root else { return .None }
+    let output = std.json.object()
+    output.push(r#"$schema"#, .Str("https://json-schema.org/draft/2020-12/schema"))
+    for i in 0..keys.len() { output.push(keys[i].clone(), values[i].clone()) }
+    if !pending.is_empty() {
+        let seen = Set.new<str>()
+        let defs = std.json.object()
+        let i = 0u64
+        while i < pending.len() {
+            let name = pending[i].clone()
+            i += 1
+            if !seen.insert(name.clone()) { continue }
+            let .Some(shape) = definition(name) else { return .None }
+            defs.push(name, render(shape, mut pending))
+        }
+        output.push(r#"$defs"#, defs.finish())
+    }
+    .Some(output.finish())
+}
+
+pub fn input(name: str) -> Option<std.json.Value> {
+    let .Some(spec) = method(name) else { return .None }
+    rooted(spec.input)
+}
+
+pub fn output(name: str) -> Option<std.json.Value> {
+    let .Some(spec) = method(name) else { return .None }
+    rooted(spec.output)
+}
+
+pub fn body(name: str) -> Option<std.json.Value> { rooted(named(name)) }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Annotations {
+    pub read_only_hint: bool, pub destructive_hint: bool, pub idempotent_hint: bool, pub open_world_hint: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    pub name: str, pub description: str, pub input_schema: std.json.Value, pub output_schema: std.json.Value,
+    pub annotations: Annotations,
+}
+
+pub fn tool_name(name: str) -> str { "ci_$name" }
+
+pub fn tools(grants: Vec<str>) -> Vec<Tool> {
+    let result: Vec<Tool> = []
+    for name in methods() {
+        let .Some(spec) = method(name) else { continue }
+        if !grants.contains(spec.scope) { continue }
+        let .Some(request) = rooted(spec.input) else { continue }
+        let .Some(response) = rooted(spec.output) else { continue }
+        result.push(Tool {
+            name: tool_name(name), description: spec.description.clone(), input_schema: move request,
+            output_schema: move response, annotations: Annotations {
+                read_only_hint: spec.scope == "read", destructive_hint: name == "withdraw" || name == "detach",
+                idempotent_hint: true, open_world_hint: spec.scope != "read",
+            },
+        })
+    }
+    move result
+}

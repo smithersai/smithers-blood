@@ -1,0 +1,166 @@
+namespace ci.api;
+
+@derive(Eq, std.Json)
+pub struct Issue { pub path: str, pub message: str }
+
+pub const max_wire_bytes: u64 = 8388608
+priv const max_issues: u64 = 64
+priv const max_checks: u64 = 1000000
+
+priv fn issue(mut out: Vec<Issue>, path: str, message: str) {
+    if out.len() >= max_issues { return }
+    let at = if path.is_empty() || path.len() > 1024 { "/" } else { path.clone() }
+    out.push(Issue { path: move at, message: message.clone() })
+}
+
+priv fn rejected(message: str) -> Vec<Issue> {
+    [Issue { path: "/", message: message.clone() }]
+}
+
+priv fn matches_integer(value: std.json.DocNode) -> Option<f64> {
+    let .Some(n) = value.as_f64() else { return .None }
+    if std.f64.abs(n) > max_safe.to_f64() || n.floor() != n { return .None }
+    .Some(n)
+}
+
+priv fn field_name(raw: str) -> str {
+    if raw.ends_with("?") { raw[..raw.len()-1].clone() } else { raw.clone() }
+}
+
+priv fn properties(fields: Vec<(str, Rule)>, node: std.json.DocNode, path: str, mut out: Vec<Issue>, mut budget: u64) {
+    for (key, _) in fields {
+        if !key.ends_with("?") && node.get(key).is_none() { issue(mut out, "$path/$key", "is required") }
+    }
+    let seen = Set.new<str>()
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        if out.len() >= max_issues || budget == 0 { return }
+        let key = field.key_str()
+        let here = if key.len() > 1024 { "/" } else { "$path/$key" }
+        if !seen.insert(key.clone()) { issue(mut out, here, "is repeated"); continue }
+        let found = for (raw, shape) in fields {
+            if key != field_name(raw) { continue }
+            visit(shape, field.value, here, mut out, mut budget)
+            break true
+        } else { false }
+        if !found { issue(mut out, here, "is not allowed") }
+    }
+}
+
+priv fn alternatives(options: Vec<Rule>, node: std.json.DocNode, path: str, mut out: Vec<Issue>, mut budget: u64) {
+    let matched = 0u64
+    let best: Vec<Issue> = []
+    for option in options {
+        if budget == 0 { return }
+        let attempt: Vec<Issue> = []
+        visit(option, node, path, mut attempt, mut budget)
+        if attempt.is_empty() {
+            matched += 1
+            if matched > 1 { issue(mut out, path, "matches more than one variant"); return }
+        } else if matched == 0 && (best.is_empty() || attempt.len() < best.len()) {
+            best = move attempt
+        }
+    }
+    if matched == 0 {
+        for problem in move best {
+            if out.len() == max_issues { break }
+            out.push(move problem)
+        }
+    }
+}
+
+priv fn details(node: std.json.DocNode, path: str, mut out: Vec<Issue>, mut budget: u64) {
+    if !node.is_object() { issue(mut out, path, "must be object"); return }
+    if node.len() > 32 { issue(mut out, path, "has too many members"); return }
+    let scalar = variants([text(256), .Number, .Boolean, .Null])
+    let fields = node.fields()
+    let seen = Set.new<str>()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if !seen.insert(key.clone()) { issue(mut out, "$path/$key", "is repeated"); continue }
+        visit(scalar, field.value, "$path/$key", mut out, mut budget)
+    }
+}
+
+priv fn visit(rule: Rule, node: std.json.DocNode, path: str, mut out: Vec<Issue>, mut budget: u64) {
+    if budget == 0 || out.len() >= max_issues { return }
+    budget -= 1
+    match rule {
+        .Named(name) => {
+            let .Some(shape) = definition(name) else { issue(mut out, path, "unknown definition"); return }
+            let before = out.len()
+            visit(shape, node, path, mut out, mut budget)
+            if before == out.len() && budget > 0 && semantic_error(name, node) is .Some(message) {
+                issue(mut out, path, message)
+            }
+        },
+        .Variants(options) => alternatives(options, node, path, mut out, mut budget),
+        .Allowed(values) => {
+            if !(node.as_str() is .Some(value) && values.contains(value)) {
+                issue(mut out, path, "must be one of ${std.json.encode(values)}")
+            }
+        },
+        .Exact(value) => {
+            if matches_integer(node) != .Some(value.to_f64()) { issue(mut out, path, "must be one of [$value]") }
+        },
+        .Truth(value) => {
+            if node.as_bool() != .Some(value) { issue(mut out, path, "must be one of [$value]") }
+        },
+        .Null => { if !node.is_null() { issue(mut out, path, "must be null") } },
+        .Boolean => { if !node.is_bool() { issue(mut out, path, "must be boolean") } },
+        .Number => {
+            if !(node.as_f64() is .Some(n) && std.f64.is_finite(n)) { issue(mut out, path, "must be number") }
+        },
+        .Integer { low, high } => {
+            let .Some(n) = matches_integer(node) else { issue(mut out, path, "must be integer"); return }
+            if n < low.to_f64() { issue(mut out, path, "is too small") }
+            if n > high.to_f64() { issue(mut out, path, "is too large") }
+        },
+        .Text { limit, pattern } => {
+            let .Some(value) = node.as_str() else { issue(mut out, path, "must be string"); return }
+            if value.is_empty() { issue(mut out, path, "is too short") }
+            if std.text.char_count(value) > limit { issue(mut out, path, "is too long") }
+            if !matches_text(value, pattern) { issue(mut out, path, "has the wrong form") }
+        },
+        .Array { items, limit } => {
+            if !node.is_array() { issue(mut out, path, "must be array"); return }
+            if node.len() > limit { issue(mut out, path, "has too many items"); return }
+            let values = node.elems()
+            let i = 0u64
+            while values.next(node) is .Some(value) {
+                visit(items[0], value, "$path/$i", mut out, mut budget)
+                i += 1
+            }
+        },
+        .Record { fields, minimum, maximum } => {
+            if !node.is_object() { issue(mut out, path, "must be object"); return }
+            if node.len() > maximum { issue(mut out, path, "has too many members") }
+            if node.len() < minimum { issue(mut out, path, "has too few members") }
+            properties(fields, node, path, mut out, mut budget)
+        },
+        .Details => details(node, path, mut out, mut budget),
+    }
+}
+
+priv fn validate(rule: Rule, json: str) -> Vec<Issue> {
+    if json.len() > max_wire_bytes { return rejected("exceeds the wire byte limit") }
+    let doc = try { std.json.Doc.parse_with(json, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { std.json.Bad { .. } => return rejected("must be valid JSON") }
+    let problems: Vec<Issue> = []
+    let remaining = max_checks
+    visit(rule, doc.root(), "", mut problems, mut remaining)
+    if remaining == 0 { return rejected("exceeds the wire validation limit") }
+    move problems
+}
+
+pub fn validate_input(name: str, json: str) -> Vec<Issue> {
+    let .Some(spec) = method(name) else { return rejected("unknown method") }
+    validate(spec.input, json)
+}
+
+pub fn validate_output(name: str, json: str) -> Vec<Issue> {
+    let .Some(spec) = method(name) else { return rejected("unknown method") }
+    validate(spec.output, json)
+}
+
+pub fn validate_body(name: str, json: str) -> Vec<Issue> { validate(named(name), json) }
