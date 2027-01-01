@@ -54,7 +54,17 @@ node test/opencode_browser.mjs files.html tests.html
 
 ## Compare a merge with its parent
 
-Use the [comparison guide](../packages/ci/report/PAIR.md) to run the same batch list on both revisions and import the two Bun logs per batch. A passing selection can hide a failed audit. A failure shared with the parent still blocks the merge comparison. The report keeps duplicate failure titles by digest and counts load diagnostics separately.
+With two trusted, clean Git roots and matching installs, [preview the complete schedule](../packages/ci/report/PAIR.md#run-directly-on-two-checkouts). Then run the paired audit from the merge. Write outside the worktrees.
+
+```sh
+smithers-ci opencode compare plan --parent ../parent > ../schedule.json
+smithers-ci opencode compare run --parent ../parent > ../paired.json
+smithers-ci opencode compare render --pr 77775 < ../paired.json > ../comparison.html
+```
+
+Only the explicit `run` form executes Bun. Use an isolated host. The runner checks out no refs, tests one batch at a time and never starts tests from a JSON command. A failed merge returns 1 with a valid receipt. Handle the exit status before rendering if your shell stops on failure.
+
+For an existing pair of recorded logs, use the [comparison guide](../packages/ci/report/PAIR.md) to run the same batch list on both revisions and import the two Bun logs per batch. A passing selection can hide a failed audit. A failure shared with the parent still blocks the merge comparison. The report keeps duplicate failure titles by digest and counts load diagnostics separately.
 
 ```sh
 smithers-ci opencode compare capture < private-input.json > paired.json

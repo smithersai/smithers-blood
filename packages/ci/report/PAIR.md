@@ -2,7 +2,36 @@
 
 Use `smithers-ci opencode compare` after testing the **same batches** on two checkouts. A process that failed on both revisions still blocks the merge comparison. Matching failure names tell you where to investigate. They do not prove a common cause.
 
-The [Blood implementation](src/pair_compare.blood) takes a typed pair. The [CLI](../src/pair_command.blood) only reads standard input and writes its result. It never runs the recorded commands. The offline HTML contains its counts and file lists even when JavaScript is disabled.
+The [Blood implementation](src/pair_compare.blood) takes a typed pair. The [offline commands](../src/pair_command.blood) only read standard input and write their result. The [direct runner](../src/direct_host.blood) can also collect a fresh pair from two trusted local checkouts. The offline HTML contains its counts and file lists even when JavaScript is disabled.
+
+## Run directly on two checkouts
+
+From the merge checkout, point `--parent` at a separate checkout of its first parent. Both must be clean Git roots with dependencies already installed. Use worktrees you trust in an isolated environment. Put the report directory outside both roots so that redirecting output does not dirty either tree.
+
+```sh
+out="$(mktemp -d)"
+smithers-ci opencode compare plan --parent ../parent > "$out/schedule.json"
+```
+
+The plan runs no test process. It reads the merge with the usual OpenCode selector, validates every batch against both trees, and emits `smithers.opencode.schedule.v1`. Inspect `base`, `commit`, `selected`, `files` and the ordered `batches`. Check the phases, projects, scripts and file arguments before execution. To focus on one package, pass `--targets packages/util` to both commands. Pin the scoring clock with `--at-ms N` for reproducibility. You can also supply `--threshold N` or `--model PATH`. The same model digest check applies.
+
+```sh
+compare_exit=0
+smithers-ci opencode compare run --parent ../parent > "$out/paired.json" || compare_exit=$?
+case "$compare_exit" in
+  0|1|3) smithers-ci opencode compare render < "$out/paired.json" > "$out/comparison.html" || test "$?" -eq "$compare_exit" ;;
+  *) exit "$compare_exit" ;;
+esac
+printf 'Comparison exit %s\n' "$compare_exit"
+```
+
+Run recomputes the schedule from the checkouts. It never accepts a command from a report. First it executes every parent batch, then every merge batch. On each side, selected files run before the omitted files. Arguments follow the [same grouping and UTF-16 limits](../../flows/README.md#ci-batches) as regular CI. Bun receives the selected files as individual arguments. The original package script stays visible in the receipt even when explicit files replace a `src` selector.
+
+**Trust boundary.** Only `run` starts Bun. This includes recognized in-tree wrappers, test files, preload code and installed dependencies. [Compiled Blood policy](../src/COMPARE.config.blood) sets a short environment list, colorless output, a 20-minute per-process deadline and a 2 MiB capture limit. Use a disposable home, restrict the filesystem and network, and keep credentials out of both installations. The CLI checks Git state before execution, between revisions and after execution. Ignored files, dependency contents and an unchanged version string do not establish that two hosts are identical.
+
+The runner requires identical supported test scripts and ordinary test files on both sides. It refuses mismatched roots, changed scripts, invalid file names, paths outside the checkouts and a test present on only one revision. Use [the ordinary audit](../../../docs/opencode.md#audit-coverage-across-runs) for newly introduced tests. The [process tests](../../../test/opencode_direct_e2e.py) cover dirty and switched checkouts, no-work preflight failures and real Bun exits.
+
+A complete run writes `smithers.opencode.pair.v1` and uses the comparison exit statuses below. Progress goes to standard error without the test log. An interrupted child or an ambiguous, oversized or incomplete log aborts the run. If using a different execution host, import records as described below.
 
 ## Keep the original commands together
 
@@ -25,7 +54,7 @@ Capture returns 0 after a valid import, including a recorded failure. Both compa
 | 2 | Invalid input or I/O error. Discard the output. |
 | 3 | A successful process on either side recorded no passing tests. |
 
-The CLI does not authenticate revisions, prove that the two commands were run alike or check the inventory for omissions. [Coverage](../../../docs/opencode.md#audit-coverage-across-runs) tracks the plan across multiple reports. `safeHead` is always null in the comparison.
+Imported receipts do not authenticate revisions, prove that the two commands were run alike or check the inventory for omissions. [Coverage](../../../docs/opencode.md#audit-coverage-across-runs) tracks the plan across multiple reports. `safeHead` is always null in the comparison.
 
 ## Minimal capture
 

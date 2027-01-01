@@ -1,0 +1,125 @@
+namespace ci;
+
+priv fn bun_version(env: Vec<str>) -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("bun")
+    cmd.args = ["--version"]
+    cmd.timeout_ns = 5000000000
+    cmd.env = .Some(env.clone())
+    let reply = std.sys.run_bytes(cmd, 256)?
+    if reply.timed_out || reply.truncated || reply.spawn.is_some() || !(reply.status is .Code(0)) {
+        fail Error { message: "Cannot identify the installed Bun runtime." }
+    }
+    let value = reply.stdout.into_str()?.trim()
+    if value.is_empty() || value.len() > 72 || value.contains("\n") {
+        fail Error { message: "Expected a single Bun version." }
+    }
+    "Bun $value"
+}
+
+// Detect a footer in one logical line. Two unrelated messages in the
+// other stream may mention both "Ran" and "across". Neither is a footer.
+priv fn footer_present(stream: str) -> bool {
+    let start = 0u64
+    while start < stream.len() {
+        let end = std.text.find_byte_in(stream, start, stream.len(), '\n')
+        let line = stream[start..end]
+        if line.starts_with("Ran ") && line.len() > 4 && std.text.is_ascii_digit(line.byte(4)) &&
+            (line.contains(" tests across ") || line.contains(" test across ")) { return true }
+        start = end + 1
+    }
+    false
+}
+
+priv fn direct_observation(root: str, batch: ScheduledBatch, env: Vec<str>) -> ci.report.pair.Observation
+    needs { std.sys.Process, std.sys.Clock } fails { Error, std.sys.IoError, std.Malformed } {
+    let .Some(parsed) = parse_script(batch.script) else { fail Error { message: "Unrecognized Bun command." } }
+    let cmd = std.sys.command("bun")
+    cmd.cwd = working_dir(root, batch.project)
+    cmd.env = .Some(env.clone())
+    cmd.args = move parsed.args
+    for file in batch.files { std.sys.arg(mut cmd, file) }
+    cmd.timeout_ns = opencode.compare_timeout_ns
+    let start = std.sys.Clock.now()
+    let reply = std.sys.run_bytes(cmd, opencode.compare_log_bytes)?
+    let elapsed = (std.sys.Clock.now() - start) / 1000000
+    if reply.truncated || reply.timed_out || reply.spawn.is_some() {
+        fail Error { message: "Missing, truncated or timed out Bun output in ${batch.project}." }
+    }
+    let code = match reply.status {
+        .Code { code } => code,
+        _ => fail Error { message: "Bun was interrupted in ${batch.project}." },
+    }
+    // Bun prints the summary to stderr. A wrapper may use stdout instead.
+    // Never interleave streams or combine two complete log footers.
+    let stdout = reply.stdout.into_str()?
+    let stderr = reply.stderr.into_str()?
+    let first = footer_present(stdout)
+    let second = footer_present(stderr)
+    if first && second {
+        fail Error { message: "Ambiguous Bun summaries on both streams in ${batch.project} (exit $code)." }
+    }
+    if !first && !second {
+        fail Error { message: "No Bun summary in ${batch.project} (exit $code, $elapsed ms, ${stdout.len()} stdout bytes, ${stderr.len()} stderr bytes)." }
+    }
+    let source = if first { move stdout } else { move stderr }
+    try { ci.report.pair.observe(source, code, elapsed, batch.files.len())? } catch {
+        _ => fail Error { message: "Bun summary or failed test identity did not match the schedule in ${batch.project}." },
+    }
+}
+
+priv fn observe_side(root: str, side: str, plan: DirectPlan, env: Vec<str>) -> Vec<ci.report.pair.Observation>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let out: Vec<ci.report.pair.Observation> = []
+    for batch in plan.batches {
+        std.sys.Stdio.eprintln("$side ${out.len() + 1}/${plan.batches.len()}  ${batch.project}  (${batch.files.len()})")
+        out.push(direct_observation(root, batch, env)?)
+    }
+    move out
+}
+
+priv fn run_direct(plan: DirectPlan, roots: ComparisonRoots) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let env = opencode.comparison_environment()
+    let version = bun_version(env)?
+    let parent = observe_side(roots.parent, "Parent", plan, env)?
+    check_direct_heads(roots, plan.base, plan.commit)?
+    let merge = observe_side(roots.merge, "Merge", plan, env)?
+    check_direct_heads(roots, plan.base, plan.commit)?
+    if bun_version(env)? != version { fail Error { message: "The Bun runtime changed." } }
+    let batches: Vec<ci.report.pair.Batch> = []
+    for i in 0..plan.batches.len() {
+        let b = plan.batches[i]
+        batches.push(ci.report.pair.Batch { project: b.project.clone(), files: b.files.clone(), phase: b.phase,
+            script: b.script.clone(), parent: parent[i].clone(), merge: merge[i].clone() })
+    }
+    let pair = ci.report.pair.Pair { base: plan.base.clone(), commit: plan.commit.clone(),
+        runtime: move version, batches: move batches }
+    let result = try { ci.report.pair.compare(move pair)? } catch {
+        _ => fail Error { message: "Recorded observations were inconsistent." },
+    }
+    let wire = std.json.encode(result.pair)
+    if wire.len() >= ci.report.pair.input_bytes { fail Error { message: "Receipt exceeds 16 MiB." } }
+    std.sys.Stdio.write_out("$wire\n")?
+    result.exit_code
+}
+
+priv fn direct_comparison(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let (options, parent) = direct_options(args)?
+        let roots = ComparisonRoots { parent: std.sys.Fs.resolve(parent)?, merge: std.sys.Fs.resolve(".")? }
+        let prepared = prepare_selection(options, false)?
+        check_direct_heads(roots, prepared.plan.base, prepared.plan.commit)?
+        let plan = direct_plan(prepared, roots)?
+        if args[0] == "plan" {
+            std.sys.Stdio.write_out(std.json.encode(plan))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        run_direct(plan, roots)?
+    } catch {
+        Error { message } => { std.sys.Stdio.eprintln(message); 2 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot access the two checkouts, model or Bun process."); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Expected UTF-8 input."); 2 },
+    }
+}

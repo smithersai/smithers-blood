@@ -1,0 +1,119 @@
+namespace ci;
+
+@derive(std.Json)
+priv struct ScheduledBatch {
+    phase: ci.report.pair.Phase, project: str, script: str, files: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct DirectPlan {
+    schema: str = "smithers.opencode.schedule.v1",
+    base: str, commit: str, selected: u64, files: u64, batches: Vec<ScheduledBatch>,
+}
+
+priv struct ComparisonRoots { parent: str, merge: str }
+
+priv fn direct_options(args: Vec<str>) -> (Options, str) fails { Error } {
+    let selector: Vec<str> = ["opencode", "--base", "HEAD^1"]
+    let parent = ""
+    let seen = Set.new<str>()
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if !(flag is "--parent" | "--targets" | "--model" | "--at-ms" | "--threshold") || !seen.insert(flag.clone()) ||
+            i == args.len() || args[i].is_empty() || args[i].starts_with("--") {
+            fail Error { message: "Expected compare plan|run --parent DIR and optional selector flags. See opencode compare --help." }
+        }
+        if flag == "--parent" { parent = args[i].clone() }
+        else { selector.push(flag.clone()); selector.push(args[i].clone()) }
+        i += 1
+    }
+    if parent.is_empty() { fail Error { message: "Supply --parent DIR checked out at HEAD^1." } }
+    (parse_predict_args(selector)?, move parent)
+}
+
+priv fn direct_head(root: str, side: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError } {
+    if !git(["-C", root.clone(), "rev-parse", "--show-prefix"])?.trim_end().is_empty() {
+        fail Error { message: "Expected the $side Git root." }
+    }
+    let status = git(["-C", root.clone(), "status", "--porcelain=v1", "--untracked-files=normal", "-z"])?
+    if !status.is_empty() { fail Error { message: "The $side checkout is dirty. Use a clean worktree and redirect output outside it." } }
+    git(["-C", root.clone(), "rev-parse", "--verify", "HEAD^{commit}"])?.trim()
+}
+
+priv fn check_direct_heads(roots: ComparisonRoots, base: str, commit: str)
+    needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError } {
+    if base == commit || direct_head(roots.parent, "parent")? != base || direct_head(roots.merge, "merge")? != commit {
+        fail Error { message: "Expected two clean checkouts at the merge and its first parent. A revision is missing or changed." }
+    }
+}
+
+priv fn working_dir(root: str, project: str) -> str {
+    if project == "." { root.clone() } else { "$root/$project" }
+}
+
+priv fn regular_in(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("$root/") || std.path.normalize_in(.Posix, path) != path { return false }
+    try {
+        std.sys.Fs.lstat(path)?.kind is .File && std.sys.Fs.resolve(path)? == path
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn checked_script(root: str, batch: flows.Project) -> str
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let cwd = working_dir(root, batch.project)
+    let path = "$cwd/package.json"
+    let bad = Error { message: "Expected a matching Bun test script in ${batch.project} on both revisions." }
+    if !regular_in(root, path) { fail bad }
+    let source = std.sys.Fs.read_regular_bounded_nofollow(path, opencode.compare_manifest_bytes)?.into_str()?
+    let .Ok(manifest) = try std.json.Value.parse(source) else { fail bad }
+    let .Some(table) = manifest.get_view("scripts") else { fail bad }
+    let .Some(entry) = table.get_view("test") else { fail bad }
+    let .Some(text) = entry.as_str() else { fail bad }
+    let .Some(script) = parse_script(text) else { fail bad }
+    if script.args != batch.args { fail bad }
+    if script.args[0] == "run" {
+        let wrapper = script.args[1]
+        let target = std.path.normalize_in(.Posix, "$cwd/$wrapper")
+        if wrapper.starts_with("/") || wrapper.starts_with("-") || !regular_in(root, target) ||
+            std.sys.Fs.resolve("$cwd/$wrapper")? != target {
+            fail Error { message: "Expected a Bun wrapper inside ${batch.project}'s checkout." }
+        }
+    }
+    for file in batch.files {
+        if !file.starts_with("./") || !regular_in(root, "$cwd/${file[2..]}") {
+            fail Error { message: "Expected a regular test file in both checkouts for ${batch.project}/$file." }
+        }
+    }
+    text.clone()
+}
+
+// Both phases, including the last audit file, must be runnable on both
+// revisions before a single test process can be launched.
+priv fn direct_plan(prepared: Prepared, roots: ComparisonRoots) -> DirectPlan
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let plan = prepared.plan
+    let chosen = projects(plan, prepared.commands, true)?
+    let audit = projects(plan, prepared.commands, false)?
+    let all = flows.schedule(chosen, audit)?
+    let batches: Vec<ScheduledBatch> = []
+    let seen = Set.new<str>()
+    for group in [ci.report.pair.Phase.Selected, ci.report.pair.Phase.Audit] {
+        let phase = if group == .Selected { all.selected } else { all.audit }
+        for batch in phase {
+            let script = checked_script(roots.merge, batch)?
+            try { ci.report.pair.check_layout(mut seen, batch.project, script, batch.files)? } catch {
+                _ => fail Error { message: "Repeated or unsupported file argument, project or test script." },
+            }
+            if checked_script(roots.parent, batch)? != script {
+                fail Error { message: "The test script changed in ${batch.project}. Compare matching commands only." }
+            }
+            batches.push(ScheduledBatch { phase: group, project: batch.project.clone(), script: move script, files: batch.files.clone() })
+        }
+    }
+    if plan.total == 0 || seen.len() != plan.total || batches.len() > 1024 {
+        fail Error { message: "Expected 1 to 100000 test files in at most 1024 batches." }
+    }
+    DirectPlan { commit: plan.commit.clone(), base: plan.base.clone(), selected: plan.selected, files: plan.total, batches: move batches }
+}
