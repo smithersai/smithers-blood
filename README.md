@@ -117,7 +117,9 @@ The first slice is an offline Control flow catalog. `catalog replay` reads recor
 
 ## Build and try it
 
-Install Blood 0.0.30, Clang 16 or newer, and the SQLite 3.37 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
+Install Blood 0.0.30, Clang 16 or newer and a current SQLite development library. The supported targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
+
+Durable workflows need SQLite with STRICT tables, `json_valid()` in CHECK constraints under `trusted_schema=OFF`, and `unixepoch('subsec')`. Debian 12’s SQLite 3.40.1 lacks the latter two features. Use a compatible library for both the executable and Python tests. The [host check](test/check_host.py) probes Python’s linked library before the suite runs. If only the CLI fails, inspect the SQLite linkage of the executable with `ldd` on Linux or `otool -L` on macOS.
 
 ```sh
 mkdir -p dist

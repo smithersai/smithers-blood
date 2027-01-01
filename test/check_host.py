@@ -33,7 +33,19 @@ with tempfile.TemporaryDirectory() as directory:
         raise SystemExit(f"Use a physical TMPDIR for SQLite tests: {root.resolve()}")
     db = sqlite3.connect(root / "state.sqlite")
     try:
-        db.execute("CREATE TABLE probe (n INTEGER)")
+        # Mirror the durable engine schema. Older SQLite builds can expose
+        # json_valid() in SELECT and still reject its use in a CHECK.
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("CREATE TABLE probe (body TEXT NOT NULL CHECK(json_valid(body))) STRICT")
+        db.execute("INSERT INTO probe VALUES (?)", ("{}",))
+        if db.execute("SELECT typeof(unixepoch('subsec'))").fetchone() != ("real",):
+            raise sqlite3.OperationalError("unixepoch('subsec') did not return a real timestamp")
+    except sqlite3.Error as error:
+        raise SystemExit(
+            f"SQLite {sqlite3.sqlite_version} failed the durable store probe ({error}). "
+            "Use a recent SQLite build with JSON checks under trusted_schema=OFF and "
+            "subsecond unixepoch support for both Python and the native binaries."
+        ) from None
     finally:
         db.close()
 print(f"{system} {arch}, SQLite {sqlite3.sqlite_version}, disposable state directory OK")
