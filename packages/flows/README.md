@@ -156,6 +156,8 @@ Choose an absolute database path in an existing, trusted directory and a stable 
 | `host.ensure(name, key, payload)` | Uses the same flow-scoped execution ID as Smithers `Flow.ensure`. Preview it with `runtime.keyed_plan(name, key, payload)?.run_id()`. Reusing a key with different input fails. |
 | `host.run(plan)` | Admits and drives the plan until it suspends or finishes. |
 | `host.observe(id)` | Reads status, timestamps and any final result from one snapshot without an interpreter. Returns `.None` for an unknown ID. |
+| `host.poll(name, id)` | Reads the named execution's result without driving it. |
+| `host.interrupt(name, id)` | Requests durable cancellation and returns an `InterruptOutcome`. |
 | `host.signal(id, name, value)` | Completes the matching active `Node.wait_for`. A second delivery at the same wait returns `.Existing` and preserves the first value. Wrong or inactive waits return `.NotWaiting`. |
 | `host.resume(id)` | Reopens the stored input and uses the registered workflow. Restores settled attempts and returns the stored result for a finished run. A missing ID fails with `run_not_found`. |
 | `host.recover_local(id)` | Attempts to take over a stale, running, top-level workflow after its local worker has exited. |
@@ -164,7 +166,42 @@ For a suspended run, `waiting_token()` identifies an event wait and `wake_at()` 
 
 This adapter drives top-level, replayable workflows. The engine can repeat an interrupted action, so use idempotent handlers and change the declared version when semantics change. The host creates a fresh owner nonce for every drive. Ordinary `run` and `resume` calls supply no takeover evidence. They return `busy` when another worker owns the run, even if its heartbeat is old. A domain failure is a saved failed `Run`. Authorization, identity and storage errors remain failures of the operation.
 
-For hosts with their own stores, `Runtime.submit`, `Runtime.drive`, `Runtime.observe` and `Runtime.signal` take explicit engine services. The [SQLite adapter](sqlite/src/durable.blood) shows the complete wiring.
+For hosts with their own stores, `Runtime.submit`, `Runtime.drive`, `Runtime.observe`, `Runtime.poll`, `Runtime.interrupt` and `Runtime.signal` take explicit engine services. The [SQLite adapter](sqlite/src/durable.blood) shows the complete wiring.
+
+### Interrupt a registered execution
+
+The process recovery check also runs the parked and active cancellation cases. Use `python3 -B packages/flows/example/check_interrupt.py` to repeat just those cases after building both executables.
+
+Use the same flow name and execution ID that you passed to `runtime.plan`. A control process needs the registered definition and a trusted database handle. It can request cancellation and poll for results without an interpreter or a lease. Check the caller's permissions in your application before giving it either operation.
+
+```blood
+// In place of sending the approval to the parked letter above
+let id = receipt.run_id
+assert host.interrupt("letter", id)? is .CancelRequested { .. }
+assert host.interrupt("letter", id)? is .AlreadyRequested { .. }
+assert host.resume(id)?.status() == "cancelled"
+assert host.poll("letter", id)?.is_none()
+```
+
+A missing ID or another flow's ID returns `.Ignored`. A finished run returns `.Terminal { status }`. For a live run, the request commits before the worker can act on it. Both `.CancelRequested` and `.AlreadyRequested` carry the same original `requested_at_ms`. A refused write fails with `cancel_request_failed` and can be retried. A different registered definition fails with `plan_changed`. Neither case authorizes a new action. `host.observe(id)?` exposes `cancel_requested_at_ms` separately from terminal status.
+
+- **Pending or suspended** — Call `host.resume(id)?` with the original interpreter to settle the cancellation. No new action starts. A waiting signal or human answer is refused, and a signal that arrived earlier cannot restart the workflow. There is no background sweeper.
+- **Running** — The owner sees the request at a workflow boundary or through the active lease monitor. A long handler can call `call.interrupted()` at a safe point or `call.wait_interrupted(timeout_ns)` with `std.tasks.Tasks`. Both also detect lease loss. Without a monitor both immediately return `false`. If a stop leaves the outcome unknown, return `flows.Outcome.unresolved()`. The engine decides how to settle the run.
+- **Finished** — Existing results stay intact. A cancelled `Run` preserves committed outputs. Its interrupted attempt may still say `running` in the journal because no action result was reported. Use the run status to decide whether the workflow finished.
+
+The result channel follows Smithers `FlowRuntime.poll`. Missing IDs fail with `execution_not_found`. A run of a different flow, an unsettled run or a cancelled run returns `.None`. A completed or failed run returns `.Some(run)`. Use `observe` to distinguish those states.
+
+```sh
+db="$(mktemp -d)/interrupted.db"
+dist/durable-flow "$db" "$helper" run Cora
+dist/durable-flow "$db" "$helper" interrupt
+dist/durable-flow "$db" "$helper" resume
+dist/durable-flow "$db" "$helper" status  # cancelled
+dist/durable-flow "$db" "$helper" poll    # null
+python3 -B packages/flows/example/check_interrupt.py
+```
+
+The [process check](example/check_interrupt.py) also interrupts a live `publish` handler from another process and verifies the saved request, outputs and attempt counts. Control is cooperative and scoped to one registered top-level run, including inline calls. The adapter has no forced interruption, separate descendant runs, compensation handlers or Smithers authority ceilings. A request cannot undo an external action.
 
 ### Recover a worker that exited mid-action
 

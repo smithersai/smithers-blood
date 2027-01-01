@@ -1,0 +1,135 @@
+namespace durable_flow;
+
+test "interrupt binds the registered graph and survives restart without starting pending work" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "interrupt", |dir| {
+            let path = "$dir/requests.db"
+            let runtime = flows.Runtime.make([letter()?, reviewed_letter()?])?
+            let host = flows.sqlite(runtime, path, "writer", no_renewal)?
+            assert host.interrupt("letter", "missing")? == .Ignored
+            assert host.observe("missing")?.is_none()
+            let plan = runtime.plan("letter", "pending", Request { recipient: "Grace" })?
+            provide { Letters } { assert host.submit(plan)?.status == "pending" }
+            assert host.interrupt("reviewed-letter", "pending")? == .Ignored
+            let other = flows.Flow.make("letter", [flows.Node.input("other")])?
+            let changed = flows.sqlite(flows.Runtime.make([move other])?, path, "changed", no_renewal)?
+            let drift = try { let _ = changed.interrupt("letter", "pending")?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            assert drift == "plan_changed"
+            assert host.observe("pending")? is .Some(before) && before.cancel_requested_at_ms.is_none()
+            let .CancelRequested { requested_at_ms } = host.interrupt("letter", "pending")? else { assert false; return }
+            std.sys.Clock.Test.advance(std.time.millis(3000))
+            let reopened = flows.sqlite(flows.Runtime.make([letter()?])?, path, "reader", no_renewal)?
+            assert reopened.interrupt("letter", "pending")? == .AlreadyRequested { requested_at_ms }
+            assert reopened.observe("pending")? is .Some(row) && row.status == "pending" &&
+                row.cancel_requested_at_ms == .Some(requested_at_ms) && row.result.is_none()
+            provide { Letters } {
+                let result = reopened.resume("pending")?
+                assert result.status() == "cancelled" && result.failed_step().is_none()
+                assert host.run(plan)?.json() == result.json()
+            }
+            assert reopened.interrupt("letter", "pending")? == .Terminal { status: "cancelled" }
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        })?
+    }
+}
+
+test "interrupt supersedes approvals and signals even across a completed delivery" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters, LocalReviewer } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "interrupt", |dir| {
+            let runtime = flows.Runtime.make([letter()?, reviewed_letter()?])?
+            let host = flows.sqlite(runtime, "$dir/park.db", "worker", no_renewal)?
+            let operator = flows.sqlite(runtime, "$dir/park.db", "operator", no_renewal)?
+            for id in ["waiting", "delivered"] {
+                let plan = runtime.plan("letter", id, Request { recipient: "Ada" })?
+                assert host.run(plan)?.status() == "suspended"
+                if id == "delivered" { assert host.signal(id, "review", true)? == .Completed }
+                assert operator.interrupt("letter", id)? is .CancelRequested { .. }
+                if id == "waiting" { assert host.signal(id, "review", true)? == .NotWaiting }
+                let stopped = host.resume(id)?
+                assert stopped.status() == "cancelled" && stopped.value<str>("draft")? == "Hello, Ada!"
+                assert stopped.waiting_token().is_none() && stopped.cause_json().is_none()
+                assert operator.resume(id)?.json() == stopped.json()
+            }
+            let review = runtime.plan("reviewed-letter", "review-1", Request { recipient: "雪" })?
+            let parked = host.run(review)?
+            let .Some(token) = parked.waiting_token() else { assert false; return }
+            assert operator.question("review-1")?.is_some()
+            assert operator.interrupt("reviewed-letter", "review-1")? is .CancelRequested { .. }
+            assert host.question("review-1")?.is_none()
+            assert host.answer(token, true)? == .NotWaiting
+            assert host.resume("review-1")?.status() == "cancelled"
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning draft\nrunning draft\n"
+        })?
+    }
+}
+
+test "interrupt storage refusal leaves a live request retryable and does not report success" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "interrupt", |dir| {
+            let path = "$dir/retry.db"
+            let runtime = flows.Runtime.make([letter()?])?
+            let host = flows.sqlite(runtime, path, "owner", no_renewal)?
+            let plan = runtime.plan("letter", "unwritten", Request { recipient: "Kat" })?
+            assert host.run(plan)?.status() == "suspended"
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, """
+                CREATE TRIGGER reject_request BEFORE UPDATE OF cancel_requested_at_ms ON flows_runs
+                WHEN NEW.run_id = 'unwritten'
+                BEGIN SELECT RAISE(ABORT, 'fixture refused a request'); END
+                """)?
+            let reason = try { let _ = host.interrupt("letter", "unwritten")?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            smithers.sqlite.execute(db, "DROP TRIGGER reject_request")?
+            assert reason == "cancel_request_failed"
+            assert host.observe("unwritten")? is .Some(before) && before.status == "suspended" &&
+                before.cancel_requested_at_ms.is_none() && before.result.is_none()
+            assert host.signal("unwritten", "review", true)? == .Completed
+            assert host.interrupt("letter", "unwritten")? is .CancelRequested { .. }
+            assert host.resume("unwritten")?.status() == "cancelled"
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\n"
+        })?
+    }
+}
+
+test "interrupt and poll distinguish absent, pending, cancelled, completed and failed executions" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "poll", |dir| {
+            let runtime = flows.Runtime.make([letter()?, reviewed_letter()?])?
+            let host = flows.sqlite(runtime, "$dir/poll.db", "worker", no_renewal)?
+            let missing = try { let _ = host.poll("letter", "none")?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            assert missing == "execution_not_found"
+            let receipt = host.start("letter", Request { recipient: "Mina" })?
+            let id = receipt.run_id
+            assert host.poll("letter", id)?.is_none()
+            assert host.resume(id)?.status() == "suspended"
+            assert host.poll("letter", id)?.is_none()
+            assert host.signal(id, "review", true)? == .Completed
+            let done = host.resume(id)?
+            assert done.status() == "completed"
+            assert host.interrupt("letter", id)? == .Terminal { status: "completed" }
+            assert host.observe(id)? is .Some(row) && row.cancel_requested_at_ms.is_none()
+            assert host.poll("reviewed-letter", id)?.is_none()
+            assert host.poll("letter", id)? is .Some(result) && result.json() == done.json()
+            let failed = host.run(runtime.plan("letter", "failure", Request { recipient: "" })?)?
+            assert failed.status() == "failed"
+            assert host.interrupt("letter", "failure")? == .Terminal { status: "failed" }
+            assert host.poll("letter", "failure")? is .Some(result) && result.json() == failed.json()
+            let pending = host.ensure("letter", "retry", Request { recipient: "Eva" })?
+            assert host.interrupt("letter", pending.run_id)? is .CancelRequested { .. }
+            assert host.resume(pending.run_id)?.status() == "cancelled"
+            assert host.poll("letter", pending.run_id)?.is_none()
+            assert host.observe(pending.run_id)? is .Some(cancelled) && cancelled.status == "cancelled"
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning publish\nrunning draft\n"
+        })?
+    }
+}

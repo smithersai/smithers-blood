@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import runpy
 import selectors
 import signal
 import sqlite3
@@ -96,3 +97,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="durable-recovery-") as scratch:
         check(Path(scratch))
     print("ok: live and fresh owners preserved, one local takeover, one approval, two settled attempts")
+
+    # Cover both intentional cancellation and unplanned worker exit on every host.
+    runpy.run_path(str(Path(__file__).with_name("check_interrupt.py")), run_name="__main__")

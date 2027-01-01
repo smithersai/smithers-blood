@@ -19,6 +19,7 @@ pub struct Observation {
     pub started_at_ms: Option<u64>,
     pub finished_at_ms: Option<u64>,
     pub result: Option<Run>,
+    pub cancel_requested_at_ms: Option<u64> = .None,
 }
 
 pub fn Run.waiting_token(run: Run) -> Option<str> { run.raw.waiting_token.clone() }
@@ -75,16 +76,33 @@ priv fn terminal_result(status: str, result: Option<smithers.workflow.RunResult>
     .None
 }
 
-priv fn Runtime.load(runtime: Runtime, run_id: str) -> Option<Saved>
+priv enum Lookup { Registered, Poll { name: str }, Interrupt { name: str } }
+
+priv fn Runtime.load(runtime: Runtime, run_id: str, lookup: Lookup = .Registered) -> Option<Saved>
     needs { smithers.run_store.RunStore, std.sys.Random, smithers.keys.Digest } fails { Error, std.sys.IoError } {
-    let row = try { smithers.run_store.RunStore.document(run_id)? } catch { error => fail Error { code: error.label() } }
-    let .Some(record) = move row else { return .None }
+    let row = try { smithers.run_store.RunStore.document(run_id)? } catch {
+        error => {
+            if lookup is .Interrupt { .. } && error is .PersistenceFailed { .. } {
+                fail Error { code: "cancel_request_failed" }
+            }
+            fail Error { code: error.label() }
+        },
+    }
+    let .Some(record) = move row else {
+        if lookup is .Poll { .. } { fail Error { code: "execution_not_found" } }
+        return .None
+    }
     if record.metadata.run_id != run_id || record.metadata.parent_run_id.is_some() { fail Error { code: "invalid_run" } }
     let stored = try { std.json.decode<Stored>(record.state)? } catch { _ => fail Error { code: "decode_failed" } }
+    match lookup {
+        .Registered => (),
+        .Poll { name } | .Interrupt { name } => { if stored.flow_name != name { return .None } },
+    }
     let plan = runtime.checked(stored.flow_name, run_id, stored.payload, stored.definition, stored.workflow_key)?
     let observation = Observation { run_id: run_id.clone(), flow_name: stored.flow_name.clone(),
         workflow_key: stored.workflow_key.clone(), status: record.metadata.status.clone(),
         created_at_ms: record.metadata.created_at_ms, started_at_ms: record.metadata.started_at_ms,
+        cancel_requested_at_ms: record.metadata.cancel_requested_at_ms,
         finished_at_ms: record.metadata.finished_at_ms, result: terminal_result(record.metadata.status, stored.result)? }
     let row = record.metadata
     let saved = Saved { observation: move observation, plan: move plan }
@@ -102,6 +120,49 @@ pub fn Runtime.observe(runtime: Runtime, run_id: str) -> Option<Observation>
     provide { smithers.keys.Digest.Native } {
         let .Some(saved) = runtime.load(run_id)? else { return .None }
         .Some(move saved.observation)
+    }
+}
+
+/// A request is distinct from terminal cancellation. Only the current
+/// owner can acknowledge it and settle a run.
+@derive(Eq, std.Json)
+@std.Json(tag: "_tag", deny_unknown_fields: true)
+pub enum InterruptOutcome {
+    Ignored,
+    CancelRequested { @std.Json(rename: "requestedAtMs") requested_at_ms: u64 },
+    AlreadyRequested { @std.Json(rename: "requestedAtMs") requested_at_ms: u64 },
+    Terminal { status: str },
+}
+
+/// Request cancellation for one registered top-level execution. The store
+/// commits a first-writer-wins request before a worker can see it. Reopening
+/// a parked or pending run remains an explicit host operation.
+pub fn Runtime.interrupt(runtime: Runtime, name: str, run_id: str) -> InterruptOutcome
+    needs { smithers.run_store.RunStore, std.sys.Random } fails { Error, std.sys.IoError } {
+    provide { smithers.keys.Digest.Native } {
+        let target = runtime.load(run_id, .Interrupt { name: name.clone() })?
+        let .Some(saved) = target else { return .Ignored }
+        if saved.observation.result.is_some() { return .Terminal { status: saved.observation.status.clone() } }
+        let receipt = try { smithers.run_store.RunStore.request_cancel(run_id)? } catch {
+            _ => fail Error { code: "cancel_request_failed" },
+        }
+        match receipt {
+            .CancelRequested { requested_at_ms } => .CancelRequested { requested_at_ms },
+            .AlreadyRequested { requested_at_ms } => .AlreadyRequested { requested_at_ms },
+            .Terminal { status } => .Terminal { status: status.clone() },
+            .NotFound => fail Error { code: "cancel_request_failed" },
+        }
+    }
+}
+
+/// Poll the result channel of a named execution. Use observe to distinguish
+/// cancellation from an unsettled run, or to inspect the request time.
+pub fn Runtime.poll(runtime: Runtime, name: str, run_id: str) -> Option<Run>
+    needs { smithers.run_store.RunStore, std.sys.Random } fails { Error, std.sys.IoError } {
+    provide { smithers.keys.Digest.Native } {
+        let .Some(saved) = runtime.load(run_id, .Poll { name: name.clone() })? else { return .None }
+        if saved.observation.status == "cancelled" { return .None }
+        move saved.observation.result
     }
 }
 
