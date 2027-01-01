@@ -61,11 +61,11 @@ Keep a changed declaration distinct from a compiler rejection and a runtime obse
 ## Runtime evidence for later predictions
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --json test --trace edges
+env -u BLOOD_RT_SCRUB BLOOD_NO_VERDICT_CACHE=1 blood --json test --trace edges
 blood --json test --seeds 0:64 property_name
 blood --json test --fuzz 50 property_name
-blood --json test --trace --replay "$TOKEN"
-blood --json test --release --guard edges
+env -u BLOOD_RT_SCRUB blood --json test --trace --replay "$TOKEN"
+BLOOD_RT_SCRUB=1 blood --json test --engine native --release --guard edges
 ```
 
 - **VM traces.** Trace one resolved case, adding `--seed N` for a seeded test. Keep engine, tier, cone, stop reason, steps, event count and history length. History retains at most the last 256 events. Count observed calls and distinct `(symbol, Branch.to_bb)` destinations within the same build. Missing spans and truncated history preclude complete line or branch coverage.
@@ -73,6 +73,27 @@ blood --json test --release --guard edges
 - **Search.** Use a suitable seeded property for the sweep and VM fuzzing. `--fuzz 50` budgets candidates per target, while `--fuzz 30s` budgets time. Keep cases run, budget exhaustion, corpus, milestones, probes and confirmations separate. Replay a runner `bt1_` token alone. Keep failure inputs and replay tokens out of features.
 - **Verification.** With `pkg/verify`, distinguish property and differential checks, reachability assertions, mutation checks and model exploration. Preserve the model, bounds and verdict category (`Proved`, `Bounded`, `Sampled`, `Violated`, `Unknown`). `try_*` and simulation results require explicit assertions. Use the library's own replay interfaces for its tokens.
 - **Native checks.** Run `--asan`, `--tsan` or `--ubsan` separately from each other and `--guard`. UBSan covers C/Objective-C. Keep engine refusals, skipped cases, cached results and timeouts distinct from executed passes.
+
+### Check the trace before using it
+
+Blood 0.0.30 records traces in the VM and runs allocator checks natively. Combining
+`--trace` with `BLOOD_RT_SCRUB=1` produces a refusal, zero executed tests and
+no observation. The collector returns exit 2 without a plan. Run both commands
+separately as shown above.
+
+For a complete trace, compare its first call with the selected test. Check that
+steps are ordered, the reported outcome agrees with the stop reason, and the
+history contains exactly the reported number of events up to the 256-event
+limit. A longer observation retains its tail and can lose its entry call. Use
+the compiler's choice ID, file and test name together to identify that tail.
+The recorded calls and destinations describe the observed execution. They
+cannot establish a percentage of source lines or branches covered.
+
+The [installed compiler fixture](../../test/blood_e2e.py) traces a Unicode
+test name across that limit, rejects a sibling's substituted history and
+conflicting event counts, and verifies that listing a changed file twice does
+not alter the score. It also checks that a one-run profile supplies no
+additional per-test observations.
 
 ## Profile when attribution matters
 
