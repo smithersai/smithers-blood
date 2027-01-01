@@ -29,6 +29,31 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
         assert report["base"] == git("rev-parse", "HEAD^")
         return report
 
+    def render(payload, *, code=0):
+        title = "Query <&> labels </script> @@PLAN@@"
+        cmd = [cli, "opencode", "render", "--pr", "17", "--title", title]
+        result = subprocess.run(
+            cmd, cwd=home, capture_output=True, text=True, timeout=20,
+            input=json.dumps(payload) if isinstance(payload, dict) else payload,
+            env={"PATH": "/absent", "HOME": str(home)},
+        )
+        assert result.returncode == code, (result.returncode, result.stderr, result.stdout[:80])
+        if code:
+            assert not result.stdout and result.stderr and "private sentinel" not in result.stderr
+            return
+        html = result.stdout
+        assert not result.stderr and html.startswith("<!doctype html>") and html.count("</script>") == 2
+        assert "private sentinel" not in html and "default-src 'none'" in html
+        raw = html.split('<script id="data" type="application/json">')[1].split("</script>")[0]
+        assert not set(raw) & set("<>&")
+        doc = json.loads(raw)
+        assert doc["labels"] == {"pr": "17", "title": title}
+        assert doc["dirty"] == (payload["factory"]["status"] == "dirty")
+        assert doc["commit"] == payload["commit"]
+        for field in ("decisions", "result", "audit", "falseGreen", "base", "threshold", "exitCode"):
+            assert doc["bun"].get(field) == payload.get(field), field
+        assert "factory" not in doc["bun"]
+
     git("init", "--quiet")
     home.mkdir()
     git("config", "user.name", "Fixture")
@@ -57,6 +82,7 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     heads = preview["factory"]["heads"]
     assert heads["unsafeHead"] == heads["pending"] == preview["commit"]
     assert heads.get("safeHead") is None and heads["seq"] == 1 and len(heads["chain"]) == 64
+    render(dict(preview, diagnostics="private sentinel"))
     replay = run(*flags, "--at-ms", str(preview["scoredAtMs"]))
     assert replay["decisions"] == preview["decisions"] and replay["factory"] == preview["factory"]
     result = run(*flags, "--run", "--audit", code=1)
@@ -64,8 +90,23 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     assert not result["result"]["failed"] and result["audit"]["failed"] and result["falseGreen"]
     assert result["result"]["batches"][0]["files"] == ["./src/basic case.test.ts"]
     assert result["audit"]["batches"][0]["files"] == ["./src/dynamic.test.ts"]
+    render(result)
+    render(dict(result, falseGreen=False), code=2)
+    render(dict(result, exitCode=0), code=2)
+    render(dict(result, audit=result["result"]), code=2)
+    render(dict(result, result=None), code=2)
+    render(dict(result, result=dict(result["result"], batches=[])), code=2)
+    render(dict(result, factory=dict(result["factory"], heads=dict(heads, safeHead=result["commit"]))), code=2)
+    render(dict(result, threshold=0.0), code=2)
+    render(json.dumps(result).replace('"exitCode": 0', '"exitCode": 0, "exitCode": 0', 1), code=2)
+    rendered_batch = result["result"]["batches"][0]
+    for invalid in ({"files": rendered_batch["files"] * 2}, {"project": "."}, {"elapsedMs": -1},
+                    {"files": ["./src/dynamic.test.ts"]}, {"files": ["src/basic case.test.ts"]}):
+        batch = dict(rendered_batch, **invalid)
+        render(dict(result, result=dict(result["result"], batches=[batch])), code=2)
     disabled = run(*flags, "--run", code=1, SMITHERS_PREDICTIVE_CI="OFF")
     assert disabled["disabled"] and disabled["selected"] == 2 and disabled["result"]["failed"]
+    render(disabled)
     # The switch follows ECMAScript trim(). A BOM is whitespace and NEL is not.
     for setting in [{"SMITHERS_PREDICTIVE_CI": "\ufeffDisabled\u3000"},
                     {"SMITHERS_CI_PREDICTIVE_OFF": "\u2001on\ufeff"}]:
@@ -77,10 +118,15 @@ with TemporaryDirectory(prefix="opencode-proof-") as temp:
     dirty = run(*flags)
     assert dirty["selected"] == 2 and dirty["factory"]["status"] == "dirty"
     assert dirty["factory"].get("heads") is None
+    render(dirty)
     (src / "new.test.ts").unlink()
     git("restore", "--source=HEAD^", "--worktree", "packages/util")
     empty = run(*flags, "--run")
     assert empty["selected"] == 0 and empty["result"]["batches"] == []
+    render(empty)
+    audit = run(*flags, "--run", "--audit")
+    assert audit["falseGreen"] is False and not audit["audit"]["failed"]
+    render(audit)
     config = repo / ".git/smithers-ci/predictive/config.json"
     config.write_text('{"enabled":true,"mandatory":{"mandatoryPatterns":["**/dynamic.test.ts"]}}')
     run(*flags, code=2)

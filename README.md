@@ -22,11 +22,14 @@ export BLOODY_CI="$PWD/dist/smithers-ci"
 In an OpenCode Git checkout, preview the previous commit's changes. The first command produces JSON without running tests. The second runs real test code. Use an isolated, trusted checkout with its dependencies installed and no credentials.
 
 ```sh
-"$BLOODY_CI" opencode --base HEAD^1
+"$BLOODY_CI" opencode --base HEAD^1 > ../plan.json
+"$BLOODY_CI" opencode render < ../plan.json > ../selection.html
 "$BLOODY_CI" opencode --base HEAD^1 --targets packages/core --run
 ```
 
 Add `--audit` to the second command to also run the omitted files. A failure in either phase exits 1. Bad input or setup exits 2. If the selection passes and the omissions fail, the report records `falseGreen: true`. A prediction never supplies a verified build result.
+
+Open [the offline selection report](docs/opencode.md#review-a-bun-selection) to see which files crossed the cutoff, simulate a different cutoff, or inspect an audit failure.
 
 [OpenCode API and replay](docs/opencode.md) · [Factory calibration](packages/ci/factory) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
 

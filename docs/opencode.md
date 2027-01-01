@@ -27,6 +27,31 @@ The [script parser](../packages/ci/src/scripts.blood) follows the reference gram
 
 The [feature tests](../packages/ci/src/scoring_parity_tests.blood) check all 51 inputs on a cold path and exercise missing history, Unicode token boundaries, root-level changes and malformed models. A calibrated slope of zero yields a constant probability determined by the intercept. The CLI still requires the pinned model digest.
 
+## Review a Bun selection
+
+Redirect stdout from the selector into a file outside the checkout. Keep stderr as the Bun log. A failing selection or audit still writes the JSON needed to inspect it.
+
+```sh
+smithers-ci opencode --base HEAD^1 > ../plan.json
+smithers-ci opencode render < ../plan.json > ../selection.html
+```
+
+Open `selection.html` offline. The chart shows up to six files around the selection boundary. It shows up to five selected files and the highest-scoring omissions when both are available. Open a bar to compare its exact score and cutoff. Edited and required files stay in the plan regardless of score. **Try cutoff** advances by distinct scores, keeping ties together, without dispatching work or changing the report. This control is available when a different cutoff can change the selection.
+
+Use **Selected**, **All** or **Omitted** to filter the table. The exported JSON includes every matching file across pages. The HTML itself includes all paths, both sides of the selection and any batch outcomes. Review it before sharing. Run the copied [Code Mode query](../packages/codemode/README.md) against the original JSON. Omitted-file queries require explicit `--include-excluded`.
+
+A batch exit code describes a single Bun process. Use its log for individual test outcomes. An audit failure after passing selected batches is a **false green**. The viewer opens that report on the omitted files. Empty and preview runs never claim a batch passed. A dirty checkout includes local edits and cannot be reconstructed solely from commit IDs.
+
+The renderer accepts a native OpenCode Bun report up to 16 MiB. It validates file membership in every recorded phase, checks selection rules against the compiled policy, and rejects contradictory outcomes and duplicate fields in displayed objects. Unknown fields and process diagnostics are excluded. It cannot verify that the input is authentic. `--pr N` and `--title TEXT` affect the heading only. A malformed report exits 2 without writing a page.
+
+To repeat the [browser check](../test/opencode_browser.mjs) with Node and an existing Playwright Chromium installation, render the two recorded merges. Supply a successful, unaudited run with the original cutoff for [#77775](https://github.com/anomalyco/opencode/pull/77775) and a successful native first-parent comparison for [#77922](https://github.com/anomalyco/opencode/pull/77922).
+
+```sh
+smithers-ci opencode render --pr 77775 < run-77775.json > files.html
+smithers-ci opencode blood render --pr 77922 < run-77922.json > tests.html
+node test/opencode_browser.mjs files.html tests.html
+```
+
 ## Check the pure ai package
 
 Run from an OpenCode Git root with Blood 0.0.30 on PATH. Choose a trusted checkout. Native tests execute code. This command creates a private working directory and limits the compiler environment. It supplies no OS sandbox.

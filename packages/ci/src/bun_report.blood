@@ -1,0 +1,139 @@
+namespace ci.native_report;
+
+// The browser may display selector decisions and process outcomes. Keep
+// diagnostics, opaque factory state and any unrecognized fields off the wire.
+@derive(std.Json)
+priv struct Envelope { factory: Factory }
+
+@derive(std.Json)
+priv struct Factory { status: str, heads: Option<ci.chain.Heads> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Bun {
+    runner: str, base: str, changed: Vec<str>, disabled: bool, classifier: str,
+    threshold: f64, selected: u64, decisions: Vec<ci.Decision>, planning_ms: f64,
+    result: Option<flows.Phase> = .None, audit: Option<flows.Phase> = .None,
+    false_green: Option<bool> = .None, exit_code: u8,
+}
+
+@derive(std.Json)
+priv struct BunView { commit: str, labels: Labels, bun: Bun, dirty: bool }
+
+priv fn hex(value: str, width: u64) -> bool {
+    if value.len() != width { return false }
+    for b in std.bytes.of_str(value) {
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
+    }
+    true
+}
+
+priv fn unique(node: std.json.DocNode) -> bool {
+    if !node.is_object() { return false }
+    let seen = Set.new<str>()
+    let keys = node.fields()
+    while keys.next(node) is .Some(key) {
+        if !seen.insert(key.key_str()) { return false }
+    }
+    true
+}
+
+priv fn valid_factory(root: std.json.DocNode, commit: str, factory: Factory) -> bool {
+    let .Some(node) = root.get("factory") else { return false }
+    if !unique(node) { return false }
+    if factory.status == "dirty" { return factory.heads.is_none() }
+    let .Some(head) = factory.heads else { return false }
+    let .Some(heads) = node.get("heads") else { return false }
+    unique(heads) && heads.get("safeHead") is .Some(raw) && raw.is_null() && factory.status == "speculative" &&
+        head.seq == 1 && hex(head.chain, 64) && head.unsafe_head == .Some(commit.clone()) &&
+        head.pending == head.unsafe_head && head.safe_head.is_none() && head.verifying.is_none() && !head.blocked
+}
+
+priv fn phase_shape(root: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = root.get(key) else { return true }
+    if !unique(value) { return false }
+    let .Some(rows) = value.get("batches") else { return false }
+    if !rows.is_array() { return false }
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        if !unique(row) { return false }
+    }
+    true
+}
+
+priv fn time_value(value: f64) -> bool { std.f64.is_finite(value) && value >= 0.0 && value <= 9007199254740991.0 }
+
+// Completion order varies across workers. Verify the partition by exact
+// project and path, independent of completion order, once per input file.
+priv fn phase_matches(phase: flows.Phase, decisions: Vec<ci.Decision>, run: bool) -> bool {
+    if !time_value(phase.elapsed_ms) { return false }
+    let pending = Map.new<str, str>()
+    for row in decisions {
+        if row.run == run { pending.insert(row.file.clone(), row.project.clone()) }
+    }
+    let seen = Set.new<str>()
+    let failed = false
+    for batch in phase.batches {
+        if batch.files.is_empty() || !time_value(batch.elapsed_ms) { return false }
+        if batch.exit_code != 0 { failed = true }
+        for path in batch.files {
+            if !path.starts_with("./") || path.len() == 2 { return false }
+            let tail = path[2..]
+            let name = if batch.project == "." { tail.clone() } else { "${batch.project}/$tail" }
+            let .Some(project) = pending.get_view_str(name) else { return false }
+            if project != batch.project || !seen.insert(move name) { return false }
+        }
+    }
+    pending.len() == seen.len() && phase.failed == failed
+}
+
+priv fn consistent_results(input: Bun) -> bool {
+    let .Some(result) = input.result else {
+        return input.audit.is_none() && input.false_green.is_none() && input.exit_code == 0
+    }
+    if !phase_matches(result, input.decisions, true) { return false }
+    let failed = result.failed
+    let expected: Option<bool> = .None
+    if input.audit is .Some(audit) {
+        if !phase_matches(audit, input.decisions, false) { return false }
+        if !result.failed { expected = .Some(audit.failed) }
+        failed = failed || audit.failed
+    }
+    input.false_green == expected && input.exit_code == (if failed { 1u8 } else { 0u8 })
+}
+
+priv fn consistent_plan(input: Bun, commit: str) -> bool {
+    if input.runner != "Bun" || input.decisions.is_empty() || !time_value(input.planning_ms) ||
+        !(commit.len() == 40 || commit.len() == 64) || !hex(commit, commit.len()) || !hex(input.base, commit.len()) ||
+        !std.f64.is_finite(input.threshold) || input.threshold < 0.0 || input.threshold > 1.0 { return false }
+    if input.disabled {
+        if input.classifier != "structural-prior" || input.threshold != 0.0 { return false }
+    } else if !hex(input.classifier, 64) { return false }
+    let changed = Set.new<str>()
+    for path in input.changed {
+        if path.is_empty() || path.contains("\0") || !changed.insert(path.clone()) { return false }
+        for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    }
+    let policy = ci.opencode.workspace().mandatory
+    for row in input.decisions {
+        if changed.contains(row.file) != (row.distance == 0) { return false }
+        let reason = if row.distance == 0 { "edited" } else if ci.is_mandatory_target(row.file, policy) { "mandatory" }
+            else if row.score >= input.threshold { "flagged" } else { "predicted-skip" }
+        if row.reason != reason { return false }
+    }
+    true
+}
+
+priv fn bun_data(json: str, move labels: Labels) -> str fails { codemode.Error } {
+    // The user requested an offline view of the whole file plan. This does
+    // not grant any guest program read access to omitted tests.
+    let plan = codemode.project_plan(json, true)?
+    let .Ok(doc) = try std.json.Doc.parse(json) else { fail codemode.Error.InvalidReport }
+    let root = doc.root()
+    let .Ok(header) = try doc.decode<Envelope>() else { fail codemode.Error.InvalidReport }
+    if !phase_shape(root, "result") || !phase_shape(root, "audit") || !valid_factory(root, plan.commit, header.factory) ||
+        (root.get("falseGreen") is .Some(flag) && flag.is_null()) { fail codemode.Error.InvalidReport }
+    let .Ok(bun) = try doc.decode<Bun>() else { fail codemode.Error.InvalidReport }
+    if !consistent_plan(bun, plan.commit) || !consistent_results(bun) { fail codemode.Error.InvalidReport }
+    std.json.encode(BunView { commit: move plan.commit, labels: move labels, bun: move bun, dirty: header.factory.status == "dirty" })
+}
