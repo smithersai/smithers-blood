@@ -1,38 +1,69 @@
 namespace blood;
 
-// Blood 0.0.30 retains the tail of its VM event ring. A missing record is
-// distinguishable from this normal truncation. Failed assertions may report
-// zero total steps even when the retained events have positive step indices.
+// Blood 0.0.30 retains the tail of its VM event ring. Failed assertions
+// can report zero total steps despite positive step indices in the ring.
 priv const trace_capacity: u64 = 256
 
-priv fn validate_trace(trace: Trace) fails { InvalidEvidence } {
-    if trace.engine != "vm" || trace.cone.is_empty() || trace.tier.is_empty() || trace.stop.is_empty() ||
-        trace.passed != (trace.stop == "Complete") || trace.steps > max_safe_count ||
+priv fn names_test(symbol: str, selected: str) -> bool {
+    let .Ok(parts) = try std.text.split_once(symbol, ":") else { return false }
+    !parts.before.is_empty() && !selected.is_empty() && parts.after == selected
+}
+
+// A validated wrapper return always follows a matching test return.
+priv fn returned_to_wrapper(trace: Trace) -> bool {
+    if trace.history.is_empty() { return false }
+    let last = trace.history[trace.history.len() - 1]
+    last.kind == "Return" && last.symbol == "entry.report"
+}
+
+// A failed assertion can stop inside a helper with the test itself
+// entirely outside the ring. Only read frame symbols, never frame locals.
+priv fn validate_frames(obs: Observation, trace: Trace, selected: str) fails { InvalidEvidence } {
+    let n = obs.frames.len()
+    if n > 0 {
+        if trace.passed || n < 2 || obs.frames[n - 1].symbol != "entry.report" ||
+            !names_test(obs.frames[n - 2].symbol, selected) { fail InvalidEvidence {} }
+    } else if trace.truncated && !trace.passed {
+        // An explicit fail may return normally through the test wrapper.
+        if !returned_to_wrapper(trace) { fail InvalidEvidence {} }
+    }
+}
+
+priv fn validate_trace(trace: Trace, selected: str) fails { InvalidEvidence } {
+    if trace.engine != "vm" || trace.cone.is_empty() || trace.tier.is_empty() ||
+        trace.stop != (if trace.passed { "Complete" } else { "Failed" }) || trace.steps > max_safe_count ||
         trace.events == 0 || trace.events > max_safe_count || trace.truncated != (trace.events > trace_capacity) ||
         trace.history.len() != std.num.min(trace.events, trace_capacity) { fail InvalidEvidence {} }
 
     let previous = 0u64
-    let entry = false
+    let entered = false
+    let returned_test = false
+    let returned_wrapper = false
     for event in trace.history {
-        if event.symbol.is_empty() || event.step < previous || event.step > max_safe_count ||
+        if returned_wrapper || event.symbol.is_empty() || event.step < previous || event.step > max_safe_count ||
             (trace.passed && event.step > trace.steps) || event.block < -1 || event.block > max_safe_count.to_i64() ||
-            (event.kind != "Branch" && event.block != -1) { fail InvalidEvidence {} }
+            (event.kind == "Branch") != (event.block >= 0) { fail InvalidEvidence {} }
         previous = event.step
         match event.kind {
-            "Step" | "Return" | "Branch" | "Other" => continue,
-            "Call" => (),
+            "Step" | "Branch" | "Other" => continue,
+            "Call" => {
+                if !trace.truncated && !entered {
+                    if !names_test(event.symbol, selected) { fail InvalidEvidence {} }
+                    entered = true
+                }
+            },
+            "Return" => {
+                // Even when the entry call has fallen outside the ring,
+                // the last return before entry.report identifies the test.
+                if event.symbol == "entry.report" {
+                    if !returned_test { fail InvalidEvidence {} }
+                    returned_wrapper = true
+                } else { returned_test = names_test(event.symbol, selected) }
+            },
             _ => fail InvalidEvidence {},
         }
-        // A complete trace enters the named test from entry.report. Never
-        // attribute a sibling's history to this test just because its outer
-        // choice ID matches. A truncated tail can lack that first call.
-        if !trace.truncated && !entry {
-            let symbol = std.text.split_once(event.symbol, ":") catch { NotFound {} => fail InvalidEvidence {} }
-            let name = symbol.after
-            if symbol.before.is_empty() || name.is_empty() ||
-                !trace.target.ends_with(".blood#$name") { fail InvalidEvidence {} }
-            entry = true
-        }
     }
-    if !trace.truncated && !entry { fail InvalidEvidence {} }
+    if (!trace.truncated && !entered) || (trace.passed && (!returned_wrapper || previous != trace.steps)) {
+        fail InvalidEvidence {}
+    }
 }

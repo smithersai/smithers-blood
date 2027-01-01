@@ -11,7 +11,7 @@ from pathlib import Path
 cli = Path(sys.argv[1]).resolve()
 # Blood 0.0.30 requires native execution for allocator checks and the VM
 # for traces. Exercise both behaviors without changing the parent process.
-trace_environment = {k: v for k, v in os.environ.items() if k != "BLOOD_RT_SCRUB"}
+trace_environment = {k: v for k, v in os.environ.items() if k not in ("BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE")}
 
 
 def run(root, *args, status=0, request=None):
@@ -29,8 +29,9 @@ def run(root, *args, status=0, request=None):
     return report
 
 
-def compiler(root, *args):
-    raw = subprocess.run(["blood", *args, "--json"], cwd=root, capture_output=True, timeout=120, env=trace_environment, check=True)
+def compiler(root, *args, status=0):
+    raw = subprocess.run(["blood", *args, "--json"], cwd=root, capture_output=True, timeout=120, env=trace_environment)
+    assert raw.returncode == status, raw.returncode
     return json.loads(raw.stdout)
 
 
@@ -43,10 +44,27 @@ def verify_replay(root):
         f'test "{name}" {{\n'
         '    let n = 0u64\n'
         '    while n < 100 { n += 1 }\n'
-        '    assert n == 100\n'
+        '    assert n == 100 && probe() == 0\n'
         '}\n'
-        'test "probe sibling" { assert true }\n', encoding="utf-8",
+        'test "probe sibling" { assert true }\n'
+        'test "tail sibling" { let n = 0u64; while n < 100 { n += 1 }; assert n == 100 }\n'
+        'test "long failure" { let n = 0u64; while n < 100 { n += 1 }; fail_in_helper(n) }\n'
+        'priv fn fail_in_helper(n: u64) { assert n == 101 }\n'
+        'test "stream: event/delta" { assert true }\n'
+        'test "io send/recv round-trip" { assert true }\n'
+        'test "src/group" { assert true }\n', encoding="utf-8",
     )
+    # Slash-bearing test names occur in OpenCode's AI and worker packages.
+    # An actual source directory can also shadow an exact workspace name.
+    group = root / "src" / "group"
+    group.mkdir()
+    (group / "nested.blood").write_text('test "different" { assert true }\n')
+    names = ["stream: event/delta", "io send/recv round-trip"]
+    slashes = run(root, "collect", "slashes", "100", "--trace", names[0], "--trace", names[1], "--")
+    assert [t["target"] for t in slashes["evidence"]["traces"]] == [f"src/probe.blood#{n}" for n in names]
+    collision = compiler(root, "test", "--list", "--all-reaching", "src/group")
+    assert [c["name"] for c in collision["choices"]] == ["different"]
+    run(root, "collect", "shadow", "100", "--trace", names[0], "--trace", "src/group", "--", status=2)
     report = {
         "commit": "replay", "at": 100, "changed": ["src/limit.blood"],
         "check": compiler(root, "check"),
@@ -80,7 +98,10 @@ def verify_replay(root):
     run(root, "analyze", request=profiled, status=2)
 
     sibling = compiler(root, "test", "--trace", "probe sibling")["choices"][0]
-    for fault in ("swapped", "missing", "reordered", "outcome", "counts", "listing", "truncated"):
+    tail = compiler(root, "test", "--trace", "tail sibling")["choices"][0]["observation"]
+    assert len(tail["history"]) == 256 and tail["events"] > 256
+    for fault in ("swapped", "missing", "reordered", "outcome", "counts", "listing", "truncated",
+                  "sibling_tail", "wrong_return", "cached", "partial_listing", "budget", "branch"):
         bad = deepcopy(report)
         trace = bad["traces"][0]
         choice = trace["choices"][0]
@@ -97,9 +118,46 @@ def verify_replay(root):
             trace.update(passed=0, failed=1)
         elif fault == "listing":
             bad["listing"]["choices"][0]["observation"] = obs
-        else:
+        elif fault == "truncated":
             bad["traces"][1]["choices"][0]["observation"]["history"].pop()
+        elif fault == "sibling_tail":
+            bad["traces"][1]["choices"][0]["observation"] = tail
+        elif fault == "wrong_return":
+            returned = [e for e in obs["history"] if e["kind"] == "Return"]
+            returned[-2]["symbol"] = "fixture:probe sibling"
+        elif fault == "cached":
+            choice["cached"] = True
+        elif fault == "partial_listing":
+            bad["listing"]["exclusions"] = [{"name": "omitted test"}]
+        elif fault == "budget":
+            obs["budget_reached"] = True
+        elif fault == "branch":
+            branch = next(e for e in obs["history"] if isinstance(e["kind"], dict) and "Branch" in e["kind"])
+            branch["kind"] = "Branch"
         run(root, "analyze", request=bad, status=2)
+
+    # A long assertion failure can retain the helper but lose the test call.
+    # The frame below the wrapper still identifies the selected test.
+    red = deepcopy(report)
+    red["traces"] = [compiler(root, "test", "--trace", "long failure", status=1)]
+    obs = red["traces"][0]["choices"][0]["observation"]
+    assert obs["events"] > 256 and obs["frames"][-2]["symbol"] == "fixture:long failure"
+    obs["frames"][-2]["locals"] = [{"name": "test", "value": "private fixture local"}]
+    failed = run(root, "analyze", request=red, status=1)
+    assert "private fixture local" not in json.dumps(failed)
+    # V1 retains the passing test's return. The failed helper's identity
+    # depended on frames which cannot be carried forward to the next run.
+    for baseline, selected, expected in [(plain, name, 1.0), (failed, "long failure", 0.0)]:
+        trace = next(t for t in baseline["evidence"]["traces"] if t["target"] == f"src/probe.blood#{selected}")
+        assert trace["truncated"] and any(e["kind"] == "Call" for e in trace["history"])
+        after = dict(report, commit="next", at=baseline["completedAt"] + 1, baseline=baseline, traces=[],
+                     changed=["src/probe.blood"], reaching=compiler(root, "test", "--list", "--all-reaching", "src/probe.blood"))
+        changed = run(root, "analyze", request=after)["evidence"]["change"]
+        row = next(r for r in changed["candidates"] if r["target"] == trace["target"])
+        assert row["impact"]["symbolOverlapRatio"] == expected
+
+    obs["frames"][-2]["symbol"] = "fixture:probe sibling"
+    run(root, "analyze", request=red, status=2)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -126,13 +184,13 @@ with tempfile.TemporaryDirectory() as tmp:
         "}\n"
         'test "unrelated" { assert(6u64 * 7 == 42) }\n'
     )
-    incompatible = subprocess.run(
-        [cli, "predict", "blood", "collect", "demo", "100", "--trace", "clamped", "--", "src/limit.blood"],
-        cwd=root, capture_output=True, text=True, timeout=120,
-        env={**trace_environment, "BLOOD_RT_SCRUB": "1"},
-    )
-    assert incompatible.returncode == 2 and not incompatible.stdout
-    assert "--trace requires the VM" in incompatible.stderr and "BLOOD_RT_SCRUB" in incompatible.stderr
+    for flag in ("BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE"):
+        incompatible = subprocess.run(
+            [cli, "predict", "blood", "collect", "demo", "100", "--trace", "clamped", "--", "src/limit.blood"],
+            cwd=root, capture_output=True, text=True, timeout=120, env={**trace_environment, flag: "1"},
+        )
+        assert incompatible.returncode == 2 and not incompatible.stdout
+        assert "--trace requires the VM" in incompatible.stderr and flag in incompatible.stderr
     first = run(root, "collect", "demo", "100", "--trace", "clamped", "--", "src/limit.blood")
     evidence = first["evidence"]
     assert evidence["schema"] == "smithers.blood.v1"

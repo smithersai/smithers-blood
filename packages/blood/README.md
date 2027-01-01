@@ -29,9 +29,10 @@ verifies that a one-run profile leaves the scores unchanged.
 
 Blood 0.0.30 requires native execution for allocator checks and the VM for
 `--trace`. Run the two passes separately. Keep `BLOOD_RT_SCRUB=1` on native
-tests and use `env -u BLOOD_RT_SCRUB` before collecting VM traces. If both
-are requested, the CLI reports the conflict on stderr and exits 2 without
-producing a plan. It never disables allocator checks on behalf of the caller.
+tests. For VM tracing, unset both `BLOOD_RT_SCRUB` and `BLOOD_RT_NOCACHE`.
+Either allocator flag can cause the compiler to refuse the trace. The CLI
+reports that conflict on stderr and exits 2 without a plan. It never
+disables allocator checks on behalf of the caller.
 
 ## Use in a Blood workspace
 
@@ -43,7 +44,7 @@ the delimiter only for a known empty change.
 ```sh
 "$BLOODY_CI" predict blood collect demo 100 -- src/limit.blood
 blood test --list
-"$BLOODY_CI" predict blood collect demo 100 --trace clamped -- src/limit.blood > prior.json
+env -u BLOOD_RT_SCRUB -u BLOOD_RT_NOCACHE "$BLOODY_CI" predict blood collect demo 100 --trace clamped -- src/limit.blood > prior.json
 ```
 
 The first command checks the workspace, maps symbols and lists tests. It runs
@@ -52,6 +53,14 @@ Use a clean, isolated checkout without credentials. Exit 1 means a traced test
 failed. Exit 2 indicates an invalid request, refusal or collection failure.
 For an unknown test, use its exact qualified name from the listing. A test
 requiring unsupported VM services still needs its native test run.
+
+A slash can be part of a test name, as in OpenCode's AI stream and worker
+tests. Quote the complete name from the workspace listing. Before executing
+any trace, the collector asks Blood to list the selection for each operand.
+It must resolve to the same single test ID, path and name in the same
+snapshot. A directory that selects a different test fails this check. The
+[compiler fixture](../../test/blood_e2e.py) covers both `event/delta` and
+`send/recv` names and a directory collision.
 
 On a later revision, pass the previous JSON with --baseline. The time must
 follow the recorded completion, and both runs must use the same compiler
@@ -99,9 +108,13 @@ from per-test scores.
   and that the VM stop and pass/fail counters agree. A failed assertion can
   report zero total steps and still have an event history.
 - For a complete trace the first call must identify the listed test. A
-  truncated trace may have lost that call, so its attribution relies on the
-  outer test identity and compiler snapshot. Neither case authenticates a
-  supplied report. Use trusted sources for prior evidence.
+  successful trace must also retain the selected test's return before the
+  wrapper returns, even when the entry call fell outside the ring. A failed
+  assertion inside a helper can instead identify the test by its stack
+  frame. Frame data stays out of the report. A truncated failure without
+  the matching return contributes zero symbol overlap on replay. These
+  consistency checks cannot authenticate a supplied report. Use trusted
+  sources for prior evidence.
 - Calls and branch destinations are observations from one executed case.
   Static reachability describes possible dependencies. Neither supplies
   a percentage of lines or branches covered. A missing call in a truncated

@@ -61,10 +61,10 @@ Keep a changed declaration distinct from a compiler rejection and a runtime obse
 ## Runtime evidence for later predictions
 
 ```sh
-env -u BLOOD_RT_SCRUB BLOOD_NO_VERDICT_CACHE=1 blood --json test --trace edges
+env -u BLOOD_RT_SCRUB -u BLOOD_RT_NOCACHE BLOOD_NO_VERDICT_CACHE=1 blood --json test --trace edges
 blood --json test --seeds 0:64 property_name
 blood --json test --fuzz 50 property_name
-env -u BLOOD_RT_SCRUB blood --json test --trace --replay "$TOKEN"
+env -u BLOOD_RT_SCRUB -u BLOOD_RT_NOCACHE blood --json test --trace --replay "$TOKEN"
 BLOOD_RT_SCRUB=1 blood --json test --engine native --release --guard edges
 ```
 
@@ -77,17 +77,24 @@ BLOOD_RT_SCRUB=1 blood --json test --engine native --release --guard edges
 ### Check the trace before using it
 
 Blood 0.0.30 records traces in the VM and runs allocator checks natively. Combining
-`--trace` with `BLOOD_RT_SCRUB=1` produces a refusal, zero executed tests and
-no observation. The collector returns exit 2 without a plan. Run both commands
-separately as shown above.
+`--trace` with either `BLOOD_RT_SCRUB=1` or `BLOOD_RT_NOCACHE=1` produces a
+refusal, zero executed tests and no observation. The collector returns exit
+2 without a plan. Run both commands separately as shown above.
 
 For a complete trace, compare its first call with the selected test. Check that
 steps are ordered, the reported outcome agrees with the stop reason, and the
 history contains exactly the reported number of events up to the 256-event
-limit. A longer observation retains its tail and can lose its entry call. Use
-the compiler's choice ID, file and test name together to identify that tail.
-The recorded calls and destinations describe the observed execution. They
-cannot establish a percentage of source lines or branches covered.
+limit. Check the compiler's choice ID, file and test name against the same
+workspace listing. Cached results, listing exclusions, a spent budget or an
+unknown stop reason cannot establish a fresh completed observation.
+
+Blood 0.0.30 may drop the entry call in a long run. On success the last
+test return before `entry.report` still names the test. An assertion that
+stops in a helper can identify the test through its frame next to the
+wrapper. Keep only the history in v1. Without those frames, a truncated
+failure lacking the matching return contributes no prior symbol overlap.
+The recorded calls and destinations describe one execution and cannot
+establish a percentage of source lines or branches covered.
 
 The [installed compiler fixture](../../test/blood_e2e.py) traces a Unicode
 test name across that limit, rejects a sibling's substituted history and
