@@ -1,0 +1,111 @@
+namespace ci.adapters.observation;
+
+priv fn needed_jobs(doc: yaml.Doc, job: yaml.NodeId) -> Option<Vec<str>> {
+    let .Some(node) = field(doc, job, "needs") else { return .Some([]) }
+    if string_value(doc, node) is .Some(name) { return .Some([name.clone()]) }
+    if doc.kind(node) != .Seq { return .None }
+    let names: Vec<str> = []
+    let next = doc.first_child(node)
+    while next is .Some(raw) {
+        let .Some(id) = doc.resolve(raw) else { return .None }
+        let .Some(name) = string_value(doc, id) else { return .None }
+        names.push(move name)
+        next = doc.next_child(node, raw)
+    }
+    .Some(ci.chain.sorted_unique(names))
+}
+
+priv fn job_key(source: str, name: str) -> str { "${source.len()}:$source$name" }
+
+priv struct Dependencies {
+    first: u64,
+    satisfied: bool = false,
+    blocked: bool = false,
+    remaining: u64 = 0,
+    dependents: Vec<u64> = [],
+    reasons: Vec<str> = [],
+    required_by: Vec<str> = [],
+}
+
+priv struct Resolution { blocker: Option<str>, required_by: Vec<str> }
+
+priv fn local_blocker(check: Check, platform: str) -> Option<str> {
+    if check.blocker.is_some() || check.condition == .No { return check.blocker.clone() }
+    machine_blocker(check.machine, platform)
+}
+
+// Process prerequisites before their dependents without a recursive call
+// per job. Every node remaining after this pass is in or behind a cycle.
+priv fn propagate(checks: Vec<Check>, mut jobs: Vec<Dependencies>) {
+    let ready: Vec<u64> = []
+    for i in 0..jobs.len() {
+        if jobs[i].remaining == 0 { ready.push(i) }
+    }
+    let at = 0u64
+    while at < ready.len() {
+        let i = ready[at]
+        at += 1
+        let missing = jobs[i].blocked || !jobs[i].satisfied || !jobs[i].reasons.is_empty()
+        let name = checks[jobs[i].first].job.clone()
+        for dependent in jobs[i].dependents.clone() {
+            if missing { jobs[dependent].reasons.push("needs_blocked:$name") }
+            jobs[dependent].remaining -= 1
+            if jobs[dependent].remaining == 0 { ready.push(dependent) }
+        }
+    }
+}
+
+priv fn resolutions(checks: Vec<Check>, platform: str) -> Vec<Resolution> {
+    let jobs: Vec<Dependencies> = []
+    let by_key = Map.new<str, u64>()
+    let owners: Vec<u64> = []
+    let own: Vec<Option<str>> = []
+    for i in 0..checks.len() {
+        let check = checks[i]
+        let key = job_key(check.source, check.job)
+        let id = by_key.get_cloned_str(key) ?? jobs.len()
+        if id == jobs.len() {
+            by_key.insert(move key, id)
+            jobs.push(Dependencies { first: i })
+        }
+        let reason = local_blocker(check, platform)
+        if reason.is_some() { jobs[id].blocked = true }
+        if check.condition == .Yes { jobs[id].satisfied = true }
+        owners.push(id)
+        own.push(move reason)
+    }
+    // One workflow-scoped edge per named job, regardless of step count or
+    // matrix cardinality. Missing jobs have already blocked the caller.
+    for i in 0..jobs.len() {
+        let check = checks[jobs[i].first]
+        for needed in check.needs {
+            let .Some(id) = by_key.get_cloned_str(job_key(check.source, needed)) else { continue }
+            jobs[i].remaining += 1
+            jobs[id].dependents.push(i)
+            jobs[id].required_by.push("${check.source}#${check.job}")
+        }
+    }
+    propagate(checks, mut jobs)
+    for i in 0..jobs.len() {
+        if jobs[i].remaining > 0 { jobs[i].reasons.push("needs_cycle") }
+        jobs[i].reasons = ci.chain.sorted_unique(jobs[i].reasons)
+        jobs[i].required_by = ci.chain.sorted_unique(jobs[i].required_by)
+    }
+    let resolved: Vec<Resolution> = []
+    for i in 0..checks.len() {
+        let job = jobs[owners[i]]
+        let reasons: Vec<str> = []
+        if own[i] is .Some(why) { reasons.push(why.clone()) }
+        for why in job.reasons { reasons.push(why.clone()) }
+        let blocker: Option<str> = if reasons.is_empty() { .None } else { .Some(std.text.join(reasons, ",")) }
+        resolved.push(Resolution { blocker: move blocker, required_by: job.required_by.clone() })
+    }
+    move resolved
+}
+
+/// Local implementation of Observation.blockersOn, in the checks' order.
+pub fn blockers_on(checks: Vec<Check>, platform: str) -> Vec<Option<str>> {
+    let blocked: Vec<Option<str>> = []
+    for result in resolutions(checks, platform) { blocked.push(result.blocker.clone()) }
+    move blocked
+}

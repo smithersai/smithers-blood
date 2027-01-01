@@ -1,0 +1,119 @@
+namespace ci.adapters.observation;
+
+priv struct Setup { toolchains: Vec<str>, blockers: Vec<str> }
+
+priv fn prepare_action(action: str) -> bool {
+    action is "actions/checkout" | "actions/cache" | "actions/cache/restore" |
+        "actions/upload-artifact" | "swatinem/rust-cache"
+}
+
+priv fn setup_action(action: str) -> bool {
+    if prepare_action(action) { return true }
+    action is "actions/setup-node" | "actions/setup-go" | "actions/setup-python" | "actions/setup-java" |
+        "actions/setup-dotnet" | "pnpm/action-setup" | "oven-sh/setup-bun" | "denoland/setup-deno" |
+        "dtolnay/rust-toolchain" | "actions-rs/toolchain" | "mlugg/setup-zig" |
+        "goto-bus-stop/setup-zig" | "ruby/setup-ruby" | "astral-sh/setup-uv"
+}
+
+priv fn toolchain_input(name: str) -> bool {
+    if name is "distribution" | "global-json-file" | "toolchain" | "target" | "targets" |
+        "components" | "version" | "architecture" { return true }
+    let suffix = if name.ends_with("-version-file") { "-version-file" } else { "-version" }
+    if !name.ends_with(suffix) || name.len() == suffix.len() { return false }
+    for c in std.bytes.of_str(name[..name.len()-suffix.len()]) {
+        if c < 'a' || c > 'z' { return false }
+    }
+    true
+}
+
+// dtolnay/rust-toolchain@stable names a compiler, while an action
+// release, master, main or a pinned action commit names the action.
+priv fn action_release(tag: str) -> bool {
+    if tag is "master" | "main" { return true }
+    if tag.len() == 40 && !tag.starts_with("v") {
+        for c in std.bytes.of_str(tag) {
+            if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+        }
+        return true
+    }
+    if !tag.starts_with("v") || tag.len() == 1 { return false }
+    let version = tag[1..].clone()
+    for part in version.split(".") {
+        if part.is_empty() { return false }
+        for c in std.bytes.of_str(part) { if !std.text.is_ascii_digit(c) { return false } }
+    }
+    true
+}
+
+priv fn changes_checkout(doc: yaml.Doc, name: str, value: yaml.NodeId) -> bool {
+    if !(name is "repository" | "ref" | "path" | "submodules" | "lfs" | "sparse-checkout") { return false }
+    if doc.is_null(value) || doc.as_bool(value) == .Some(false) { return false }
+    if string_value(doc, value) is .Some(text) && (text.is_empty() || text == "false") { return false }
+    true
+}
+
+priv fn inputs_of(doc: yaml.Doc, step: yaml.NodeId) -> Vec<(str, yaml.NodeId)> fails { Error } {
+    let inputs: Vec<(str, yaml.NodeId)> = []
+    let .Some(settings) = field(doc, step, "with") else { return move inputs }
+    if doc.kind(settings) != .Map { return move inputs }
+    let next = doc.first_child(settings)
+    while next is .Some(key) {
+        let .Some(name) = doc.as_str(key) else { fail invalid_workflow() }
+        let .Some(raw) = doc.next_child(settings, key) else { fail invalid_workflow() }
+        let .Some(value) = doc.resolve(raw) else { fail invalid_workflow() }
+        inputs.push((move name, value))
+        next = doc.next_child(settings, raw)
+    }
+    inputs.sort_by { a, b => ci.chain.compare_text(a.0, b.0) }
+    move inputs
+}
+
+priv fn setup_scalar(doc: yaml.Doc, value: yaml.NodeId) -> Option<str> {
+    if doc.kind(value) != .Scalar { return .None }
+    if doc.as_bool(value) is .Some(flag) { return .Some(std.json.encode(flag)) }
+    if doc.as_f64(value) is .Some(number) && std.f64.is_finite(number) { return .Some(numeric_text(number)) }
+    doc.as_str(value)
+}
+
+// Setup belongs to the whole job, in source order. Check the guard and
+// resolve inputs separately in each cell before any command is planned.
+priv fn setup_of(doc: yaml.Doc, steps: Steps, cell: Cell, events: Vec<str>) -> Setup fails { Error } {
+    let setup = Setup { toolchains: [], blockers: [] }
+    for node in steps.nodes {
+        let .Some(uses) = text_field(doc, node, "uses") else { continue }
+        let at = std.text.find_byte_in(uses, 0, uses.len(), '@')
+        let action = uses[..at].lower()
+        if !setup_action(action) || condition_of(doc, node, cell, events)?.condition == .No { continue }
+        let inputs = inputs_of(doc, node)?
+        if prepare_action(action) {
+            if action == "actions/checkout" {
+                for (name, value) in inputs {
+                    if changes_checkout(doc, name, value) { setup.blockers.push("unsupported_setup:$action:$name") }
+                }
+            }
+            continue
+        }
+        let requested: Vec<str> = []
+        if action == "dtolnay/rust-toolchain" && at < uses.len() {
+            let tag = uses[at+1..]
+            if !action_release(tag) { requested.push("toolchain=$tag") }
+        }
+        for (name, value) in inputs {
+            if !toolchain_input(name) || doc.is_null(value) { continue }
+            let .Some(text) = setup_scalar(doc, value) else {
+                setup.blockers.push("unsupported_setup:$action:$name")
+                continue
+            }
+            let result = filled(text, cell, events[0])
+            if result.blocker is .Some(reason) { setup.blockers.push(reason.clone()); continue }
+            let trimmed = smithers.errors.ecma_trim_view(result.text, true)
+            if !trimmed.is_empty() { requested.push("$name=$trimmed") }
+        }
+        if requested.is_empty() { setup.toolchains.push(action.clone()) }
+        for choice in requested {
+            setup.toolchains.push("$action:$choice")
+            setup.blockers.push("setup_toolchain_required:$action:$choice")
+        }
+    }
+    move setup
+}

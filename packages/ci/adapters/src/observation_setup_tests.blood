@@ -1,0 +1,177 @@
+namespace ci.adapters.observation;
+
+test "matrix setup versions are distinct blocked jobs, never both the host's default node" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node test
+"#)
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.workflows.len() == 2
+    assert view.workflows[0].blocker.value == .Some("setup_toolchain_required:actions/setup-node:node-version=22")
+    assert view.workflows[1].blocker.value == .Some("setup_toolchain_required:actions/setup-node:node-version=24")
+    assert view.declarations.is_empty() && view.units.is_empty()
+}
+
+test "a foreign runner blocks dependents transitively and contributes no local commands" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  a:
+    runs-on: linux
+    needs: [b, b]
+    steps: [{run: a}]
+  b:
+    runs-on: linux
+    needs: c
+    steps: [{run: b}]
+  c:
+    runs-on: macos-14
+    steps: [{run: c}]
+  d:
+    runs-on: linux
+    steps: [{run: d}]
+"#)
+    tree.insert("tsconfig.json", "{}")
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.declarations.len() == 1 && view.declarations[0].1 == "(cd '.' && d)"
+    assert view.workflows[0].blocker.value == .Some("needs_blocked:b")
+    assert view.workflows[1].blocker.value == .Some("needs_blocked:c")
+    assert view.workflows[2].blocker.value == .Some("runs_on:macos-14")
+    assert view.workflows[1].origin.required_by == [".github/workflows/ci.yml#a"]
+    assert view.workflows[2].origin.required_by == [".github/workflows/ci.yml#b"]
+}
+
+test "missing, malformed and cyclic needs remain visible even without a runnable job" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  a: {needs: b, runs-on: linux, steps: [{run: a}]}
+  b: {needs: a, runs-on: linux, steps: [{run: b}]}
+  c: {needs: [a,d], runs-on: linux, steps: [{run: c}]}
+  d: {needs: [z,x,x], runs-on: linux, steps: [{run: d}]}
+  e: {needs: [false], runs-on: linux, steps: [{run: e}]}
+"#)
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.workflows.len() == 5 && view.units.is_empty()
+    assert view.workflows[0].blocker.value == .Some("needs_cycle")
+    assert view.workflows[1].blocker.value == .Some("needs_cycle")
+    assert view.workflows[2].blocker.value == .Some("needs_blocked:d,needs_cycle")
+    assert view.workflows[3].blocker.value == .Some("needs_missing:x,needs_missing:z")
+    assert view.workflows[4].blocker.value == .Some("malformed_needs")
+}
+
+// Workflows.ts setupOf over literal, dynamic and skipped tool requests.
+test "23 setup actions match reference toolchains, checkout choices and blocker order" {
+    let cases = [
+        ("actions/setup-node@v4", r#"cache: npm"#),
+        ("actions/setup-node@v4", r#"node-version: 20"#),
+        ("actions/setup-node@v4", r#"node-version-file: .nvmrc"#),
+        ("actions/setup-python@v5", r#"python-version: '3.12'"#),
+        ("actions/setup-java@v4", r#"java-version: 21, distribution: temurin"#),
+        ("dtolnay/rust-toolchain@stable", r#""#),
+        ("dtolnay/rust-toolchain@v1", r#""#),
+        ("dtolnay/rust-toolchain@master", r#"toolchain: 1.79"#),
+        ("dtolnay/rust-toolchain@abcdef123456789abcdeabcdef123456789abcde", r#""#),
+        ("oven-sh/setup-bun@v2", r#"bun-version: 1.1.0"#),
+        ("pnpm/action-setup@v4", r#"version: 9"#),
+        ("actions/setup-python@v5", r#"python-version: [3.11]"#),
+        ("actions/setup-node@v4", r#"node-version: '${{ secrets.V }}'"#),
+        ("actions/setup-node@v4", r#"node-version: '${{ env.V }}'"#),
+        ("actions/checkout@v4", r#"repository: acme/other"#),
+        ("actions/checkout@v4", r#"submodules: false, lfs: 'false'"#),
+        ("actions/cache", r#"path: ~/.npm"#),
+        ("actions/setup-node@v4", r#"node-version: ' 22 ', cache: npm, architecture: x64"#),
+        ("actions/checkout@v4", r#"ref: 0, path: '', submodules: recursive"#),
+        ("SWATINEM/rust-cache@v2", r#""#),
+        ("actions/setup-dotnet@v4", r#"global-json-file: global.json"#),
+        ("actions/setup-node@v4", r#"node-version: true"#),
+        ("actions/setup-node@v4", r#"node-version: '01'"#),
+    ]
+    let actual: Vec<Check> = []
+    for (action, inputs) in cases {
+        let body = "on: push\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: $action\n        with: {$inputs}\n      - run: make\n"
+        let checks = checks_of(workflow_tree(body))
+        assert checks.len() == 1
+        actual.push(checks[0].clone())
+    }
+    assert ci.chain.canonical_digest(actual)? == "93fa92a999e4c68525d472060fe51b4c39f2a44669d17d58d84fb68a40dfec26"
+}
+
+// For each graph compare Workflows.checksOf, Observation.blockersOn,
+// inspection.workflows (including requiredBy) and executable declarations.
+test "45 cross-platform traces agree on conditional, duplicated, missing and cyclic prerequisites" {
+    let traces: Vec<str> = []
+    for platform in ["darwin-arm64", "linux-x64", "win32-x64"] {
+        for link in ["a", "[a, a]", "[a, missing]", "{ a: 1 }", "c"] {
+            for guard in ["true", "false", "github.actor == 'me'"] {
+                let body = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    if: $guard\n    steps: [{run: a}]\n"
+                body.push("  b:\n    runs-on: windows-latest\n    needs: $link\n    steps: [{run: b}]\n")
+                body.push("  c:\n    runs-on: ubuntu-latest\n    needs: b\n    steps: [{run: c}]\n")
+                let tree = workflow_tree(body)
+                let checks = checks_of(tree)
+                let view = strict_inspection_of(tree, platform)?
+                let blockers = blockers_on(checks, platform)
+                traces.push(ci.chain.canonical_digest((checks, blockers, view.workflows, view.declarations))?)
+            }
+        }
+    }
+    assert traces.len() == 45
+    assert ci.chain.canonical_digest(traces)? == "c13c55f5ceee7a92f495a060004c081bb40fa09bd302f2e8707fe6b194f886cc"
+}
+
+test "skipped setup has no effect, while a setup-only job retains every runtime constraint" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  default:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: {cache: npm}
+      - uses: actions/setup-go@v5
+        if: false
+        with: {go-version: "1.22"}
+      - run: make
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.22"}
+"#)
+    let rows = checks_of(tree)
+    assert rows[0].toolchains == ["actions/setup-node"] && rows[0].blocker.is_none()
+    assert rows[1].toolchains == ["actions/setup-go:go-version=1.22"]
+    assert rows[1].blocker == .Some("no_runnable_steps,setup_toolchain_required:actions/setup-go:go-version=1.22")
+    assert strict_inspection_of(tree, "linux-x64")?.declarations.len() == 1
+}
+
+test "a prerequisite retains blocked dependents and never binds a job from another workflow" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [{run: make}]
+  call:
+    needs: build
+    uses: ./.github/workflows/reusable.yml
+  wide:
+    runs-on: ubuntu-latest
+    needs: [build, build]
+    strategy: {matrix: {include: [{n: 1}]}}
+    steps: [{run: make}]
+"#)
+    tree.insert(".github/workflows/two.yml", "on: push\njobs: {other: {needs: build, runs-on: linux, steps: [{run: make}]}}")
+    let rows = checks_of(tree)
+    assert rows[1].needs == ["build"] && rows[2].needs == ["build"]
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.workflows[0].origin.required_by == [".github/workflows/ci.yml#call", ".github/workflows/ci.yml#wide"]
+    assert view.workflows[1].blocker.value == .Some("reusable_workflow:./.github/workflows/reusable.yml")
+    assert view.workflows[2].blocker.value == .Some("matrix")
+    assert view.workflows[3].blocker.value == .Some("needs_missing:build")
+}
