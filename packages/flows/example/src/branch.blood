@@ -1,0 +1,81 @@
+namespace durable_flow;
+
+@derive(Eq, std.Json)
+pub struct Greeting { pub language: str, pub text: str }
+
+priv fn greeting_arm(action: str) -> flows.Flow fails { flows.Error } {
+    let source = flows.Node.input("name")
+    let render = flows.Action.make(action, "v1").call("render", flows.Input.from(source.planned()))
+    flows.Flow.make(action, [move source, move render])?
+}
+
+// The two inline calls both have a local "name" step. Flow.call scopes
+// those steps to fr/name and en/name and exposes the terminal results as
+// fr and en. The join needs only the result of the chosen arm.
+priv fn choose_greeting(subject: flows.Node, name: flows.Input) -> flows.Node fails { flows.Error } {
+    let french = greeting_arm("bonjour")?.call("fr", name)
+    let english = greeting_arm("hello")?.call("en", name)
+    let join = flows.Action.make("greeting", "v1").call("message", flows.Input.literal(false))
+    flows.Node.branch(subject, "fr", french, english, join)?
+}
+
+pub fn localized_greeting() -> flows.Flow fails { flows.Error } {
+    let request = flows.Node.input("request")
+    let clean = flows.Action.make("normalize", "v1").call("clean", flows.Input.from(request.planned()))
+    let language = flows.Node.wait_for("language", "locale")
+    language.after(clean.planned())
+    let choice = choose_greeting(language, flows.Input.from(clean.planned()))?
+    flows.Flow.make("localized", [move request, move clean, move choice])?
+}
+
+priv layer Greetings(move english_version: str): flows.Interpreter needs { std.sys.Stdio } {
+    fn version(action: str) -> Option<str> {
+        if action == "hello" && !english_version.is_empty() { return .Some(english_version.clone()) }
+        if action == "normalize" || action == "bonjour" || action == "greeting" { .Some("v1") } else { .None }
+    }
+
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        std.sys.Stdio.eprintln("running ${call.step}")
+        if call.action == "greeting" {
+            if call.dependencies.len() != 1 { return flows.Outcome.fail_with("one translation required") }
+            let chosen = call.dependencies[0]
+            let text = try { std.json.decode<str>(chosen.value)? } catch {
+                std.json.Bad { .. } => return flows.Outcome.fail_with("expected greeting"),
+            }
+            return flows.Outcome.succeed(Greeting { language: chosen.id.clone(), text: move text })
+        }
+        let name = try { call.decode<str>()? } catch {
+            std.json.Bad { .. } => return flows.Outcome.fail_with("expected name"),
+        }
+        match call.action {
+            "normalize" => flows.Outcome.succeed(name.trim()),
+            "bonjour" => flows.Outcome.succeed("Bonjour, $name !"),
+            "hello" => flows.Outcome.succeed("Hello, $name!"),
+            _ => flows.Outcome.fail_with("unknown format"),
+        }
+    }
+}
+
+priv fn branch_args(args: Vec<str>) -> bool {
+    args.len() >= 4 && args[2] == "branch" && ((args.len() == 5 && args[3] == "run") ||
+        (args.len() == 4 && (args[3] == "fr" || args[3] == "en" || args[3] == "resume" || args[3] == "changed")))
+}
+
+priv fn branch_command(args: Vec<str>) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { flows.Error, std.sys.IoError, std.os.Errno } {
+    let runtime = flows.Runtime.make([localized_greeting()?])?
+    let host = flows.sqlite(runtime, args[0], "example", args[1])?
+    let run = "greeting-1"
+    if args[3] == "fr" || args[3] == "en" {
+        return match host.signal(run, "locale", args[3])? {
+            .Completed => "selected", .Existing => "already selected", .NotWaiting => "not waiting",
+        }
+    }
+    let version = if args[3] == "changed" { "v2" } else { "v1" }
+    provide { Greetings(move version) } {
+        if args[3] == "run" { return host.run(runtime.plan("localized", run, args[4])?)?.json() }
+        host.resume(run)?.json()
+    }
+}

@@ -1,0 +1,137 @@
+namespace durable_flow;
+
+// Only the public flows API is in scope. The untaken arm cannot fail
+// the run, and a downstream consumer reads the join as one planned value.
+test "branch forwards the planned join result and propagates a selected failure" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        let join = flows.Action.make("publish", "v1").call("post", flows.Input.literal("chosen"))
+        let branch = flows.Node.branch(flows.Node.input("selector"), true,
+            flows.Node.succeed("ready", flows.Input.literal(true)),
+            flows.Node.fail_with("invalid", flows.Input.literal("not ready")), join)?
+        let body = branch.bind_planned { output => flows.Node.succeed("value", flows.Input.from(output)) }
+        let flow = flows.Flow.make("check", [move body])?
+        let ok = flow.execute("yes", true)?
+        assert ok.status() == "completed" && ok.skipped() == ["invalid"]
+        assert ok.value<str>("value")? == "Approved: chosen"
+        let failed = flow.execute("no", false)?
+        assert failed.status() == "failed" && failed.failed_step() == .Some("invalid")
+        assert failed.cause_json() == .Some(r#"{"reasons":[{"_tag":"Fail","error":"not ready"}]}"#)
+        assert std.sys.Stdio.Capture.stderr_text()? == "running post\n"
+    }
+}
+
+@derive(std.Json)
+priv struct LocaleChoice { locale: str, edition: u64 }
+
+@derive(std.Json)
+priv struct LocaleSelection { edition: u64, locale: str }
+
+test "branch compares canonical objects and scopes both multi-step arms inside another call" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, Greetings("v1") } {
+        let name = flows.Input.literal("Zoë")
+        let french = greeting_arm("bonjour")?.call("fr", name)
+        let english = greeting_arm("hello")?.call("en", name)
+        let join = flows.Action.make("greeting", "v1").call("join", flows.Input.literal(false))
+        let branch = flows.Node.branch(flows.Node.input("locale"), LocaleChoice { locale: "fr", edition: 1 },
+            french, english, join)?
+        let inner = flows.Flow.make("decision", [move branch])?
+        let source = flows.Node.input("request")
+        let scoped = inner.call("result", flows.Input.from(source.planned()))
+        let outer = flows.Flow.make("nested", [move source, move scoped])?
+        outer.set_concurrency(4)?
+        let yes = outer.execute("yes", LocaleSelection { locale: "fr", edition: 1 })?
+        assert yes.value<Greeting>("result")? == Greeting { language: "result/fr", text: "Bonjour, Zoë !" }
+        assert yes.skipped().len() == 2 && yes.skipped().contains("result/en/name") && yes.skipped().contains("result/en")
+        let no = outer.execute("no", LocaleSelection { locale: "fr", edition: 2 })?
+        assert no.value<Greeting>("result")? == Greeting { language: "result/en", text: "Hello, Zoë!" }
+        assert no.skipped().len() == 2 && no.skipped().contains("result/fr/name") && no.skipped().contains("result/fr")
+        assert std.sys.Stdio.Capture.stderr_text()? == "running result/fr\nrunning result\nrunning result/en\nrunning result\n"
+    }
+}
+
+test "branch cannot take the negative arm or call the join when its subject is skipped" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, Greetings("v1") } {
+        let enabled = flows.Node.input("enabled")
+        let subject = flows.Node.succeed("locale", flows.Input.literal("en"))
+        subject.when(enabled.planned(), true, false)?
+        let branch = choose_greeting(subject, flows.Input.literal("Grace"))?
+        let run = flows.Flow.make("guarded", [move enabled, move branch])?.execute("skipped", false)?
+        assert run.status() == "completed" && run.skipped().len() == 6
+        assert run.skipped().contains("message") && std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "branch preflights the untaken action and durable waits before invoking the subject" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let subject = flows.Action.make("normalize", "v1").call("select", flows.Input.literal("fr"))
+        let choice = choose_greeting(subject, flows.Input.literal("Aya"))?
+        let plan = flows.Flow.make("locale", [move choice])?.plan("example", false)?
+        for version in ["", "v2"] {
+            let denial = provide { Greetings(version.clone()) } {
+                try { let _ = plan.execute()?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+            }
+            assert denial == if version.is_empty() { "unknown_action" } else { "plan_changed" }
+        }
+        let wait = flows.Node.branch(subject, "fr",
+            flows.Node.succeed("fr", flows.Input.literal("Bonjour")), flows.Node.wait_for("en", "translation"),
+            flows.Action.make("greeting", "v1").call("join", flows.Input.literal(false)))?
+        let pending = flows.Flow.make("wait", [move wait])?.plan("not-local", false)?
+        provide { Greetings("v1") } {
+            let ordinary = try { let _ = pending.execute()?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+            let retries = try { let _ = pending.execute_with_retries()?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+            assert ordinary == "invalid_definition" && retries == ordinary
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "branch authoring rejects nested guards, compound joins and inconsistent action declarations" {
+    let subject = flows.Node.input("locale")
+    let yes = flows.Action.make("format", "v1").call("fr", flows.Input.literal(1u64))
+    let no = flows.Action.make("format", "v2").call("en", flows.Input.literal(2u64))
+    let join = flows.Node.succeed("join", flows.Input.literal(true))
+    let conflict = flows.Node.branch(subject, "fr", yes, no, join)?
+    assert (try flows.Flow.make("conflict", [move conflict])) is .Err(flows.Error { code: "action_contract_mismatch" })
+    let compound = join.and_then(flows.Node.input("extra"))
+    assert (try flows.Node.branch(subject, "fr", yes, no, compound)) is .Err(flows.Error { code: "invalid_definition" })
+    yes.when(subject.planned(), "fr", false)?
+    assert (try flows.Node.branch(subject, "fr", yes, no, join)) is .Err(flows.Error { code: "invalid_definition" })
+}
+
+priv fn translation(locale: str) -> flows.Flow fails { flows.Error } {
+    let input = flows.Node.input("request")
+    let subject = flows.Action.make("normalize", "v1").call("select", flows.Input.from(input.planned()))
+    let join = flows.Action.make("greeting", "v1").call("message", flows.Input.literal(false))
+    let branch = flows.Node.branch(subject, locale, flows.Node.wait_for("fr", "translation"),
+        flows.Node.succeed("en", flows.Input.literal("Hello")), join)?
+    flows.Flow.make("translation", [move input, move branch])?
+}
+
+test "branch parks only the selected wait, pins the comparison and replays the recorded subject after restart" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Greetings("v1") } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "branch", |dir| {
+            let path = "$dir/translation.db"
+            let runtime = flows.Runtime.make([translation("fr")?])?
+            let first = flows.sqlite(runtime, path, "first", no_renewal)?
+            let plan = runtime.plan("translation", "wait", " fr ")?
+            let paused = first.run(plan)?
+            assert paused.status() == "suspended" && paused.waiting_token().is_some()
+            assert paused.value<str>("select")? == "fr"
+            let changed = flows.sqlite(flows.Runtime.make([translation("en")?])?, path, "changed", no_renewal)?
+            let denied = try { let _ = changed.resume("wait")?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+            assert denied == "plan_changed"
+            let reopened = flows.sqlite(flows.Runtime.make([translation("fr")?])?, path, "second", no_renewal)?
+            assert reopened.signal("wait", "translation", "Bonjour")? == .Completed
+            let result = reopened.resume("wait")?
+            assert result.status() == "completed" && result.skipped() == ["en"]
+            assert result.value<Greeting>("message")? == Greeting { language: "fr", text: "Bonjour" }
+            assert first.run(plan)?.json() == result.json()
+            let immediate = reopened.run(runtime.plan("translation", "instant", "en")?)?
+            assert immediate.status() == "completed" && immediate.skipped() == ["fr"]
+            assert immediate.value<Greeting>("message")? == Greeting { language: "en", text: "Hello" }
+            assert reopened.signal("instant", "translation", "Bonjour")? == .NotWaiting
+            assert std.sys.Stdio.Capture.stderr_text()? == "running select\nrunning message\nrunning select\nrunning message\n"
+        })?
+    }
+}

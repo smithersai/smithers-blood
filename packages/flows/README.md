@@ -47,6 +47,26 @@ Each runtime owns its registry and rejects duplicate names. Planning checks the 
 
 The local `execute` methods run replayable actions once and reject retry declarations before starting any handler. Use `execute_with_retries` to opt into the clock and policy below. Both local paths start fresh, even with the same run ID. Neither needs a database, Bun executable or process grant. The SQLite adapter preserves progress across invocations. Use `plan.submission_json()` for a custom engine host. Treat payloads and outputs as application data.
 
+## Choose between two paths
+
+`flows.Node.branch(subject, expected, yes, no, join)?` compares the subject's result to a typed literal using canonical JSON equality. The [greeting example](example/src/branch.blood) chooses between two inline calls after a language signal. A simpler version can branch directly on the input.
+
+```blood
+let language = flows.Node.input("language")
+let french = flows.Node.succeed("fr", flows.Input.literal("Bonjour"))
+let english = flows.Node.succeed("en", flows.Input.literal("Hello"))
+let join = flows.Action.make("greeting", "v1").call("message", flows.Input.literal(false))
+let choice = flows.Node.branch(language, "fr", french, english, join)?
+let flow = flows.Flow.make("welcome", [move choice])?
+```
+
+The `greeting` handler in the example reads `call.dependencies`. With the join above, a French selection supplies one output with ID `fr` and JSON value `"Bonjour"`. The handler returns a typed `Greeting`. Read it with `run.value<Greeting>("message")?` or use `choice.planned()` to wire a continuation before building the flow.
+
+- The plan includes the subject, both arms and a single-step join. Give each step a distinct ID. `Flow.call` scopes the steps of an inline arm. An arm with an existing guard or a multi-step join raises `invalid_definition`.
+- Use a join with literal input and no extra dependencies to receive just the selected arm. If the subject is skipped, both arms and this join are skipped. A selected failure fails the run. Extra dependencies also reach the join, and a binding to a skipped result skips the join.
+- Both arms must pass version and execution checks, including the unselected arm. Any wait requires a durable host. A skipped arm creates no action attempts. Resume validates the saved graph, including the comparison and the implementations of both arms.
+- This operator uses the Blood engine's equality guard and an explicit join. It accepts no predicate callback and creates no child runs. Use replayable actions throughout.
+
 ## Retry a replayable action
 
 The [lookup example](example/src/retry.blood) simulates a busy service. The interpreter returns a typed error on attempts one and two and succeeds on the third. It never makes a network request.
@@ -177,6 +197,21 @@ python3 packages/flows/example/check_retry.py
 ```
 
 Only this demo deliberately freezes the first process’s clock and injects a virtual clock in later processes. The [process check](example/check_retry.py) reads the journal to confirm the same step identity, three attempts at 0, 13 and 33 ms, and a separate expired run with one attempt.
+
+### Resume a branch in another process
+
+Use the executables and helper path from the letter example. The first command normalizes the name and parks the workflow. The signal selects French. The next process runs the French arm and the join. A second resume returns the same result without invoking either handler again.
+
+```sh
+db="$(mktemp -d)/greeting.db"
+dist/durable-flow "$db" "$helper" branch run '  Zoë  '
+dist/durable-flow "$db" "$helper" branch fr
+dist/durable-flow "$db" "$helper" branch resume
+dist/durable-flow "$db" "$helper" branch resume
+python3 -B packages/flows/example/check_branch.py
+```
+
+The [process test](example/check_branch.py) checks both language choices and reads the SQLite attempts. It also tries a different name and a changed English action version. Both fail with `plan_changed` even when French was chosen. The [consumer tests](example/src/branch_tests.blood) cover a wait inside a selected arm, preflight, failure propagation and scoped calls.
 
 ### Verify restart and replay
 

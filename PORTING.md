@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [Branching flows](packages/flows/README.md#choose-between-two-paths) | Select an inline arm with a typed value, join its output and resume across SQLite restarts | Canonical JSON equality and replayable handlers. Dynamic predicates and independent child dispatch are outside this helper. |
 | [Resident frames](packages/ci/chain/FRAMES.md) | Rolling spine identity and content-checked pending rows on an owned line | Optional frame protocol. Durable checkpoints and the legacy API retain their identities. |
 | [Workspace checks](packages/ci/WORKSPACE.md) | Blood file and package planners, shared input invalidation and a literal glob matcher | Advisory only. Supply the full manifest graph and both sides of a rename. |
 | [Line signing](packages/ci/chain/SIGNING.md) | Persist public issuer IDs across checkpoints, intersect them with host keys and check resumed measurements | Verifier material stays with the trusted host. Summary-only replay is refused. |
