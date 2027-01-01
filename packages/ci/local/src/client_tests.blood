@@ -1,0 +1,132 @@
+namespace ci.local.client;
+
+priv const now_ms: i64 = 1800000000000
+
+priv fn sample_store() -> ci.factory.commands.LineStore fails { std.json.Bad } {
+    let status = std.json.Value.parse(r#"{"repo":"repo","line":"main","epoch":1}"#)?
+    ci.factory.commands.open_store(ci.factory.initial_settings(), ci.factory.commands.View { status: move status })
+}
+
+priv fn principal() -> ci.factory.commands.Principal {
+    ci.factory.commands.Principal { id: "owner", scopes: ["read", "run", "manage"] }
+}
+
+priv service Log {
+    fn record(job: ci.factory.commands.Dispatch);
+    fn jobs() -> Vec<ci.factory.commands.Dispatch>;
+}
+
+priv layer Recorded: Log {
+    let data: std.sync.Mutex<Vec<ci.factory.commands.Dispatch>> = std.sync.Mutex.new(Vec.new<ci.factory.commands.Dispatch>())
+    fn record(job: ci.factory.commands.Dispatch) { data.with { mut jobs => jobs.push(job.clone()) } }
+    fn jobs() -> Vec<ci.factory.commands.Dispatch> { data.with { mut jobs => jobs.clone() } }
+}
+
+priv layer Fixed(delivery: Delivery): Runtime needs { Log } {
+    fn now() -> i64 { now_ms }
+    fn dispatch(job: ci.factory.commands.Dispatch, pending: Option<ci.local.Pending>) -> Delivery {
+        Log.record(job)
+        delivery
+    }
+}
+
+priv fn capture<T: std.Json>(result: Result<T, ci.api.client.FactoryError>) -> std.json.Value fails { std.json.Bad } {
+    let text = match result {
+        .Ok(value) => std.json.encode(value),
+        .Err(error) => std.json.encode(error.body),
+    }
+    std.json.Value.parse(text)?
+}
+
+priv fn write(key: str, rev: u64 = 0) -> ci.api.client.Write { ci.api.client.Write { key: key.clone(), rev } }
+
+// The reference script records the same 13 replies (including failure
+// bodies), all six observed events and the dispatch list from Client.ts.
+test "Factory.local matches TypeScript responses, event ordering, updates, grants and dispatches" {
+    let line = sample_store()?
+    let owner = principal()
+    provide { Recorded, Fixed(.Notified), Memory(move line, move owner), Connected } {
+        let stream = ci.api.client.watch()
+        assert ci.api.client.poll(mut stream)? is .Pending
+        let replies: Vec<std.json.Value> = []
+        replies.push(capture(try ci.api.client.settings())?)
+        replies.push(capture(try ci.api.client.verify(write("bad"), "HEAD"))?)
+        replies.push(capture(try ci.api.client.attach(write("attach")))?)
+        let op = ci.api.client.sync(write("first"))?
+        replies.push(std.json.Value.parse(std.json.encode(op))?)
+        replies.push(capture(try ci.api.client.sync(write("first")))?)
+        assert ci.api.client.Backend.wait(0) == .Ready && Log.jobs().len() == 1
+        LocalBackend.update { prior =>
+            let change = ci.factory.commands.OperationUpdate { state: .Some("done") }
+            ci.factory.commands.settle_operation(prior, op.id, change, now_ms) ?? prior.clone()
+        }
+        replies.push(capture(try ci.api.client.operation(.Key("first")))?)
+        let patch = ci.api.client.Patch { cold_hours: .Some(6) }
+        replies.push(capture(try ci.api.client.configure(write("cfg"), patch))?)
+        replies.push(capture(try ci.api.client.configure(write("cfg"), patch))?)
+        let other = ci.api.client.Patch { cold_hours: .Some(7) }
+        replies.push(capture(try ci.api.client.configure(write("cfg"), other))?)
+        replies.push(capture(try ci.api.client.configure(write("stale"), patch))?)
+        replies.push(capture(try ci.api.client.hint(write("hint", 1), .Some("private")))?)
+        replies.push(capture(try ci.api.client.settings())?)
+        let delivered: Vec<ci.api.client.Event> = []
+        for seq in 1u64..7 {
+            let .Item { event } = ci.api.client.poll(mut stream)? else { fail std.NotFound {} }
+            assert event.seq == seq && ci.api.client.cursor(stream) == seq
+            delivered.push(move event)
+        }
+        assert ci.api.client.poll(mut stream)? is .Pending
+        ci.api.client.close()
+        assert ci.api.client.poll(mut stream)? is .End
+        assert ci.api.client.Backend.wait(0) == .Closed && LocalBackend.store().log.seq == 6
+        replies.push(capture(try ci.api.client.settings())?)
+        assert !std.json.encode(delivered).contains("private")
+        let digest = ci.chain.canonical_digest((move replies, move delivered, Log.jobs()))?
+        assert digest == "ea6aec038a0b2c22d3f27047b0ca629515eb8aeea94e94399f2a663ad0d7999e"
+    }
+}
+
+test "an unknown write is resolved by key and replay never dispatches a second job" {
+    let line = sample_store()?
+    let owner = principal()
+    provide { Recorded, Fixed(.Unknown), Memory(move line, move owner), Connected } {
+        let .Err(error) = try ci.api.client.sync(write("lost")) else { fail std.NotFound {} }
+        assert error.body.code == "unknown" && error.body.retryable && Log.jobs().len() == 1
+        let op = ci.api.client.operation(.Key("lost"))?
+        assert op.state == "accepted" && op.key == "lost"
+        let replay = ci.api.client.sync(write("lost"))?
+        assert replay.id == op.id && replay.seq == op.seq && Log.jobs().len() == 1
+        assert ci.api.client.operation(.Id(op.id.clone()))?.key == op.key
+        assert ci.api.client.queue()?.items.is_empty()
+    }
+}
+
+test "watch reads past a hundred events, retains the last delivered cursor and reports pruning" {
+    let line = sample_store()?
+    let source = ci.factory.events.EventSource { repo: "repo", line: "main", rev: 0, epoch: 1 }
+    let data = std.json.Value.parse(r#"{"done":1,"total":2,"gap":1}"#)?
+    for _ in 0..103 {
+        let next = ci.factory.events.append(line.log, source, "sync.progress", data, now_ms)?
+        line.log = move next.log
+    }
+    let owner = principal()
+    provide { Recorded, Fixed(.Notified), Memory(move line, move owner), Connected } {
+        let stream = ci.api.client.watch()
+        for seq in 1u64..104 {
+            let .Item { event } = ci.api.client.poll(mut stream)? else { fail std.NotFound {} }
+            assert event.seq == seq && ci.api.client.cursor(stream) == seq
+        }
+        assert ci.api.client.poll(mut stream)? is .Pending
+        LocalBackend.update { prior =>
+            let next = prior.clone()
+            next.log = ci.factory.events.prune(prior.log, now_ms + ci.factory.events.retention_ms + 1)
+            move next
+        }
+        let expired = ci.api.client.watch(1)
+        for _ in 0..2 {
+            let .Err(error) = try ci.api.client.poll(mut expired) else { fail std.NotFound {} }
+            assert error.body.code == "expired" && ci.api.client.cursor(expired) == 1
+        }
+        assert Log.jobs().is_empty()
+    }
+}

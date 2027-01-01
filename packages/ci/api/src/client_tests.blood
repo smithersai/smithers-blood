@@ -1,0 +1,88 @@
+namespace ci.api.client;
+
+// Deliberately malformed success responses force each wrapper through
+// both its input and output gates. No reply can become a typed result.
+priv layer Recording(expect_empty: bool): Backend {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new<str>())
+    fn call(name: str, input: std.json.Value) -> Reply {
+        let wire = "[\"$name\",${input.encode()}]"
+        log.with { mut rows => rows.push(wire.clone()) }
+        .Success { value: std.json.object().finish() }
+    }
+    fn wait(seq: u64) -> Wake { .Closed }
+    fn close() {
+        let captured = log.with { mut values => values.clone() }
+        if expect_empty { assert captured.is_empty(); return }
+        assert captured.len() == ci.api.methods().len()
+        let body = std.text.join(captured, "\n")
+        assert std.enc.hex_str(std.crypto.sha256(body)) == "1b9040a4b30326e9c55dcfa24c98e62ab06dc5e66d2619ed0b7328fd29c64153"
+    }
+}
+
+priv fn rejected<T>(result: Result<T, FactoryError>) -> bool {
+    result is .Err(problem) && problem.body.code == "unknown" && problem.body.retryable && problem.body.request == "client"
+}
+
+test "all twenty native methods match the Client.ts wire and reject invalid replies" {
+    let oid = std.text.repeat("a", 40)
+    let write = Write { key: "change", rev: 3 }
+    provide { Recording(false) } {
+        assert rejected(try status())
+        assert rejected(try inspect(Inspect { oid: oid.clone(), epoch: .Some(2), after: .Some("o1"), limit: .Some(4) }))
+        assert rejected(try queue(PageInput { after: .Some("o2"), limit: .Some(8) }))
+        assert rejected(try repairs())
+        assert rejected(try repair(Repair { id: "r1", probes_after: .Some("a"), moves_after: .Some("b"), limit: .Some(2) }))
+        assert rejected(try cache_signals(CacheSignals { source: .Some("strict_bazel"), severity: .Some("catastrophic"), limit: .Some(1) }))
+        assert rejected(try cache_silences(CacheSilences { active_only: .Some(false), after: .Some("o1") }))
+        assert rejected(try settings())
+        assert rejected(try operation(.Id("op_1")))
+        assert rejected(try events(.Some(7), .Some(2)))
+        assert rejected(try attach(write, .Some(.All)))
+        assert rejected(try sync(write))
+        assert rejected(try verify(write, oid, .Some(false), .Some(true)))
+        assert rejected(try enqueue(write, 7, oid))
+        assert rejected(try withdraw(write, 7, oid))
+        assert rejected(try retry_repair(write, "r1"))
+        assert rejected(try configure(write, Patch {
+            confidence_bps: .Some(9500), budget_minutes: .Unlimited, context: .Some(false),
+        }))
+        assert rejected(try hint(write, .None))
+        assert rejected(try unsilence_cache(write, "s1", "why"))
+        assert rejected(try detach(write))
+        close()
+    }
+}
+
+test "malformed inputs never reach the backend, including unresolved duplicates and invalid writes" {
+    provide { Recording(true) } {
+        let .Err(error) = try verify(Write { key: "bad", rev: 0 }, "HEAD") else { fail std.NotFound {} }
+        assert std.json.encode(error.body) == r#"{"code":"invalid","message":"Invalid /oid","remedy":"Fix the request.","retryable":false,"request":"client","currentRev":null}"#
+        for raw in ["", "null", "[]", r#"{"key":"k","rev":0,"\u0072ev":0}"#, r#"{"rev":0,"key":""}"#] {
+            let .Err(invalid) = try invoke("sync", raw) else { fail std.NotFound {} }
+            assert invalid.body.code == "invalid"
+        }
+        assert (try invoke("unknown", "{}")) is .Err(_)
+        assert (try operation(.Key(""))) is .Err(_)
+        assert (try attach(Write { key: "k", rev: 0 }, .Some(.Count(10001)))) is .Err(_)
+        assert (try configure(Write { key: "k", rev: 0 }, Patch {})) is .Err(_)
+        close()
+    }
+}
+
+priv layer BrokenQueue(move page: std.json.Value): Backend {
+    fn call(name: str, input: std.json.Value) -> Reply {
+        assert name == "queue"
+        .Success { value: page.clone() }
+    }
+    fn wait(seq: u64) -> Wake { .Closed }
+    fn close() {}
+}
+
+test "an integrated queue entry with no commits fails semantic decoding before delivery" {
+    let raw = r#"{"items":[{"pr":7,"source":"OID","commits":[],"tip":"OID","position":1,"state":"integrated","decision":null,"verification":"pending","replacement":null}],"next":null,"asOf":1}"#
+    let page = std.json.Value.parse(raw.replace("OID", std.text.repeat("a", 40)))?
+    provide { BrokenQueue(move page) } {
+        let .Err(error) = try queue() else { fail std.NotFound {} }
+        assert error.body == client_error("unknown", "The queue reply is not valid.")
+    }
+}

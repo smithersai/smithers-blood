@@ -1,0 +1,76 @@
+namespace ci.local.client;
+
+priv fn bound(principal_id: str) -> Binding {
+    let grants: Vec<str> = if principal_id == "owner" { ["read", "attach", "manage", "run"] } else { ["read"] }
+    Binding {
+        repo: "repo", line: "main", origin: ci.chain.digest("checkout"),
+        principal: ci.factory.commands.Principal { id: principal_id.clone(), scopes: move grants },
+    }
+}
+
+priv fn snapshot() -> ci.local.Snapshot {
+    ci.local.Snapshot { state: ci.local.view.State { repo: "repo", line: "main", epoch: 1 } }
+}
+
+priv layer Current: Source {
+    fn snapshot() -> ci.local.Snapshot fails { SourceError } { ci.local.client.snapshot() }
+    fn target() -> str fails { SourceError } { std.text.repeat("a", 40) }
+}
+
+test "SQLite resolves an unknown write across restart without dispatching accepted replay twice" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, Current, Recorded } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "sdk", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            let token = write("initial")
+            let id = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.local.initialize(db)?
+                let owner = bound("owner")
+                provide { Fixed(.Unknown), Sqlite(db, move owner) } {
+                    let .Err(error) = try ci.api.client.attach(token) else { fail std.NotFound {} }
+                    assert error.body.code == "unknown" && Log.jobs().len() == 1
+                    let op = ci.api.client.operation(.Key("initial"))?
+                    assert op.state == "accepted" && op.id == Log.jobs()[0].operation
+                    ci.api.client.close()
+                    assert ci.api.client.Backend.wait(0) == .Closed
+                    move op.id
+                }
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            let reader = bound("reader")
+            provide { Fixed(.Notified), Sqlite(db, move reader) } {
+                let .Err(denied) = try ci.api.client.attach(token) else { fail std.NotFound {} }
+                assert denied.body.code == "denied"
+                let .Err(missing) = try ci.api.client.operation(.Key("initial")) else { fail std.NotFound {} }
+                assert missing.body.code == "missing"
+            }
+            let owner = bound("owner")
+            provide { Fixed(.Notified), Sqlite(db, move owner) } {
+                let replay = ci.api.client.attach(token)?
+                assert replay.id == id && Log.jobs().len() == 1
+                let stream = ci.api.client.watch()
+                assert ci.api.client.poll(mut stream)? is .Item(event) && event.seq == 1
+                assert ci.api.client.poll(mut stream)? is .Pending
+                let progress = ci.local.Progress {
+                    operation: id.clone(), patch: .Some(ci.factory.commands.OperationUpdate { state: .Some("failed") }),
+                }
+                ci.local.advance(db, snapshot(), progress, now_ms)?
+                assert ci.api.client.poll(mut stream)? is .Item(event) && event.seq == 2
+                assert ci.api.client.operation(.Id(id.clone()))?.state == "failed"
+                let changed = ci.api.client.configure(write("patch"), ci.api.client.Patch { cold_hours: .Some(7) })?
+                assert changed.rev == 1 && ci.api.client.settings()?.cold_hours == 7
+                let .Err(stale) = try ci.api.client.configure(write("stale"), ci.api.client.Patch { context: .Some(false) })
+                    else { fail std.NotFound {} }
+                assert stale.body.code == "stale" && stale.body.current_rev == .Some(1)
+                ci.api.client.close()
+                assert ci.api.client.poll(mut stream)? is .End
+            }
+            let row = ci.local.read(db, "repo", "main", now_ms)?
+            assert row.requests.len() == 2 && row.rev == 1 && Log.jobs().len() == 1
+        })?
+    }
+}

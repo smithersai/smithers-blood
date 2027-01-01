@@ -2,6 +2,8 @@
 
 This Blood package defines 20 operations, 22 event types and 25 named records. Each request, response and event is checked using the same [declarations](src/definitions.blood) that generate the public JSON Schemas. Schema inspection never opens a repository, reads local state or grants access.
 
+Use the [typed client](CLIENT.md) with an in-memory or SQLite backend. The [HTTP and event stream adapter](HTTP.md) takes its authenticated identity and transport from the host.
+
 ## Inspect and validate
 
 Build `blood build ci.main -o dist/smithers-ci` at the workspace root.

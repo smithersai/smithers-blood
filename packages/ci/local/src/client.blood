@@ -1,0 +1,108 @@
+namespace ci.local.client;
+
+/// A dispatcher only receives newly committed work. Unknown represents a
+/// lost response. The caller can recover the operation by key without
+/// issuing another write.
+@derive(Copy, Eq)
+pub enum Delivery { Notified, Unknown }
+
+pub service Runtime {
+    fn now() -> i64;
+    fn dispatch(job: ci.factory.commands.Dispatch, pending: Option<ci.local.Pending>) -> Delivery;
+}
+
+@derive(Copy)
+priv struct Session { closed: bool = false, requests: u64 = 0 }
+
+priv fn next_request(mut session: Session) -> Option<str> {
+    if session.closed { return .None }
+    session.requests += 1
+    .Some("req_${session.requests}")
+}
+
+priv fn unavailable() -> ci.api.client.ErrorBody {
+    ci.api.client.client_error("unavailable", "The client is closed.")
+}
+
+priv fn unknown() -> ci.api.client.Reply {
+    .Failure { error: ci.api.client.client_error("unknown", "The outcome is unknown.") }
+}
+
+priv fn complete(response: ci.local.Response) -> ci.api.client.Reply needs { Runtime } {
+    let outcome = response.outcome
+    if outcome.error is .Some(problem) {
+        return .Failure { error: ci.api.client.ErrorBody {
+            code: problem.code.clone(), message: problem.message.clone(), remedy: problem.remedy.clone(),
+            retryable: problem.retryable, request: problem.request.clone(), current_rev: problem.current_rev,
+        } }
+    }
+    let .Some(value) = outcome.value else { return unknown() }
+    if outcome.replayed != .Some(true) && response.dispatch is .Some(job) {
+        if Runtime.dispatch(job, response.pending) == .Unknown { return unknown() }
+    }
+    .Success { value: value.clone() }
+}
+
+priv struct State {
+    line: ci.factory.commands.LineStore,
+    principal: ci.factory.commands.Principal,
+    session: Session,
+}
+
+/// Host-only control of the trusted in-process snapshot. Client code
+/// should require only ci.api.client.Backend. Update callbacks are pure
+/// and must not re-enter this service while it holds the store lock.
+pub service LocalBackend {
+    fn store() -> ci.factory.commands.LineStore;
+    fn update(change: ci.factory.commands.LineStore -> ci.factory.commands.LineStore);
+    fn submit(name: str, input: std.json.Value, now: i64) -> Option<ci.local.Response>;
+    fn wait(seq: u64) -> ci.api.client.Wake;
+    fn close();
+}
+
+priv fn execute(mut state: State, name: str, input: std.json.Value, now: i64) -> Option<ci.local.Response> {
+    let .Some(id) = next_request(mut state.session) else { return .None }
+    let result = ci.factory.commands.execute(state.line, state.principal, name, input.encode(), now, id)
+    state.line = move result.store
+    .Some(ci.local.Response { outcome: move result.outcome, dispatch: move result.dispatch })
+}
+
+priv fn open_memory(move initial: ci.factory.commands.LineStore, move principal: ci.factory.commands.Principal)
+    -> std.sync.Mutex<State> {
+    std.sync.Mutex.new(State { line: move initial, principal: move principal, session: Session {} })
+}
+
+pub layer Memory(move initial: ci.factory.commands.LineStore, move principal: ci.factory.commands.Principal): LocalBackend {
+    let data: std.sync.Mutex<State> = open_memory(move initial, move principal)
+
+    fn store() -> ci.factory.commands.LineStore { data.with { mut state => state.line.clone() } }
+
+    fn update(change: ci.factory.commands.LineStore -> ci.factory.commands.LineStore) {
+        data.with { mut state => state.line = change(state.line) }
+    }
+
+    fn submit(name: str, input: std.json.Value, now: i64) -> Option<ci.local.Response> {
+        data.with { mut state => execute(mut state, name, input, now) }
+    }
+
+    fn wait(seq: u64) -> ci.api.client.Wake {
+        data.with { mut state =>
+            if state.session.closed { ci.api.client.Wake.Closed }
+            else if state.line.log.seq > seq { ci.api.client.Wake.Ready }
+            else { ci.api.client.Wake.Pending }
+        }
+    }
+
+    fn close() { data.with { mut state => state.session.closed = true } }
+}
+
+pub layer Connected: ci.api.client.Backend needs { Runtime, LocalBackend } {
+    fn call(name: str, input: std.json.Value) -> ci.api.client.Reply {
+        let .Some(response) = LocalBackend.submit(name, input, Runtime.now()) else {
+            return .Failure { error: unavailable() }
+        }
+        complete(response)
+    }
+    fn wait(seq: u64) -> ci.api.client.Wake { LocalBackend.wait(seq) }
+    fn close() { LocalBackend.close() }
+}

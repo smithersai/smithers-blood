@@ -1,0 +1,76 @@
+namespace ci.api.client;
+
+priv fn progress(seq: u64) -> str {
+    "{\"v\":1,\"id\":\"ev_$seq\",\"repo\":\"repo\",\"line\":\"main\",\"rev\":0,\"epoch\":1,\"seq\":$seq,\"at\":\"2026-12-30T14:02:41.000Z\",\"type\":\"sync.progress\",\"data\":{\"done\":1,\"total\":2,\"gap\":1}}"
+}
+
+priv fn page_reply(items: str, next: u64, more: bool) -> Reply {
+    let page = "{\"items\":[$items],\"next\":$next,\"more\":$more}"
+    let .Ok(value) = try std.json.Value.parse(page) else { return .Failure { error: client_error("invalid", "Bad fixture.") } }
+    .Success { value: move value }
+}
+
+priv layer Paged: Backend {
+    fn call(name: str, input: std.json.Value) -> Reply {
+        assert name == "events"
+        if input.encode() == r#"{"after":0}"# {
+            return page_reply("${progress(1)},${progress(2)}", 2, true)
+        }
+        assert input.encode() == r#"{"after":2}"#
+        page_reply(progress(3), 3, false)
+    }
+    fn wait(seq: u64) -> Wake {
+        assert seq == 3
+        .Closed
+    }
+    fn close() {}
+}
+
+test "watch consumes a buffered page before fetching the next and waits only at the live edge" {
+    provide { Paged } {
+        let stream = watch()
+        for seq in 1u64..4 {
+            assert poll(mut stream)? is .Item(event) && event.seq == seq
+            assert cursor(stream) == seq
+        }
+        assert poll(mut stream)? is .End && poll(mut stream)? is .End
+        let resumed = watch(2)
+        assert poll(mut resumed)? is .Item(event) && event.seq == 3
+        assert poll(mut resumed)? is .End
+    }
+}
+
+@derive(Copy)
+priv enum Fault { Duplicate, Backwards, Stalled, Corrupt, Expired }
+
+priv layer Faulty(mode: Fault): Backend {
+    fn call(name: str, input: std.json.Value) -> Reply {
+        assert name == "events" && input.encode() == r#"{"after":2}"#
+        match mode {
+            .Duplicate => page_reply("${progress(3)},${progress(3)}", 3, false),
+            .Backwards => page_reply(progress(3), 1, true),
+            .Stalled => page_reply("", 2, true),
+            .Corrupt => page_reply("{}", 3, false),
+            .Expired => .Failure { error: ErrorBody {
+                code: "expired", message: "Expired.", remedy: "Refresh.", retryable: false, request: "req",
+            } },
+        }
+    }
+    fn wait(seq: u64) -> Wake { .Closed }
+    fn close() {}
+}
+
+test "repeated failed pages neither advance the cursor nor yield a partially decoded page" {
+    let modes: Vec<Fault> = [.Duplicate, .Backwards, .Stalled, .Corrupt, .Expired]
+    for mode in modes {
+        provide { Faulty(mode) } {
+            let stream = watch(2)
+            for _ in 0..2 {
+                let .Err(error) = try poll(mut stream) else { fail std.NotFound {} }
+                if mode is .Expired { assert error.body.code == "expired" && error.body.request == "req" }
+                else { assert error.body.code == "unknown" && error.body.retryable }
+                assert cursor(stream) == 2
+            }
+        }
+    }
+}

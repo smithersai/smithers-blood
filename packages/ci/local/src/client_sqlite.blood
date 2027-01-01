@@ -1,0 +1,69 @@
+namespace ci.local.client;
+
+pub struct Binding {
+    pub repo: str, pub line: str, pub origin: str,
+    pub principal: ci.factory.commands.Principal,
+}
+
+@derive(Copy, Eq)
+pub enum SourceError { Unavailable }
+
+/// A trusted host reads the authenticated line and pins the target for
+/// new attach/sync work. A replay must use the original stored target.
+pub service Source {
+    fn snapshot() -> ci.local.Snapshot fails { SourceError };
+    fn target() -> str fails { SourceError };
+}
+
+priv fn offline() -> ci.api.client.ErrorBody {
+    ci.api.client.client_error("unavailable", "The line is unavailable.")
+}
+
+priv fn durable_call(db: smithers.sqlite.Connection, binding: Binding, name: str, input: std.json.Value, request: str)
+    -> ci.api.client.Reply needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Runtime, Source } {
+    let .Ok(snapshot) = try Source.snapshot() else { return .Failure { error: offline() } }
+    if snapshot.state.repo != binding.repo || snapshot.state.line != binding.line { return .Failure { error: offline() } }
+    let target: Option<str> = if name is "attach" | "sync" {
+        let .Ok(oid) = try Source.target() else { return .Failure { error: offline() } }
+        .Some(move oid)
+    } else { .None }
+    let call = ci.local.Call {
+        principal: binding.principal.clone(), method: name.clone(), input: input.encode(),
+        request: request.clone(), origin: .Some(binding.origin.clone()), target: move target,
+    }
+    let response = try { ci.local.answer(db, snapshot, call, Runtime.now())? } catch {
+        ci.local.Error.Conflict => return .Failure { error: offline() },
+        ci.local.Error.Invalid | ci.local.Error.NotWal | smithers.sqlite.Error { .. } => return unknown(),
+    }
+    // SQLite has committed. A recovery dispatch on an accepted replay
+    // belongs to the recovery worker, not a second client submission.
+    complete(response)
+}
+
+priv fn durable_wait(db: smithers.sqlite.Connection, binding: Binding, seq: u64)
+    -> ci.api.client.Wake needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Runtime } {
+    if !binding.principal.scopes.contains("read") { return .Failure { error: offline() } }
+    let row = try { ci.local.read(db, binding.repo, binding.line, Runtime.now())? }
+        catch { ci.local.Error.Invalid | ci.local.Error.NotWal | ci.local.Error.Conflict | smithers.sqlite.Error { .. } => return .Failure { error: offline() } }
+    let .Ok(facts) = try ci.local.facts_of(row) else { return .Failure { error: offline() } }
+    if facts.origin != .Some(binding.origin.clone()) { return .Failure { error: offline() } }
+    if row.log.seq > seq { .Ready } else { .Pending }
+}
+
+/// Borrow an initialized private writer. Closing ends this client. The
+/// surrounding host retains ownership of the database connection.
+pub layer Sqlite(db: smithers.sqlite.Connection, move binding: Binding): ci.api.client.Backend
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Runtime, Source } {
+    let session: std.sync.Mutex<Session> = std.sync.Mutex.new(Session {})
+    fn call(name: str, input: std.json.Value) -> ci.api.client.Reply {
+        let request = session.with { mut state => next_request(mut state) }
+        let .Some(id) = request else { return .Failure { error: unavailable() } }
+        durable_call(db, binding, name, input, id)
+    }
+    fn wait(seq: u64) -> ci.api.client.Wake {
+        let closed = session.with { mut state => state.closed }
+        if closed { return .Closed }
+        durable_wait(db, binding, seq)
+    }
+    fn close() { session.with { mut state => state.closed = true } }
+}
