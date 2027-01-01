@@ -45,3 +45,11 @@ python3 test/factory_e2e.py dist/smithers-ci
 ```
 
 The installed test uses an independent exhaustive threshold search. If you also have the Smithers factory sources, compare both implementations with `bun --no-install --no-env-file packages/ci/factory/test/compare.ts dist/smithers-ci /path/to/smithers/packages/ci/src`. The comparison imports the reference functions only during this test.
+
+## Show the state of a line
+
+[Projection](src/projection_status.blood) turns the analysis state, queue and latest evidence into public status. Only the matching verified commit can appear as the safe head. A private hint, the classifier's pending vectors and unpublished review data stay out of this view. [Decision views](src/projection_decision.blood) explain holds, full runs, abstentions and approved groups.
+
+[Cache control](src/cache_control.blood) tracks active silence rules and their expiry. A manual action requires the managing grant. A catastrophic signal still reaches triage. The host supplies scope-filtered rules, passes revocation events to `apply_revocations` and persists the resulting ledger and metadata together. A revoked case starts over on the next distinct observation. An earlier ticket cannot close its replacement. Graph-wide invalidation and reconciliation of previously published results remain host responsibilities.
+
+[Projection cases](src/projection_tests.blood) and [cache histories](src/cache_control_tests.blood) cover event order, hit-rate arithmetic, revocation, audit times and the distinction between a decision and a proof.

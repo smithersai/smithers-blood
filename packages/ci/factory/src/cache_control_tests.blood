@@ -1,0 +1,177 @@
+namespace ci.factory.cache_control;
+
+priv const day0: i64 = 1798588800000
+
+priv fn hash_of(label: str) -> str { ci.chain.digest("[\"hash\",\"$label\"]") }
+
+priv fn rule(id: str, pattern: str = "//packages/cli:*") -> ci.chain.cache.CacheSilenceRule {
+    ci.chain.cache.CacheSilenceRule {
+        id: id.clone(), source: .StrictBazel, allowed_severity: .NonCatastrophic, kind: .RecurringBenignMiss,
+        target_pattern: pattern.clone(), cause_fingerprint: hash_of("git-sha"), obligation_scope: hash_of("scope"),
+        scope_digest: hash_of("scope-digest"), rationale: "Intentional GIT_SHA banner stamp; inherent miss.",
+        model_digest: hash_of("model"), distinct_commits_at_silence: 2, silenced_at_order: 3,
+        silenced_at_oid: ci.chain.digest(r#"["oid","c3"]"#)[..40].clone(),
+    }
+}
+
+priv fn sample() -> Vec<ci.chain.cache.CacheSilenceRule> {
+    [rule("sil-019"), rule("sil-022", "//packages/docs:lint")]
+}
+
+test "cache control projects matching wire bytes and expires a duplicate investigation once" {
+    let rules = sample()
+    let metas = track(rules, [], day0)?
+    assert track(rules, metas, day0 + 1)? == metas
+    let view = silence_view(rules[0], metas[0])?
+    assert view.silenced_at == "2026-12-30T00:00:00.000Z" && view.expires_at == .Some("2027-01-29T00:00:00.000Z")
+    let wire = std.json.encode(view)
+    // SHA-256 of JSON.stringify over Operations.test.ts's exact rule fixture.
+    assert ci.chain.digest(wire) == "3538cd6468f4d065979bb7cf6959c2d97ad0a4386d26db1ddf5729b8ebf66fe8"
+    assert std.json.decode<CacheSilence>(wire)? == view
+    let seen = note_suppressed(metas, "sil-019", day0 + 5)?
+    assert seen[0].suppressed == 1 && seen[1] == metas[1] && metas[0].suppressed == 0
+    assert ci.chain.digest(std.json.encode(seen)) == "8a02e0132fba47a253110a20d79f64aa04f8e9084c78e1f5309ea2cf37f8cd29"
+    assert expire(seen, day0 + silence_ttl_ms - 1).events.is_empty()
+    let expired = expire(seen, day0 + silence_ttl_ms)
+    assert expired.events.len() == 2 && expired.metas[0].status == .Expired
+    assert ci.chain.digest(std.json.encode(expired)) == "a5bc5b03e46f3da297561cabce6727051fbccd4c7549dde3a9d957b81a983ca8"
+    assert expire(expired.metas, day0 + 2 * silence_ttl_ms).events.is_empty()
+    assert track(rules, expired.metas, day0 + 2 * silence_ttl_ms)? == expired.metas
+    metas[0].expires_at = .None
+    assert silence_view(rules[0], metas[0])?.expires_at.is_none()
+    assert expire(metas, day0 + 9 * silence_ttl_ms).events.len() == 1
+}
+
+test "cache control requires manage before revealing presence and preserves manual history" {
+    let metas = track(sample(), [], day0)?
+    let request = UnsilenceRequest { silence_id: "nope", reason: "Investigate again" }
+    assert std.json.encode(unsilence(["read", "run"], metas, request)) == r#"{"ok":false,"code":"denied"}"#
+    assert std.json.encode(unsilence(["manage"], metas, request)) == r#"{"ok":false,"code":"missing"}"#
+    request.silence_id = "sil-019"
+    assert unsilence(["run"], metas, request).code == .Some(.Denied)
+    let result = unsilence(["read", "manage"], metas, request)
+    assert result.ok && result.code.is_none()
+    let .Some(ended) = result.ended else { fail Error.InvalidTime }
+    assert ended.events.len() == 1 && ended.metas[0].status == .UnsilencedManual && ended.metas[1].status == .Active
+    assert std.json.encode(ended.events[0]) ==
+        r#"{"tag":"CacheSilenceRevoked","silenceId":"sil-019","reason":"Investigate again"}"#
+    assert unsilence(["manage"], ended.metas, request).code == .Some(.Missing)
+    let dropped = track([], ended.metas, day0 + 1)?
+    assert dropped[0].status == .UnsilencedManual && dropped[1].status == .InvalidatedScopeChange
+}
+
+test "cache control overrides every matching pattern and cause without extending expired rules" {
+    let rules = sample()
+    rules.push(rule("sil-023", "//packages/**"))
+    let metas = track(rules, [], day0)?
+    let signal = OverrideSignal { target: "//packages/cli:version-stamp", cause_fingerprint: hash_of("git-sha") }
+    let hit = override(rules, metas, signal)
+    assert hit.events.len() == 2 && hit.events[0].silence_id == "sil-019" && hit.events[1].silence_id == "sil-023"
+    assert hit.events[0].reason == "catastrophic_override" && hit.metas[1].status == .Active
+    assert hit.metas[2].status == .InvalidatedScopeChange && override(rules, hit.metas, signal).events.is_empty()
+    signal.cause_fingerprint = hash_of("other")
+    assert override(rules, metas, signal).events.is_empty()
+}
+
+priv fn row(n: u64, outcome: ci.chain.cache.Outcome, source: ci.chain.cache.Source = .StrictBazel)
+    -> ci.chain.cache.CacheLookupRecord {
+    ci.chain.cache.CacheLookupRecord {
+        tenant: "A", repo: "repo", line: "main", epoch: 1, oid: "c$n", decision_id: "d$n", source,
+        obligation: "unit", target: "lib", key_class: "ac", input_fingerprint: "input", expected_reuse: true,
+        actual_outcome: outcome, witness_digest: "w$n",
+    }
+}
+
+priv fn test_scope() -> ci.chain.cache.Scope {
+    ci.chain.cache.Scope { obligation_scope: "lib", toolset_scope: "t", model_scope: "m", trust_scope: "shared" }
+}
+
+priv fn report(mut ledger: ci.chain.cache.Ledger, n: u64) -> Option<ci.chain.cache.Demand> fails { ci.chain.cache.Invalid } {
+    let index = ci.chain.cache.record(mut ledger, row(n, .Hit), test_scope(), .Some(n))?
+    let signal = ci.chain.cache.Signal {
+        severity: .NonCatastrophic, kind: .RecurringBenignHit, source: .StrictBazel, decision_id: "d$n", epoch: 1,
+        oid: "c$n", target: "lib", cause_fingerprint: "stamp", detail: "version",
+    }
+    ci.chain.cache.triage(mut ledger, index, .Efficiency(move signal))?
+}
+
+test "cache control health counts only strict hits memo hits and misses and uses an open lower bound" {
+    let ledger = ci.chain.cache.empty("A", "repo", "main", 1)?
+    let metas = track(sample(), [], day0)?
+    assert health(ledger, [], [], day0).bazel_hit_rate_bps.is_none()
+    assert report(mut ledger, 1)? is .Some(.ProposeCacheFix { .. })
+    assert report(mut ledger, 2)? is .Some(.JudgeBenignRecurrence { .. })
+    for n in 3..16 { let _ = ci.chain.cache.record(mut ledger, row(n, .Hit), test_scope(), .Some(n))? }
+    let memo = ci.chain.cache.decode_lookup(std.json.encode(row(16, .MemoHit)))?
+    let _ = ci.chain.cache.record(mut ledger, memo, test_scope(), .Some(16))?
+    let _ = ci.chain.cache.record(mut ledger, memo, test_scope(), .Some(16))?
+    let _ = ci.chain.cache.record(mut ledger, row(17, .Miss), test_scope(), .Some(17))?
+    let _ = ci.chain.cache.record(mut ledger, row(18, .Bypass), test_scope(), .Some(18))?
+    let _ = ci.chain.cache.record(mut ledger, row(19, .Miss, .Classifier), test_scope(), .Some(19))?
+    let now = day0 + 5000
+    let signals: Vec<SignalTime> = [
+        SignalTime { at: now, severity: .Catastrophic, disposition: .None },
+        SignalTime { at: now - ci.factory.time.day_ms, severity: .Catastrophic, disposition: .None },
+        SignalTime { at: now - 1, severity: .NonCatastrophic, disposition: .Some("agent_fix_applied") },
+        SignalTime { at: now + 1, severity: .Catastrophic, disposition: .Some("agent_fix_applied") },
+    ]
+    let summary = health(ledger, metas, signals, now)
+    assert std.json.encode(summary) ==
+        r#"{"bazelHitRateBps":9411,"catastrophic24h":1,"agentFixes24h":1,"activeSilences":2,"pendingInvestigations":2}"#
+}
+
+test "cache control folds revocations once and protects fresh work from stale case replies" {
+    let ledger = ci.chain.cache.empty("A", "repo", "main", 1)?
+    let .Some(.ProposeCacheFix(first)) = report(mut ledger, 1)? else { fail Error.InvalidTime }
+    let .Some(.JudgeBenignRecurrence(judge)) = report(mut ledger, 2)? else { fail Error.InvalidTime }
+    let verdict = ci.chain.cache.Judgment.Inherent { rationale: "stamp", model_digest: "m" }
+    let _ = ci.chain.cache.judge(mut ledger, judge, verdict)?
+    let rules = ci.chain.cache.active_silences(ledger)
+    assert rules.len() == 1 && ci.chain.cache.pending_investigations(ledger) == 1
+    let metas = track(rules, [], day0)?
+    let ended = expire(metas, day0 + silence_ttl_ms)
+    assert apply_revocations(mut ledger, ended.events) == 1
+    assert apply_revocations(mut ledger, ended.events) == 0
+    assert ci.chain.cache.active_silences(ledger).is_empty() && ci.chain.cache.case_count(ledger) == 0
+    let restored = std.json.decode<ci.chain.cache.Ledger>(std.json.encode(ledger))?
+    let .Some(.ProposeCacheFix(fresh)) = report(mut restored, 3)? else { fail Error.InvalidTime }
+    assert first.revision != fresh.revision
+    let proof = ci.chain.cache.FixEvidence { structural_equivalence: true, perturbed_inputs: true, cold_parity: true,
+        reuse_before_ppm: 0, reuse_after_ppm: 1000000 }
+    assert (try ci.chain.cache.evaluate_fix(mut restored, first, "stale", proof)) is .Err(.Stale)
+    assert ci.chain.cache.evaluate_fix(mut restored, fresh, "fresh", proof)?
+    assert ci.chain.cache.pending_investigations(restored) == 0
+}
+
+test "cache control retains older ledgers and keeps the open fix distinct from a judgment" {
+    let ledger = ci.chain.cache.empty("A", "repo", "main", 1)?
+    let .Some(.ProposeCacheFix(ticket)) = report(mut ledger, 1)? else { fail Error.InvalidTime }
+    let previous = std.json.encode(ledger).replace(",\"fix_resolved\":false", "")
+        .replace(",\"judged\":false", "").replace(",\"revision_floor\":0", "")
+    let restored = std.json.decode<ci.chain.cache.Ledger>(previous)?
+    assert ci.chain.cache.pending_investigations(restored) == 1
+    let proof = ci.chain.cache.FixEvidence { structural_equivalence: true, perturbed_inputs: true, cold_parity: false,
+        reuse_before_ppm: 0, reuse_after_ppm: 1000000 }
+    assert !ci.chain.cache.evaluate_fix(mut restored, ticket, "rejected", proof)?
+    assert ci.chain.cache.pending_investigations(restored) == 0
+    let .Some(.JudgeBenignRecurrence(judge)) = report(mut restored, 2)? else { fail Error.InvalidTime }
+    assert ci.chain.cache.pending_investigations(restored) == 1
+    assert ci.chain.cache.judge(mut restored, judge, .Uncertain)?.is_none()
+    assert ci.chain.cache.pending_investigations(restored) == 0
+    assert report(mut restored, 3)? is .Some(.JudgeBenignRecurrence { .. })
+    // A repeat investigation retaining a non-null verdict does not count
+    // as a fresh unanswered recurrence in CacheControl.health.
+    assert ci.chain.cache.pending_investigations(restored) == 0
+}
+
+test "cache control refuses unrepresentable times and counters without partial updates" {
+    assert (try track(sample(), [], ci.factory.time.maximum_ms)) is .Err(.InvalidTime)
+    let metas = track(sample(), [], day0)?
+    metas[0].suppressed = 9007199254740991
+    assert (try note_suppressed(metas, metas[0].id, day0)) is .Err(.Overflow)
+    assert (try note_suppressed(metas, metas[1].id, std.i64.MAX)) is .Err(.InvalidTime)
+    assert metas[0].suppressed == 9007199254740991 && metas[1].suppressed == 0
+    let ledger = ci.chain.cache.empty("A", "repo", "main", 1)?
+    let signals: Vec<SignalTime> = [SignalTime { at: std.i64.MIN, severity: .Catastrophic, disposition: .None }]
+    assert health(ledger, [], signals, std.i64.MIN).catastrophic24h == 1
+}

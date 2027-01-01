@@ -1,0 +1,147 @@
+namespace ci.factory.cache_control;
+
+pub const silence_ttl_ms: i64 = 30 * ci.factory.time.day_ms
+
+@derive(Copy, Eq)
+pub enum Error { InvalidTime, Overflow }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Active, InvalidatedScopeChange, Expired, UnsilencedManual }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SilenceMeta {
+    pub id: str,
+    pub silenced_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: Option<i64>,
+    pub suppressed: u64,
+    pub status: Status,
+}
+
+/// Supply ci.chain.cache.active_silences(ledger). A dropped rule changes an
+/// active record only. An ended record is historical and never reactivated.
+pub fn track(rules: Vec<ci.chain.cache.CacheSilenceRule>, metas: Vec<SilenceMeta>, now: i64)
+    -> Vec<SilenceMeta> fails { Error } {
+    let live = Set.new<str>()
+    let known = Set.new<str>()
+    for rule in rules { let _ = live.insert(rule.id.clone()) }
+    let next = metas.clone()
+    for meta in mut next {
+        let _ = known.insert(meta.id.clone())
+        if meta.status == .Active && !live.contains(meta.id) { meta.status = .InvalidatedScopeChange }
+    }
+    for rule in rules {
+        if known.contains(rule.id) { continue }
+        if now < -ci.factory.time.maximum_ms || now > ci.factory.time.maximum_ms - silence_ttl_ms {
+            fail Error.InvalidTime
+        }
+        next.push(SilenceMeta { id: rule.id.clone(), silenced_at: now, last_seen_at: now,
+            expires_at: .Some(now + silence_ttl_ms), suppressed: 0, status: .Active })
+    }
+    move next
+}
+
+pub fn note_suppressed(metas: Vec<SilenceMeta>, id: str, now: i64) -> Vec<SilenceMeta> fails { Error } {
+    let next = metas.clone()
+    for meta in mut next {
+        if meta.id != id { continue }
+        if now < -ci.factory.time.maximum_ms || now > ci.factory.time.maximum_ms { fail Error.InvalidTime }
+        if meta.suppressed >= 9007199254740991 { fail Error.Overflow }
+        meta.last_seen_at = now
+        meta.suppressed += 1
+    }
+    move next
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum EventTag { CacheSilenceRevoked }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Revocation {
+    pub tag: EventTag,
+    pub silence_id: str,
+    pub reason: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Ended {
+    pub metas: Vec<SilenceMeta>,
+    pub events: Vec<Revocation>,
+}
+
+priv fn end(metas: Vec<SilenceMeta>, ids: Set<str>, status: Status, reason: str) -> Ended {
+    let next = metas.clone()
+    let events: Vec<Revocation> = []
+    for meta in mut next {
+        if meta.status != .Active || !ids.contains(meta.id) { continue }
+        meta.status = status
+        events.push(Revocation { tag: .CacheSilenceRevoked, silence_id: meta.id.clone(), reason: reason.clone() })
+    }
+    Ended { metas: move next, events: move events }
+}
+
+pub fn expire(metas: Vec<SilenceMeta>, now: i64) -> Ended {
+    let expired = Set.new<str>()
+    for meta in metas {
+        if meta.expires_at is .Some(at) && at <= now { let _ = expired.insert(meta.id.clone()) }
+    }
+    end(metas, expired, .Expired, "expired")
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OverrideSignal { pub target: str, pub cause_fingerprint: str }
+
+/// Catastrophic triage always proceeds independently. Only duplicate
+/// investigations may be silenced. Revoke every matching cause and target.
+pub fn override(rules: Vec<ci.chain.cache.CacheSilenceRule>, metas: Vec<SilenceMeta>, signal: OverrideSignal) -> Ended {
+    let ids = Set.new<str>()
+    for rule in rules {
+        if rule.cause_fingerprint == signal.cause_fingerprint &&
+            ci.chain.classifier.matches_glob(rule.target_pattern, signal.target) {
+            let _ = ids.insert(rule.id.clone())
+        }
+    }
+    end(metas, ids, .InvalidatedScopeChange, "catastrophic_override")
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct UnsilenceRequest { pub silence_id: str, pub reason: str }
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Refusal { Denied, Missing }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Unsilenced {
+    pub ok: bool,
+    @std.Json(omit_empty) pub ended: Option<Ended> = .None,
+    @std.Json(omit_empty) pub code: Option<Refusal> = .None,
+}
+
+/// Grants come from the authenticated caller. Check manage before looking
+/// up the id so a denied caller learns nothing about active silences.
+pub fn unsilence(grants: Vec<str>, metas: Vec<SilenceMeta>, request: UnsilenceRequest) -> Unsilenced {
+    if !grants.contains("manage") { return Unsilenced { ok: false, code: .Some(.Denied) } }
+    let ids = Set.new<str>()
+    let _ = ids.insert(request.silence_id.clone())
+    let ended = end(metas, ids, .UnsilencedManual, request.reason)
+    if ended.events.is_empty() { return Unsilenced { ok: false, code: .Some(.Missing) } }
+    Unsilenced { ok: true, ended: .Some(move ended) }
+}
+
+/// Fold emitted events into Layer 1. Persist the updated ledger together
+/// with Ended.metas. A repeated delivery leaves the ledger unchanged.
+pub fn apply_revocations(mut ledger: ci.chain.cache.Ledger, events: Vec<Revocation>) -> u64 {
+    let applied = 0u64
+    for event in events {
+        if ci.chain.cache.silence_revoked(mut ledger, event.silence_id) { applied += 1 }
+    }
+    applied
+}

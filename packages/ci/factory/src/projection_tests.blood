@@ -1,0 +1,173 @@
+namespace ci.factory.projection;
+
+priv fn example_eligibility() -> ci.factory.Eligibility {
+    ci.factory.Eligibility { omit: true, reason: .Eligible, confidence_bps: 9900, effective_bps: 9950,
+        threshold_ppm: 5000, support: 300, support_required: 268, message: "Prioritizing all checks" }
+}
+
+priv fn example_decision() -> DecisionFacts {
+    let decision = CoreDecision { id: "d", step_id: "s", epoch: 2, generation: "generation",
+        scores: [Record {}, Record {}], abstain: .None, missing: [] }
+    DecisionFacts { decision, at: 0, eligibility: example_eligibility(), selected: 1,
+        blocked: false, held: false, history: false }
+}
+
+priv fn example_group() -> ci.factory.schedule.GroupRecord {
+    ci.factory.schedule.GroupRecord { id: "g_1", review_key: "review", tip: "d41a6bf10c", members: [
+        ci.factory.schedule.GroupMember { pr: 41, source: "s1", oid: "b1" },
+        ci.factory.schedule.GroupMember { pr: 44, source: "s4", oid: "d41a6bf10c" },
+    ], at: 1798588800000, depth: 8, upper_risk_ppm: 600, saved_ms: 180000,
+        reason: "Independent leaf packages", model: "approved-model" }
+}
+
+priv fn example_pace() -> PaceInput {
+    let mode = ci.factory.schedule.Mode { state: ci.factory.schedule.ModeState { active: true, since: .Some(0) },
+        pace: .Active, reason: "Active · 8 ready", max_width: 4 }
+    let usage = ci.factory.budget.Usage { day: "2026-12-30", used_ms: 300, reserved_ms: 500,
+        limit_ms: .Some(3600000), overage_ms: 0 }
+    PaceInput { mode, eligibility: example_eligibility(), usage, budget_minutes: .Some(60), ready: 8,
+        model: .Some("generation"), next_audit: .Some(1798588800000) }
+}
+
+test "proof counts retain every status and ignore unrelated Layer 1 fields" {
+    let source = r#"{"id":"proof","subject":{"oid":"c0","epoch":9,"plan":"plan","tree":"t0"},"rows":[{"status":"passed_fresh","unit":"a"},{"status":"reused"},{"status":"failed"},{"status":"skipped"},{"status":"cancelled"}],"receipt":"private"}"#
+    let proof = std.json.decode<CoreProof>(source)?
+    let view = proof_view(proof, -1, true)?
+    assert std.json.encode(view) ==
+        r#"{"id":"proof","oid":"c0","epoch":9,"plan":"plan","verifiedAt":"1969-12-31T23:59:59.999Z","cold":true,"counts":{"required":5,"passedFresh":1,"reused":1,"failed":1,"incomplete":2}}"#
+    assert counts_of([Row { status: "future" }]).incomplete == 1
+    assert counts_of([]).required == 0
+    assert (try proof_view(proof, ci.factory.time.maximum_ms + 1, false)).is_err()
+}
+
+test "UNRUN takes precedence, retains two model identities and never invents counts" {
+    let facts = example_decision()
+    facts.blocked = true
+    facts.decision.missing = ["cargo"]
+    facts.unrun = .Some(ci.factory.schedule.UnrunView { group: example_group(), pr: 41 })
+    let decision = decision_view(facts)?
+    assert decision is .UnrunUltra { group, model, why, .. } &&
+        why == "UNRUN · Ultra-Fast Mode · group tip d41a6bf1" && model == "generation" && group.model == "approved-model"
+    let group = group_view(example_group())?
+    assert std.json.encode(group) ==
+        r#"{"id":"g_1","tip":"d41a6bf10c","at":"2026-12-30T00:00:00.000Z","width":2,"depth":8,"upperRiskPpm":600,"review":"allow","reason":"Independent leaf packages","estimatedMs":180000,"model":"approved-model"}"#
+    let encoded = std.json.encode(decision)
+    assert !encoded.contains("counts") && !encoded.contains("selected") && !encoded.contains("reviewKey")
+    assert std.json.decode<Decision>(encoded)? == decision
+    let invalid = example_group()
+    invalid.at = std.u64.MAX
+    assert (try group_view(invalid)).is_err()
+}
+
+test "abstentions, holds, history, and early work keep their distinct wire shapes" {
+    let facts = example_decision()
+    let early = decision_view(facts)?
+    let wire = r#"{"id":"d","stepId":"s","epoch":2,"at":"1970-01-01T00:00:00.000Z","kind":"early_dispatched","selected":1,"total":2,"model":"generation","why":"1/2 selected · 1 not run early"}"#
+    assert std.json.decode<Decision>(wire)? == early
+    for count in [-1i64, 0, 2, 5] {
+        facts.selected = count
+        assert decision_view(facts)? is .FullOnly { reason: .Ordinary, .. }
+    }
+    facts.history = true
+    assert decision_view(facts)? is .FullOnly { reason: .History, .. }
+    facts.held = true
+    assert decision_view(facts)? is .FullOnly { reason: .Held, .. }
+    let reasons: Vec<(str, FullReason)> = [("protected_change", .Protected), ("drift", .DriftFailOpen),
+        ("stale", .Unavailable), ("low_support", .CalibrationLearning), ("something_new", .Unavailable)]
+    for pair in reasons {
+        facts.decision.abstain = .Some(pair.0.clone())
+        assert decision_view(facts)? is .FullOnly { reason, why, .. } && reason == pair.1 && why == pair.0
+    }
+    facts.decision.abstain = .Some("missing_diff")
+    assert decision_view(facts)? is .Abstained { reason: .MissingDiff, model: .None, .. }
+    facts.decision.abstain = .Some("malformed_signals")
+    assert decision_view(facts)? is .Abstained { reason: .CorruptModel, model: .None, .. }
+    facts.decision.missing = ["cargo"]
+    assert decision_view(facts)? is .Abstained { reason: .UnknownObligations, .. }
+    facts.blocked = true
+    assert decision_view(facts)? is .Abstained { reason: .Blocked, .. }
+}
+
+test "each eligibility reason maps to its wire reason before the all-early fallback" {
+    let facts = example_decision()
+    facts.eligibility.omit = false
+    facts.selected = 0
+    let cases: Vec<(ci.factory.EligibilityReason, FullReason)> = [
+        (.Eligible, .Ordinary), (.FullByPreference, .Ordinary), (.Release, .Ordinary),
+        (.KillSwitch, .Unavailable), (.InvalidModel, .Unavailable), (.StaleModel, .Unavailable),
+        (.ActiveIncident, .Unavailable), (.Drift, .DriftFailOpen), (.UncertifiedStratum, .Unavailable),
+        (.CalibrationLearning, .CalibrationLearning),
+    ]
+    for item in cases {
+        facts.eligibility.reason = item.0
+        assert decision_view(facts)? is .FullOnly { reason, why, .. } &&
+            reason == item.1 && why == facts.eligibility.message
+    }
+}
+
+test "provider and pace show nullable observations and distinguish requested from effective confidence" {
+    let settlement = ci.factory.settlement.local_settlement()
+    assert std.json.encode(provider_view(settlement, .None)?) ==
+        r#"{"state":"local","actual":null,"target":null,"observedAt":null,"reason":null}"#
+    assert provider_view(settlement, .Some(0))?.observed_at == .Some("1970-01-01T00:00:00.000Z")
+    let input = example_pace()
+    assert std.json.encode(pace_view(input)?) ==
+        r#"{"state":"active","reason":"Active · 8 ready","usedMs":300,"reservedMs":500,"budgetMinutes":60,"ready":8,"confidenceBps":9900,"effectiveBps":9950,"support":300,"supportRequired":268,"model":"generation","nextAudit":"2026-12-30T00:00:00.000Z"}"#
+    input.next_audit = .None
+    assert pace_view(input)?.next_audit.is_none()
+    input.next_audit = .Some(-ci.factory.time.maximum_ms - 1)
+    assert (try pace_view(input)).is_err()
+}
+
+priv fn example_status() -> StatusFacts fails { ci.factory.time.RangeError } {
+    let health = ci.factory.cache_control.CacheHealth { bazel_hit_rate_bps: .Some(9411), catastrophic24h: 1,
+        agent_fixes24h: 1, active_silences: 2, pending_investigations: 2 }
+    StatusFacts { rev: 7, seq: 3, scopes: [.Read], detached: false, offline: false,
+        sync: Sync { done: 1, total: .Some(1), boundary: .None, gap: 0 }, safe_proof: .None,
+        github: provider_view(ci.factory.settlement.local_settlement(), .None)?, lock_since: .None,
+        pace: pace_view(example_pace())?, cache_health: health, blockers: [], updated_at: 0 }
+}
+
+test "line phase precedence and safe head identity are independent" {
+    let record = r#"{"repo":"repo","line":"main","epoch":2,"spine":[{"oid":"c0","seq":3}],"held":[],"incident":null,"headLock":null,"safeHead":{"oid":"c0","tree":"t0"},"unsafeHead":"c1","private":"discard"}"#
+    let state = std.json.decode<CoreState>(record)?
+    let facts = example_status()?
+    let live = status_view(state, facts)?
+    assert live.phase == .Live && live.unsafe_head == .Some("c1") && live.safe_head.is_none()
+    assert std.json.decode<Status>(std.json.encode(live))? == live
+    assert !std.json.encode(live).contains("private")
+    facts.blockers = [Issue { code: "runner", message: "macOS needed", remedy: "Add a runner" }]
+    assert status_view(state, facts)?.phase == .Blocked
+    let proof = CoreProof { id: "p", subject: Subject { oid: "c0", epoch: 2, plan: "plan" }, rows: [] }
+    facts.safe_proof = .Some(proof_view(proof, 0, false)?)
+    assert status_view(state, facts)?.phase == .Live && status_view(state, facts)?.safe_head == facts.safe_proof
+    state.safe_head = .Some(Anchor { oid: "c1" })
+    assert status_view(state, facts)?.phase == .Live && status_view(state, facts)?.safe_head.is_none()
+    facts.safe_proof = .None
+    facts.sync.total = .None
+    assert status_view(state, facts)?.phase == .Blocked
+    facts.sync.total = .Some(2)
+    assert status_view(state, facts)?.phase == .Syncing
+    state.spine = []
+    assert status_view(state, facts)?.phase == .Empty
+    state.incident = .Some(Record {})
+    assert status_view(state, facts)?.phase == .Repairing
+    facts.offline = true
+    assert status_view(state, facts)?.phase == .Offline
+    facts.detached = true
+    assert status_view(state, facts)?.phase == .Detached
+}
+
+test "a lock is visible only with its own timestamp and counts held commits" {
+    let state = CoreState { repo: "repo", line: "main", epoch: 2, spine: [], unsafe_head: .None,
+        safe_head: .None, head_lock: .Some(HeadLock { incident: "r7" }), incident: .None, held: [Record {}] }
+    let facts = example_status()?
+    let locked = status_view(state, facts)?
+    assert locked.phase == .Repairing && locked.lock.is_none()
+    facts.lock_since = .Some(0)
+    assert std.json.encode(status_view(state, facts)?.lock) == r#"{"repair":"r7","held":1,"since":"1970-01-01T00:00:00.000Z"}"#
+    facts.lock_since = .Some(ci.factory.time.maximum_ms + 1)
+    assert (try status_view(state, facts)).is_err()
+    state.head_lock = .None
+    assert status_view(state, facts)?.lock.is_none()
+}
