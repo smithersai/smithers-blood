@@ -1,0 +1,231 @@
+namespace ci.adapters.build;
+
+// Freeze a real observation through the public derive/resume protocol.
+// The checkout under test is materialized separately, after the plan.
+priv fn git_line() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    ci.chain.core.initial_state(ci.chain.core.LineInit {
+        tenant: "tenant", repo: "example", line: "line",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Inspect, .Analyze, .Measure, .Proof, .Probe] }],
+    })?
+}
+
+priv fn planned_commit(state: ci.chain.core.State, repo: ci.adapters.git.Repository, oid: str) -> ci.chain.core.State
+    needs { std.sys.Fs, std.sys.Process }
+    fails { ci.adapters.git.Error, ci.adapters.observation.Error, std.sys.IoError, ci.chain.EncodingError, Error } {
+    let info = ci.adapters.git.commit_info(repo, oid)?
+    let files = ci.adapters.observation.read_tree(repo, info.tree)?
+    let inspection = ci.adapters.observation.strict_inspection_of(files, "linux-x64")?
+    let commit = ci.chain.classifier.Commit {
+        oid: oid.clone(), tree: info.tree.clone(), parents: info.parents.clone(), order: state.spine.len(), diff: .None,
+    }
+    let step = ci.chain.derive.derive(state, commit)?
+    for _ in 0..2 {
+        let .Need { key, demand, resume: frame } = step else { fail Error.Demand }
+        let answer = match demand {
+            .Inspect { tree, .. } => reply(key, tree, "host", inspection)?,
+            .Analyze { graph, .. } => reply(key, graph, "host", ci.chain.classifier.Analysis {
+                diff_known: false, changed_files: [], units: [], assumptions: [],
+            })?,
+            _ => fail Error.Demand,
+        }
+        step = ci.chain.derive.resume(state, frame, answer)?
+    }
+    let .Done { state: accepted, .. } = move step else { fail Error.Lost }
+    move accepted
+}
+
+priv fn cold_evidence(id: str) -> ExecutionEvidence {
+    let run = example_run()
+    let label = "//:$id"
+    run.patterns = [label.clone()]
+    run.targets[0].label = label.clone()
+    run.lookups[0].label = move label
+    move run
+}
+
+test "a detached Linux workflow supplies its own unit inputs to the verifier" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "measure-rich", |dir| {
+            let (source, root, _, _) = ci.adapters.git.probe_fixture(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            let state = planned_commit(git_line()?, repo, root)?
+            let pending = ci.chain.heads.schedule(state)?
+            let request = pending.requests[0]
+            let unit = state.spine[0].units[0]
+            let run = cold_evidence(unit.id)
+            assert run.targets[0].inputs != unit.inputs
+            let view = "$dir/run"
+            ci.adapters.git.materialize(repo, root, view)?
+            let actual = observe_checkout_on(repo, view, root, "linux-x64")?
+            assert actual.count() == 1 && actual.input(unit.id) == .Some(unit.inputs.clone())
+            let preflight = checkout_graph(pending.state, request.key, request.demand, actual)?
+            assert ci.chain.graph.graph_digest(preflight)? == state.spine[0].subject.graph
+            let answer = measure_checkout(pending.state, request.key, request.demand, "host", run, actual)?
+            let proof = ci.chain.proof.decode_proof(std.json.encode(answer.answer.payload))?
+            assert proof.rows[0].inputs == unit.inputs && proof.rows[0].inputs != run.targets[0].inputs
+            assert answer.records.len() == 1 && answer.records[0].oid == root
+            let accepted = ci.chain.derive.reduce(pending.state, .Observed { reply: answer.answer.clone() })?
+            assert accepted.state.safe_head is .Some(safe) && safe.oid == root
+            let replayed: Option<Measurement> = try measure_checkout(accepted.state, request.key, request.demand, "host", run, actual)
+            assert replayed.is_none()
+            ci.adapters.git.cleanup(repo)?
+        })?
+    }
+}
+
+test "an engine input that happens to equal a planned digest cannot stand in for a missing observation" {
+    let state = line_state()?
+    let run = example_run()
+    state.spine[0].units[0].inputs = run.targets[0].inputs.clone()
+    let demand = measurement_demand(state, true)?
+    let delivered: Option<Measurement> = try measurement(state, "key", demand, "host", run)
+    assert delivered.is_none()
+}
+
+priv fn rejected(state: ci.chain.core.State, request: ci.chain.core.Requested, run: ExecutionEvidence,
+    checkout: Observation) -> bool {
+    let issued: Option<Measurement> = try measure_checkout(state, request.key, request.demand, "host", run, checkout)
+    issued.is_none()
+}
+
+test "platform and environment are independent of the graph digest and the engine cannot fill a missing unit" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "platform", |dir| {
+            let (source, root, _, _) = ci.adapters.git.probe_fixture(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            let pending = ci.chain.heads.schedule(planned_commit(git_line()?, repo, root)?)?
+            let request = pending.requests[0]
+            let entry = pending.state.spine[0]
+            let unit = entry.units[0]
+            let run = cold_evidence(unit.id)
+            run.targets[0].inputs = unit.inputs.clone()
+            run.lookups[0].input_fingerprint = unit.inputs.clone()
+            let view = "$dir/run"
+            ci.adapters.git.materialize(repo, root, view)?
+            let same = observe_checkout_on(repo, view, root, "linux-arm64")?
+            let rebuilt = ci.chain.graph.make_graph(same.inspection, entry.obligations, entry.subject.rules)?
+            assert ci.chain.graph.graph_digest(rebuilt)? == entry.subject.graph
+            assert same.inspection.platform != entry.subject.platform
+            assert rejected(pending.state, request, run, same)
+            let local: Option<Observation> = try observe_checkout(repo, view, root)
+            let foreign = observe_checkout_on(repo, view, root, "darwin-arm64")?
+            assert local.is_none() && foreign.count() == 0
+            assert rejected(pending.state, request, run, foreign)
+            let unknown: Option<Observation> = try observe_checkout_on(repo, view, root, "")
+            assert unknown.is_none()
+            let actual = observe_checkout_on(repo, view, root, "linux-x64")?
+            assert !rejected(pending.state, request, run, actual)
+            for i in 0..3 {
+                let changed = actual.clone()
+                if i == 0 { changed.inspection.env = "other" }
+                else if i == 1 { changed.inspection.units.clear() }
+                else { changed.inspection.units[0].inputs = "other" }
+                assert rejected(pending.state, request, run, changed)
+            }
+            let alias = run.clone()
+            alias.targets[0].label = "//other:${unit.id}"
+            alias.lookups[0].label = alias.targets[0].label.clone()
+            assert valid_evidence(alias) && rejected(pending.state, request, alias, actual)
+            let wrong = request.clone()
+            wrong.key = "stale"
+            assert rejected(pending.state, wrong, run, actual)
+            let .Measure { subject, .. } = request.demand else { fail Error.Demand }
+            wrong.key = request.key.clone()
+            wrong.demand = .Measure { subject: subject.clone(), fresh: false, units: [] }
+            assert rejected(pending.state, wrong, run, actual)
+            let cold = ci.chain.heads.measure(pending.state, entry, true, "recheck")?
+            run.cold = false
+            assert rejected(cold.state, cold.requests[0], run, actual)
+            ci.adapters.git.cleanup(repo)?
+        })?
+    }
+}
+
+test "an in-flight older checkout runs its frozen graph and cannot promote a later arrival" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "older", |dir| {
+            let (source, root, candidate, tip) = ci.adapters.git.probe_fixture(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            let pending = ci.chain.heads.schedule(planned_commit(git_line()?, repo, root)?)?
+            let request = pending.requests[0]
+            let state = planned_commit(planned_commit(pending.state, repo, candidate)?, repo, tip)?
+            let run = cold_evidence(state.spine[0].units[0].id)
+            ci.adapters.git.materialize(repo, root, "$dir/first")?
+            ci.adapters.git.materialize(repo, tip, "$dir/last")?
+            let checkout = observe_checkout_on(repo, "$dir/first", root, "linux-x64")?
+            let other = observe_checkout_on(repo, "$dir/last", tip, "linux-x64")?
+            assert rejected(state, request, run, other)
+            let graph = checkout_graph(state, request.key, request.demand, checkout)?
+            assert graph.declarations[0].1.contains("inspect-start")
+            assert state.graph is .Some(current) && current.declarations[0].1.contains("inspect-later")
+            let answer = measure_checkout(state, request.key, request.demand, "host", run, checkout)?
+            let next = ci.chain.derive.reduce(state, .Observed { reply: answer.answer.clone() })?
+            assert next.state.safe_head is .Some(safe) && safe.oid == root
+            assert next.state.verifying is .Some(waiting) && waiting.oid == tip
+            assert rejected(next.state, request, run, checkout)
+            ci.adapters.git.cleanup(repo)?
+        })?
+    }
+}
+
+test "the public proof projection cannot infer an observation from an engine value or a foreign target" {
+    let state = line_state()?
+    let run = example_run()
+    state.spine[0].units[0].inputs = run.targets[0].inputs.clone()
+    let context = ProofContext {
+        subject: ci.chain.heads.subject_at(state, state.spine[0]), units: state.spine[0].units.clone(),
+        required: ["required"], issuer: "host", issued_seq: state.seq, fresh: true,
+        observed: Map.new<str, str>(), proofs: [],
+    }
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    let missing: Option<ci.chain.proof.Proof> = try proof_of(run, context)
+    if missing is .Some(proof) { assert !ci.chain.proof.complete(proof, current)? }
+    context.observed.insert("u", run.targets[0].inputs.clone())
+    assert ci.chain.proof.complete(proof_of(run, context)?, current)?
+    run.targets[0].label = "//foreign:u"
+    run.lookups[0].label = "//foreign:u"
+    assert valid_evidence(run)
+    let wrong: Option<ci.chain.proof.Proof> = try proof_of(run, context)
+    if wrong is .Some(proof) { assert !ci.chain.proof.complete(proof, current)? }
+}
+
+test "dispatch rejects a live lock or a cold repair changed to an ordinary measurement" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "checkout-repair", |dir| {
+            let (source, root, _, _) = ci.adapters.git.probe_fixture(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            let state = planned_commit(git_line()?, repo, root)?
+            let entry = state.spine[0]
+            ci.adapters.git.materialize(repo, root, "$dir/run")?
+            let actual = observe_checkout_on(repo, "$dir/run", root, "linux-x64")?
+            let run = cold_evidence(entry.units[0].id)
+            let cold = ci.chain.heads.measure(state, entry, true, "repair")?
+            cold.state.incident = .Some(ci.chain.core.Incident {
+                id: "repair", trigger: .Guard, phase: .Probing, spine: [root.clone()], lo: 0, hi: 1,
+                fingerprint: .None, candidate: .None, probes: [ci.chain.core.Probe {
+                    index: 0, oid: root.clone(), role: .Cold, outcome: .Pass, fingerprint: .None,
+                }], awaiting: .None, captured: root.clone(), holding: true, blamed: [], withdrawn: [], blocked: [],
+                outcome: .None, intent: .None,
+            })
+            let request = cold.requests[0]
+            let _ = checkout_graph(cold.state, request.key, request.demand, actual)?
+            let ordinary = ci.chain.heads.schedule(state)?
+            let stale = ci.chain.core.Requested { key: request.key.clone(), demand: ordinary.requests[0].demand.clone() }
+            assert rejected(cold.state, stale, run, actual)
+            let downgraded: Option<ci.chain.graph.Graph> = try checkout_graph(cold.state, stale.key, stale.demand, actual)
+            assert downgraded.is_none()
+            let another = ci.chain.heads.measure(cold.state, entry, true, "another-repair")?
+            assert rejected(another.state, another.requests[0], run, actual)
+            ordinary.state.head_lock = .Some(ci.chain.core.Lock {
+                id: "lock", owner: "host", fence: 1, expected: root.clone(), epoch: 0, base_proof: .None,
+                generation: 1, lease: "lease", incident: "repair",
+            })
+            assert rejected(ordinary.state, ordinary.requests[0], run, actual)
+            ci.adapters.git.cleanup(repo)?
+        })?
+    }
+}

@@ -37,12 +37,30 @@ test "a cold observation needs every unique target and a matching verdict" {
 
 priv layer Files: ProbeEngine needs { std.sys.Fs } {
     fn cold_run(job: ColdProbe) -> Option<ExecutionEvidence> {
-        assert job.targets == ["//:u"] && job.graph.units.len() == 1 && !job.key.is_empty()
-        let files: Option<str> = try std.sys.Fs.read_text("${job.checkout}/start")
-        if files == .Some("regression\n") { return .Some(red_run()) }
-        if files == .Some("initial\n") && (try std.sys.Fs.exists("${job.checkout}/later")) is .Ok(true) {
-            return .Some(example_run())
-        }
+        assert job.graph.units.len() == 1 && !job.key.is_empty() && job.platform == "linux-x64"
+        let unit = job.graph.units[0]
+        assert job.targets == ["//:${unit.id}"]
+        let start: Option<str> = try std.sys.Fs.read_text("${job.checkout}/start")
+        let later = (try std.sys.Fs.exists("${job.checkout}/later")) is .Ok(true)
+        let contents: Option<str> = try std.sys.Fs.read_text("${job.checkout}/.github/workflows/ci.yml")
+        let .Some(workflow) = contents else { return .None }
+        // Independent fixture blobs from git hash-object on "initial\n",
+        // "regression\n" and "later\n". The experimental tree is staged
+        // on top of HEAD. Reading HEAD would use the wrong start blob.
+        let tree = Map.new<str, str>()
+        tree.insert(".github/workflows/ci.yml", workflow.trim().clone())
+        if later { tree.insert("later", "blob:e974158c2b867531a738941c09dbb50427e7dc6d") }
+        tree.insert("start", if start == .Some("initial\n") { "blob:e79c5e8f964493290a409888d5413a737e8e5dd5" }
+            else { "blob:0ee355cd97e667f9f9817dc576b1969eff7a98d8" })
+        let expected: Option<ci.chain.graph.Inspection> = try ci.adapters.observation.strict_inspection_of(tree, "linux-x64")
+        let .Some(observed) = expected else { return .None }
+        assert job.graph.declarations == observed.declarations
+        assert unit.inputs == observed.units[0].inputs
+        let run = if start == .Some("regression\n") { red_run() } else { example_run() }
+        run.patterns = job.targets.clone()
+        run.targets[0].label = job.targets[0].clone()
+        run.lookups[0].label = job.targets[0].clone()
+        if !run.ok || (start == .Some("initial\n") && later) { return .Some(move run) }
         .None
     }
 }
@@ -53,28 +71,14 @@ test "an admitted probe request reads only its own experimental tree and a subst
             let (source, root, candidate, tip) = ci.adapters.git.probe_fixture(dir)?
             let snapshot = ci.adapters.git.isolate("$dir/test.git", source, "line")?
             let repo = snapshot.repo
-            let state = line_state()?
-            state.issuers[0].capabilities.push(.Probe)
-            let template = state.spine[0].clone()
-            state.spine.clear()
-            for oid in [root.clone(), candidate.clone(), tip.clone()] {
-                let info = ci.adapters.git.commit_info(repo, oid)?
-                let entry = template.clone()
-                entry.order = state.spine.len()
-                entry.oid = oid.clone()
-                entry.subject.oid = oid.clone()
-                entry.parents = info.parents.clone()
-                entry.tree = info.tree.clone()
-                entry.subject.tree = info.tree.clone()
-                state.spine.push(move entry)
-            }
-            state.cursor = .Some(tip.clone())
-            state.unsafe_head = .Some(tip.clone())
-            let fingerprint = ci.chain.derive.failure_fingerprint(["u"])?
+            let state = git_line()?
+            for oid in [root.clone(), candidate.clone(), tip.clone()] { state = planned_commit(state, repo, oid)? }
+            assert state.spine[1].subject.graph != state.spine[2].subject.graph
+            let fingerprint = ci.chain.derive.failure_fingerprint([state.spine[1].units[0].id.clone()])?
             let step = ci.chain.reconcile.open(state, .Failure, .Some(root.clone()), tip, .Some(fingerprint))?
             for at in 0u64..2 {
                 let request = step.requests[0]
-                let reply = run_probe(step.state, request, "host", repo, "$dir/check-$at")?
+                let reply = run_probe_on(step.state, request, "host", repo, "$dir/check-$at", "linux-x64")?
                 step = ci.chain.reconcile.observe_probe(step.state, reply)?
             }
             let pending = step.requests[0].clone()
@@ -82,19 +86,23 @@ test "an admitted probe request reads only its own experimental tree and a subst
             assert counterfactual is .Some(plan) && plan.base == tip && plan.revert == [candidate.clone()]
             let forgery = pending.clone()
             forgery.demand = .Probe { bracket: bracket.clone(), oid: oid.clone(), predicate: predicate.clone() }
-            let refused: Option<ci.chain.core.Answer> = try run_probe(step.state, forgery, "host", repo, "$dir/wrong")
-            let denied: Option<ci.chain.core.Answer> = try run_probe(step.state, pending, "stranger", repo, "$dir/unknown")
+            let refused: Option<ci.chain.core.Answer> = try run_probe_on(step.state, forgery, "host", repo, "$dir/wrong", "linux-x64")
+            let denied: Option<ci.chain.core.Answer> = try run_probe_on(step.state, pending, "stranger", repo, "$dir/unknown", "linux-x64")
             assert refused.is_none() && denied.is_none()
             assert !std.sys.Fs.exists("$dir/wrong")? && !std.sys.Fs.exists("$dir/unknown")?
+            let other: Option<ci.chain.core.Answer> = try run_probe_on(step.state, pending, "host", repo, "$dir/other", "linux-arm64")
+            let local: Option<ci.chain.core.Answer> = try run_probe(step.state, pending, "host", repo, "$dir/local")
+            assert other.is_none() && local.is_none()
+            assert !std.sys.Fs.exists("$dir/other")? && !std.sys.Fs.exists("$dir/local")?
             let stale = step.state.clone()
             let .Some(graph) = stale.graph.clone() else { fail Error.Lost }
             graph.units[0].attrs = "stale"
             stale.graph = .Some(move graph)
-            let wrong: Option<ci.chain.core.Answer> = try run_probe(stale, pending, "host", repo, "$dir/stale")
+            let wrong: Option<ci.chain.core.Answer> = try run_probe_on(stale, pending, "host", repo, "$dir/stale", "linux-x64")
             assert wrong.is_none() && !std.sys.Fs.exists("$dir/stale")?
-            let infra = run_probe(step.state, pending, "host", repo, "$dir/check-0")?
+            let infra = run_probe_on(step.state, pending, "host", repo, "$dir/check-0", "linux-x64")?
             assert infra.value == probe_reply(pending.key, bracket, "host", .None)?.value
-            let reply = run_probe(step.state, pending, "host", repo, "$dir/control")?
+            let reply = run_probe_on(step.state, pending, "host", repo, "$dir/control", "linux-x64")?
             let decision = ci.chain.reconcile.observe_probe(step.state, reply)?
             assert decision.facts == ["blame:$candidate"]
             assert std.sys.Fs.read_text("$source/start")? == "regression\n" && std.sys.Fs.exists("$source/later")?

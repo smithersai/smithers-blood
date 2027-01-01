@@ -88,3 +88,5 @@ For a definitive refusal, record the reason with `reconcile.dispose_held(state, 
 ## Evaluate a campaign snapshot
 
 [`smithers-ci factory evaluate`](CAMPAIGN.md) compares one supplied set of 1,000 terminal receipts to a frozen 10,000-row roster, bound reports and 14 mandatory floors. Missing or inconsistent evidence returns no score. A complete snapshot reports separate totals for all pins and the sealed subset. The host authenticates the inputs and owns any release decision.
+
+Use [`reconcile.pending_reverification`](src/derive_v4_reconcile.blood) after a successful cold probe to reconstruct the authorized request from the captured commit, active epoch, ordered units and original incident ID. It rejects contradictory pending state. The [checkout adapter](../adapters/README.md) compares both the request identity and the full demand before dispatch and again on delivery. Holding a head lock or dropping the fresh-execution requirement prevents dispatch.

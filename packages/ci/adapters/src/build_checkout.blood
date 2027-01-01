@@ -1,45 +1,157 @@
 namespace ci.adapters.build;
 
-/// Snapshot the effective input digests in the same private checkout that
-/// will run the measurement. Never decode this authority from an engine reply.
+/// The inspection and its platform come from the same private checkout.
+/// A response from the build engine cannot construct this authority.
 pub struct Observation {
     priv oid: str,
     priv tree: str,
-    priv inputs: Map<str, str>,
+    priv inspection: ci.chain.graph.Inspection,
 }
 
 pub fn Observation.input(observation: Observation, unit: str) -> Option<str> {
-    observation.inputs.get_cloned_str(unit)
+    for row in observation.inspection.units {
+        if row.id == unit { return .Some(row.inputs.clone()) }
+    }
+    .None
 }
 
-pub fn Observation.count(observation: Observation) -> u64 { observation.inputs.len() }
+pub fn Observation.count(observation: Observation) -> u64 { observation.inspection.units.len() }
 
-/// The host owns the private checkout from observation through dispatch.
-/// A failed or dirty observation is an infrastructure error. It cannot be
-/// replaced with the plan's expected input values.
-pub fn observe_checkout(repo: ci.adapters.git.Repository, directory: str, oid: str) -> Observation
+priv fn valid_platform(platform: str) -> bool {
+    if platform == "local" { return true }
+    let fields = platform.split("-")
+    if fields.len() != 2 || fields[0].is_empty() || fields[1].is_empty() { return false }
+    for c in std.bytes.of_str(platform) {
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn inspect_tree(repo: ci.adapters.git.Repository, tree: str, platform: str) -> ci.chain.graph.Inspection
+    needs { std.sys.Fs, std.sys.Process }
+    fails { ci.adapters.git.Error, ci.adapters.observation.Error, std.sys.IoError } {
+    if !valid_platform(platform) { fail ci.adapters.observation.Error { message: "Expected an execution platform." } }
+    let files = ci.adapters.observation.read_tree(repo, tree)?
+    ci.adapters.observation.strict_inspection_of(files, platform)?
+}
+
+/// Select the trusted engine's platform exactly as the host did at derive
+/// time. Hold the detached worktree privately through engine dispatch.
+pub fn observe_checkout_on(repo: ci.adapters.git.Repository, directory: str, oid: str, platform: str) -> Observation
     needs { std.sys.Fs, std.sys.Process }
     fails { ci.adapters.git.Error, ci.adapters.observation.Error, std.sys.IoError } {
     let revision = ci.adapters.git.clean_checkout(repo, directory, oid)?
-    let files = ci.adapters.observation.read_tree(repo, revision.tree)?
-    let actual = ci.adapters.observation.strict_inspection_of(files, "observed")?
-    let inputs = Map.new<str, str>()
-    for unit in actual.units { inputs.insert(unit.id.clone(), unit.inputs.clone()) }
-    Observation { oid: revision.oid.clone(), tree: revision.tree.clone(), inputs: move inputs }
+    let inspection = inspect_tree(repo, revision.tree, platform)?
+    Observation { oid: revision.oid.clone(), tree: revision.tree.clone(), inspection: move inspection }
 }
 
-/// Tie the captured checkout to the frozen subject before converting the
-/// authenticated execution result. The runner must still authenticate its
-/// engine, enforce isolation, and record lookups before delivery.
+/// Compatibility for plans explicitly inspected as "local". OS-specific
+/// runners require observe_checkout_on with the trusted host platform.
+pub fn observe_checkout(repo: ci.adapters.git.Repository, directory: str, oid: str) -> Observation
+    needs { std.sys.Fs, std.sys.Process }
+    fails { ci.adapters.git.Error, ci.adapters.observation.Error, std.sys.IoError } {
+    let checkout = observe_checkout_on(repo, directory, oid, "local")?
+    for workflow in checkout.inspection.workflows {
+        if workflow.origin.machine != "local" && (workflow.condition != .No || workflow.condition_proof.value.is_none()) {
+            fail ci.adapters.observation.Error { message: "A workflow runner requires an explicit execution platform." }
+        }
+    }
+    move checkout
+}
+
+// The latest graph may belong to a later commit. Check its consistency
+// against the accepted tip, then rebuild the requested revision separately.
+priv fn checked_tip(state: ci.chain.core.State) -> u64 fails { Error, ci.chain.EncodingError } {
+    let .Some(oid) = state.cursor else { fail Error.Lost }
+    let index = ci.chain.commit.spine_index(state, oid)
+    if index < 0 { fail Error.Lost }
+    let tip = state.spine[index.to_u64()]
+    let .Some(graph) = state.graph else { fail Error.Lost }
+    if tip.subject.oid != oid || tip.tree != tip.subject.tree ||
+        ci.chain.graph.graph_digest(graph)? != tip.subject.graph { fail Error.Lost }
+    index.to_u64()
+}
+
+// Platform and environment live on the subject, outside graphDigest.
+// Recompute even when today's graph matches so missing observations can
+// never be replaced with a matching value from the engine or the plan.
+priv fn frozen_graph(entry: ci.chain.core.SpineEntry, tree: str, inspection: ci.chain.graph.Inspection)
+    -> ci.chain.graph.Graph fails { Error, ci.chain.EncodingError } {
+    let subject = entry.subject
+    if entry.oid != subject.oid || entry.tree != tree || subject.tree != tree ||
+        inspection.platform != subject.platform || inspection.env != subject.env { fail Error.Lost }
+    let graph = ci.chain.graph.make_graph(inspection, entry.obligations, subject.rules)?
+    if ci.chain.graph.graph_digest(graph)? != subject.graph { fail Error.Lost }
+    move graph
+}
+
+priv struct BoundCheckout {
+    index: u64,
+    graph: ci.chain.graph.Graph,
+    inputs: Map<str, str>,
+}
+
+priv fn runnable_graph(graph: ci.chain.graph.Graph) -> bool {
+    !graph.units.is_empty() && ci.chain.obligations.needs_of(graph.required).is_empty()
+}
+
+priv fn bind_checkout(state: ci.chain.core.State, key: str, demand: ci.chain.core.Demand, checkout: Observation)
+    -> BoundCheckout fails { Error, ci.chain.EncodingError } {
+    let .Measure { subject, units, .. } = demand else { fail Error.Demand }
+    let .Some(pending) = state.verifying else { fail Error.Lost }
+    if pending.oid != checkout.oid || pending.subject != subject || pending.key != key { fail Error.Lost }
+    if state.head_lock.is_some() { fail Error.Lost }
+    if state.incident.is_some() {
+        let .Some(required) = ci.chain.reconcile.pending_reverification(state)? else { fail Error.Lost }
+        if required.key != key || required.demand != demand { fail Error.Demand }
+    }
+    let _ = checked_tip(state)?
+    let index = ci.chain.commit.spine_index(state, checkout.oid)
+    if index < 0 { fail Error.Lost }
+    let entry = state.spine[index.to_u64()]
+    let current = ci.chain.heads.subject_at(state, entry)
+    if ci.chain.proof.subject_digest(current)? != subject { fail Error.Lost }
+    let graph = frozen_graph(entry, checkout.tree, checkout.inspection)?
+    if !runnable_graph(graph) { fail Error.Lost }
+    if units.is_empty() || units.len() != entry.units.len() { fail Error.Demand }
+    let actual = Map.new<str, str>()
+    for unit in graph.units { actual.insert(unit.id.clone(), unit.inputs.clone()) }
+    for i in 0..units.len() {
+        let planned = entry.units[i]
+        if units[i] != planned.id { fail Error.Demand }
+        let .Some(input) = actual.get_cloned_str(planned.id) else { fail Error.Lost }
+        if input.is_empty() || input != planned.inputs { fail Error.Lost }
+    }
+    BoundCheckout { index: index.to_u64(), graph: move graph, inputs: move actual }
+}
+
+/// Preflight the pending measurement before trusted dispatch. This is
+/// the graph of this checkout, even after subsequent arrivals on the line.
+pub fn checkout_graph(state: ci.chain.core.State, key: str, demand: ci.chain.core.Demand, checkout: Observation)
+    -> ci.chain.graph.Graph fails { Error, ci.chain.EncodingError } {
+    let bound = bind_checkout(state, key, demand, checkout)?
+    move bound.graph
+}
+
+// unit_of deliberately projects a label to its suffix for diagnostics.
+// Check the entire local label first or //other:unit could prove //:unit.
+priv fn matches_run(units: Vec<str>, evidence: ExecutionEvidence, fresh: bool) -> bool {
+    if evidence.patterns.len() != units.len() || evidence.targets.len() != units.len() ||
+        (fresh && !evidence.cold) { return false }
+    let labels = Set.new<str>()
+    for i in 0..units.len() {
+        let label = "//:${units[i]}"
+        if evidence.patterns[i] != label || !labels.insert(move label) { return false }
+    }
+    evidence.targets.all { target => labels.contains_str(target.label) }
+}
+
+/// Recheck the checkout against current state before issuing the answer.
+/// The host authenticates execution and records lookups before delivery.
 pub fn measure_checkout(state: ci.chain.core.State, key: str, demand: ci.chain.core.Demand, issuer: str,
     evidence: ExecutionEvidence, checkout: Observation) -> Measurement fails { Error, ci.chain.EncodingError } {
-    let .Measure { subject, .. } = demand else { fail Error.Demand }
-    for entry in state.spine {
-        if entry.oid != checkout.oid || entry.tree != checkout.tree { continue }
-        let current = ci.chain.heads.subject_at(state, entry)
-        if current.oid != checkout.oid || current.tree != checkout.tree ||
-            ci.chain.proof.subject_digest(current)? != subject { fail Error.Lost }
-        return measure_observed(state, key, demand, issuer, evidence, checkout.inputs)?
-    }
-    fail Error.Lost
+    let .Measure { subject, fresh, units } = demand else { fail Error.Demand }
+    let bound = bind_checkout(state, key, demand, checkout)?
+    if !matches_run(units, evidence, fresh) { fail Error.Evidence }
+    issue_measurement(state, state.spine[bound.index], key, subject, fresh, issuer, evidence, bound.inputs)?
 }

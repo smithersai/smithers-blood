@@ -11,6 +11,7 @@ pub struct ColdProbe {
     pub key: str,
     pub checkout: str,
     pub tree: str,
+    pub platform: str,
     pub graph: ci.chain.graph.Graph,
     pub targets: Vec<str>,
 }
@@ -40,34 +41,58 @@ priv fn probe_tree(repo: ci.adapters.git.Repository, directory: str, oid: str,
     ci.adapters.git.clean_checkout(repo, directory, oid)?.tree.clone()
 }
 
-/// Rebuild the pending request before touching any checkout. A conflict,
-/// an unavailable engine or an incomplete cold run yields infrastructure
-/// evidence, never a pass or a reason to blame a particular commit.
-pub fn run_probe(state: ci.chain.core.State, request: ci.chain.core.Requested, issuer: str,
-    repo: ci.adapters.git.Repository, directory: str) -> ci.chain.core.Answer
+// A counterfactual has no frozen graph of its own. Inspect the actual
+// index tree produced by the edits, keeping the line's prior obligations
+// so a disappearing or unsupported check cannot count as a pass.
+priv fn probe_graph(state: ci.chain.core.State, entry: ci.chain.core.SpineEntry,
+    repo: ci.adapters.git.Repository, tree: str, platform: str, experimental: bool)
+    -> ci.chain.graph.Graph needs { std.sys.Fs, std.sys.Process }
+    fails { Error, ci.adapters.git.Error, ci.adapters.observation.Error, std.sys.IoError, ci.chain.EncodingError } {
+    let inspection = inspect_tree(repo, tree, platform)?
+    if !experimental { return frozen_graph(entry, tree, inspection)? }
+    if inspection.platform != entry.subject.platform || inspection.env != entry.subject.env { fail Error.Lost }
+    let obligations = ci.chain.obligations.freeze(inspection, state.obligations)?
+    ci.chain.graph.make_graph(inspection, obligations, state.rules)?
+}
+
+/// Rebuild the pending request and bind its execution platform before
+/// touching any checkout. The engine receives only the graph of the tree
+/// under test. An unavailable or ambiguous measurement blames nobody.
+pub fn run_probe_on(state: ci.chain.core.State, request: ci.chain.core.Requested, issuer: str,
+    repo: ci.adapters.git.Repository, directory: str, platform: str) -> ci.chain.core.Answer
     needs { ProbeEngine, std.sys.Fs, std.sys.Process } fails { Error, ci.chain.EncodingError } {
     let .Some(pending) = ci.chain.reconcile.pending_probe(state)? else { fail Error.Demand }
     if pending != request || !ci.chain.evidence.authorized(state, issuer, .Probe) { fail Error.Demand }
     let .Probe { bracket, oid, counterfactual, .. } = pending.demand else { fail Error.Demand }
-    let .Some(graph) = state.graph else { fail Error.Lost }
-    let .Some(tip) = state.cursor else { fail Error.Lost }
-    let index = ci.chain.commit.spine_index(state, tip)
-    if index < 0 || state.spine[index.to_u64()].subject.graph != ci.chain.graph.graph_digest(graph)? {
-        fail Error.Lost
+    let tip = checked_tip(state)?
+    let index = ci.chain.commit.spine_index(state, oid)
+    if index < 0 || !valid_platform(platform) { fail Error.Lost }
+    let entry = state.spine[index.to_u64()]
+    let digest = ci.chain.canonical_digest(("platform", platform.clone()))?
+    if entry.subject.oid != oid || entry.subject.platform != digest ||
+        (counterfactual.is_some() && state.spine[tip].subject.platform != digest) { fail Error.Lost }
+    let built: Option<str> = try probe_tree(repo, directory, oid, counterfactual)
+    let .Some(tree) = move built else { return probe_reply(request.key, bracket, issuer, .None)? }
+    let planned: Option<ci.chain.graph.Graph> = try probe_graph(state, entry, repo, tree, platform, counterfactual.is_some())
+    let .Some(graph) = move planned else { return probe_reply(request.key, bracket, issuer, .None)? }
+    if !runnable_graph(graph) {
+        return probe_reply(request.key, bracket, issuer, .None)?
     }
     let targets: Vec<str> = []
     for unit in graph.units { targets.push("//:${unit.id}") }
-    if targets.is_empty() { fail Error.Lost }
-    let built: Option<str> = try probe_tree(repo, directory, oid, counterfactual)
-    let .Some(tree) = move built else {
-        return probe_reply(request.key, bracket, issuer, .None)?
-    }
     let evidence = ProbeEngine.cold_run(ColdProbe {
         key: request.key.clone(), checkout: directory.clone(), tree: move tree,
-        graph: graph.clone(), targets: targets.clone(),
+        platform: platform.clone(), graph: move graph, targets: targets.clone(),
     })
     if evidence is .Some(run) && decisive_run(run, targets) {
         return probe_reply(request.key, bracket, issuer, evidence)?
     }
     probe_reply(request.key, bracket, issuer, .None)?
+}
+
+/// Compatibility for plans explicitly inspected as "local".
+pub fn run_probe(state: ci.chain.core.State, request: ci.chain.core.Requested, issuer: str,
+    repo: ci.adapters.git.Repository, directory: str) -> ci.chain.core.Answer
+    needs { ProbeEngine, std.sys.Fs, std.sys.Process } fails { Error, ci.chain.EncodingError } {
+    run_probe_on(state, request, issuer, repo, directory, "local")?
 }
