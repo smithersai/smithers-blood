@@ -30,6 +30,17 @@ Add `--audit` to the second command to also run the omitted files. A failure in 
 
 [OpenCode API and replay](docs/opencode.md) · [Factory calibration](packages/ci/factory) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
 
+## Check OpenCode’s Blood package
+
+In a trusted OpenCode repository, preview the impact on the pure `ai` library. Add `--run` to execute **every** test in that package with the native guard.
+
+```sh
+"$BLOODY_CI" opencode blood --base HEAD^1
+"$BLOODY_CI" opencode blood --base HEAD^1 --run
+```
+
+The [Blood profile](docs/opencode.md#check-the-pure-ai-package) reads committed files and creates its own workspace. It needs Blood 0.0.30 on PATH. This path is independent of Bun and the trained OpenCode selector.
+
 ## Track a local CI line
 
 Run these commands in a trusted Git checkout. The local factory records the committed head, derives required checks from manifests and workflows, and stores its journal outside the checkout.

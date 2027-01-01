@@ -1,0 +1,98 @@
+namespace ci.opencode;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub package_root: str,
+    pub base: Option<str>,
+    pub source_files: u64,
+    pub native: Option<blood.NativeResult>,
+    pub safe_head: Option<str> = .None,
+}
+
+priv struct Request {
+    base: Option<str> = .None, run: bool = false, at: Option<u64> = .None,
+}
+
+priv fn usage() -> ci.Error {
+    ci.Error { message: "Usage: smithers-ci opencode blood [--base REF] [--at-ms N] [--run]" }
+}
+
+priv fn arguments(args: Vec<str>) -> Request fails { ci.Error } {
+    let input = Request {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--run" && !input.run {
+            input.run = true
+            continue
+        }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("-") { fail usage() }
+        if flag == "--base" && input.base.is_none() { input.base = .Some(args[i].clone()) }
+        else if flag == "--at-ms" && input.at.is_none() && !args[i].starts_with("+") {
+            let at = try { std.num.parse_u64(args[i])? } catch { _ => fail usage() }
+            if at > 9007199254740991 { fail usage() }
+            input.at = .Some(at)
+        } else { fail usage() }
+        i += 1
+    }
+    move input
+}
+
+priv fn workspace_for(root: str) -> blood.Workspace needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, ci.Error } {
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    for part in path.split(":") {
+        if !part.starts_with("/") { fail ci.Error { message: "Use absolute tool directories on PATH." } }
+    }
+    for name in ["ai", "tmp", "home"] { std.sys.Fs.create_dir_mode("$root/$name", 0o700)? }
+    blood.Workspace {
+        directory: "$root/ai",
+        environment: ["PATH=$path", "HOME=$root/home", "TMPDIR=$root/tmp", "LANG=C", "LC_ALL=C",
+            "BLOOD_JOBS=1", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", "BLOOD_NO_VERDICT_CACHE=1"],
+    }
+}
+
+priv fn compare(input: Request) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { ci.Error, std.sys.IoError, std.json.Bad, blood.CollectionError } {
+    if !git_read(["rev-parse", "--show-prefix"], 4096)?.trim().is_empty() {
+        fail ci.Error { message: "Run from the OpenCode repository root." }
+    }
+    let head = pinned("HEAD")?
+    let base: Option<str> = if input.base is .Some(name) { .Some(pinned(base_spec(head, name))?) } else { .None }
+    let entries = tree(head)?
+    let previous: Vec<Blob> = if base is .Some(value) { tree(value)? } else { [] }
+    let changed = source_changes(previous, entries)
+    let checkout = std.sys.Fs.resolve(".")?
+    let parent = std.sys.Fs.resolve(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+    if parent == checkout || parent.starts_with("$checkout/") || checkout == "/" {
+        fail ci.Error { message: "Choose a temporary directory outside the checkout." }
+    }
+    let id: Option<std.Uuid> = try std.Uuid.v4()
+    let .Some(nonce) = id else { fail ci.Error { message: "Could not allocate a private workspace." } }
+    let root = std.path.join(parent, "bloody-ai-${nonce.text()}")
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    defer std.sys.Fs.remove_tree(root)?
+    let workspace = workspace_for(root)?
+    stage(workspace.directory, entries)?
+    let at = input.at ?? (std.sys.Clock.wall().ns.to_u64() / 1000000)
+    let plan = blood.workspace_plan(workspace, head, at, changed, input.run)?
+    let scope = Project {
+        package_root: ai_root, base: move base, source_files: entries.len() - 1, native: move plan.native,
+    }
+    ci.scoring.print_plan(plan.evidence, .Some(move scope))?
+}
+
+pub fn ai_command(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let message = try { return compare(arguments(args)?)? } catch {
+        ci.Error { message } => message.clone(),
+        std.sys.IoError { .. } => "Could not prepare, run or retire the private ai workspace.",
+        std.json.Bad { .. } | blood.CollectionError.Invalid | blood.CollectionError.TraceRequiresVm =>
+            "Blood could not verify the complete test list. Check the toolchain and the committed ai sources.",
+    }
+    std.sys.Stdio.eprintln(message)
+    2
+}

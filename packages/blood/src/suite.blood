@@ -1,0 +1,102 @@
+namespace blood;
+
+/// A trusted workspace with a frozen package graph. Callers provision an
+/// isolated directory and the entire compiler environment, including PATH.
+pub struct Workspace {
+    pub directory: str,
+    pub environment: Vec<str>,
+}
+
+priv fn in_workspace(mut command: std.sys.Command, workspace: Workspace) {
+    command.cwd = workspace.directory.clone()
+    command.env = .Some(workspace.environment.clone())
+    command.args.push("--frozen")
+}
+
+@derive(std.Json)
+priv struct Engine {
+    requested_engine: str,
+    guard: str,
+    release: bool,
+    sanitizer: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NativeResult {
+    pub executed: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub failures: Vec<str>,
+}
+
+pub struct Plan {
+    pub evidence: str,
+    pub native: Option<NativeResult>,
+}
+
+priv fn validate_native(listing: TestReport, result: TestReport, mode: Engine, exit: u64)
+    -> NativeResult fails { InvalidEvidence } {
+    validate_listing(listing)?
+    validate_report(result)?
+    if listing.choices.is_empty() || result.scope != "Workspace" || result.listing || result.trace ||
+        result.listed != 0 || result.picked != listing.picked || result.executed != listing.picked ||
+        mode.requested_engine != "guarded" || mode.guard != "on" || mode.release || mode.sanitizer != "none" ||
+        result.exit_code != exit || exit > 1 || (exit == 0) != result.ok || (result.failed == 0) != result.ok {
+        fail InvalidEvidence {}
+    }
+    let index = Map.new<str, u64>()
+    for i in 0..listing.choices.len() { index.insert(listing.choices[i].id.clone(), i) }
+    validate_subset(result, listing, index)?
+    let failures: Vec<str> = []
+    for choice in result.choices {
+        let .Some(observed) = choice.observation else { fail InvalidEvidence {} }
+        if choice.engine != "guarded" || choice.depth != 0 || observed.engine != "guarded" ||
+            observed.ran == 0 || observed.ran != choice.cases || observed.budget_reached ||
+            choice.cone.len() != 64 || choice.tier.is_empty() { fail InvalidEvidence {} }
+        for byte in std.bytes.of_str(choice.cone) {
+            if !std.text.is_ascii_hexdigit(byte) || std.text.is_ascii_upper(byte) { fail InvalidEvidence {} }
+        }
+        match observed.stop {
+            "Complete" => {},
+            "Failed" => failures.push(test_target(choice)),
+            _ => fail InvalidEvidence {},
+        }
+    }
+    if result.failed != failures.len() || result.passed != result.executed - failures.len() {
+        fail InvalidEvidence {}
+    }
+    NativeResult { executed: result.executed, passed: result.passed, failed: result.failed, failures: move failures }
+}
+
+priv fn run_native(workspace: Workspace, listing: TestReport) -> NativeResult
+    needs { std.sys.Process } fails { std.sys.IoError, InvalidEvidence, std.json.Bad } {
+    let command = std.sys.command("blood")
+    command.args = ["test", "--guard", "--engine", "native", "--json"]
+    command.timeout_ns = 600000000000
+    in_workspace(mut command, workspace)
+    let output = std.sys.run_bytes(command, capture_limit)?
+    let .Code { code } = output.status else { fail InvalidEvidence {} }
+    if output.timed_out || output.truncated || output.spawn.is_some() || code > 1 { fail InvalidEvidence {} }
+    let .Ok(text) = try output.stdout.into_str() else { fail InvalidEvidence {} }
+    let result = std.json.decode<TestReport>(text)?
+    validate_native(listing, result, std.json.decode<Engine>(text)?, code.to_u64())?
+}
+
+/// Collect an independent plan first. A requested guarded run covers every
+/// listed test. Its observations never train or change the current ranking.
+pub fn workspace_plan(workspace: Workspace, commit: str, at: u64, changed: Vec<str>, execute: bool)
+    -> Plan needs { std.sys.Fs, std.sys.Process } fails { CollectionError } {
+    if !workspace.directory.starts_with("/") || workspace.environment.is_empty() { fail CollectionError.Invalid }
+    let request = CollectRequest {
+        commit: commit.clone(), at, changed: changed.clone(), traces: [], baseline: .None, profile: .None,
+    }
+    try {
+        let json = collect(request, .Some(workspace.clone()))?
+        let input = std.json.decode<Evidence>(json)?
+        let evidence = analyze(json)?
+        if input.listing.choices.is_empty() { fail InvalidEvidence {} }
+        let result: Option<NativeResult> = if execute { .Some(run_native(workspace, input.listing)?) } else { .None }
+        Plan { evidence: move evidence, native: move result }
+    } catch { _ => fail CollectionError.Invalid }
+}

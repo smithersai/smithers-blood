@@ -1,0 +1,119 @@
+namespace ci.opencode;
+
+priv struct Blob { name: str, oid: str }
+
+priv fn unsupported() -> ci.Error {
+    ci.Error { message: "Unsupported OpenCode ai source tree. Expected ordinary Blood files in packages/ai-blood/src." }
+}
+
+priv fn git_read(args: Vec<str>, limit: u64)
+    -> str needs { std.sys.Process } fails { ci.Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_NO_LAZY_FETCH=1",
+        "GIT_NO_REPLACE_OBJECTS=1", "GIT_ALLOW_PROTOCOL="])
+    cmd.args = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 15000000000
+    let output = std.sys.run_bytes(cmd, limit)?
+    if output.truncated || output.timed_out || output.spawn.is_some() || !(output.status is .Code(0)) {
+        fail ci.Error { message: "Cannot read the pinned OpenCode files. Check the base and local Git objects." }
+    }
+    try { output.stdout.into_str()? } catch { std.Malformed { .. } => fail unsupported() }
+}
+
+priv fn object_id(text: str) -> bool {
+    if text.len() != 40 && text.len() != 64 { return false }
+    for byte in std.bytes.of_str(text) {
+        if !std.text.is_ascii_hexdigit(byte) || std.text.is_ascii_upper(byte) { return false }
+    }
+    true
+}
+
+priv fn pinned(ref_name: str) -> str needs { std.sys.Process } fails { ci.Error, std.sys.IoError } {
+    let oid = git_read(["rev-parse", "--verify", "--end-of-options", "$ref_name^{commit}"], 256)?.trim()
+    if !object_id(oid) { fail unsupported() }
+    move oid
+}
+
+// Resolve relative base names from the same immutable tip. In particular,
+// HEAD^1 must not drift if the caller switches branches between reads.
+priv fn base_spec(head: str, name: str) -> str {
+    if name == "HEAD" { return head.clone() }
+    if name.starts_with("HEAD^") || name.starts_with("HEAD~") { return "$head${name[4..]}" }
+    name.clone()
+}
+
+priv fn allowed_path(name: str) -> bool {
+    if name == "package.blood" { return true }
+    if !name.starts_with("src/") || !name.ends_with(".blood") || name.len() > 512 { return false }
+    if name.ends_with("/package.blood") || name.ends_with("/workspace.blood") { return false }
+    let stem = name[..name.len()-6].clone()
+    for part in stem.split("/") {
+        if part.is_empty() || part.len() > 127 { return false }
+        for b in std.bytes.of_str(part) {
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+        }
+    }
+    true
+}
+
+// git ls-tree -rz. Inspect the mode before opening a single object.
+// Paths are decoded relative to the package, with no implicit checkout.
+priv fn parse_blobs(raw: str) -> Vec<Blob> fails { ci.Error } {
+    let result: Vec<Blob> = []
+    let names = Set.new<str>()
+    if !raw.is_empty() && !raw.ends_with("\0") { fail unsupported() }
+    for record in raw.split("\0") {
+        if record.is_empty() { continue }
+        let pair = record.split("\t")
+        if pair.len() != 2 || !pair[0].starts_with("100644 blob ") || !pair[1].starts_with("$ai_root/") {
+            fail unsupported()
+        }
+        let oid = pair[0][12..].clone()
+        let name = pair[1][ai_root.len()+1..].clone()
+        if !object_id(oid) || !allowed_path(name) || !names.insert(name.clone()) ||
+            result.len() >= ai_sources + 1 { fail unsupported() }
+        result.push(Blob { name: move name, oid: move oid })
+    }
+    move result
+}
+
+priv fn tree(oid: str) -> Vec<Blob> needs { std.sys.Process } fails { ci.Error, std.sys.IoError } {
+    let raw = git_read(["ls-tree", "-r", "-z", "--full-tree", oid.clone(), "--",
+        "$ai_root/package.blood", "$ai_root/src"], 1048576)?
+    parse_blobs(raw)?
+}
+
+priv fn source_changes(before: Vec<Blob>, after: Vec<Blob>) -> Vec<str> {
+    let previous = Map.new<str, str>()
+    for entry in before { previous.insert(entry.name.clone(), entry.oid.clone()) }
+    let current = Set.new<str>()
+    let changed: Vec<str> = []
+    for entry in after {
+        let _ = current.insert(entry.name.clone())
+        if previous.get_cloned_str(entry.name) != .Some(entry.oid.clone()) { changed.push(entry.name.clone()) }
+    }
+    for entry in before { if !current.contains(entry.name) { changed.push(entry.name.clone()) } }
+    changed.sort_by { a, b => std.text.cmp(a, b) }
+    move changed
+}
+
+priv fn stage(directory: str, entries: Vec<Blob>) needs { std.sys.Process, std.sys.Fs }
+    fails { ci.Error, std.sys.IoError } {
+    if entries.len() < 2 || !(entries.any { item => item.name == "package.blood" }) { fail unsupported() }
+    let total = 0u64
+    for entry in entries {
+        let body = git_read(["cat-file", "blob", entry.oid.clone()], ai_file_limit)?
+        total += body.len()
+        if total > ai_total_limit || body.contains("\0") { fail unsupported() }
+        if entry.name == "package.blood" && !approved_ai_manifest(body) {
+            fail ci.Error { message: "The ai package manifest has changed. Review it against AI.config.blood before running." }
+        }
+        let dest = std.path.join(directory, entry.name)
+        let .Some(parent) = std.path.parent_view(dest) else { fail unsupported() }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(dest, std.bytes.of_str(body))?
+    }
+    std.sys.Fs.write("$directory/workspace.blood", std.bytes.of_str(ai_workspace))?
+}

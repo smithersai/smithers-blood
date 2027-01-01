@@ -27,6 +27,32 @@ The [script parser](../packages/ci/src/scripts.blood) follows the reference gram
 
 The [feature tests](../packages/ci/src/scoring_parity_tests.blood) check all 51 inputs on a cold path and exercise missing history, Unicode token boundaries, root-level changes and malformed models. A calibrated slope of zero yields a constant probability determined by the intercept. The CLI still requires the pinned model digest.
 
+## Check the pure ai package
+
+Run from an OpenCode Git root with Blood 0.0.30 on PATH. Choose a trusted checkout. Native tests execute code. This command creates a private working directory and limits the compiler environment. It supplies no OS sandbox.
+
+```sh
+smithers-ci opencode blood --base HEAD^1 > preview.json
+smithers-ci opencode blood --base HEAD^1 --run > native.json
+```
+
+For a shallow checkout, omit `--base` to treat the complete package as changed. `--at-ms N` fixes the scoring time. The profile reads the OIDs for HEAD and the base once and compares the two committed trees by name and object ID. A rename includes both paths. Local edits, other packages, bootstrap scripts and optional adapters stay outside this workspace.
+
+[AI.config.blood](../packages/ci/src/AI.config.blood) pins a one-package workspace and recognizes the source manifest at [OpenCode 2ecef5d1](https://github.com/anomalyco/opencode/tree/2ecef5d18eee1d76602b6d5452fb870bbe7b99cc/packages/ai-blood) and its minimal equivalent. A changed manifest needs a policy review. The gate accepts at most 1,024 plain source files under `src`, each at most 2 MiB, and 32 MiB total including the manifest. It rejects symbolic links, nested manifests and unsupported path names. OpenCode's full AI workspace pins Blood 0.0.26. This profile exercises the zero-dependency library on the Smithers toolchain.
+
+| Output | Interpretation |
+| --- | --- |
+| `evidence.change` | Commit, scoring time, package-relative paths and compiler reachability. A missing path to a test is recorded as distance −1. |
+| `decisions` | Ranking by the structural prior. Every test retains the `run` decision, including tests outside the changed code's call graph. |
+| `opencode.native` | Null for a preview. A complete run lists the executed, passed and failed counts and the qualified names of any failures. |
+| `opencode.safeHead` | Always null. Successful package tests cannot satisfy the repository's other checks. |
+
+A preview or complete pass exits **0**. An observed test failure exits **1** and keeps the JSON report. Invalid input, a compiler refusal or mismatched evidence exits **2** without a partial plan. The [validator](../packages/blood/src/suite.blood) matches every uncached result to the listed test ID, source path, name, snapshot, target and compiler. It rejects skipped tests, duplicates, incomplete observations, timeouts and contradictory totals.
+
+At `2ecef5d1`, the profile checked 62 source files and all 465 tests passed under the native guard. A separate [compiler experiment](../packages/blood/README.md) treated `src/agent_loop.blood` as changed. Six tests were reachable at depth one. All 459 others remained eligible. Seven independent VM traces left the 465 scores unchanged.
+
+To exercise the CLI with a small local fixture, run `python3 -B test/opencode_ai_e2e.py dist/smithers-ci` from this repository. The test commits a regression, checks that the failing test is named, and verifies checkout preservation, policy refusal and cleanup.
+
 ## Independent cache experiment
 
 The [deterministic utility build](../packages/build-cli) runs one isolated Bun process per uncached pair. The four original source snapshots produced these receipts. A failed execution never populated the cache.

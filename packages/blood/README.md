@@ -34,6 +34,15 @@ Either allocator flag can cause the compiler to refuse the trace. The CLI
 reports that conflict on stderr and exits 2 without a plan. It never
 disables allocator checks on behalf of the caller.
 
+## Verify an entire native test list
+
+The [OpenCode ai profile](../../docs/opencode.md#check-the-pure-ai-package) calls `blood.workspace_plan` with an explicit private directory and compiler environment. The API takes a commit, time, changed paths and an execution flag. The planner gathers check, symbol and listing evidence before any native test runs. With execution enabled it requires a complete guarded workspace result. Each test must match the original workspace listing exactly once. An assertion failure remains a test result. An incomplete or contradictory run returns a collection error and no report.
+
+```sh
+blood test --guard --engine native packages/blood
+python3 -B test/opencode_ai_e2e.py dist/smithers-ci
+```
+
 ## Use in a Blood workspace
 
 Run from a trusted project root with its dependencies installed. Substitute
