@@ -37,29 +37,58 @@ priv fn bracket_of(incident: ci.chain.core.Incident) -> str fails { ci.chain.Enc
     ci.chain.canonical_digest(("bracket", incident.id.clone(), incident.lo, incident.hi))?
 }
 
-priv fn probe(state: ci.chain.core.State, incident: ci.chain.core.Incident, index: u64, role: ci.chain.core.ProbeRole, oid: str)
-    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+priv fn requested_probe(state: ci.chain.core.State, incident: ci.chain.core.Incident, index: u64,
+    role: ci.chain.core.ProbeRole, oid: str) -> ci.chain.core.Requested fails { ci.chain.EncodingError } {
+    if index >= incident.spine.len() || (role != .MinusSuspect && incident.spine[index] != oid) {
+        fail ci.chain.EncodingError.Invalid
+    }
     let bracket = bracket_of(incident)?
     let suspect: Option<str> = .None
     if incident.candidate is .Some(at) {
         if at >= incident.spine.len() { fail ci.chain.EncodingError.Invalid }
         suspect = .Some(incident.spine[at].clone())
     }
-    let base: Option<str> = if role == .SuspectOnly { .Some(incident.spine[0].clone()) } else { .None }
-    let predicate = ci.chain.canonical_digest(("predicate", role, move suspect, move base))?
+    let plan: Option<ci.chain.core.Counterfactual> = .None
+    if role == .MinusSuspect || role == .SuspectOnly {
+        if incident.candidate != .Some(index) { fail ci.chain.EncodingError.Invalid }
+        let candidate = incident.spine[index]
+        plan = if role == .MinusSuspect {
+            .Some(ci.chain.core.Counterfactual { base: oid.clone(), apply: [], revert: [candidate.clone()] })
+        } else {
+            .Some(ci.chain.core.Counterfactual { base: incident.spine[0].clone(), apply: [candidate.clone()], revert: [] })
+        }
+    }
+    let predicate = ci.chain.canonical_digest(("predicate", role, move suspect, plan.clone()))?
     let attempt = incident.probes.len()
     let key = ci.chain.core.key_of(state, ci.chain.core.Join {
         oid: oid.clone(), subject: bracket.clone(), input: predicate.clone(), phase: "probe", attempt: "$attempt",
     })?
+    ci.chain.core.Requested { key: move key, demand: .Probe {
+        bracket: move bracket, oid: oid.clone(), predicate: move predicate, counterfactual: move plan,
+    } }
+}
+
+/// Reconstruct a pending demand from accepted state, including the exact
+/// tree to run. Compare the whole request before interpreting an outbox row.
+pub fn pending_probe(state: ci.chain.core.State) -> Option<ci.chain.core.Requested> fails { ci.chain.EncodingError } {
+    let .Some(incident) = state.incident else { return .None }
+    let .Some(waiting) = incident.awaiting else { return .None }
+    let request = requested_probe(state, incident, waiting.index, waiting.role, waiting.oid)?
+    let .Probe { predicate, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    if request.key != waiting.key || predicate != waiting.predicate { fail ci.chain.EncodingError.Invalid }
+    .Some(move request)
+}
+
+priv fn probe(state: ci.chain.core.State, incident: ci.chain.core.Incident, index: u64, role: ci.chain.core.ProbeRole, oid: str)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let request = requested_probe(state, incident, index, role, oid)?
+    let .Probe { predicate, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
     let pending = incident.clone()
     pending.awaiting = .Some(ci.chain.core.Awaiting {
-        key: key.clone(), index, oid: oid.clone(), role, predicate: predicate.clone(),
+        key: request.key.clone(), index, oid: oid.clone(), role, predicate: predicate.clone(),
     })
     let next = state.clone()
     next.incident = .Some(move pending)
-    let request = ci.chain.core.Requested {
-        key: move key, demand: .Probe { bracket: move bracket, oid: oid.clone(), predicate: move predicate },
-    }
     ci.chain.core.Transition { state: move next, requests: [move request], facts: [] }
 }
 
@@ -67,6 +96,22 @@ priv fn probe(state: ci.chain.core.State, incident: ci.chain.core.Incident, inde
 /// Guards and cache incidents may test the same oid without an older base.
 pub fn open(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, lo: Option<str>, hi: str, fingerprint: Option<str>)
     -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    open_withdrawn(state, trigger, lo, hi, fingerprint, [])?
+}
+
+/// Check both new requests and persisted incidents against the captured
+/// spine, which may be longer than the live one after a replacement.
+pub fn valid_withdrawals(trigger: ci.chain.core.Trigger, spine: Vec<str>, withdrawn: Vec<str>) -> bool {
+    if withdrawn.is_empty() { return true }
+    if trigger != .Queue || spine.len() < 2 { return false }
+    let eligible = Set.new<str>()
+    for i in 1u64..spine.len() { let _ = eligible.insert(spine[i].clone()) }
+    withdrawn.all { oid => !oid.is_empty() && eligible.contains_str(oid) }
+}
+
+/// A queue may withdraw commits strictly above its anchor, without blame.
+pub fn open_withdrawn(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, lo: Option<str>, hi: str,
+    fingerprint: Option<str>, withdrawn: Vec<str>) -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
     let name = ci.chain.core.wire_label(trigger)?
     if state.incident.is_some() { return ci.chain.core.fact(state, "incident_open:$name") }
     let top = ci.chain.commit.spine_index(state, hi)
@@ -79,6 +124,9 @@ pub fn open(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, lo: Opti
     let end = top.to_u64() + 1
     let spine: Vec<str> = []
     for i in start..end { spine.push(state.spine[i].oid.clone()) }
+    if !valid_withdrawals(trigger, spine, withdrawn) {
+        return ci.chain.core.fact(state, "reconcile_refused:$name:withdrawn")
+    }
     let body = std.json.Writer.new()
     body.begin_array()
     body.str("incident")
@@ -95,7 +143,8 @@ pub fn open(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, lo: Opti
     let incident = ci.chain.core.Incident {
         id: id.clone(), trigger, phase: if lock_first { .AwaitingLock } else { .Probing }, lo: 0,
         hi: spine.len() - 1, spine: move spine, fingerprint: fingerprint.clone(), candidate: .None,
-        probes: [], awaiting: .None, captured: hi.clone(), holding: false, blamed: [], blocked: [],
+        probes: [], awaiting: .None, captured: hi.clone(), holding: false, blamed: [],
+        withdrawn: ci.chain.sorted_unique(withdrawn), blocked: [],
         outcome: .None, intent: .None,
     }
     let opened = state.clone()
@@ -114,8 +163,10 @@ pub fn observe_probe(state: ci.chain.core.State, reply: ci.chain.core.Answer)
     -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
     let .Some(incident) = state.incident else { return ci.chain.core.fact(state, "stale_reply:unknown_key") }
     let .Some(waiting) = incident.awaiting else { return ci.chain.core.fact(state, "stale_reply:unknown_key") }
+    let .Some(request) = pending_probe(state)? else { fail ci.chain.EncodingError.Invalid }
+    let .Probe { bracket, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
     let expected = ci.chain.evidence.Expected {
-        key: waiting.key.clone(), subject: bracket_of(incident)?, capability: .Probe,
+        key: request.key.clone(), subject: bracket.clone(), capability: .Probe,
     }
     let admission = ci.chain.evidence.admit(state, expected, reply)?
     if admission is .Rejected { reason } { return ci.chain.core.fact(state, "stale_reply:$reason") }
@@ -157,7 +208,7 @@ pub fn observe_probe(state: ci.chain.core.State, reply: ci.chain.core.Answer)
         }
     }
     if waiting.role == .Midpoint {
-        if result.outcome == .Pass { next.lo = waiting.index } else { next.hi = waiting.index }
+        narrow(mut next, waiting.index, result.outcome, result.fingerprint.value)
     }
     advance(state, next)?
 }

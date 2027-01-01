@@ -1,0 +1,93 @@
+namespace ci.chain.heads;
+
+priv fn request_lock_for(opening: ci.chain.core.Transition) -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    ci.chain.derive.reduce(opening.state, .Lease { op: .Acquired, lock: fence_for(opening)? })?
+}
+
+priv fn survivor(order: u64, parent: str) -> ci.chain.classifier.Commit {
+    ci.chain.classifier.Commit { oid: "c${order}r", tree: "t${order}r", order, parents: [parent.clone()], diff: .None }
+}
+
+priv fn replace_with(locked: ci.chain.core.Transition, survivors: Vec<ci.chain.classifier.Commit>, dropped: Vec<str>)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let .Replace { intent } = locked.requests[0].demand else { fail ci.chain.EncodingError.Invalid }
+    let event = ci.chain.core.CoreEvent.Replaced {
+        fence: 1, intent: intent.clone(), receipt: "ok", survivors: survivors.clone(), dropped: dropped.clone(),
+    }
+    ci.chain.derive.reduce_wire(locked.state, std.json.encode(event))?
+}
+
+test "withdrawals bind the queue intent without implying blame and survivors replay in order" {
+    let line = replay_line(4)?
+    let opening = ci.chain.derive.reduce_wire(line,
+        r#"{"tag":"Diverged","base":"c0","proposed":"c4","predicate":"p","trigger":"queue","withdrawn":["c2","c2"]}"#)?
+    assert ci.chain.canonical_digest(opening)? == "db7d25f2d4742e41d5ae2e54a125163963c0c2116f3814ee3a4d536dfca055ba"
+    let .Some(incident) = opening.state.incident else { fail ci.chain.EncodingError.Invalid }
+    assert ci.chain.reconcile.drops_of(incident) == ["c2"] && incident.blamed.is_empty()
+    let locked = request_lock_for(opening)?
+    assert ci.chain.canonical_digest(locked)? == "83c3b25d2934a670cdb3c0b1274b5027025c3ee15b5f029ccb71e643d8324ac0"
+    assert replace_with(locked, [], ["c2", "c2"])?.facts == ["stale_replace:dropped"]
+    assert replace_with(locked, [survivor(4, "c2")], ["c3"])?.facts == ["stale_replace:dropped"]
+    let applied = replace_with(locked, [survivor(3, "c1"), survivor(4, "c3r")], ["c2"])?
+    assert ci.chain.canonical_digest(applied)? == "b6c6dba697ab1a5f5002bceb190dff115f3dc37ba298ef0395a6870636fc172b"
+    assert ci.chain.reconcile.drain(applied.state).commits.is_empty()
+    let released = ci.chain.reconcile.lease(applied.state, .Released, fence_for(opening)?)?
+    assert ci.chain.canonical_digest(released)? == "b45a58c828233e29263402ec0288dc4d0448f99d5fb745cc244a66fd232e896a"
+    assert released.state.closed[0].blamed.is_empty() && released.state.closed[0].outcome == .Dropped
+    let drained = ci.chain.reconcile.drain(released.state)
+    assert drained.commits.len() == 2 && drained.commits[0].oid == "c3r" && drained.commits[1].oid == "c4r"
+    assert ci.chain.reconcile.drain(drained.state).commits.is_empty()
+    let multi = ci.chain.reconcile.open_withdrawn(line, .Queue, .Some("c0"), "c4", .None, ["c4", "c2", "c4"])?
+    assert ci.chain.canonical_digest(multi)? == "6c6e9e48497a4b67e1ddc62d753f728ebd8de31087f4bac1920adc796af00b05"
+    let dropped = replace_with(request_lock_for(multi)?, [survivor(3, "c1")], ["c4", "c2"])?
+    assert ci.chain.canonical_digest(dropped)? == "7ddaae3df6e7a5c45b1969b25b39e3385ac2713f2db780fd4f09dd82ede18e56"
+    assert dropped.facts[1] == "dropped:c2" && dropped.facts[2] == "dropped:c4"
+}
+
+test "queue withdrawal membership and absent versus null survive strict event decoding" {
+    let line = replay_line(4)?
+    let wire = r#"{"tag":"Diverged","base":"c2","proposed":"c4","predicate":"p","trigger":"queue","withdrawn":["c1"]}"#
+    for oid in ["c1", "c2", "c5"] {
+        let rejected = ci.chain.derive.reduce_wire(line, wire.replace("c1", oid))?
+        assert rejected.facts == ["reconcile_refused:queue:withdrawn"] && rejected.state.incident.is_none()
+    }
+    let sync = wire.replace("queue", "sync").replace("c1", "c3")
+    assert ci.chain.derive.reduce_wire(line, sync)?.facts == ["reconcile_refused:sync:withdrawn"]
+    for invalid in ["null", "false", r#"[""]"#, r#"["c3"],"withdrawn":[]"#] {
+        assert ci.chain.derive.reduce_wire(line, wire.replace(r#"["c1"]"#, invalid))?.facts == ["invalid_event"]
+    }
+    let omitted = wire.replace(r#","withdrawn":["c1"]"#, "")
+    let empty = wire.replace(r#"["c1"]"#, "[]")
+    let empty_step = ci.chain.derive.reduce_wire(line, empty)?
+    assert empty_step.state.incident.is_some()
+    assert ci.chain.canonical_digest(ci.chain.derive.reduce_wire(line, omitted)?)? == ci.chain.canonical_digest(empty_step)?
+}
+
+test "sync accepts a no-op or an upstream patch and rejects missing or misordered survivors" {
+    let line = replay_line(4)?
+    let opened = ci.chain.reconcile.open(line, .Sync, .Some("c1"), "c4", .None)?
+    assert ci.chain.canonical_digest(opened)? == "224ed2afb098ceb8212b0e86790c446fdfa4bae9419836110f84ca60e36558ac"
+    let locked = request_lock_for(opened)?
+    let unchanged = replace_with(locked, [], [])?
+    assert ci.chain.canonical_digest(unchanged)? == "1d0147c1472ca2ab42a16672ef2e8ae13697da602c8085aecabe5fd8dbf7c689"
+    assert unchanged.state.spine.len() == 5 && unchanged.state.held.is_empty()
+    let patch = replace_with(locked, [survivor(3, "c1"), survivor(4, "c3r")], ["c2"])?
+    assert ci.chain.canonical_digest(patch)? == "4184dddf1402095e10367ad0aa1476efb7b56a4e2eb83362724d7fc822daa87d"
+    assert patch.state.spine.len() == 2 && patch.state.incident is .Some(i) && i.outcome == .Some(.Rebased)
+    let bad_drops: Vec<Vec<str>> = [["c0"], ["c1"], ["unknown"], ["c3", "c3"]]
+    for bad in bad_drops {
+        assert replace_with(locked, [], bad)?.facts == ["stale_replace:dropped"]
+    }
+    let invalid: Vec<Vec<ci.chain.classifier.Commit>> = [
+        [survivor(2, "c1"), survivor(4, "c2r")],
+        [survivor(3, "c1"), survivor(4, "c1")],
+        [survivor(3, "c0"), survivor(4, "c3r")],
+        [survivor(3, "c1")],
+        [survivor(3, "c2"), survivor(4, "c3r")],
+    ]
+    for survivors in invalid {
+        let stale = replace_with(locked, survivors, ["c2"])?
+        assert stale.facts == ["stale_replace:survivors"] && stale.requests.is_empty()
+        assert ci.chain.core.state_digest(stale.state)? == ci.chain.core.state_digest(locked.state)?
+    }
+}

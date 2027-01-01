@@ -1,0 +1,160 @@
+namespace ci.journal;
+
+// Stage 6 Reconcile.ts over c0..c2. The first midpoint failed and
+// reproduced on c1, so the pending request is c2 with c1 reverted.
+priv fn probe_checkpoint() -> Committed fails { ci.chain.EncodingError, Error } {
+    let state = fresh_state()?
+    state.issuers = [ci.chain.proof.Issuer { id: "host", capabilities: [.Probe] }]
+    for i in 0u64..3 {
+        let oid = "c$i"
+        let tree = "t$i"
+        let parents: Vec<str> = []
+        if state.cursor is .Some(parent) { parents.push(parent.clone()) }
+        let subject = ci.chain.proof.Subject {
+            lineage: state.lineage.clone(), epoch: 0, oid: oid.clone(), tree: tree.clone(), parents: parents.clone(),
+            obligations: "o", graph: "g", plan: "plan", inputs: "inputs", tools: "tools", platform: "platform",
+            env: "env", rules: state.rules.clone(), trust: state.trust.clone(),
+        }
+        state.spine.push(ci.chain.core.SpineEntry {
+            oid: oid.clone(), tree: move tree, parents: move parents, order: i, seq: i + 1, subject: move subject,
+            obligations: [], units: [], decision: "d",
+        })
+        state.cursor = .Some(move oid)
+    }
+    state.unsafe_head = .Some("c2")
+    state.order = .Some(2)
+    state.seq = 3
+    state.generation = 3
+    let before = ci.chain.core.state_digest(state)?
+    assert before == "af368490e5e551c3ea1d183b6eb2dd3de73bb6381101f003fc9153d9083a7a8e"
+    state.incident = .Some(decode<ci.chain.core.Incident>(r#"
+        {
+          "id": "a34f1b8b3d1d6e2b85d96b66daf929bd953ab9432a46179cac4c7ac8f6ed4141",
+          "trigger": "failure",
+          "phase": "confirming",
+          "spine": [
+            "c0",
+            "c1",
+            "c2"
+          ],
+          "lo": 0,
+          "hi": 1,
+          "fingerprint": "red",
+          "candidate": 1,
+          "probes": [
+            {
+              "index": 1,
+              "oid": "c1",
+              "role": "midpoint",
+              "outcome": "fail",
+              "fingerprint": "red"
+            },
+            {
+              "index": 1,
+              "oid": "c1",
+              "role": "reproduce",
+              "outcome": "fail",
+              "fingerprint": "red"
+            }
+          ],
+          "awaiting": {
+            "key": "e0b791d973ef2a64e4c06fd13a458a7909e26596ab8e834e4d58597c2da69e3f",
+            "index": 1,
+            "oid": "c2",
+            "role": "minus_suspect",
+            "predicate": "0ddc478a4d9cb4d9c00a6e763c062a03c60676059408e84ef1f8bd36bb1691fe"
+          },
+          "captured": "c2",
+          "holding": false,
+          "blamed": [],
+          "withdrawn": [],
+          "blocked": [],
+          "outcome": null,
+          "intent": null
+        }
+    "#)?)
+    assert ci.chain.core.state_digest(state)? == "191466e74568bff14828c583773caec1d559d72fcdd01107abb39868d84021c1"
+    let request = decode<ci.chain.core.Requested>(r#"
+        {
+          "key": "e0b791d973ef2a64e4c06fd13a458a7909e26596ab8e834e4d58597c2da69e3f",
+          "demand": {
+            "kind": "probe",
+            "bracket": "84b4b350954907e2332c7c12b67d2a06400bb46ac57be2fabad339b2a6e6e755",
+            "oid": "c2",
+            "predicate": "0ddc478a4d9cb4d9c00a6e763c062a03c60676059408e84ef1f8bd36bb1691fe",
+            "counterfactual": {
+              "base": "c2",
+              "apply": [],
+              "revert": [
+                "c1"
+              ]
+            }
+          }
+        }
+    "#)?
+    Committed { before: move before, state: move state, requests: [move request] }
+}
+
+test "the exact approved probe survives interruption, repeated publication and an unresolved claim" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            let checkpoint = probe_checkpoint()?
+            let request = checkpoint.requests[0]
+            let .Probe { bracket, oid, predicate, .. } = request.demand else { fail Error.Corrupt }
+            {
+                let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                initialize(db, dir)?
+                let wrong = checkpoint.clone()
+                wrong.requests[0].demand = .Probe { bracket: bracket.clone(), oid: oid.clone(), predicate: predicate.clone() }
+                assert try { commit(db, dir, wrong)?; false } catch { Error.Invalid => true, _ => ? }
+                assert load(db, dir, lineage_id)?.is_none() && outbox(db, lineage_id)?.is_empty()
+                commit(db, dir, checkpoint)?
+                commit(db, dir, checkpoint)?
+                assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 1
+                assert claim_effect(db, lineage_id, request.key)? == .New
+            }
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let .Some(saved) = load(db, dir, lineage_id)? else { fail Error.Corrupt }
+            assert outbox(db, lineage_id)? == checkpoint.requests
+            assert ci.chain.reconcile.pending_probe(saved)? == .Some(request.clone())
+            assert claim_effect(db, lineage_id, request.key)? == .Unknown
+            let .Some(incident) = saved.incident else { fail Error.Corrupt }
+            assert number(db, "SELECT COUNT(*) FROM l1_incident WHERE status = 'confirming' AND record = ?",
+                [.Text(encode(incident)?)])? == 1
+            let payload = decode<std.json.Value>(r#"{"outcome":"pass","fingerprint":null}"#)?
+            let reply = ci.chain.evidence.answer(request.key, bracket, "host", payload)?
+            let completed = ci.chain.derive.reduce(saved, .Observed { reply: move reply })?
+            assert ci.chain.canonical_digest(completed)? == "fc01ba09f7fa6f8ae462106003a64cb1f0eaf85f0e33cd8f130ba9ef5b5e748f"
+            assert completed.facts == ["blame:c1"]
+            settle_effect(db, lineage_id, request.key, "pass")?
+            acknowledge(db, lineage_id, request.key)?
+            assert outbox(db, lineage_id)?.is_empty()
+        })?
+    }
+}
+
+test "an open checkpoint missing queue history or with an inconsistent predicate stays unreadable" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let checkpoint = probe_checkpoint()?
+            commit(db, dir, checkpoint)?
+            let wire = encode_state(checkpoint.state)?
+            let old = wire.replace(r#","withdrawn":[]"#, "")
+            assert ci.chain.digest(old) == "e529072d9bc897779c6183fcbc12c692d024a283c992b68ddfc8dc6353a0790e"
+            let changed = wire.replace("0ddc478a4d9cb4d9c00a6e763c062a03c60676059408e84ef1f8bd36bb1691fe", "other")
+            let invalid = wire.replace(r#""withdrawn":[]"#, r#""withdrawn":["c0"]"#)
+            for raw in [old, changed, invalid] {
+                let key = put_blob(db, dir, std.bytes.of_str(raw))?
+                run(db, "UPDATE l1_line SET blob = ?, digest = ?", [.Text(key.clone()), .Text(key.clone())])?
+                assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+                assert get_blob(dir, key)?.is_some()
+            }
+        })?
+    }
+}

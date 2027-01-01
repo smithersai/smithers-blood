@@ -27,6 +27,14 @@ The [large-checkpoint regression](src/checkpoint_tests.blood) checks a 2,099,832
 
 ## Proof history compatibility
 
-The Stage 6 proof record adds `trust`, `basis` and `proved`. Its `keys` now includes every fresh and reused result. A checkpoint with no proofs retains its original canonical bytes. The existing SQL schema is unchanged. The journal checks the correspondence between the per-unit rows and the key index before a commit and on load. A mismatched index fails before projection.
+The Stage 6 proof record adds `trust`, `basis` and `proved`. Its `keys` now includes every fresh and reused result. A checkpoint with no proofs and no open incident retains its original canonical bytes. The existing SQL schema is unchanged. The journal checks the correspondence between the per-unit rows and the key index before a commit and on load. A mismatched index fails before projection.
 
 Older proof-bearing checkpoints omit evidence needed to authorize reuse. `load` returns `Error.Corrupt` for these checkpoints even when their blob digest is correct. `recover` preserves intact bytes and cannot reconstruct the missing observations. Preserve the original journal, reconcile any outstanding effects and rebuild from trusted history with fresh verification in a separate private directory. Never infer the missing records from reused keys or promote a historical head solely from the SQL projection. The [migration test](src/projection_tests.blood) pins the previous checkpoint digest and checks that loading it leaves the original outbox intact.
+
+## Open incidents and pending probes
+
+Stage 6 open incidents always include `withdrawn`, even when the list is empty. A checkpoint with an older open incident needs fresh reconciliation. Preserve the original journal and outstanding claims, then reconcile those effects before a rebuild. Adding an empty list by hand would leave earlier probe predicates and keys bound to a different request format. Closed incidents keep their previous shape.
+
+The journal checks withdrawal membership and canonical order against the captured spine. It also reconstructs a pending probe from its role, bracket, candidate, tree plan and attempt. A mismatched predicate or request key makes a stored checkpoint corrupt. Supplying a different probe tree under the same identity at commit fails before publication. These consistency checks go beyond decoding the reference wire.
+
+The outbox retains counterfactual plans in their original apply and revert order and skips malformed demands, including an explicit null plan. Historical pending rows can outlive an incident. Before execution compare the full row with `ci.chain.reconcile.pending_probe(state)` from the loaded line. Treat a missing or mismatched authorization as stale. An unresolved claim still requires reconciliation with the interpreter. [Replay cases](src/probe_replay_tests.blood) check the TypeScript checkpoint, interrupted claim and next decision after restart.
