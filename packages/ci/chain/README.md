@@ -34,3 +34,9 @@ For each result, `binding_of` binds the planned unit ID, inputs and expected out
 Create the [v4 state](src/model_state.blood) from a trusted `core.LineInit`. The tenant, repository and line determine lineage. Trust, rules and toolset are recorded separately. [Commit decoding](src/commit_v4.blood) distinguishes an explicit null diff from a missing field. Validate first-parent succession before accepting a new commit, including at the start of a bounded import.
 
 [heads.schedule](src/heads_v4.blood) returns the next state and its measurement requests. A scheduled revision stays unsafe until `promote` admits a complete proof for the current subject. After revocation only a surviving on-spine anchor can restore the safe head. The [head tests](src/heads_v4_tests.blood) exercise reuse, rollback and fresh recovery. [State](src/model_state_tests.blood) and [commit](src/commit_v4_tests.blood) cases pin identities, causal ordering and wire details.
+
+## Resume a decision
+
+[derive](src/derive_v4.blood) asks for a tree inspection, then a graph analysis. Keep the frame and original state together. [admit](src/evidence_v4.blood) checks the reply's issuer, expected capability, key, subject and payload address. `resume` refuses a stale frame before applying its contents. Persist a completed state with the matching decision and verdict, or leave the previous state intact on refusal.
+
+[Derivation](src/derive_v4_tests.blood) and [evidence](src/evidence_v4_tests.blood) cases exercise both phases, held commits and changed replies. The [execution package](../execution) drives this loop for a local host.

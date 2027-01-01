@@ -11,7 +11,8 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | [core](packages/core) | Strict skill and Markdown metadata, model seats, placement, budgets and discovery | Markdown graph execution and enforcement on a remote host |
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped in-memory grants, request handling, tagged events | Durable grants, asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
-| [ci.adapters](packages/ci/adapters) | Isolated Git snapshots, first-parent history, patch and blob reads, private materialization | Remote transport, rebase and provider writes |
+| [ci.execution](packages/ci/execution) | Drive the two-phase derivation loop on an isolated commit | Remote scheduling and authenticated measurement |
+| [ci.adapters](packages/ci/adapters) | Isolated Git snapshots, first-parent history, patch and blob reads, private materialization, language units and workflow inspection | Remote transport, rebase and provider writes |
 | [ci.chain](packages/ci/chain) | Obligations, dependency closure, v4 ranking and learning, resumable analysis, proof-gated heads and rollback | Authenticated recorder, remote refs and reorg execution |
 | [ci.local](packages/ci/local) | Transactional SQLite line snapshots, event retention, idempotent writes, operation recovery and evidence-backed revision views | Private directory, authenticated execution and hosted synchronization |
 | [ci.api](packages/ci/api) | MCP framing and routing, exported schemas, tool grants, resource templates, input, output and semantic validation | Transport, authenticating principals and executing methods |

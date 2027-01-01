@@ -1,0 +1,152 @@
+namespace ci.adapters.languages;
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct LanguageUnit {
+    pub id: str, pub plugin: str, pub root: str, pub inputs: str,
+    pub produces: Vec<str>, pub consumes: Vec<str>, pub deps: Vec<str>,
+}
+
+pub fn sorted_files(tree: Map<str, str>) -> Vec<str> {
+    let files: Vec<str> = []
+    for path in tree.keys_view() { files.push(path.clone()) }
+    files.sort_by { a, b => ci.chain.compare_text(a, b) }
+    move files
+}
+
+pub fn roots_of(plugin: PluginManifest, files: Vec<str>) -> Vec<str> {
+    let roots: Vec<str> = []
+    for path in files { if plugin.manifests.contains(base_of(path)) { roots.push(dir_of(path)) } }
+    ci.chain.sorted_unique(roots)
+}
+
+priv fn under_root(files: Vec<str>, root: str) -> Vec<str> {
+    let members: Vec<str> = []
+    for path in files { if under(root, path) { members.push(path.clone()) } }
+    move members
+}
+
+// Hash a shared input only once, even when several plugins cover its root.
+priv fn planned_roots(tree: Map<str, str>, files: Vec<str>) -> Vec<LanguageUnit> {
+    let planned: Vec<LanguageUnit> = []
+    let hashes = Map.new<str, str>()
+    let producers = Map.new<str, Vec<u64>>()
+    for plugin in manifests() {
+        for root in roots_of(plugin, files) {
+            let members = under_root(files, root)
+            let content: Vec<(str, str)> = []
+            for path in members {
+                let digest = if hashes.get_cloned_str(path) is .Some(known) { known.clone() } else {
+                    let value = ci.chain.digest(std.json.encode(tree.get_cloned_str(path) ?? ""))
+                    hashes.insert(path.clone(), value.clone())
+                    move value
+                }
+                content.push((path.clone(), move digest))
+            }
+            // The value contains only arrays and strings. Its JSON is already
+            // canonical, even for file lists larger than the generic parser cap.
+            let inputs = ci.chain.digest(std.json.encode((plugin.id.clone(), plugin.version.clone(), move content)))
+            let native = artifacts(plugin.id, tree, root, members)
+            for library in native.produces {
+                let index = producers.ensure(library.clone(), [])
+                let lists = producers.values_view_mut()
+                lists[index].push(planned.len())
+            }
+            planned.push(LanguageUnit { id: "${plugin.id}:$root", plugin: plugin.id.clone(), root: root.clone(),
+                inputs, produces: native.produces, consumes: native.consumes, deps: [] })
+        }
+    }
+    // Edges follow registry/root order, independent of linker flag order.
+    for index in 0u64..planned.len() {
+        let ids: Vec<u64> = []
+        for library in planned[index].consumes {
+            if producers.get_cloned_str(library) is .Some(matches) {
+                for producer in matches { if producer != index { ids.push(producer) } }
+            }
+        }
+        ids.sort_by { a, b => a.cmp(b) }
+        ids.dedup()
+        let deps: Vec<str> = []
+        for producer in ids { deps.push(planned[producer].id.clone()) }
+        planned[index].deps = move deps
+    }
+    move planned
+}
+
+priv fn coarse<T: std.Json>(tree: Map<str, str>, files: Vec<str>, id: str, cwd: str, record: T)
+    -> LanguageUnit fails { ci.chain.EncodingError } {
+    // The object needs canonical key order; each file is a string pair.
+    // Stream those pairs so uncovered checks need no second copy of a tree.
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(b"[\"coarse\",")
+    hasher.update(std.bytes.of_str(ci.chain.canonical_json(record)?))
+    hasher.update(b",[")
+    let comma = false
+    for path in files {
+        if !under(cwd, path) { continue }
+        if comma { hasher.update(b",") }
+        comma = true
+        let pair = std.json.encode((path.clone(), tree.get_cloned_str(path) ?? ""))
+        hasher.update(std.bytes.of_str(pair))
+    }
+    hasher.update(b"]]")
+    let inputs = ""
+    std.enc.push_hex(mut inputs, hasher.finish(), 32)
+    LanguageUnit { id: "coarse:$id", plugin: "coarse", root: cwd.clone(), inputs, produces: [], consumes: [], deps: [] }
+}
+
+priv fn covered(planned: Vec<LanguageUnit>, cwd: str) -> bool {
+    planned.any { unit => unit.plugin != "coarse" && under(unit.root, cwd) }
+}
+
+pub fn plan_units(tree: Map<str, str>, commands: Vec<Command>) -> Vec<LanguageUnit> fails { ci.chain.EncodingError } {
+    let files = sorted_files(tree)
+    let planned = planned_roots(tree, files)
+    for command in commands {
+        if !covered(planned, command.cwd) {
+            planned.push(coarse(tree, files, command.id, command.cwd, command)?)
+        }
+    }
+    move planned
+}
+
+/// Inspection passes the complete check record into the coarse input
+/// digest. A plain inventory passes only id, cwd and run.
+pub fn plan_checks(tree: Map<str, str>, checks: Vec<ci.adapters.observation.Check>)
+    -> Vec<LanguageUnit> fails { ci.chain.EncodingError } {
+    let files = sorted_files(tree)
+    let planned = planned_roots(tree, files)
+    for check in checks {
+        if !covered(planned, check.cwd) {
+            planned.push(coarse(tree, files, check.id, check.cwd, check)?)
+        }
+    }
+    move planned
+}
+
+pub fn affected(before: Vec<LanguageUnit>, after: Vec<LanguageUnit>) -> Vec<str> {
+    let previous = Map.new<str, str>()
+    for unit in before { previous.insert(unit.id.clone(), unit.inputs.clone()) }
+    let dependents = Map.new<str, Vec<str>>()
+    let seen = Set.new<str>()
+    let chosen: Vec<str> = []
+    for unit in after {
+        if previous.get_cloned_str(unit.id) != .Some(unit.inputs.clone()) && seen.insert(unit.id.clone()) {
+            chosen.push(unit.id.clone())
+        }
+        for dep in unit.deps {
+            let key = dependents.ensure(dep.clone(), [])
+            let lists = dependents.values_view_mut()
+            lists[key].push(unit.id.clone())
+        }
+    }
+    let index = 0u64
+    while index < chosen.len() {
+        if dependents.get_cloned_str(chosen[index]) is .Some(next) {
+            for id in next { if seen.insert(id.clone()) { chosen.push(id.clone()) } }
+        }
+        index += 1
+    }
+    chosen.sort_by { a, b => ci.chain.compare_text(a, b) }
+    move chosen
+}

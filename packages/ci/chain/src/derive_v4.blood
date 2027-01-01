@@ -1,0 +1,136 @@
+namespace ci.chain.derive;
+
+// A pure, resumable fold over one accepted commit. Keep both the trusted
+// starting state and the frame on the host. A reply never supplies either.
+priv fn refuse(state: ci.chain.core.State, reason: str) -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    .Refused { reason: reason.clone(), unchanged: ci.chain.core.state_digest(state)? }
+}
+
+priv fn inspect_key(state: ci.chain.core.State, commit: ci.chain.classifier.Commit)
+    -> str fails { ci.chain.EncodingError } {
+    ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: commit.oid.clone(), subject: commit.tree.clone(), input: state.rules.clone(), phase: "inspect", attempt: "0",
+    })?
+}
+
+priv fn analyze_key(state: ci.chain.core.State, commit: ci.chain.classifier.Commit, digest: str)
+    -> str fails { ci.chain.EncodingError } {
+    ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: commit.oid.clone(), subject: digest.clone(), input: state.toolset.clone(), phase: "analyze", attempt: "0",
+    })?
+}
+
+// Reconcile.ts arrival rules. The first arrival during probing can advance
+// the line, invalidating the captured tip. Further arrivals queue by oid.
+pub fn must_hold(state: ci.chain.core.State) -> bool {
+    if state.head_lock.is_some() { return true }
+    let .Some(incident) = state.incident else { return false }
+    incident.holding || (incident.phase != .Probing && incident.phase != .Auditing && incident.phase != .Confirming)
+}
+
+priv fn held(state: ci.chain.core.State, commit: ci.chain.classifier.Commit)
+    -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    let next = state.clone()
+    if !(state.held.any { item => item.oid == commit.oid }) { next.held.push(commit.clone()) }
+    let verdict = ci.chain.core.Verdict {
+        step_id: ci.chain.canonical_digest(("held", state.lineage.clone(), commit.oid.clone()))?,
+        oid: commit.oid.clone(), decision: ci.chain.evidence.ref_of(std.json.Value.Null)?,
+        readiness: .Blocked, needs: ["held"],
+    }
+    .Done { state: move next, verdict: move verdict, decision: .None }
+}
+
+/// Accept raw commit JSON at the boundary, preserving required nullable keys.
+pub fn derive_wire(state: ci.chain.core.State, text: str) -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    let commit = try { ci.chain.commit.decode_commit(text)? } catch {
+        ci.chain.EncodingError.Invalid => return refuse(state, "invalid_commit")?,
+        ci.chain.EncodingError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+    }
+    derive(state, commit)?
+}
+
+pub fn derive(state: ci.chain.core.State, commit: ci.chain.classifier.Commit)
+    -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    if !ci.chain.commit.valid_commit(commit) { return refuse(state, "invalid_commit")? }
+    if must_hold(state) { return held(state, commit)? }
+    if ci.chain.commit.succession_refusal(state, commit) is .Some(reason) { return refuse(state, reason)? }
+    .Need {
+        key: inspect_key(state, commit)?,
+        demand: .Inspect { tree: commit.tree.clone(), rules: state.rules.clone() },
+        resume: ci.chain.core.Frame {
+            before: ci.chain.core.state_digest(state)?, commit: commit.clone(), phase: .Inspect, replies: [],
+        },
+    }
+}
+
+priv struct Inspected {
+    graph: ci.chain.graph.Graph, digest: str, platform: str, env: str,
+}
+
+priv enum InspectionResult { Ready { parts: Inspected }, Denied { reason: str } }
+
+priv fn inspected(state: ci.chain.core.State, commit: ci.chain.classifier.Commit, reply: ci.chain.core.Answer)
+    -> InspectionResult fails { ci.chain.EncodingError } {
+    let expected = ci.chain.evidence.Expected {
+        key: inspect_key(state, commit)?, subject: commit.tree.clone(), capability: .Inspect,
+    }
+    let admission = ci.chain.evidence.admit(state, expected, reply)?
+    if admission is .Rejected { reason } { return .Denied(reason.clone()) }
+    let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
+    let input = try { std.json.decode<ci.chain.graph.Inspection>(body)? } catch { std.json.Bad { .. } => return .Denied("invalid_reply") }
+    if !ci.chain.graph.valid_inspection(input) { return .Denied("invalid_reply") }
+    let obligations = ci.chain.obligations.freeze(input, state.obligations)?
+    let graph = ci.chain.graph.make_graph(input, obligations, state.rules)?
+    let digest = ci.chain.graph.graph_digest(graph)?
+    .Ready(Inspected {
+        graph: move graph, digest: move digest, platform: input.platform.clone(), env: input.env.clone(),
+    })
+}
+
+pub fn valid_analysis(input: ci.chain.classifier.Analysis) -> bool {
+    for file in input.changed_files { if file.is_empty() { return false } }
+    for row in input.units {
+        if row.unit.is_empty() || row.duration_ms > 9007199254740991 { return false }
+        for cell in row.values {
+            if cell is .Some(number) && !std.f64.is_finite(number) { return false }
+        }
+    }
+    input.assumptions.all { item => ci.chain.graph.valid_assumption(item) }
+}
+
+/// Recompute the frozen inspection from its original authenticated reply.
+/// The frame is a trusted host checkpoint, never supplied by a provider.
+pub fn resume(state: ci.chain.core.State, frame: ci.chain.core.Frame, reply: ci.chain.core.Answer)
+    -> ci.chain.core.Result fails { ci.chain.EncodingError } {
+    let before = ci.chain.core.state_digest(state)?
+    if frame.before != before { return .Refused { reason: "stale_frame", unchanged: move before } }
+    let commit = frame.commit
+    if !ci.chain.commit.valid_commit(commit) || must_hold(state) ||
+        ci.chain.commit.succession_refusal(state, commit).is_some() ||
+        (frame.phase == .Inspect && !frame.replies.is_empty()) ||
+        (frame.phase == .Analyze && frame.replies.len() != 1) {
+        return .Refused { reason: "corrupt_frame", unchanged: move before }
+    }
+    if frame.phase == .Inspect {
+        let checked = inspected(state, commit, reply)?
+        if checked is .Denied { reason } { return .Refused { reason: reason.clone(), unchanged: move before } }
+        let .Ready { parts } = checked else { fail ci.chain.EncodingError.Invalid }
+        return .Need {
+            key: analyze_key(state, commit, parts.digest)?,
+            demand: .Analyze { graph: parts.digest.clone(), tools: state.toolset.clone() },
+            resume: ci.chain.core.Frame { before: move before, commit: commit.clone(), phase: .Analyze, replies: [reply.clone()] },
+        }
+    }
+    let checked = inspected(state, commit, frame.replies[0])?
+    let .Ready { parts } = checked else { return .Refused { reason: "corrupt_frame", unchanged: move before } }
+    let expected = ci.chain.evidence.Expected {
+        key: analyze_key(state, commit, parts.digest)?, subject: parts.digest.clone(), capability: .Analyze,
+    }
+    let admission = ci.chain.evidence.admit(state, expected, reply)?
+    if admission is .Rejected { reason } { return .Refused { reason: reason.clone(), unchanged: move before } }
+    let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
+    let analysis = try { std.json.decode<ci.chain.classifier.Analysis>(body)? }
+        catch { std.json.Bad { .. } => return .Refused { reason: "invalid_reply", unchanged: move before } }
+    if !valid_analysis(analysis) { return .Refused { reason: "invalid_reply", unchanged: move before } }
+    finish(state, commit, parts, analysis)?
+}

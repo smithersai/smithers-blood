@@ -1,0 +1,126 @@
+namespace ci.adapters.observation;
+
+priv fn graph_unit(unit: ci.adapters.languages.LanguageUnit) -> ci.chain.graph.Unit fails { ci.chain.EncodingError } {
+    let deps: Vec<str> = []
+    for dep in unit.deps { deps.push(unit_id(dep)) }
+    ci.chain.graph.Unit {
+        id: unit_id(unit.id), rule: unit.plugin.clone(),
+        attrs: ci.chain.canonical_digest(("attrs", unit.plugin.clone(), unit.root.clone()))?,
+        deps, inputs: unit.inputs.clone(),
+        outputs: ci.chain.canonical_digest(("outputs", unit.id.clone(), unit.produces.clone()))?,
+        boundary: .Hard, capabilities: ci.chain.canonical_digest(("capabilities", unit.plugin.clone()))?,
+    }
+}
+
+priv fn covered_by(check: Check, planned: Vec<ci.adapters.languages.LanguageUnit>, ids: Vec<str>) -> Vec<str> {
+    let chosen: Vec<str> = []
+    for index in 0u64..planned.len() {
+        let unit = planned[index]
+        if unit.plugin != "coarse" && ci.adapters.languages.under(unit.root, check.cwd) { chosen.push(ids[index].clone()) }
+    }
+    if chosen.is_empty() {
+        let target = "coarse:${check.id}"
+        for index in 0u64..planned.len() {
+            if planned[index].id == target { chosen.push(ids[index].clone()) }
+        }
+    }
+    ci.chain.sorted_unique(chosen)
+}
+
+priv fn workflow_of(check: Check, matrix: str, move labels: Vec<str>) -> ci.chain.graph.Workflow {
+    let origin = ci.chain.graph.Origin {
+        source: check.source.clone(), job: check.job.clone(), event: "push", matrix_typed: matrix.clone(),
+        step: check.step.clone(), machine: check.machine.clone(), required_by: [],
+    }
+    ci.chain.graph.Workflow {
+        origin, condition: .Yes, units: move labels,
+        condition_proof: ci.chain.graph.Nullable { value: .None }, equivalence: ci.chain.graph.Nullable { value: .None },
+        blocker: ci.chain.graph.Nullable { value: .None },
+    }
+}
+
+/// Match the observed command declaration byte for byte. This adapter
+/// records repository text as data and never evaluates the declaration.
+priv fn declaration(check: Check) -> str {
+    let quoted = std.text.replace(check.cwd, "'", "'\\''")
+    "(cd '$quoted' && ${check.run})"
+}
+
+priv fn project(tree: Map<str, str>, platform: str, checks: Vec<Check>) -> ci.chain.graph.Inspection
+    fails { ci.chain.EncodingError } {
+    let planned = ci.adapters.languages.plan_checks(tree, checks)?
+    let units: Vec<ci.chain.graph.Unit> = []
+    let ids: Vec<str> = []
+    for item in planned {
+        let unit = graph_unit(item)?
+        ids.push(unit.id.clone())
+        units.push(move unit)
+    }
+    let matrix = ci.chain.canonical_digest(("matrix", std.json.object().finish()))?
+    let workflows: Vec<ci.chain.graph.Workflow> = []
+    let commands = Map.new<str, Vec<str>>()
+    for check in checks {
+        let labels = covered_by(check, planned, ids)
+        let command = declaration(check)
+        for id in labels {
+            let index = commands.ensure(id.clone(), [])
+            let lists = commands.values_view_mut()
+            lists[index].push(command.clone())
+        }
+        workflows.push(workflow_of(check, matrix, move labels))
+    }
+    let declarations: Vec<(str, str)> = []
+    for id in ids {
+        if commands.get_cloned_str(id) is .Some(parts) { declarations.push((id.clone(), std.text.join(parts, " && "))) }
+    }
+    ci.chain.graph.Inspection {
+        inventory: ci.adapters.languages.inventory_digest(inventory_with(tree, checks))?,
+        labels: ci.chain.canonical_digest(("labels", move ids))?,
+        platform: ci.chain.canonical_digest(("platform", platform.clone()))?,
+        env: ci.chain.canonical_digest(("env", "isolated"))?,
+        declarations, units, workflows, removals: [],
+    }
+}
+
+priv fn inspect_checks(tree: Map<str, str>, platform: str, checks: Vec<Check>) -> ci.chain.graph.Inspection
+    fails { Error } {
+    try { project(tree, platform, checks)? }
+    catch { _ => fail Error { message: "Could not encode the local inspection." } }
+}
+
+/// Preview semantics follow the reference, skipping malformed records.
+pub fn inspection_of(tree: Map<str, str>, platform: str) -> ci.chain.graph.Inspection fails { Error } {
+    inspect_checks(tree, platform, checks_of(tree))?
+}
+
+/// Host observations must not collapse multiple labels or required origins,
+/// even if they happen to have the same command body.
+pub fn strict_inspection_of(tree: Map<str, str>, platform: str) -> ci.chain.graph.Inspection fails { Error } {
+    let checks = checks_in(tree, true)?
+    for check in checks {
+        if !runner_temp(check.cwd) && !safe_directory(check.cwd) { fail Error { message: "A check is not relative to the checkout." } }
+    }
+    let inspection = inspect_checks(tree, platform, checks)?
+    if !ci.chain.graph.valid_inspection(inspection) { fail invalid_workflow() }
+    let labels = Set.new<str>()
+    for unit in inspection.units {
+        if !labels.insert(unit.id.clone()) { fail Error { message: "Planned units share a build label." } }
+    }
+    let origins = Set.new<str>()
+    for workflow in inspection.workflows {
+        if workflow.units.is_empty() { fail Error { message: "A required check has no covering unit." } }
+        let origin = try { ci.chain.obligations.obligation_id(workflow.origin)? } catch { _ => fail invalid_workflow() }
+        if !origins.insert(move origin) { fail Error { message: "Required checks share an obligation identity." } }
+    }
+    for i in 0..checks.len() {
+        if !runner_temp(checks[i].cwd) { continue }
+        inspection.workflows[i].blocker.value = .Some("requires_hosted_runner_temp")
+        let excluded = inspection.workflows[i].units.clone()
+        let retained: Vec<(str, str)> = []
+        for pair in inspection.declarations {
+            if !excluded.contains(pair.0) { retained.push(pair.clone()) }
+        }
+        inspection.declarations = move retained
+    }
+    move inspection
+}
