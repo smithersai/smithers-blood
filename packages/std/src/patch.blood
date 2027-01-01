@@ -1,0 +1,151 @@
+namespace smithers.std;
+
+@derive(Eq, std.Json)
+pub struct PatchInput { pub input: str }
+
+@derive(Eq, std.Json)
+pub struct PatchOutput { pub output: str, pub added: Vec<str>, pub deleted: Vec<str>, pub modified: Vec<str> }
+
+priv struct Piece { original: Option<u64> = .None, body: str = "", ending: str = "" }
+
+// Splice sorted replacements from the end, like the upstream algorithm.
+// A reverse stack avoids shifting the entire tail on every insertion. Its
+// references to the original also keep overlapping EOF contexts unmodified.
+priv fn replace_chunks(source: PatchSource, chunks: Vec<PatchChunk>, edits: Vec<Replacement>, fallback: str) -> Vec<Piece> {
+    let stack: Vec<Piece> = []
+    let cursor = source.bodies.len()
+    let r = edits.len()
+    while r > 0 {
+        r -= 1
+        let change = edits[r]
+        let chunk = chunks[change.index]
+        while cursor > change.at {
+            cursor -= 1
+            stack.push(Piece { original: .Some(cursor) })
+        }
+        for _ in 0..std.num.min(change.old_count, stack.len()) { let _ = stack.pop() ?? Piece {} }
+        let ending = ending_of(source.endings[change.at..change.at + change.old_count], fallback)
+        let kept = context_pairs(chunk.old_lines[..change.old_count], chunk.new_lines[..change.new_count])
+        let j = change.new_count
+        while j > 0 {
+            j -= 1
+            if kept[j] is .Some(index) {
+                stack.push(Piece { original: .Some(change.at + index) })
+            } else {
+                stack.push(Piece { body: chunk.new_lines[j].clone(), ending: ending.clone() })
+            }
+        }
+    }
+    while cursor > 0 {
+        cursor -= 1
+        stack.push(Piece { original: .Some(cursor) })
+    }
+    move stack
+}
+
+priv fn push_line(mut output: str, body: str, ending: str, fallback: str, terminate: bool) fails { StdError } {
+    let line_end = if !terminate { "" } else if !ending.is_empty() { ending.clone() }
+        else if fallback == "\r\n" && body.ends_with("\r") { "\n" } else { fallback.clone() }
+    if output.len() + body.len() + line_end.len() > max_batch_bytes { fail mutation_unavailable() }
+    output.push(body)
+    output.push(line_end)
+}
+
+/// Pure patch computation on decoded text, without any byte-order mark.
+pub fn derive_new_contents(original: str, path: str, chunks: Vec<PatchChunk>) -> str fails { StdError } {
+    let source = patch_source(original)?
+    let fallback = ending_of(source.endings, "\n")
+    let edits = locate_chunks(path, source.bodies, chunks)?
+    let stack = replace_chunks(source, chunks, edits, fallback)
+    let result = ""
+    let j = stack.len()
+    while j > 0 {
+        j -= 1
+        let terminate = j > 0 || source.terminated
+        if stack[j].original is .Some(i) {
+            push_line(mut result, source.bodies[i], source.endings[i], fallback, terminate)?
+        } else { push_line(mut result, stack[j].body, stack[j].ending, fallback, terminate)? }
+    }
+    move result
+}
+
+priv fn duplicate_section(path: str) -> StdError {
+    problem(.InvalidInput, "The patch names $path in more than one section; give one section per path", path)
+}
+
+priv fn patch_targets(parsed: ParsedPatch) -> Vec<Target> fails { StdError } {
+    let targets: Vec<Target> = []
+    let seen: Map<str, bool> = Map.new()
+    for hunk in parsed.hunks {
+        let source = edit_path(hunk.path)?
+        if seen.get_cloned_str(source).is_some() { fail duplicate_section(hunk.path) }
+        seen.insert(source.clone(), true)
+        targets.push(Target { path: hunk.path.clone(), read: hunk.kind == .Update })
+        if hunk.move_path is .Some(to) {
+            let destination = edit_path(to)?
+            if destination == source { continue }
+            if seen.get_cloned_str(destination).is_some() { fail duplicate_section(to) }
+            seen.insert(move destination, true)
+            targets.push(Target { path: to.clone() })
+        }
+    }
+    move targets
+}
+
+priv fn check_destination(path: str, base: Snapshot) fails { StdError } {
+    if base.kind == .Some(.Directory) { fail problem(.NotAFile, "Failed to write file $path: it is a directory", path) }
+}
+
+priv fn summary(added: Vec<str>, modified: Vec<str>, deleted: Vec<str>) -> str {
+    let text = "Success. Updated the following files:\n"
+    for path in added { text.push("A $path\n") }
+    for path in modified { text.push("M $path\n") }
+    for path in deleted { text.push("D $path\n") }
+    move text
+}
+
+pub fn apply_patch(input: PatchInput) -> PatchOutput needs { Mutations } fails { StdError } {
+    let parsed = parse_patch(input.input)?
+    let bases = prepare_files(patch_targets(parsed)?)?
+    let changes: Vec<Change> = []
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    let deleted: Vec<str> = []
+    let remaining = max_batch_bytes
+    for hunk in parsed.hunks {
+        let path = hunk.path
+        let i = changes.len()
+        let base = bases[i]
+        match hunk.kind {
+            .Delete => {
+                if base.kind.is_none() { fail problem(.NotFound, "Failed to delete file $path: it does not exist", path) }
+                if base.kind != .Some(.File) { fail problem(.NotAFile, "Failed to delete file $path: it is not a file", path) }
+                changes.push(Change { path: path.clone(), content: .None })
+                deleted.push(path.clone())
+            },
+            .Add => {
+                check_destination(path, base)?
+                changes.push(Change { path: path.clone(), content: .Some(hunk.contents.clone()) })
+                added.push(path.clone())
+            },
+            .Update => {
+                let destination = hunk.move_path ?? path.clone()
+                let moved = edit_path(destination)? != edit_path(path)?
+                if moved { check_destination(destination, bases[i + 1])? }
+                let raw = edit_text(base, "File not found: $path")?
+                let result = derive_new_contents(strip_bom(raw), path, hunk.chunks)?
+                let source: Option<str> = if moved { .Some(path.clone()) } else { .None }
+                changes.push(Change { path: destination.clone(), content: .Some(preserve_bom(raw, result)), metadata_from: move source })
+                if moved { changes.push(Change { path: path.clone(), content: .None }) }
+                modified.push(destination.clone())
+            },
+        }
+        if changes[i].content is .Some(body) {
+            if body.len() > remaining { fail mutation_unavailable() }
+            remaining -= body.len()
+        }
+    }
+    Mutations.commit(bases, changes)?
+    let output = summary(added, modified, deleted)
+    PatchOutput { output: move output, added: move added, deleted: move deleted, modified: move modified }
+}

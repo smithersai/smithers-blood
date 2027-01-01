@@ -1,0 +1,152 @@
+namespace smithers.std;
+
+// ECMAScript trim includes a BOM and excludes NEL. Keep the original
+// bytes in the result. Only comparisons normalize whitespace or punctuation.
+priv fn edit_space(c: std.text.Char) -> bool {
+    c == 0xfeff || c == 0x0b || (c != 0x85 && std.text.is_whitespace(c))
+}
+
+priv fn edit_trim(text: str, left: bool = true) -> view str from { text } {
+    let start = 0u64
+    while left && start < text.len() {
+        let point = std.text.decode_char(text, start)
+        if !edit_space(point.c) { break }
+        start += point.len
+    }
+    let end = text.len()
+    while end > start {
+        let last = text.floor_char_boundary(end - 1)
+        if !edit_space(std.text.decode_char(text, last).c) { break }
+        end = last
+    }
+    text[start..end]
+}
+
+priv fn edit_source(text: str) -> Vec<str> fails { StdError } {
+    if text.is_empty() { return [] }
+    if line_count(text) > 262144 { fail mutation_unavailable() }
+    let rows = text.split("\n")
+    if text.ends_with("\n") { let _ = rows.pop() ?? "" }
+    move rows
+}
+
+priv fn line_number(text: str, offset: u64) -> u64 {
+    let n = 1u64
+    for b in std.bytes.of_str(text[..offset]) { if b == '\n' { n += 1 } }
+    n
+}
+
+@derive(Copy, Eq)
+priv enum LineRule { Raw, HorizontalEnd, Collapse, TrimEnd, Trim, Typography }
+
+priv fn folded(line: str, rule: LineRule) -> str {
+    if rule == .Raw { return line.clone() }
+    if rule == .HorizontalEnd {
+        let end = line.len()
+        while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t') { end -= 1 }
+        return line[..end].clone()
+    }
+    let text = edit_trim(line, rule != .TrimEnd).to_owned()
+    if rule == .TrimEnd || rule == .Trim { return move text }
+    let out = ""
+    let at = 0u64
+    while at < text.len() {
+        let point = std.text.decode_char(text, at)
+        let last = at + point.len
+        let c = point.c
+        if rule == .Collapse && (c == 32 || c == 9) {
+            out.push(" ")
+            at = last
+            while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+            continue
+        }
+        if rule == .Typography {
+            if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { out.push("-") }
+            else if c >= 0x2018 && c <= 0x201b { out.push("'") }
+            else if c >= 0x201c && c <= 0x201f { out.push("\"") }
+            else if c == 0xa0 || (c >= 0x2002 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 { out.push(" ") }
+            else { out.push(text[at..last]) }
+        } else { out.push(text[at..last]) }
+        at = last
+    }
+    move out
+}
+
+priv const match_limit: u64 = 512 * 1024 * 1024
+@derive(Copy)
+priv struct MatchBudget { left: u64 = match_limit }
+
+// Prefix matching keeps repeated context lines linear per search pass.
+priv fn find_lines(lines: [str], wanted: [str], start: u64, rule: LineRule, mut budget: MatchBudget) -> Option<u64> fails { StdError } {
+    if wanted.is_empty() { return .Some(start) }
+    if start + wanted.len() > lines.len() { return .None }
+    let target: Vec<str> = []
+    let prefix: Vec<u64> = []
+    let n = 0u64
+    for i in 0..wanted.len() {
+        target.push(folded(wanted[i], rule))
+        if i > 0 {
+            while n > 0 && target[i] != target[n] { n = prefix[n - 1] }
+            if target[i] == target[n] { n += 1 }
+        }
+        prefix.push(n)
+    }
+    n = 0
+    for i in start..lines.len() {
+        let cost = lines[i].len() + 16
+        if cost > budget.left { fail mutation_unavailable() }
+        budget.left -= cost
+        let row = folded(lines[i], rule)
+        while n > 0 && row != target[n] { n = prefix[n - 1] }
+        if row == target[n] { n += 1 }
+        if n == target.len() { return .Some(i + 1 - n) }
+    }
+    .None
+}
+
+priv fn edit_miss(path: str, text: str, needle: str) -> StdError fails { StdError } {
+    let lines = edit_source(text)?
+    let wanted = edit_source(needle)?
+    while !wanted.is_empty() && wanted[wanted.len() - 1].is_empty() { let _ = wanted.pop() ?? "" }
+    let at: Option<u64> = .None
+    let span = wanted.len()
+    let budget = MatchBudget {}
+    if span > 0 {
+        at = find_lines(lines, wanted, 0, .HorizontalEnd, mut budget)?
+        if at.is_none() { at = find_lines(lines, wanted, 0, .Collapse, mut budget)? }
+        if at.is_none() {
+            let anchors: Map<str, bool> = Map.new()
+            for line in wanted { anchors.insert(folded(line, .Collapse), true) }
+            let longest = 0u64
+            for i in 0..lines.len() {
+                let line = folded(lines[i], .Collapse)
+                if anchors.get_cloned_str(line).is_none() { continue }
+                let length = std.utf16.utf8_to_utf16(line).len()
+                if length > longest { at = .Some(i); longest = length }
+            }
+            span = 1
+        }
+    }
+    let .Some(found) = at else {
+        return problem(.NoMatch, "oldString does not occur in $path, and no line of it occurs there either — this is the wrong file, or the region is not what you remember. Read it and anchor on what it actually holds.", path)
+    }
+    let start = if found > 3 { found - 3 } else { 0u64 }
+    let end = std.num.min(lines.len(), found + span + 3)
+    let nearby = std.text.join(lines[start..end].to_vec(), "\n")
+    problem(.NoMatch, "oldString does not occur in $path. Lines ${start + 1}-$end actually hold this, raw:\n$nearby\n\nCopy the lines you meant from that text, or anchor by startLine/endLine instead.", path)
+}
+
+priv fn guard_hint(content: str, expected: str, range_lines: u64) -> str {
+    let count = line_number(expected, expected.len())
+    if !edit_trim(expected).is_empty() {
+        let lines = if content.ends_with("\n") { "\n$content" } else { "\n$content\n" }
+        let block = "\n$expected\n"
+        if std.text.find_sub_in(lines, 0, lines.len(), block) is .Some(offset) &&
+            std.text.find_sub_in(lines, offset + 1, lines.len(), block).is_none() {
+            let first = line_number(content, offset)
+            return "expect matches lines $first-${first + count - 1}. Check that range before retrying."
+        }
+    }
+    if count == range_lines { "Check the current lines before retrying." }
+    else { "Line counts differ (expect $count, range $range_lines)." }
+}

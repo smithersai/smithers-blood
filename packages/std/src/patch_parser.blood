@@ -1,0 +1,166 @@
+namespace smithers.std;
+
+@derive(Copy, Eq)
+pub enum PatchKind { Add, Delete, Update }
+
+pub struct PatchChunk {
+    pub change_context: Option<str> = .None,
+    pub old_lines: Vec<str> = [], pub new_lines: Vec<str> = [],
+    pub is_end_of_file: bool = false,
+}
+
+pub struct PatchHunk {
+    pub kind: PatchKind, pub path: str, pub contents: str = "",
+    pub move_path: Option<str> = .None, pub chunks: Vec<PatchChunk> = [],
+}
+
+pub struct ParsedPatch { pub hunks: Vec<PatchHunk> = [], pub environment_id: Option<str> = .None }
+
+pub const max_patch_bytes: u64 = 8 * 1024 * 1024
+
+priv const patch_begin: str = "*** Begin Patch"
+priv const patch_end: str = "*** End Patch"
+priv const patch_add: str = "*** Add File: "
+priv const patch_delete: str = "*** Delete File: "
+priv const patch_update: str = "*** Update File: "
+priv const patch_move: str = "*** Move to: "
+priv const patch_environment: str = "*** Environment ID:"
+
+priv fn patch_boundary(first: bool) -> StdError {
+    if first { invalid("invalid patch: The first line of the patch must be '*** Begin Patch'") }
+    else { invalid("invalid patch: The last line of the patch must be '*** End Patch'") }
+}
+
+priv fn bad_hunk(number: u64, detail: str) -> StdError {
+    invalid("invalid hunk at line $number, $detail")
+}
+
+priv fn unexpected_line(number: u64, line: str) -> StdError {
+    bad_hunk(number, "Unexpected line found in update hunk: '$line'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)")
+}
+
+priv fn empty_chunk(chunk: PatchChunk) -> bool { chunk.old_lines.is_empty() && chunk.new_lines.is_empty() }
+
+priv fn finish_section(hunk: PatchHunk, header: u64, number: u64, line: str) fails { StdError } {
+    if hunk.kind != .Update { return }
+    if hunk.chunks.is_empty() {
+        fail bad_hunk(header, "Update file hunk for path '${hunk.path}' is empty")
+    }
+    if empty_chunk(hunk.chunks[hunk.chunks.len() - 1]) {
+        if line == patch_end { fail bad_hunk(number, "Update hunk does not contain any lines") }
+        fail unexpected_line(number, line)
+    }
+}
+
+priv fn update_line(mut hunk: PatchHunk, number: u64, line: str, marker: str) fails { StdError } {
+    let n = hunk.chunks.len()
+    let context = marker == "@@" || marker.starts_with("@@ ")
+    let missing_context = "Expected update hunk to start with a @@ context marker, got: '$line'"
+    if n > 0 && hunk.chunks[n - 1].is_end_of_file {
+        if marker.is_empty() { return }
+        if !context { fail bad_hunk(number, missing_context) }
+    }
+    if n == 0 && hunk.move_path.is_none() && marker.starts_with(patch_move) {
+        hunk.move_path = .Some(marker[patch_move.len()..].clone())
+        return
+    }
+    if context {
+        if n > 0 && empty_chunk(hunk.chunks[n - 1]) { fail unexpected_line(number, line) }
+        let anchor: Option<str> = if marker == "@@" { .None } else { .Some(marker[3..].clone()) }
+        hunk.chunks.push(PatchChunk { change_context: move anchor })
+        return
+    }
+    if marker == "*** End of File" {
+        if n > 0 {
+            if empty_chunk(hunk.chunks[n - 1]) { fail bad_hunk(number, "Update hunk does not contain any lines") }
+            hunk.chunks[n - 1].is_end_of_file = true
+        }
+        return
+    }
+    if !line.is_empty() && !line.starts_with(" ") && !line.starts_with("+") && !line.starts_with("-") {
+        if n > 0 && !empty_chunk(hunk.chunks[n - 1]) { fail bad_hunk(number, missing_context) }
+        fail unexpected_line(number, line)
+    }
+    if n == 0 { hunk.chunks.push(PatchChunk {}) }
+    let index = hunk.chunks.len() - 1
+    let body = if line.is_empty() { "" } else { line[1..].clone() }
+    if !line.starts_with("+") { hunk.chunks[index].old_lines.push(body.clone()) }
+    if !line.starts_with("-") { hunk.chunks[index].new_lines.push(body.clone()) }
+}
+
+priv fn patch_section(marker: str) -> Option<PatchHunk> {
+    if marker.starts_with(patch_add) { return .Some(PatchHunk { kind: .Add, path: marker[patch_add.len()..].clone() }) }
+    if marker.starts_with(patch_delete) { return .Some(PatchHunk { kind: .Delete, path: marker[patch_delete.len()..].clone() }) }
+    if marker.starts_with(patch_update) { return .Some(PatchHunk { kind: .Update, path: marker[patch_update.len()..].clone() }) }
+    .None
+}
+
+/// Accept the complete textual patch or the reference's three EOF wrappers.
+/// No command, shell or environment is selected by the wrapper or header.
+pub fn parse_patch(patch: str) -> ParsedPatch fails { StdError } {
+    if patch.len() > max_patch_bytes { fail invalid("Tool input exceeds the size limit") }
+    let rows = edit_source(edit_trim(patch).to_owned())?
+    if rows.is_empty() { fail patch_boundary(false) }
+    let first = rows[0]
+    let last = rows[rows.len() - 1]
+    let offset = if rows.len() >= 4 && (first == "<<EOF" || first == "<<'EOF'" || first == "<<\"EOF\"") &&
+        last.ends_with("EOF") { 1u64 } else { 0u64 }
+    if edit_trim(rows[offset]) != patch_begin { fail patch_boundary(true) }
+    if edit_trim(rows[rows.len() - 1 - offset]) != patch_end { fail patch_boundary(false) }
+    let result = ParsedPatch {}
+    let ended = false
+    let header = 0u64
+    for i in offset + 1..rows.len() - offset {
+        let number = i - offset + 1
+        let raw = rows[i]
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        let n = result.hunks.len()
+        let updating = n > 0 && result.hunks[n - 1].kind == .Update
+        let marker = edit_trim(line, !updating).to_owned()
+        if ended {
+            if marker.is_empty() { continue }
+            fail patch_boundary(false)
+        }
+        if n == 0 && marker.starts_with(patch_environment) {
+            if result.environment_id.is_some() { fail invalid("invalid patch: apply_patch environment_id cannot be specified more than once") }
+            let id = edit_trim(marker[patch_environment.len()..]).to_owned()
+            if id.is_empty() { fail invalid("invalid patch: apply_patch environment_id cannot be empty") }
+            result.environment_id = .Some(move id)
+            continue
+        }
+        if marker == patch_end {
+            if updating { finish_section(result.hunks[n - 1], header, number, marker)? }
+            ended = true
+        } else if patch_section(marker) is .Some(section) {
+            if updating { finish_section(result.hunks[n - 1], header, number, marker)? }
+            result.hunks.push(section.clone())
+            header = number
+        } else if updating {
+            update_line(mut result.hunks[n - 1], number, line, marker)?
+        } else if n > 0 && result.hunks[n - 1].kind == .Add && line.starts_with("+") {
+            result.hunks[n - 1].contents.push(line[1..])
+            result.hunks[n - 1].contents.push("\n")
+        } else {
+            fail bad_hunk(number, "'$marker' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'")
+        }
+    }
+    if !ended { fail patch_boundary(false) }
+    move result
+}
+
+pub fn patch_paths(patch: str) -> Option<Vec<str>> {
+    let .Ok(parsed) = try parse_patch(patch) else { return .None }
+    let seen: Map<str, bool> = Map.new()
+    let paths: Vec<str> = []
+    for hunk in parsed.hunks {
+        if seen.get_cloned_str(hunk.path).is_none() {
+            seen.insert(hunk.path.clone(), true)
+            paths.push(hunk.path.clone())
+        }
+        if hunk.move_path is .Some(to) && seen.get_cloned_str(to).is_none() {
+            seen.insert(to.clone(), true)
+            paths.push(to.clone())
+        }
+    }
+    .Some(move paths)
+}

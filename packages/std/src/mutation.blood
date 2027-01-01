@@ -1,0 +1,106 @@
+namespace smithers.std;
+
+pub const max_batch_files: u64 = 256
+pub const max_batch_bytes: u64 = 1024 * 1024
+
+/// A provider captures the original bytes only for the paths the tool must
+/// read. All paths, including move destinations, participate in the compare.
+pub struct Target { pub path: str, pub read: bool = false }
+pub struct Snapshot {
+    pub path: str, pub canonical: str, pub base_digest: str, pub generation: u64,
+    pub kind: Option<Kind>, pub bytes: Option<Vec<u8>> = .None,
+}
+
+pub struct Change { pub path: str, pub content: Option<str>, pub metadata_from: Option<str> = .None }
+
+/// The host owns both authorization and atomicity. Refuse a batch unless
+/// every target is still current. A successful return means all bytes settled.
+pub service Mutations {
+    fn prepare(targets: Vec<Target>) -> Vec<Snapshot> fails { StdError };
+    fn commit(bases: Vec<Snapshot>, changes: Vec<Change>) fails { StdError };
+}
+
+/// Trusted session router. Pass the two Session layers, without Workspace
+/// itself, to consumers which should never choose their own run identity.
+pub service Workspace {
+    fn stat(path: str) -> Info fails { FileError };
+    fn list(path: str) -> Vec<str> fails { FileError };
+    fn bytes(path: str, limit: u64) -> Vec<u8> fails { FileError };
+    fn record(session: str, path: str, bytes: [u8]) fails { StdError };
+    fn prepare(session: str, targets: Vec<Target>) -> Vec<Snapshot> fails { StdError };
+    fn commit(session: str, bases: Vec<Snapshot>, changes: Vec<Change>) fails { StdError };
+}
+
+pub layer Files.Session(id: str): Files needs { Workspace } {
+    fn stat(path: str) -> Info fails { FileError } { Workspace.stat(path)? }
+    fn list(path: str) -> Vec<str> fails { FileError } { Workspace.list(path)? }
+    fn bytes(path: str, limit: u64) -> Vec<u8> fails { FileError } { Workspace.bytes(path, limit)? }
+    fn record(path: str, bytes: [u8]) fails { StdError } { Workspace.record(id, path, bytes)? }
+}
+
+pub layer Mutations.Session(id: str): Mutations needs { Workspace } {
+    fn prepare(targets: Vec<Target>) -> Vec<Snapshot> fails { StdError } { Workspace.prepare(id, targets)? }
+    fn commit(bases: Vec<Snapshot>, changes: Vec<Change>) fails { StdError } { Workspace.commit(id, bases, changes)? }
+}
+
+priv fn mutation_unavailable() -> StdError {
+    StdError { code: .ProviderUnavailable, message: "Authenticated file mutation provider unavailable" }
+}
+
+priv fn validate_batch(changes: Vec<Change>) fails { StdError } {
+    if changes.is_empty() || changes.len() > max_batch_files { fail mutation_unavailable() }
+    let remaining = max_batch_bytes
+    for change in changes {
+        if change.content is .Some(text) {
+            if text.len() > remaining { fail mutation_unavailable() }
+            remaining -= text.len()
+        }
+    }
+}
+
+priv fn edit_digest_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for byte in std.bytes.of_str(value) {
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn prepare_files(targets: Vec<Target>) -> Vec<Snapshot> needs { Mutations } fails { StdError } {
+    if targets.is_empty() || targets.len() > max_batch_files { fail mutation_unavailable() }
+    for target in targets {
+        let _ = edit_path(target.path)?
+    }
+    let bases = Mutations.prepare(targets)?
+    if bases.len() != targets.len() { fail mutation_unavailable() }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..targets.len() {
+        let base = bases[i]
+        if base.path != targets[i].path || base.canonical.is_empty() { fail mutation_unavailable() }
+        if seen.get_cloned_str(base.canonical).is_some() { fail duplicate_section(base.path) }
+        seen.insert(base.canonical.clone(), true)
+        if base.kind == .Some(.Link) || base.kind == .Some(.Other) { fail mutation_unavailable() }
+        if base.kind.is_none() && base.base_digest != "absent" { fail mutation_unavailable() }
+        if base.kind == .Some(.File) && !edit_digest_valid(base.base_digest) { fail mutation_unavailable() }
+        if targets[i].read && base.kind == .Some(.File) {
+            let .Some(bytes) = base.bytes else { fail mutation_unavailable() }
+            if bytes.len() > max_read_file_bytes || edit_digest(bytes) != base.base_digest { fail mutation_unavailable() }
+        } else if base.bytes.is_some() { fail mutation_unavailable() }
+    }
+    move bases
+}
+
+priv fn edit_digest(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn edit_text(base: Snapshot, missing: str) -> str fails { StdError } {
+    let path = base.path
+    if base.kind == .Some(.Directory) { fail problem(.IsDirectory, "Cannot read a directory: $path", path) }
+    let .Some(bytes) = base.bytes else { fail problem(.NotFound, missing, path) }
+    if bytes.contains(0) { fail problem(.BinaryFile, "Cannot read binary file: $path", path) }
+    let .Ok(raw) = try std.text.from_utf8_slice(bytes) else { fail problem(.BinaryFile, "File is not valid UTF-8: $path", path) }
+    move raw
+}
+
+priv fn preserve_bom(raw: str, text: str) -> str {
+    if raw.starts_with("\u{feff}") { "\u{feff}$text" } else { text.clone() }
+}

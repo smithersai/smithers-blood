@@ -1,0 +1,140 @@
+namespace smithers.std;
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditInput {
+    pub path: str,
+    @std.Json(omit_empty) pub old_string: Option<str> = .None,
+    @std.Json(omit_empty) pub start_line: Option<u64> = .None,
+    @std.Json(omit_empty) pub end_line: Option<u64> = .None,
+    @std.Json(omit_empty) pub expect: Option<str> = .None,
+    pub new_string: str,
+    @std.Json(omit_empty) pub replace_all: Option<bool> = .None,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditOutput {
+    pub path: str, pub replacements: u64, pub start_line: u64, pub end_line: u64, pub hunk: str,
+}
+
+priv fn validate_edit(input: EditInput) fails { StdError } {
+    let path = input.path
+    let lines = input.start_line.is_some() || input.end_line.is_some()
+    if input.old_string.is_some() && lines {
+        fail problem(.InvalidInput, "For oldString, omit startLine and endLine. For a line edit, omit oldString and replaceAll and use expect to check the current text.", path)
+    }
+    if input.old_string.is_none() && !lines {
+        fail problem(.InvalidInput, "Give either oldString or a startLine/endLine range; use the write flow to create a file", path)
+    }
+    if lines && (input.start_line.is_none() || input.end_line.is_none()) {
+        fail problem(.InvalidInput, "A line anchor needs both startLine and endLine", path)
+    }
+    if input.old_string == .Some("") {
+        fail problem(.InvalidInput, "oldString must not be empty; use the write flow to create a file", path)
+    }
+    if input.old_string.is_some() && input.expect.is_some() {
+        fail problem(.InvalidInput, "expect cannot be used with oldString", path)
+    }
+    if lines && input.replace_all.is_some() {
+        fail problem(.InvalidInput, "For startLine/endLine, omit replaceAll even when false. Check the range with expect.", path)
+    }
+    if lines && ((input.start_line ?? 0) == 0 || (input.end_line ?? 0) == 0 ||
+        (input.start_line ?? 0) > 9007199254740991 || (input.end_line ?? 0) > 9007199254740991) {
+        fail problem(.InvalidInput, "Line numbers must be positive safe integers", path)
+    }
+}
+
+priv struct Edited { text: str, start: u64, size: u64, count: u64 = 1 }
+
+priv fn exact_edit(input: EditInput, content: str, old: str) -> Edited fails { StdError } {
+    let path = input.path
+    let .Some(start) = std.text.find_sub_in(content, 0, content.len(), old) else {
+        fail edit_miss(path, content, old)?
+    }
+    let all = input.replace_all ?? false
+    let count = 1u64
+    let offset = start + old.len()
+    let line = 1u64
+    let numbers = ""
+    while std.text.find_sub_in(content, offset, content.len(), old) is .Some(index) {
+        if !all {
+            if count == 1 { line = line_number(content, start); numbers = "$line" }
+            line += line_number(content[offset - old.len()..index], index + old.len() - offset) - 1
+            if numbers.len() > max_batch_bytes { fail mutation_unavailable() }
+            numbers.push(", $line")
+        }
+        count += 1
+        offset = index + old.len()
+    }
+    if count > 1 && !all {
+        fail problem(.InvalidInput, "oldString occurs $count times in $path, on lines $numbers; add surrounding context to pick one, anchor by startLine/endLine, or set replaceAll", path)
+    }
+    let size = input.new_string.len()
+    if size > max_batch_bytes || content.len() - old.len() * count + size * count > max_batch_bytes {
+        fail mutation_unavailable()
+    }
+    Edited { text: content.replace(old, input.new_string), start, size, count }
+}
+
+priv fn line_edit(input: EditInput, content: str) -> Edited fails { StdError } {
+    let path = input.path
+    let first = input.start_line ?? 1
+    let last = input.end_line ?? 1
+    let total = line_count(content)
+    if last < first { fail problem(.InvalidInput, "endLine $last is before startLine $first", path) }
+    if first > total { fail problem(.OffsetOutOfRange, "$path has $total lines, so line $first is outside it", path) }
+    if last > total { fail problem(.OffsetOutOfRange, "Requested endLine $last, but $path has $total lines", path) }
+    let start = 0u64
+    for _ in 1..first { start = std.bytes.find_byte(content, start, content.len(), '\n') + 1 }
+    let end = start
+    let crlf = true
+    for i in first..last + 1 {
+        let stop = std.bytes.find_byte(content, end, content.len(), '\n')
+        if stop == end || content.byte(stop - 1) != '\r' { crlf = false }
+        end = if i == last { stop } else { stop + 1 }
+    }
+    if input.expect is .Some(expected) && content[start..end] != expected {
+        let hint = guard_hint(content, expected, last - first + 1)
+        fail problem(.NoMatch, "Lines $first-$last of $path do not hold expect. $hint Current text at lines $first-$last:\n${content[start..end]}", path)
+    }
+    if input.new_string.len() > max_batch_bytes { fail mutation_unavailable() }
+    let replacement = input.new_string.clone()
+    if crlf {
+        replacement = replacement.replace("\r\n", "\n").replace("\n", "\r\n")
+        if !replacement.ends_with("\r") { replacement.push("\r") }
+    }
+    let size = replacement.len()
+    if content.len() - (end - start) + size > max_batch_bytes { fail mutation_unavailable() }
+    Edited { text: "${content[..start]}$replacement${content[end..]}", start, size }
+}
+
+priv fn edit_hunk(path: str, edited: Edited) -> EditOutput {
+    let text = edited.text
+    let first = line_number(text, edited.start)
+    let last = first + line_number(text[edited.start..], edited.size) - 1
+    let from = if first > 2 { first - 2 } else { 1u64 }
+    let to = std.num.min(line_count(text), last + 2)
+    let start = 0u64
+    for _ in 1..from { start = std.bytes.find_byte(text, start, text.len(), '\n') + 1 }
+    let end = start
+    for i in from..to + 1 {
+        end = std.bytes.find_byte(text, end, text.len(), '\n')
+        if i != to { end += 1 }
+    }
+    EditOutput { path: path.clone(), replacements: edited.count, start_line: from, end_line: to, hunk: text[start..end].clone() }
+}
+
+pub fn edit(input: EditInput) -> EditOutput needs { Mutations } fails { StdError } {
+    validate_edit(input)?
+    let path = input.path
+    let bases = prepare_files([Target { path: path.clone(), read: true }])?
+    let raw = edit_text(bases[0], "File not found: $path")?
+    let content = strip_bom(raw)
+    let edited = if input.old_string is .Some(old) { exact_edit(input, content, old)? }
+        else { line_edit(input, content)? }
+    let changes: Vec<Change> = [Change { path: path.clone(), content: .Some(preserve_bom(raw, edited.text)) }]
+    validate_batch(changes)?
+    Mutations.commit(bases, changes)?
+    edit_hunk(path, edited)
+}

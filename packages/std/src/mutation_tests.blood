@@ -1,0 +1,227 @@
+namespace smithers.std;
+
+priv fn rejected<T>(result: Result<T, StdError>) -> StdError {
+    let .Err(error) = result else { assert false; return invalid("Unexpected success") }
+    error.clone()
+}
+
+test "read pages register the whole original, a successful write advances the writer only" {
+    let inventory = tree([text_file("a", "\u{feff}a\r\nb\n")])?
+    provide { Workspace.Memory(move inventory) } {
+        provide { Files.Session("one"), Mutations.Session("one") } {
+            let unread = rejected(try write(WriteInput { path: "a", content: "not read" }))
+            assert unread.code == .StaleRead && unread.base_digest == .Some("unread")
+            assert unread.current_digest == .Some(wire_digest("\u{feff}a\r\nb\n"))
+            assert read(PageInput { path: "./a", limit: .Some(1) })?.content == "a\r"
+        }
+        provide { Files.Session("two") } { let _ = read(PageInput { path: "a" })? }
+        provide { Mutations.Session("one") } {
+            assert write(WriteInput { path: "/a", content: "🐬" })? ==
+                WriteOutput { path: "/a", bytes_written: 4, created: false }
+            assert !write(WriteInput { path: "a", content: "revised" })?.created
+            assert write(WriteInput { path: "new/n", content: "fresh" })?.created
+        }
+        provide { Files.Session("two"), Mutations.Session("two") } {
+            let changed = rejected(try write(WriteInput { path: "a", content: "" }))
+            assert changed.code == .StaleRead && changed.current_digest == .Some(wire_digest("revised"))
+            assert read(PageInput { path: "a" })?.content == "revised"
+            assert read(PageInput { path: "new/n" })?.content == "fresh"
+            assert !write(WriteInput { path: "a", content: "" })?.created
+        }
+    }
+}
+
+test "normal and guarded line edits preserve the BOM, raw context and CRLF" {
+    let inventory = tree([text_file("notes", "\u{feff}head\r\n  letter\r\nend\r\n")])?
+    provide { Workspace.Memory(move inventory), Files.Session("this"), Mutations.Session("this") } {
+        let _ = read(PageInput { path: "notes" })?
+        let changed = edit(EditInput { path: "notes", start_line: .Some(2), end_line: .Some(2),
+            expect: .Some("  letter\r"), new_string: "A\nB" })?
+        assert changed == EditOutput { path: "notes", replacements: 1, start_line: 1, end_line: 4,
+            hunk: "head\r\nA\r\nB\r\nend\r" }
+        let miss = rejected(try edit(EditInput { path: "notes", start_line: .Some(2), end_line: .Some(2),
+            expect: .Some("B\r"), new_string: "oops" }))
+        assert miss.code == .NoMatch && miss.message.contains("expect matches lines 3-3.")
+        let replaced = edit(EditInput { path: "notes", old_string: .Some("\r\n"), new_string: "\n", replace_all: .Some(true) })?
+        assert replaced.replacements == 4 && replaced.hunk == "head\nA\nB\nend"
+        assert Workspace.bytes("notes", 100)? == text_file("notes", "\u{feff}head\nA\nB\nend\n").bytes
+        let nearest = rejected(try edit(EditInput { path: "notes", old_string: .Some("  A\n B"), new_string: "" }))
+        assert nearest.code == .NoMatch && nearest.message.contains("Lines 1-4 actually hold this, raw:")
+    }
+}
+
+test "two prepared writers cannot merge a stale batch, even after a byte-for-byte restoration" {
+    let inventory = tree([text_file("a", "alpha"), text_file("b", "beta")])?
+    provide { Workspace.Memory(move inventory) } {
+        provide { Files.Session("A") } {
+            let _ = read(PageInput { path: "a" })?
+            let _ = read(PageInput { path: "b" })?
+        }
+        let bases = Workspace.prepare("A", [Target { path: "a" }, Target { path: "b" }])?
+        let pending: Vec<Change> = [Change { path: "a", content: .None }, Change { path: "./b", content: .Some("lost") }]
+        provide { Files.Session("B"), Mutations.Session("B") } {
+            let _ = read(PageInput { path: "/b" })?
+            let _ = write(WriteInput { path: "b", content: "other" })?
+            let raced = rejected(try Workspace.commit("A", bases, pending))
+            assert raced.code == .StaleRead && raced.path == .Some("b")
+            assert raced.base_digest == .Some(wire_digest("beta")) && raced.current_digest == .Some(wire_digest("other"))
+            assert Workspace.bytes("a", 100)? == text_file("a", "alpha").bytes
+            let _ = write(WriteInput { path: "b", content: "beta" })?
+        }
+        assert rejected(try Workspace.commit("A", bases, pending)).code == .StaleRead
+        assert rejected(try Workspace.prepare("A", [Target { path: "b" }])).code == .StaleRead
+        provide { Files.Session("A") } { let _ = read(PageInput { path: "b" })? }
+        assert rejected(try Workspace.commit("A", bases, pending)).code == .StaleRead
+        let renewed = Workspace.prepare("A", [Target { path: "a" }, Target { path: "b" }])?
+        Workspace.commit("A", renewed, pending)?
+        assert rejected(try Workspace.commit("A", renewed, pending)).code == .StaleRead
+        assert Workspace.bytes("b", 100)? == text_file("b", "lost").bytes
+    }
+}
+
+test "a delayed creator cannot overwrite another session and expired reads cannot renew themselves" {
+    let inventory = tree([])?
+    provide { Workspace.Memory(move inventory), Mutations.Session("first") } {
+        let bases = Workspace.prepare("late", [Target { path: "file" }])?
+        let _ = write(WriteInput { path: "./file", content: "winner" })?
+        let conflict = rejected(try Workspace.commit("late", bases, [Change { path: "file", content: .Some("loser") }]))
+        assert conflict.code == .StaleRead && conflict.base_digest == .Some("absent")
+        assert conflict.current_digest == .Some(wire_digest("winner"))
+        assert rejected(try Workspace.record("late", "file", std.bytes.of_str("old"))).code == .StaleRead
+        let fresh = Workspace.prepare("first", [Target { path: "file" }])?
+        let change = Change { path: "file", content: .Some("next") }
+        assert rejected(try Workspace.commit("late", fresh, [change.clone()])).code == .StaleRead
+        assert rejected(try Workspace.commit("first", fresh, [Change { path: "else", content: .Some("bad") }])).code == .ProviderUnavailable
+        let forged: Vec<Snapshot> = [fresh[0].clone(), fresh[0].clone()]
+        assert rejected(try Workspace.commit("first", forged,
+            [change.clone(), Change { path: "unplanned", content: .Some("bad") }])).code == .ProviderUnavailable
+        assert Workspace.bytes("file", 100)? == text_file("file", "winner").bytes
+        assert (try Workspace.stat("unplanned")) is .Err(FileError { code: .NotFound, .. })
+    }
+}
+
+test "failed reads, aliases and session changes do not grant implicit edit permission" {
+    let inventory = tree([text_file("x", "hello"), text_file("y", "\0")])?
+    provide { Workspace.Memory(move inventory) } {
+        provide { Files.Session("one"), Mutations.Session("one") } {
+            assert rejected(try read(PageInput { path: "x", offset: .Some(2) })).code == .OffsetOutOfRange
+            assert rejected(try read(PageInput { path: "y" })).code == .BinaryFile
+            for name in ["x", "./x", "/y"] {
+                assert rejected(try write(WriteInput { path: name.clone(), content: "fail" })).base_digest == .Some("unread")
+            }
+            assert rejected(try write(WriteInput { path: "../x", content: "no" })).code == .PermissionDenied
+            assert rejected(try write(WriteInput { path: "p\0x", content: "no" })).code == .PermissionDenied
+            let _ = read(PageInput { path: "x" })?
+            assert rejected(try apply_patch(patch_of("*** Update File: x\n*** Move to: ./y\n-hello\n+changed"))).code == .StaleRead
+        }
+        provide { Files.Session(""), Mutations.Session("") } {
+            let _ = read(PageInput { path: "x" })?
+            assert rejected(try write(WriteInput { path: "x", content: "no" })).code == .ProviderUnavailable
+            assert rejected(try write(WriteInput { path: "z", content: "no" })).code == .ProviderUnavailable
+        }
+        assert Workspace.bytes("x", 20)? == text_file("x", "hello").bytes
+    }
+}
+
+test "batch size counts UTF-8 bytes including the BOM and final LF" {
+    let inventory = tree([text_file("s", "\u{feff}x"), text_file("r", "xx")])?
+    let large = times(times("🦊", 256), 1024)
+    assert large.len() == max_batch_bytes
+    provide { Workspace.Memory(move inventory), Files.Session("s"), Mutations.Session("s") } {
+        assert write(WriteInput { path: "limit", content: large.clone() })?.bytes_written == max_batch_bytes
+        assert rejected(try write(WriteInput { path: "limit", content: "$large!" })).code == .ProviderUnavailable
+        assert Files.stat("limit")?.size == max_batch_bytes
+        let _ = read(PageInput { path: "s" })?
+        let _ = read(PageInput { path: "r" })?
+        assert rejected(try edit(EditInput { path: "s", old_string: .Some("x"), new_string: large.clone() })).code == .ProviderUnavailable
+        assert rejected(try edit(EditInput { path: "r", old_string: .Some("x"), new_string: large.clone(), replace_all: .Some(true) })).code == .ProviderUnavailable
+        assert read(PageInput { path: "r" })?.content == "xx" && read(PageInput { path: "s" })?.content == "x"
+        let bases = Workspace.prepare("s", [Target { path: "a" }, Target { path: "b" }])?
+        assert rejected(try Workspace.commit("s", bases, [Change { path: "a", content: .Some(large.clone()) },
+            Change { path: "b", content: .Some("\n") }])).code == .ProviderUnavailable
+        assert (try Files.stat("a")) is .Err(FileError { code: .NotFound, .. })
+        let part = large[..large.len() - 4].clone()
+        Workspace.commit("s", bases, [Change { path: "a", content: .Some(move part) },
+            Change { path: "b", content: .Some("🐬") }])?
+        assert Files.stat("a")?.size + Files.stat("b")?.size == max_batch_bytes
+    }
+}
+
+test "256 target cap is atomic and counts both ends of a move" {
+    let inventory = tree([])?
+    provide { Workspace.Memory(move inventory), Mutations.Session("s") } {
+        let body = "*** Update File: f0\n*** Move to: target\n@@\n+add"
+        for i in 1..256 { body.push("\n*** Add File: f$i\n+file") }
+        let _ = write(WriteInput { path: "f0", content: "src\n" })?
+        assert rejected(try apply_patch(patch_of(body))).code == .ProviderUnavailable
+        assert (try Workspace.stat("target")) is .Err(FileError { code: .NotFound, .. })
+        let pruned = body.replace("\n*** Add File: f255\n+file", "")
+        let out = apply_patch(patch_of(pruned))?
+        assert out.added.len() == 254 && out.modified == ["target"]
+        assert Workspace.bytes("target", 100)? == text_file("target", "src\nadd\n").bytes
+    }
+}
+
+priv layer Synthetic(mode: str): Mutations {
+    fn prepare(targets: Vec<Target>) -> Vec<Snapshot> fails { StdError } {
+        if mode == "invalid" { assert false }
+        if mode == "prepare" { fail stale("x", "old", "current") }
+        if mode == "missing" { return [] }
+        let out: Vec<Snapshot> = []
+        for target in targets {
+            let path = target.path
+            let bytes: Vec<u8> = if mode == "nul" { [97, 0] } else if mode == "utf8" { [255] } else { [97] }
+            let digest = if mode == "digest" { "wrong" } else { edit_digest(bytes) }
+            let kind: Kind = if mode == "link" { .Link } else { .File }
+            let payload: Option<Vec<u8>> = if !target.read || mode == "no-bytes" { .None } else { .Some(move bytes) }
+            out.push(Snapshot { path: if mode == "other" { "other" } else { path.clone() }, canonical: "/same",
+                base_digest: move digest, generation: 0, kind: .Some(kind), bytes: move payload })
+        }
+        move out
+    }
+    fn commit(bases: Vec<Snapshot>, changes: Vec<Change>) fails { StdError } {
+        assert mode == "commit" && bases.len() == 1 && changes.len() == 1
+        assert changes[0].path == "x"
+        fail stale("x", "old", "current")
+    }
+}
+
+test "providers cannot report a malformed snapshot and a rejected commit never yields success" {
+    let input = EditInput { path: "x", old_string: .Some("a"), new_string: "b" }
+    for mode in ["digest", "missing", "no-bytes", "other", "link", "nul", "utf8", "prepare", "commit"] {
+        provide { Synthetic(mode) } {
+            let refusal = rejected(try edit(input))
+            if mode == "prepare" || mode == "commit" {
+                assert refusal == stale("x", "old", "current")
+                assert rejected(try write(WriteInput { path: "x", content: "new" })) == refusal
+                assert rejected(try apply_patch(patch_of("*** Update File: x\n-a\n+b"))) == refusal
+            } else if mode == "nul" || mode == "utf8" {
+                assert refusal.code == .BinaryFile
+                assert rejected(try apply_patch(patch_of("*** Update File: x\n-a\n+b"))) == refusal
+            } else { assert refusal.code == .ProviderUnavailable }
+        }
+    }
+    provide { Synthetic("alias") } {
+        let refusal = rejected(try apply_patch(patch_of("*** Update File: x\n-a\n+b\n*** Add File: y\n+a")))
+        assert refusal.code == .InvalidInput && refusal.path == .Some("y")
+    }
+}
+
+test "malformed calls do not invoke providers" {
+    provide { Synthetic("invalid") } {
+        for raw in [
+            r#"{"path":"x","oldString":null,"newString":""}"#, r#"{"path":"x","path":"a","newString":"b"}"#,
+            r#"{"path":"x","newString":"b"}"#, r#"{"path":"x","oldString":"","newString":"b"}"#,
+            r#"{"path":"x","oldString":"a","expect":"a","newString":"b"}"#,
+            r#"{"path":"x","startLine":0,"endLine":1,"newString":"b"}"#,
+            r#"{"path":"x","startLine":1,"newString":"b"}"#,
+            r#"{"path":"x","startLine":1,"endLine":1,"replaceAll":false,"newString":"b"}"#,
+            r#"{"path":"x","oldString":"a","startLine":1,"endLine":1,"newString":"b"}"#,
+        ] {
+            assert rejected(try invoke_editing("edit", raw)).code == .InvalidInput
+        }
+        assert rejected(try invoke_editing("read", "{}")).code == .InvalidInput
+        assert rejected(try invoke_editing("apply_patch", r#"{"input":"patch"}"#)).code == .InvalidInput
+        assert rejected(try invoke_editing("write", r#"{"path":"../other","content":"x"}"#)).code == .PermissionDenied
+    }
+}

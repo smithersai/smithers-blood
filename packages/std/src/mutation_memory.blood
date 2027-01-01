@@ -1,0 +1,176 @@
+namespace smithers.std;
+
+priv struct Stamp { digest: str, generation: u64 }
+
+priv struct EditState {
+    files: Tree,
+    versions: Map<str, u64> = Map.new(),
+    ledger: Map<str, Stamp> = Map.new(),
+}
+
+priv fn edit_key(session: str, canonical: str) -> str { "${session.len()}:$session$canonical" }
+
+priv fn edit_path(path: str) -> str fails { StdError } {
+    let .Ok(key) = try memory_path(path) else { fail problem(.PermissionDenied, "Permission denied: $path", path) }
+    move key
+}
+
+priv fn stale(path: str, base: str, current: str) -> StdError {
+    StdError { code: .StaleRead, path: .Some(path.clone()), message: "Re-read $path",
+        base_digest: .Some(base.clone()), current_digest: .Some(current.clone()) }
+}
+
+priv fn original(state: EditState, key: str) -> str {
+    let .Some(index) = state.files.index.get_cloned_str(key) else { return "absent" }
+    edit_digest(state.files.files[index].bytes)
+}
+
+priv fn register_read(mut state: EditState, session: str, path: str, bytes: [u8]) fails { StdError } {
+    if session.is_empty() { return }
+    let key = edit_path(path)?
+    let digest = edit_digest(bytes)
+    let observed = original(state, key)
+    if observed != digest { fail stale(path, digest, observed) }
+    let generation = state.versions.get_cloned_str(key) ?? 0
+    state.ledger.insert(edit_key(session, key), Stamp { digest: move digest, generation })
+}
+
+priv fn destination_key(files: Tree, path: str) -> str fails { StdError } {
+    let key = edit_path(path)?
+    for i in 1..key.len() {
+        if key.byte(i) == '/' && files.index.get_cloned_str(key[..i]).is_some() {
+            fail problem(.NotADirectory, "A parent of $path is not a directory", path)
+        }
+    }
+    move key
+}
+
+priv fn require_read(state: EditState, session: str, path: str, key: str, observed: Stamp) fails { StdError } {
+    let current = observed.digest
+    let generation = observed.generation
+    let prior = state.ledger.get_cloned_str(edit_key(session, key)) ??
+        Stamp { digest: if current == "absent" { "absent" } else { "unread" }, generation }
+    if prior.digest != current || prior.generation != generation { fail stale(path, prior.digest, current) }
+}
+
+priv fn capture(state: EditState, session: str, targets: Vec<Target>) -> Vec<Snapshot> fails { StdError } {
+    if session.is_empty() || targets.is_empty() || targets.len() > max_batch_files { fail mutation_unavailable() }
+    let out: Vec<Snapshot> = []
+    let seen: Map<str, bool> = Map.new()
+    for target in targets {
+        let path = target.path
+        let key = destination_key(state.files, path)?
+        if seen.get_cloned_str(key).is_some() { fail mutation_unavailable() }
+        seen.insert(key.clone(), true)
+        let index = state.files.index.get_cloned_str(key)
+        let directory = state.files.directories.get_cloned_str(key).is_some()
+        let current = original(state, key)
+        let generation = state.versions.get_cloned_str(key) ?? 0
+        if !directory { require_read(state, session, path, key, Stamp { digest: current.clone(), generation })? }
+        let kind: Option<Kind> = if directory { .Some(.Directory) } else if index.is_some() { .Some(.File) } else { .None }
+        let bytes: Option<Vec<u8>> = .None
+        if target.read && index is .Some(i) {
+            if state.files.files[i].bytes.len() > max_read_file_bytes { fail mutation_unavailable() }
+            bytes = .Some(state.files.files[i].bytes.clone())
+        }
+        out.push(Snapshot { path: path.clone(), canonical: move key, base_digest: move current, generation, kind, bytes: move bytes })
+    }
+    move out
+}
+
+// Rebuild the index off to the side, preserving empty directories. Parent
+// collisions, name limits and the aggregate tree limit fail before publication.
+priv fn stage_batch(files: Tree, changes: Vec<Change>, order: Map<str, u64>) -> Tree fails { StdError } {
+    let next: Vec<File> = []
+    for file in files.files {
+        let key = edit_path(file.path)?
+        if order.get_cloned_str(key) is .Some(i) {
+            if changes[i].content is .Some(content) { next.push(text_file(file.path, content)) }
+        } else { next.push(file.clone()) }
+    }
+    for change in changes {
+        let key = edit_path(change.path)?
+        if files.index.get_cloned_str(key).is_some() { continue }
+        let .Some(content) = change.content else { fail mutation_unavailable() }
+        next.push(text_file(key, content))
+    }
+    let updated = tree(move next)?
+    for name in files.directories.keys_view() {
+        if updated.directories.get_cloned_str(name).is_none() { insert_path(mut updated, name, .None)? }
+    }
+    move updated
+}
+
+priv fn settle(mut state: EditState, session: str, bases: Vec<Snapshot>, changes: Vec<Change>) fails { StdError } {
+    validate_batch(changes)?
+    if bases.len() != changes.len() { fail mutation_unavailable() }
+    if session.is_empty() { fail mutation_unavailable() }
+    let order: Map<str, u64> = Map.new()
+    for i in 0..changes.len() {
+        let key = edit_path(changes[i].path)?
+        if order.get_cloned_str(key).is_some() { fail mutation_unavailable() }
+        order.insert(move key, i)
+    }
+    // Check the captured base first so a concurrent creation reports the
+    // original absent base, even when this session has no ledger entry.
+    let seen: Map<str, bool> = Map.new()
+    for base in bases {
+        let key = destination_key(state.files, base.path)?
+        if key != base.canonical || order.get_cloned_str(key).is_none() ||
+            seen.get_cloned_str(key).is_some() || state.files.directories.get_cloned_str(key).is_some() {
+            fail mutation_unavailable()
+        }
+        seen.insert(key.clone(), true)
+        let generation = state.versions.get_cloned_str(key) ?? 0
+        let current = original(state, key)
+        if base.generation != generation || base.base_digest != current {
+            fail stale(base.path, base.base_digest, current)
+        }
+        require_read(state, session, base.path, key, Stamp { digest: current.clone(), generation })?
+        let kind: Option<Kind> = if current == "absent" { .None } else { .Some(.File) }
+        if base.kind != kind || generation == 18446744073709551615 { fail mutation_unavailable() }
+    }
+    let updated = stage_batch(state.files, changes, order)?
+    state.files = move updated
+    for base in bases {
+        let key = base.canonical
+        let generation = base.generation + 1
+        state.versions.insert(key.clone(), generation)
+        let digest = original(state, key)
+        state.ledger.insert(edit_key(session, key), Stamp { digest: move digest, generation })
+    }
+}
+
+priv fn new_workspace(move inventory: Tree) -> std.sync.Mutex<EditState> {
+    std.sync.Mutex.new(EditState { files: move inventory })
+}
+
+/// The compare, replacement of every file and advancement of the writer's
+/// read ledger occur under one lock. A new instance has no read authority.
+pub layer Workspace.Memory(move inventory: Tree): Workspace {
+    let store: std.sync.Mutex<EditState> = new_workspace(move inventory)
+    fn stat(path: str) -> Info fails { FileError } {
+        let result: Result<Info, FileError> = store.with { mut state => try state.files.stat(path) }
+        result?
+    }
+    fn list(path: str) -> Vec<str> fails { FileError } {
+        let result: Result<Vec<str>, FileError> = store.with { mut state => try state.files.list(path) }
+        result?
+    }
+    fn bytes(path: str, limit: u64) -> Vec<u8> fails { FileError } {
+        let result: Result<Vec<u8>, FileError> = store.with { mut state => try state.files.bytes(path, limit) }
+        result?
+    }
+    fn record(session: str, path: str, bytes: [u8]) fails { StdError } {
+        let result: Result<(), StdError> = store.with { mut state => try register_read(mut state, session, path, bytes) }
+        result?
+    }
+    fn prepare(session: str, targets: Vec<Target>) -> Vec<Snapshot> fails { StdError } {
+        let result: Result<Vec<Snapshot>, StdError> = store.with { mut state => try capture(state, session, targets) }
+        result?
+    }
+    fn commit(session: str, bases: Vec<Snapshot>, changes: Vec<Change>) fails { StdError } {
+        let result: Result<(), StdError> = store.with { mut state => try settle(mut state, session, bases, changes) }
+        result?
+    }
+}
