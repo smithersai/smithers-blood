@@ -1,6 +1,16 @@
 // The frozen inspection is independent of the Bun selection and its simulator.
 const factory=JSON.parse(byId('factory-data').textContent)
 if(factory){
+ // A single job can now contribute checks from many matrix cells. Mark
+ // only ambiguous jobs, and only when a matching inventory supplies IDs.
+ const jobKey=row=>JSON.stringify([row.source,row.job])
+ const matrices=new Map()
+ for(const row of [...factory.checks,...factory.excluded]){
+  if(!row.matrix)continue
+  const key=jobKey(row)
+  if(!matrices.has(key))matrices.set(key,new Set())
+  matrices.get(key).add(row.matrix)
+ }
  const byOrigin=(a,b)=>a.source.localeCompare(b.source)||a.job.localeCompare(b.job)||a.id.localeCompare(b.id)
  const checks=[...factory.checks].sort((a,b)=>a.status.localeCompare(b.status)||byOrigin(a,b))
  const excluded=[...factory.excluded].sort(byOrigin)
@@ -40,7 +50,7 @@ if(factory){
    '<h3>'+svg('pause')+num(blocked.length)+' blocked · '+num(pending)+' pending</h3>'+
    '<p>No factory checks ran. The five-file Bun run is separate.</p>'+
    '<div class="hold-bar" aria-hidden="true"><i style="width:'+(blocked.length*100/checks.length)+'%"></i></div>'
-  panel('LOCAL FACTORY · '+escapeText(factory.oid.slice(0,8)),num(checks.length)+' required checks',
+  panel('LOCAL FACTORY · '+escapeText(factory.oid.slice(0,8))+' · '+escapeText(factory.profile),num(checks.length)+' required checks',
    '<p>The factory abstained. Verification was not requested and no safe head was established.</p>'+
    '<section class="blocker">'+banner+'</section>'+saved+
    '<details class="revision"><summary>Revision details'+svg('chev')+'</summary>'+facts(info)+'</details>'+
@@ -58,9 +68,11 @@ if(factory){
   const entries=[...checks,...excluded].map(row=>{
    const item=document.createElement('details'), keys=reasons(row)
    item.className='check '+row.status
+   const cell=matrices.get(jobKey(row))?.size>1?'Matrix '+row.matrix.slice(0,8)+' · '+row.machine:''
    const detail=keys.length?keys.map(k=>labels[k]||k).join(' · '):row.step
    item.innerHTML='<summary><span><strong>'+escapeText(row.job)+'</strong><code>'+escapeText(row.id.slice(0,8))+'</code>'+
-    '<small>'+escapeText(row.source)+'</small>'+(detail?'<em>'+escapeText(detail)+'</em>':'')+
+    '<small>'+escapeText(row.source)+'</small>'+(cell?'<small class="matrix-cell">'+escapeText(cell)+'</small>':'')+
+    (detail?'<em>'+escapeText(detail)+'</em>':'')+
     '</span><b>'+states[row.status]+'</b>'+svg('chev')+'</summary>'
    item.addEventListener('toggle',()=>{
     if(!item.open||item.children.length!==1)return

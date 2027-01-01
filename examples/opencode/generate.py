@@ -101,13 +101,16 @@ def parse_log(path):
 # This viewer replays one pinned merge. Counts alone cannot distinguish
 # two page sets with the same size and different setup requirements.
 SNAPSHOTS = {
-    # SHA-256 over all sorted-key check objects in CLI order, then inventory.
+    # SHA-256 over all sorted-key check objects in CLI order.
+    # Value: name, required, blocked, excluded, matching inventory fingerprint.
     "3455b300900391f015a4a587caa98006fae9a43abe26782095699f480fa447ac": (
-        "Original inspection", 280, 1, None),
+        "Original inspection", 280, 1, 0, None),
     "69c3ebf9c7044d8d3dd22a716310a9000186c66ee1d4ecd66ba624c3b775968c": (
-        "Workflow conditions", 177, 144, "e2869ef5dd95b14dae0c2a621f54d4bff866bbb78abcc7370e5467ebcfffd142"),
+        "Workflow conditions", 177, 144, 61, "e2869ef5dd95b14dae0c2a621f54d4bff866bbb78abcc7370e5467ebcfffd142"),
     "b4c4f5e20dfcd6bc50b3765b756411540d70a8a2d92b54f8be0f22fe5c6d7162": (
-        "Setup and dependencies", 177, 144, "56a0aeaceedc1721d19d5cfee9a129d3c2cfa3f2cc034103d7ed6753e0df4e3e"),
+        "Setup and dependencies", 177, 144, 61, "56a0aeaceedc1721d19d5cfee9a129d3c2cfa3f2cc034103d7ed6753e0df4e3e"),
+    "1c159ef487a1283057bf04b3ec0954287572fc97cdf7a83762e3c88fd277890b": (
+        "Literal matrices", 348, 315, 99, "a3ad2af05e27e47da2ea85f33d6b01bc14743ae208b63d5c05a2deeb36b2d2b2"),
 }
 
 
@@ -118,6 +121,7 @@ BLOCKERS = {
     "6ca4357b5124f507d042dd5ab0be32f3cc12fbb9ffee8e83d35185396a8d4781": ("Workflow conditions", "live"),
     "cd1ccaebd2a0a7ff841b1ffa6da060209f4accddb45d432799b035b4494377ac": ("Setup and dependencies", "live"),
     "cce3548a489f5a3ab988c15b44e50c088a759508598528d3671b046388ba42a3": ("Setup and dependencies", "blocked"),
+    "2d8da33d2dd3b42e7b373982f31874da21e781388c2ec1e3e6f0397a721a9912": ("Literal matrices", "blocked"),
 }
 
 
@@ -137,7 +141,7 @@ def parse_plan(text):
     return validate(json.loads(text, object_pairs_hook=unique_object))
 
 
-def enrich(view, path, expected):
+def enrich(view, path, expected, excluded_count):
     data = json.loads(path.read_text(), object_pairs_hook=unique_object)
     if not expected or fingerprint(data) != expected or data["commit"] != MERGE:
         raise ValueError("The inventory does not match the recorded Factory inspection")
@@ -156,7 +160,7 @@ def enrich(view, path, expected):
                 item["blocker"] or "Not run yet") != row["reason"]:
             raise ValueError("The workflow inventory and required checks disagree")
         row.update(details)
-    if required or len(excluded) != 61:
+    if required or len(excluded) != excluded_count:
         raise ValueError("The workflow inventory is incomplete")
     view.update(excluded=excluded, inspection=data["inspectionDigest"], platform=data["platform"])
 
@@ -178,7 +182,7 @@ def parse_factory(path, inventory=None):
     profile = SNAPSHOTS.get(fingerprint(checks))
     if not profile:
         raise ValueError("Factory check pages differ from the pinned OpenCode #77775 records")
-    name, total, held, expected_inventory = profile
+    name, total, held, excluded_count, expected_inventory = profile
     counts = revision["counts"]
     reasons = [row["reason"] for row in checks if row["status"] == "blocked"]
     issues = revision["blockers"]
@@ -210,7 +214,7 @@ def parse_factory(path, inventory=None):
             if row["status"] == "blocked":
                 row["remedy"] = guidance[row["reason"]]
     if inventory:
-        enrich(view, inventory, expected_inventory)
+        enrich(view, inventory, expected_inventory, excluded_count)
     return view
 
 

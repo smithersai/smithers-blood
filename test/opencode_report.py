@@ -75,17 +75,21 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         page = generate(recorded, factory)
         view = embedded(page, "factory-data")
         original = len(factory["checks"]) == 280
+        matrix = len(factory["checks"]) == 348
+        if matrix:
+            assert view["profile"] == "Literal matrices"
+        total, held = (348, 315) if matrix else (280, 1) if original else (177, 144)
         current = not original and factory["status"]["phase"] == "blocked"
         if current:
             assert factory["status"]["blockers"] == factory["revision"]["blockers"]
             remedies = {b["message"]: b["remedy"] for b in factory["status"]["blockers"]}
-            assert len(remedies) == 61
+            assert len(remedies) == (77 if matrix else 61)
             assert all(c["remedy"] == remedies[c["reason"]] for c in view["checks"] if c["status"] == "blocked")
         assert all(("remedy" in c) == (current and c["status"] == "blocked") for c in view["checks"])
-        assert len(view["checks"]) == (280 if original else 177)
+        assert len(view["checks"]) == total
         assert view["excluded"] == []
         assert [c["id"] for c in view["checks"]] == [c["id"] for c in factory["checks"]]
-        assert sum(c["status"] == "blocked" for c in view["checks"]) == (1 if original else 144)
+        assert sum(c["status"] == "blocked" for c in view["checks"]) == held
         assert "reproduceCmd" not in view and all("output" not in c for c in view["checks"])
 
         for key in ("missing", "duplicate", "sequence", "subject", "first-page", "last-page", "cursor", "evidence", "blocker", "line", "safe", "proof", "remedy", "phase", "code"):
@@ -125,13 +129,26 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         if args.inventory:
             inventory = json.loads(args.inventory.read_text())
             detailed = embedded(generate(recorded, factory, inventory=inventory), "factory-data")
-            assert len(detailed["excluded"]) == 61
+            assert len(detailed["excluded"]) == (99 if matrix else 61)
             assert all(r["condition"] == "no" and r["conditionProof"] for r in detailed["excluded"])
             required = detailed["checks"]
-            assert sum(r["condition"] == "unknown" for r in required) == 78
+            assert sum(r["condition"] == "unknown" for r in required) == (86 if matrix else 78)
             assert not {r["id"] for r in detailed["excluded"]} & {r["id"] for r in required}
             assert detailed["inspection"] == inventory["inspectionDigest"]
-            for key in ("commit", "platform", "inspectionDigest", "conditionProof", "obligation"):
+            entries = {r["id"]: r for r in [*required, *detailed["excluded"]]}
+            assert len(entries) == len(inventory["current"]) == (447 if matrix else 238)
+            for row in inventory["current"]:
+                rendered = entries[row["obligation"]]
+                for key in ("matrix", "condition", "conditionProof", "event", "step", "machine"):
+                    assert rendered[key] == row[key]
+                assert (rendered["status"] == "excluded") == (row["condition"] == "no")
+            if matrix:
+                # Preserve individual cells even for otherwise identical jobs.
+                cells = {}
+                for row in entries.values():
+                    cells.setdefault((row["source"], row["job"]), set()).add(row["matrix"])
+                assert sum(len(values) > 1 for values in cells.values()) == 6
+            for key in ("commit", "platform", "inspectionDigest", "conditionProof", "obligation", "matrix"):
                 stale = deepcopy(inventory)
                 if key in stale:
                     stale[key] = "mismatch"

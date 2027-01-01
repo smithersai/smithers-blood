@@ -331,11 +331,20 @@ A [standalone Blood inspection](../examples/opencode/inspection) exports the com
 
 Open **Factory** to see required checks, grouped by outcome. Filter by a particular blocker, such as a toolchain, and search by job, setup input, workflow path or check ID. Several reasons can apply to the same check. A selected-file pass cannot satisfy the factory.
 
-The report supports three pinned inspections of the same merge. The initial inspection counted 280 checks. The two later inspections both have 177 required checks, with 144 blocked and 33 pending. The last one preserves setup requirements and job dependencies, changing 66 check identities. The generator checks every page against the reference for that inspection. It rejects mixed snapshots, duplicate fields and attempted or verified checks.
+The report supports four inspections of the same merge. The inspection name appears at the top of **Factory**. Matrix expansion can turn one workflow job into many distinct checks.
+
+| Inspection | Required | Blocked | Pending | Witnessed exclusions |
+| --- | ---: | ---: | ---: | ---: |
+| Original inspection | 280 | 1 | 279 | Unrecorded |
+| Workflow conditions | 177 | 144 | 33 | 61 |
+| Setup and dependencies | 177 | 144 | 33 | 61 |
+| Literal matrices | 348 | 315 | 33 | 99 |
+
+Setup and dependencies changed 66 check identities. The literal matrix inspection expands cells with typed include and exclude rules. The generator checks every page against the reference for that inspection. It rejects mixed snapshots, duplicate fields and attempted or verified checks.
 
 ### Inspect the exclusions
 
-Use a matching `--inventory` to include 61 witnessed exclusions alongside the 177 required checks. The inventory contains 238 entries in total. The **Excluded** tab explains each by its workflow event or condition and shows the witness digest. A condition that cannot be resolved stays required. Filtering and changing the prediction cutoff leave this recorded inspection untouched.
+Use a matching `--inventory` to include witnessed exclusions. The literal matrix inventory contains 447 entries, including 86 whose conditions remain unknown. Six workflow jobs have multiple distinct matrix cells. Their summaries show the runner and a short matrix digest. Search by digest to isolate a cell and expand a row to read the full identifier. The **Excluded** tab explains each by its workflow event or condition and shows the witness digest. A condition that cannot be resolved stays required. Filtering and changing the prediction cutoff leave this recorded inspection untouched.
 
 ```sh
 python3 examples/opencode/generate.py opencode-report.json run.html \
@@ -344,7 +353,9 @@ python3 test/opencode_report.py opencode-report.json \
   --factory opencode-factory.json --inventory opencode-inventory.json
 ```
 
-The factory input is one JSON object containing `status`, `revision` and `checks`. Attach the pinned merge with a fresh local state directory and `--history 1`. Save `status --json` and the first `inspect --json` response as the first two fields. For the last field concatenate the check items from every page in order, following `inspect --after CURSOR --json` until `checks.next` is null. Keep the line unchanged between pages. Both summaries show 61 distinct blockers for 144 blocked checks. Expand a blocked row to see its recorded remedy, or search for the required tool or runner. Older captures with revision-only blockers retain their original guidance. The viewer validates the stored messages, remedies and phase together with the check pages. Use the [inspection example](../examples/opencode/inspection) with `darwin-arm64` for the optional matching inventory.
+With Playwright and Chromium available locally, run `node examples/opencode/test/factory_browser.mjs run.html`. This checks the rendered inspection at desktop and phone sizes, including keyboard access, blocker filters and the exclusion evidence.
+
+The factory input is one JSON object containing `status`, `revision` and `checks`. Attach the pinned merge with a fresh local state directory and `--history 1`. Save `status --json` and the first `inspect --json` response as the first two fields. For the last field concatenate the check items from every page in order, following `inspect --after CURSOR --json` until `checks.next` is null. Keep the line unchanged between pages. The literal matrix snapshot has 77 distinct blockers for 315 blocked checks. The previous setup snapshot recorded 61 for 144. Expand a blocked row to see its recorded remedy, or search for the required tool or runner. Older captures with revision-only blockers retain their original guidance. The viewer validates the stored messages, remedies and phase together with the check pages. Use the [inspection example](../examples/opencode/inspection) with `darwin-arm64` for the optional matching inventory.
 
 For a disposable local CLI demonstration, set `BLOODY_CI` to the absolute path of the executable and run `examples/opencode/demo.sh`. It creates a temporary Git repository, inspects the first commit, advances the line, replays events and removes its own fixture. The tour requires exit 3 and an explicit no-execution message from `check --unsafe`. A successful inspection cannot pass a test gate. The packaged tour can also query the saved report with Anomaly Code Mode when Bun is available.
 
