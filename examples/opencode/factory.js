@@ -47,7 +47,7 @@ if(factory){
    '<div class="check-tabs" role="group" aria-label="Check status">'+
     scopes.map(([scope,label,n])=>'<button data-check-scope="'+scope+'" aria-pressed="'+(scope==='all')+'">'+label+
       ' <span>'+num(n)+'</span></button>').join('')+'</div>'+
-   '<label class="search check-search">'+svg('search')+'<input type="search" id="check-query" placeholder="Search job, path, reason or ID" aria-label="Search workflow entries" autocomplete="off" spellcheck="false"></label>'+
+   '<label class="search check-search">'+svg('search')+'<input type="search" id="check-query" placeholder="Search job, path, reason or remedy" aria-label="Search workflow entries" autocomplete="off" spellcheck="false"></label>'+
    '<label id="check-filter">Blocker<select id="check-reason" aria-label="Filter by blocker"><option value="">All reasons</option>'+
    options.map(([key,count])=>'<option value="'+escapeText(key)+'">'+escapeText(labels[key]||key)+' ('+num(count)+')</option>').join('')+'</select></label>'+
    '<div class="check-info" role="status" id="check-info"></div><div id="check-list"></div>'+
@@ -65,6 +65,7 @@ if(factory){
    item.addEventListener('toggle',()=>{
     if(!item.open||item.children.length!==1)return
     const fields=[['Reason',row.reason]]
+    if(row.remedy)fields.push(['Remedy',row.remedy])
     if(row.step)fields.push(['Step',row.step],['Event',row.event],['Runner',row.machine],
      ['Condition',row.condition],['Matrix digest',row.matrix])
     if(row.conditionProof)fields.push(['Exclusion proof',row.conditionProof])

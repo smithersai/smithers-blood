@@ -74,14 +74,21 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         factory = json.loads(args.factory.read_text())
         page = generate(recorded, factory)
         view = embedded(page, "factory-data")
-        original = factory["status"]["phase"] == "blocked"
+        original = len(factory["checks"]) == 280
+        current = not original and factory["status"]["phase"] == "blocked"
+        if current:
+            assert factory["status"]["blockers"] == factory["revision"]["blockers"]
+            remedies = {b["message"]: b["remedy"] for b in factory["status"]["blockers"]}
+            assert len(remedies) == 61
+            assert all(c["remedy"] == remedies[c["reason"]] for c in view["checks"] if c["status"] == "blocked")
+        assert all(("remedy" in c) == (current and c["status"] == "blocked") for c in view["checks"])
         assert len(view["checks"]) == (280 if original else 177)
         assert view["excluded"] == []
         assert [c["id"] for c in view["checks"]] == [c["id"] for c in factory["checks"]]
         assert sum(c["status"] == "blocked" for c in view["checks"]) == (1 if original else 144)
         assert "reproduceCmd" not in view and all("output" not in c for c in view["checks"])
 
-        for key in ("missing", "duplicate", "sequence", "subject", "first-page", "last-page", "cursor", "evidence", "blocker", "line", "safe", "proof"):
+        for key in ("missing", "duplicate", "sequence", "subject", "first-page", "last-page", "cursor", "evidence", "blocker", "line", "safe", "proof", "remedy", "phase", "code"):
             stale = deepcopy(factory)
             if key == "missing":
                 stale["checks"].pop()
@@ -101,6 +108,12 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
                 stale["status"]["safeHead"] = recorded["commit"]
             elif key == "proof":
                 stale["revision"]["proof"] = "external"
+            elif key in ("remedy", "code"):
+                stale["revision"]["blockers"][0][key] = "other"
+                if current:
+                    stale["status"]["blockers"][0][key] = "other"
+            elif key == "phase":
+                stale["status"]["phase"] = "live" if stale["status"]["phase"] == "blocked" else "blocked"
             elif key == "blocker":
                 stale["revision"]["blockers"][0]["message"] = "other"
             elif key == "evidence":

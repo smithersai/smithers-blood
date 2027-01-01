@@ -85,6 +85,16 @@ SNAPSHOTS = {
 }
 
 
+# Old snapshots carried either a hosted requirement or revision-only issues.
+# Pin both arrays together to prevent mixing pages and remedies across formats.
+BLOCKERS = {
+    "fb4e507db962241874923398a0eb70d36513c8488b2a011f1eedebb22c76a6c9": ("Original inspection", "blocked"),
+    "6ca4357b5124f507d042dd5ab0be32f3cc12fbb9ffee8e83d35185396a8d4781": ("Workflow conditions", "live"),
+    "cd1ccaebd2a0a7ff841b1ffa6da060209f4accddb45d432799b035b4494377ac": ("Setup and dependencies", "live"),
+    "cce3548a489f5a3ab988c15b44e50c088a759508598528d3671b046388ba42a3": ("Setup and dependencies", "blocked"),
+}
+
+
 def fingerprint(value):
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
@@ -141,21 +151,21 @@ def parse_factory(path, inventory=None):
     name, total, held, expected_inventory = profile
     counts = revision["counts"]
     reasons = [row["reason"] for row in checks if row["status"] == "blocked"]
+    issues = revision["blockers"]
+    if BLOCKERS.get(fingerprint([status["blockers"], issues])) != (name, status["phase"]):
+        raise ValueError("Factory blockers, guidance or phase differ from the recorded snapshot")
+    current = expected_inventory is not None and status["phase"] == "blocked"
+    messages = list(dict.fromkeys(reasons)) if current else reasons
     if not (len(checks) == counts["required"] == counts["incomplete"] == total
             and counts["passedFresh"] == counts["reused"] == counts["failed"] == 0
-            and len(reasons) == held and reasons[:100] == [b["message"] for b in revision["blockers"]]
-            and all(b["code"] == "blocked_check" for b in revision["blockers"])):
+            and len(reasons) == held and messages[:100] == [b["message"] for b in issues]
+            and all(b["code"] == "blocked_check" for b in issues)):
         raise ValueError("Inconsistent check totals or revision blockers")
     if expected_inventory is None:
-        if not (status["phase"] == "blocked" and len(status["blockers"]) == 1
-                and status["blockers"][0]["code"] == "hosted_directory"):
-            raise ValueError("Expected the original hosted runner requirement")
         message = status["blockers"][0]["message"]
         remedy = status["blockers"][0]["remedy"]
     else:
-        if status["phase"] != "live" or status["blockers"] != []:
-            raise ValueError("Expected a live line with revision-level blockers")
-        message = "The local line is synced. Verification has not started."
+        message = "The local line is blocked." if current else "The local line is synced. Verification has not started."
         remedy = "Review the blockers before scheduling these checks."
     fields = ("id", "job", "source", "unit", "status", "reason", "evidence")
     view = {
@@ -164,6 +174,11 @@ def parse_factory(path, inventory=None):
         "message": message, "remedy": remedy, "excluded": [],
         "checks": [{key: row[key] for key in fields} for row in checks],
     }
+    if current:
+        guidance = {b["message"]: b["remedy"] for b in issues}
+        for row in view["checks"]:
+            if row["status"] == "blocked":
+                row["remedy"] = guidance[row["reason"]]
     if inventory:
         enrich(view, inventory, expected_inventory)
     return view

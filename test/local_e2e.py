@@ -197,13 +197,22 @@ jobs:
     tip = commit('required checks')
     assert cli('sync')['oid'] == tip
     status = cli('status')
-    assert status['phase'] == 'live' and status['blockers'] == [] and status['safeHead'] is None
+    assert status['phase'] == 'blocked' and status['safeHead'] is None, status['blockers']
+    assert len(status['blockers']) == 3
+    issues = {i["message"]: i["remedy"] for i in status["blockers"]}
+    assert issues == {"expression": "Write the value out in the workflow.",
+                      "matrix": "Install what the check needs.",
+                      "unsupported_action:example/unsupported": "Replace example/unsupported with a run step."}
+    assert all(i["code"] == "blocked_check" for i in status["blockers"])
+    output = cli("status", machine=False).stdout.decode()
+    assert "Blocked       unsupported_action:example/unsupported Replace example/unsupported with a run step." in output
     revised = cli('inspect', '--limit', '2')
     assert revised['counts']['required'] == revised['counts']['incomplete'] == 4
     assert revised['verification'] == 'not_requested' and revised['proof'] is None
     blocked = cli('check', '--unsafe', code=3)
     assert blocked['status']['safeHead'] is None and blocked['revision']['counts']['incomplete'] == 4
-    assert len(revised['blockers']) == 4 and revised['checks']['next'] == 'o2'
+    assert revised["blockers"] == status["blockers"] and revised["checks"]["next"] == "o2"
+    assert blocked["status"]["blockers"] == status["blockers"]
     more = cli('inspect', '--after', revised['checks']['next'])
     items = revised['checks']['items'] + more['checks']['items']
     assert len({row['id'] for row in items}) == 4

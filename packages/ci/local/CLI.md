@@ -17,7 +17,7 @@ The local host reads **committed** Git objects. It stores receipts under a priva
 
 If a trusted host has already stored a measurement, `inspect` shows the result after restart. A failed observation has no public proof. A damaged row stops the read with exit 4. The local state directory is a trusted input.
 
-The local classifier leaves unmeasured inputs missing. An abstention keeps all required checks in scope. A synced line can be `live` while its unsafe revision still contains blocked checks and has no safe head. `status` reports line-level issues such as `no_checks`. Use `inspect` for the required checks, including platform, matrix and workflow blockers. The revision summarizes at most 100 blockers. Page through `checks.next` to see every check and its reason.
+The local classifier leaves unmeasured inputs missing. An abstention keeps all required checks in scope. When a required check on the unsafe head is blocked, `status` shows the reason and remedy even for a line synced by an older client. Line-level issues such as `no_checks` appear first. Both `status` and `inspect` summarize at most 100 issues, grouping checks by their full reason before clipping messages and remedies to 512 UTF-16 units. Page through `checks.next` to see every check, including those with the same reason.
 
 `opencode --base HEAD^1 --run` is a separate, opt-in test selection. Its success cannot issue a factory proof. `verify --wait` returns `build_unavailable` until a trusted measurement runner is connected. There is no promotion or external status write. A checkout containing arbitrary scripts is never a verification authority.
 
