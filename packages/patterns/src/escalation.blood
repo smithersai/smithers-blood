@@ -1,0 +1,108 @@
+namespace smithers.patterns;
+
+pub struct Rung {
+    pub flow: Member,
+    pub escalate_if: Option<Member> = .None,
+}
+
+pub struct Escalation {
+    pub rungs: Vec<Rung>,
+    pub accept: Option<Member> = .None,
+    pub fallback: Option<Member> = .None,
+}
+
+@derive(std.Json)
+pub struct EscalationResult {
+    pub level: u64,
+    pub result: std.json.Value,
+    @std.Json(omit_empty: true) pub accepted: Option<bool> = .None,
+    pub exhausted: bool,
+}
+
+pub fn accepted(value: std.json.Value) -> bool {
+    value.as_bool() == .Some(true) || value.as_str() == .Some("approved") ||
+        flag(value, "approved", true) || flag(value, "accepted", true)
+}
+
+pub fn default_escalate(result: std.json.Value) -> bool {
+    result.is_null() || meaningful_error(result) || flag(result, "failed", true) || flag(result, "ok", false)
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+priv enum Rule { Default, EscalateIf, Accept, Fallback }
+
+@derive(std.Json)
+priv struct Decision {
+    pub level: u64,
+    pub result: std.json.Value = .Null,
+    pub rule: Rule,
+    pub decision: std.json.Value = .Null,
+}
+
+priv fn settle(input: Decision) -> smithers.workflow.ActionResult {
+    let exhausted = match input.rule {
+        .Default => default_escalate(input.result),
+        .EscalateIf => input.decision.as_bool() != .Some(false),
+        .Accept => !accepted(input.decision),
+        .Fallback => false,
+    }
+    succeeded(EscalationResult { level: input.level, result: input.result.clone(),
+        accepted: if exhausted { .Some(false) } else { .None }, exhausted })
+}
+
+priv fn visit_rung(flow: Member, input: smithers.flow.Planned, level: u64, rule: Rule, decider: Option<Member>)
+    -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let request = smithers.flow.Input.json(r#"{"input":null}"#)?
+    request.bind(["input"], input)
+    let rung = flow.call("rung-$level", request)
+    let assessment = smithers.flow.Input.literal(Decision { level, rule })
+    assessment.bind(["result"], rung.planned())
+    let sequence = if decider is .Some(member) {
+        let args = if rule == .EscalateIf {
+            smithers.flow.Input.json("{\"result\":null,\"level\":$level}")?
+        } else { smithers.flow.Input.json(r#"{"result":null}"#)? }
+        args.bind(["result"], rung.planned())
+        let decision = member.call("decision-$level", args)
+        assessment.bind(["decision"], decision.planned())
+        rung.and_then(decision)
+    } else { rung.clone() }
+    sequence.and_then(primitive("settle").call("settle-$level", assessment))
+}
+
+priv fn next_rung(previous: smithers.flow.Planned, index: u64, selected: smithers.flow.Node)
+    -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let gate = smithers.flow.Node.succeed("gate-$index", smithers.flow.Input.from(previous.get("exhausted")))
+    choose("rung-$index", gate, true, selected, previous)?
+}
+
+/// A rung override replaces the shared acceptor. The fallback gets the
+/// original input once and always settles at the level after the last rung.
+pub fn Escalation.make(options: Escalation, name: str) -> smithers.flow.Flow
+    fails { PatternError, smithers.workflow.WorkflowError } {
+    if options.rungs.is_empty() {
+        fail PatternError { code: "invalid_decorator", message: "Escalation requires at least one rung" }
+    }
+    let request = smithers.flow.Node.input("request")
+    let input = request.planned().get("input")
+    let body: Vec<smithers.flow.Node> = [move request]
+    for i in 0..options.rungs.len() {
+        let rung = options.rungs[i]
+        let selected = if rung.escalate_if.is_some() {
+            visit_rung(rung.flow, input, i, .EscalateIf, rung.escalate_if)?
+        } else if options.accept.is_some() {
+            visit_rung(rung.flow, input, i, .Accept, options.accept)?
+        } else { visit_rung(rung.flow, input, i, .Default, .None)? }
+        if i == 0 { body.push(move selected) }
+        else { body.push(next_rung(body[i].planned(), i, selected)?) }
+    }
+    if options.fallback is .Some(member) {
+        let last = options.rungs.len()
+        let fallback = visit_rung(member, input, last, .Fallback, .None)?
+        body.push(next_rung(body[last].planned(), last, fallback)?)
+    }
+    // Flow.call rewrites the terminal id. Keep internal join ids stable.
+    let last = body[body.len() - 1].planned()
+    body.push(smithers.flow.Node.succeed("result", smithers.flow.Input.from(last)))
+    smithers.flow.Flow.make(name, body)?
+}

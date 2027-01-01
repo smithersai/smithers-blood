@@ -1,0 +1,123 @@
+namespace smithers.patterns;
+
+// The wrapper delegates the original Call, preserving its attempt number,
+// cancellation tokens and dependencies. Only a typed action failure is data.
+// An interrupted call, an invalid result or a host error remains an engine error.
+@derive(std.Json)
+@std.Json(tag: "_tag", deny_unknown_fields: true)
+pub enum Settled {
+    Succeeded { member: str, value: std.json.Value },
+    Quarantined { member: str, error: std.json.Value },
+}
+
+priv fn decoded<T: std.Json>(text: str) -> T fails { smithers.workflow.WorkflowError } {
+    try { std.json.decode<T>(text)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+}
+
+priv fn succeeded<T: std.Json>(value: T) -> smithers.workflow.ActionResult {
+    .Succeeded { value: std.json.encode(value) }
+}
+
+priv fn primitive(name: str) -> smithers.flow.Action {
+    smithers.flow.Action.make("flows/patterns/$name", "1")
+}
+
+priv fn capturable(name: str, declaration: smithers.workflow.ActionDeclaration) -> bool {
+    !name.is_empty() && !name.starts_with("system/") && !name.starts_with("flows/patterns/") &&
+        declaration.replayable && declaration.effect_kind.is_none() && declaration.contract_digest.is_none()
+}
+
+// A plan declares the exact underlying implementation version. A registry
+// change therefore invalidates the plan even when that arm would be skipped.
+priv fn captured(action: smithers.flow.Action) -> smithers.flow.Action fails { smithers.workflow.WorkflowError } {
+    if !capturable(action.name, action.declaration) || action.retry_policy.is_some() {
+        fail smithers.workflow.WorkflowError.InvalidDefinition
+    }
+    let name = action.name
+    smithers.flow.Action.make("flows/patterns/capture/$name", action.declaration.version)
+}
+
+/// The original engine Call is borrowed intact, including the private lease
+/// cancellation tokens. Dispatch on name. call.action is the planned name.
+pub shareable service Handlers {
+    fn describe(name: str) -> Option<smithers.workflow.ActionDeclaration>;
+    fn invoke(name: str, call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError };
+}
+
+priv fn invoke_captured(call: smithers.workflow.Call, name: str) -> smithers.workflow.ActionResult
+    needs { Handlers } fails { smithers.workflow.WorkflowError } {
+    let .Some(decl) = Handlers.describe(name) else { fail smithers.workflow.WorkflowError.UnknownAction }
+    if !capturable(name, decl) { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let outcome: Settled = match Handlers.invoke(name, call)? {
+        .Succeeded { value } => .Succeeded { member: call.step.clone(), value: decoded<std.json.Value>(value)? },
+        .Failed { error } => .Quarantined { member: call.step.clone(), error: decoded<std.json.Value>(error)? },
+    }
+    succeeded(outcome)
+}
+
+@derive(std.Json)
+priv struct Arms { pub join: str, pub selected: str, pub carry: str }
+
+// Inline Flow.call adds a scope prefix. A surrounding batch can also append
+// ordering edges. Neither changes which two arms belong to this join.
+priv fn chosen_arm(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+    let arms = decoded<Arms>(call.input)?
+    if !call.step.ends_with(arms.join) { fail smithers.workflow.WorkflowError.InvalidResult }
+    let prefix = call.step[0..call.step.len() - arms.join.len()]
+    let selected = "$prefix${arms.selected}"
+    let carry = "$prefix${arms.carry}"
+    let found: Option<str> = .None
+    for dep in call.dependencies {
+        if dep.id != selected && dep.id != carry { continue }
+        if found.is_some() { fail smithers.workflow.WorkflowError.InvalidResult }
+        found = .Some(dep.value.clone())
+    }
+    let .Some(value) = found else { fail smithers.workflow.WorkflowError.InvalidResult }
+    .Succeeded { value: value.clone() }
+}
+
+priv fn choose(id: str, gate: smithers.flow.Node, expected: bool, selected: smithers.flow.Node,
+    previous: smithers.flow.Planned) -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let carry = smithers.flow.Node.succeed("carry-$id", smithers.flow.Input.from(previous))
+    let arms = Arms { join: "join-$id", selected: selected.planned().from.clone(), carry: carry.planned().from.clone() }
+    let join = primitive("choose").call("join-$id", smithers.flow.Input.literal(arms))
+    smithers.flow.Node.branch(gate, smithers.flow.Input.literal(expected), selected, carry, join)?
+}
+
+/// Provide together with your Handlers implementation during execution.
+/// Ordinary action names and all non-pattern calls go to the underlying host.
+pub layer Runtime: smithers.workflow.Actions needs { Handlers } {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        let prefix = "flows/patterns/capture/"
+        if action.starts_with(prefix) {
+            let name = action[prefix.len()..].clone()
+            let .Some(decl) = Handlers.describe(name) else { return .None }
+            if !capturable(name, decl) { return .None }
+            return .Some(decl.clone())
+        }
+        match action {
+            "flows/patterns/choose" | "flows/patterns/update" | "flows/patterns/eligible" |
+            "flows/patterns/discover" | "flows/patterns/report" | "flows/patterns/settle" |
+            "flows/patterns/finish" => .Some(smithers.workflow.ActionDeclaration { version: "1", replayable: true }),
+            _ => if action.starts_with("flows/patterns/") { .None } else { Handlers.describe(action) },
+        }
+    }
+
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        let prefix = "flows/patterns/capture/"
+        if call.action.starts_with(prefix) { return invoke_captured(call, call.action[prefix.len()..].clone())? }
+        match call.action {
+            "flows/patterns/choose" => chosen_arm(call)?,
+            "flows/patterns/update" => update_saga(decoded<SagaUpdate>(call.input)?)?,
+            "flows/patterns/eligible" => eligible_undo(decoded<SagaUndo>(call.input)?),
+            "flows/patterns/discover" => confirm_discovery(decoded<Discovery>(call.input)?)?,
+            "flows/patterns/report" => report_checks(decoded<BatchReport>(call.input)?),
+            "flows/patterns/settle" => settle(decoded<Decision>(call.input)?),
+            "flows/patterns/finish" => finish_saga(decoded<SagaFinish>(call.input)?),
+            _ => {
+                if call.action.starts_with("flows/patterns/") { fail smithers.workflow.WorkflowError.UnknownAction }
+                Handlers.invoke(call.action, call)?
+            },
+        }
+    }
+}

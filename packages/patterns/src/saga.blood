@@ -1,0 +1,184 @@
+namespace smithers.patterns;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum OnFailure { Compensate, CompensateAndFail, Fail }
+
+pub struct SagaStep {
+    pub id: str,
+    pub action: smithers.flow.Action,
+    pub compensation: smithers.flow.Action,
+}
+
+pub struct Saga {
+    pub steps: Vec<SagaStep>,
+    pub on_failure: OnFailure = .Compensate,
+}
+
+@derive(std.Json)
+@std.Json(tag: "_tag")
+pub enum SagaResult {
+    Completed { values: std.json.Value },
+    Compensated { failure: std.json.Value },
+}
+
+@derive(std.Json)
+pub struct Residue { pub id: str, pub error: std.json.Value }
+
+@derive(std.Json)
+pub struct Unwind { pub failure: std.json.Value, pub residue: Vec<Residue> }
+
+@derive(std.Json)
+pub struct CompensationFailed {
+    @std.Json(rename: "_tag") pub tag: str = "flows/patterns/PatternError",
+    pub code: str = "compensation_failed",
+    pub message: str,
+    pub cause: Unwind,
+}
+
+@derive(std.Json)
+priv struct SagaState {
+    pub completed: std.json.Value,
+    pub broken: bool = false,
+    pub failure: std.json.Value = .Null,
+    pub residue: Vec<Residue> = [],
+}
+
+@derive(std.Json)
+priv struct SagaUpdate {
+    pub id: str,
+    pub undo: bool,
+    pub guarded: bool,
+    pub prior: SagaState,
+    pub outcome: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct SagaUndo { pub id: str, pub prior: SagaState }
+
+@derive(std.Json)
+priv struct SagaFinish { pub policy: OnFailure, pub state: SagaState }
+
+priv fn eligible_undo(input: SagaUndo) -> smithers.workflow.ActionResult {
+    succeeded(input.prior.broken && input.prior.completed.get_view(input.id).is_some())
+}
+
+priv fn update_saga(input: SagaUpdate) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+    let state = input.prior.clone()
+    let value = if input.guarded {
+        let result = decoded<Settled>(std.json.encode(input.outcome))?
+        match result {
+            .Succeeded { member: _, value } => value.clone(),
+            .Quarantined { member: _, error } => {
+                if input.undo {
+                    state.residue.push(Residue { id: input.id.clone(), error: error.clone() })
+                } else {
+                    state.broken = true
+                    state.failure = error.clone()
+                }
+                return succeeded(state)
+            },
+        }
+    } else { input.outcome.clone() }
+    if !input.undo {
+        let .Object { keys, values } = state.completed else { fail smithers.workflow.WorkflowError.InvalidResult }
+        let completed = std.json.object()
+        for i in 0..keys.len() { completed.push(keys[i], values[i]) }
+        completed.push(input.id, value)
+        state.completed = completed.finish()
+    }
+    succeeded(state)
+}
+
+priv fn finish_saga(input: SagaFinish) -> smithers.workflow.ActionResult {
+    let state = input.state
+    if !state.broken {
+        return succeeded(SagaResult.Completed { values: state.completed.clone() })
+    }
+    if !state.residue.is_empty() {
+        let residue = state.residue.clone()
+        residue.sort_by { left, right => left.id.cmp(right.id) }
+        let names = ""
+        for i in 0..residue.len() {
+            if i != 0 { names.push(", ") }
+            names.push(residue[i].id)
+        }
+        let error = CompensationFailed { message: "Saga compensation failed for: $names",
+            cause: Unwind { failure: state.failure.clone(), residue: move residue } }
+        return .Failed { error: std.json.encode(error) }
+    }
+    if input.policy == .Compensate {
+        return succeeded(SagaResult.Compensated { failure: state.failure.clone() })
+    }
+    .Failed { error: std.json.encode(state.failure) }
+}
+
+priv fn invoke_step(step: SagaStep, position: u64, prior: smithers.flow.Planned, input: smithers.flow.Planned,
+    undo: bool, guarded: bool) -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let id = std.json.encode(step.id)
+    let key = if undo { "undo-$position" } else { "forward-$position" }
+    let args = if undo {
+        let args = smithers.flow.Input.json("{\"id\":$id,\"input\":null,\"value\":null}")?
+        args.bind(["value"], prior.get("completed").get(step.id))
+        move args
+    } else {
+        let args = smithers.flow.Input.json(r#"{"input":null,"completed":null}"#)?
+        args.bind(["completed"], prior.get("completed"))
+        move args
+    }
+    args.bind(["input"], input)
+    let member = if undo { step.compensation.clone() } else { step.action.clone() }
+    let action = if guarded { captured(member)? } else { member.clone() }
+    let call = action.call(key, args)
+    let record = smithers.flow.Input.json("{\"id\":$id,\"undo\":$undo,\"guarded\":$guarded,\"prior\":null,\"outcome\":null}")?
+    record.bind(["prior"], prior)
+    record.bind(["outcome"], call.planned())
+    let selected = call.and_then(primitive("update").call("record-$key", record))
+    if !guarded { return move selected }
+    let gate = if undo {
+        let gate = smithers.flow.Input.json("{\"id\":$id,\"prior\":null}")?
+        gate.bind(["prior"], prior)
+        primitive("eligible").call("gate-$key", gate)
+    } else {
+        smithers.flow.Node.succeed("gate-$key", smithers.flow.Input.from(prior.get("broken")))
+    }
+    choose(key, gate, undo, selected, prior)?
+}
+
+/// Every successful forward call extends completed. The first declared
+/// failure stops forward work. Only completed steps can enter the unwind.
+pub fn Saga.make(options: Saga, name: str) -> smithers.flow.Flow fails { PatternError, smithers.workflow.WorkflowError } {
+    if options.steps.is_empty() {
+        fail PatternError { code: "invalid_decorator", message: "Saga requires at least one step" }
+    }
+    let seen: Set<str> = Set.new<str>()
+    for step in options.steps {
+        if seen.contains(step.id) { fail PatternError { code: "invalid_decorator", message: "Saga step ids must be unique" } }
+        seen.insert(step.id.clone())
+    }
+    let request = smithers.flow.Node.input("request")
+    let input = request.planned().get("input")
+    let empty = SagaState { completed: std.json.object().finish() }
+    let start = smithers.flow.Node.succeed("initial", smithers.flow.Input.literal(empty))
+    let prior = start.planned()
+    let body: Vec<smithers.flow.Node> = [move request, move start]
+    let guarded = options.on_failure != .Fail
+    for i in 0..options.steps.len() {
+        let node = invoke_step(options.steps[i], i, prior, input, false, guarded)?
+        prior = node.planned()
+        body.push(move node)
+    }
+    if guarded {
+        for index in 0..options.steps.len() {
+            let i = options.steps.len() - index - 1
+            let node = invoke_step(options.steps[i], i, prior, input, true, true)?
+            prior = node.planned()
+            body.push(move node)
+        }
+    }
+    let policy = std.json.encode(options.on_failure)
+    let finish = smithers.flow.Input.json("{\"policy\":$policy,\"state\":null}")?
+    finish.bind(["state"], prior)
+    body.push(primitive("finish").call("finish", finish))
+    smithers.flow.Flow.make(name, body)?
+}

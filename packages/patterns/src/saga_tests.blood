@@ -1,0 +1,154 @@
+namespace smithers.patterns;
+
+priv shareable service Calls {
+    fn record(name: str, input: str);
+    fn names() -> Vec<str>;
+    fn payloads() -> Vec<str>;
+}
+
+priv layer Recorded: Calls {
+    let names_seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let requests: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn record(name: str, input: str) {
+        names_seen.with { mut events => events.push(name.clone()) }
+        requests.with { mut inputs => inputs.push(input.clone()) }
+    }
+    fn names() -> Vec<str> { names_seen.with { mut events => events.clone() } }
+    fn payloads() -> Vec<str> { requests.with { mut inputs => inputs.clone() } }
+}
+
+// Each action has a predetermined typed outcome. No external I/O or
+// interpreter outside the package under test is used by these fixtures.
+priv layer Scripted: Handlers needs { Calls } {
+    fn describe(name: str) -> Option<smithers.workflow.ActionDeclaration> {
+        if name == "missing" { return .None }
+        .Some(smithers.workflow.ActionDeclaration { version: "v1", replayable: true })
+    }
+
+    fn invoke(name: str, call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        Calls.record(name, call.input)
+        match name {
+            "reject" => .Failed { error: r#"{"_tag":"Rejected","why":"missing"}"# },
+            "undo-a" => .Failed { error: "false" },
+            "undo-b" => .Failed { error: "null" },
+            "lost" => fail smithers.workflow.WorkflowError.PersistenceFailed,
+            "output-null" => .Succeeded { value: "null" },
+            "output-false" => .Succeeded { value: "false" },
+            "unsure" => .Succeeded { value: r#"{"ok":false}"# },
+            "decision" => .Succeeded { value: r#"{"accepted":true}"# },
+            "row" => .Succeeded { value: r#"{"passed":false,"error":0}"# },
+            "forged" => .Succeeded { value: r#"{"_tag":"Quarantined","member":"fake","error":false}"# },
+            "echo" => .Succeeded { value: call.input.clone() },
+            _ => succeeded(name),
+        }
+    }
+}
+
+priv fn saga_step(id: str, action: str, undo: str) -> SagaStep {
+    SagaStep { id: id.clone(), action: smithers.flow.Action.make(action, "v1"),
+        compensation: smithers.flow.Action.make(undo, "v1") }
+}
+
+priv fn last_output(result: smithers.workflow.RunResult) -> str {
+    result.outputs[result.outputs.len() - 1].value.clone()
+}
+
+test "saga replays the same graph and supplies only the completed prefix to each forward call" {
+    provide { Recorded, Scripted, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let saga = Saga { steps: [saga_step("__proto__", "output-null", "release"), saga_step("then", "second", "return")] }
+        let flow = saga.make("book")?
+        let plan = flow.plan("reserve", r#"{"input":"π"}"#)?
+        let restored = std.json.decode<smithers.flow.Plan>(std.json.encode(plan))?
+        let result = restored.execute()?
+        assert result.status == "completed"
+        assert last_output(result) == r#"{"_tag":"Completed","values":{"__proto__":null,"then":"second"}}"#
+        assert std.json.encode(Calls.names()) == r#"["output-null","second"]"#
+        assert Calls.payloads()[1] == r#"{"completed":{"__proto__":null},"input":"π"}"#
+        let replay = plan.execute()?
+        assert std.json.encode(replay) == std.json.encode(result)
+    }
+}
+
+test "saga compensates successful calls once in reverse order and skips failed and later steps" {
+    provide { Recorded, Scripted, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let saga = Saga { steps: [saga_step("a", "reserve", "release"), saga_step("b", "output-null", "refund"),
+            saga_step("c", "reject", "unused"), saga_step("d", "not-called", "unused")] }
+        let result = saga.make("booking")?.execute("saga", r#"{"input":42}"#)?
+        assert last_output(result) == r#"{"_tag":"Compensated","failure":{"_tag":"Rejected","why":"missing"}}"#
+        assert std.json.encode(Calls.names()) == r#"["reserve","output-null","reject","refund","release"]"#
+        assert Calls.payloads()[3] == r#"{"id":"b","input":42,"value":null}"#
+        assert Calls.payloads()[4] == r#"{"id":"a","input":42,"value":"reserve"}"#
+    }
+}
+
+test "saga continues a dirty unwind and reports every falsy residue in id order" {
+    provide { Recorded, Scripted, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let saga = Saga { steps: [saga_step("a", "book", "undo-a"), saga_step("b", "ship", "undo-b"),
+            saga_step("c", "reject", "unused")] }
+        let result = saga.make("dirty")?.execute("dirty", r#"{"input":null}"#)?
+        assert result.status == "failed"
+        assert result.failed_step == .Some("finish")
+        assert std.json.encode(Calls.names()) == r#"["book","ship","reject","undo-b","undo-a"]"#
+        let cause = std.json.Value.parse(result.cause)?
+        let error = cause.get("reasons")?.at(0)?.get("error")?
+        let failure = std.json.decode<CompensationFailed>(std.json.encode(error))?
+        assert failure.code == "compensation_failed"
+        assert failure.message == "Saga compensation failed for: a, b"
+        assert std.json.encode(failure.cause.residue) == r#"[{"id":"a","error":false},{"id":"b","error":null}]"#
+        assert std.json.encode(failure.cause.failure) == r#"{"_tag":"Rejected","why":"missing"}"#
+    }
+}
+
+test "saga preserves the original failure under fail and compensate-and-fail" {
+    let options = Saga { steps: [saga_step("a", "book", "undo"), saga_step("b", "undo-a", "unused")] }
+    provide { Recorded, Scripted, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        options.on_failure = .Fail
+        let result = options.make("fail")?.execute("failure", r#"{"input":null}"#)?
+        assert result.status == "failed" && result.failed_step == .Some("forward-1")
+        assert std.json.encode(Calls.names()) == r#"["book","undo-a"]"#
+        options.on_failure = .CompensateAndFail
+        let compensated = options.make("unwind")?.execute("unwind", r#"{"input":null}"#)?
+        assert compensated.status == "failed" && compensated.failed_step == .Some("finish")
+        assert compensated.cause == result.cause
+        assert compensated.cause.contains(r#""error":false"#)
+        assert std.json.encode(Calls.names()) == r#"["book","undo-a","book","undo-a","undo"]"#
+    }
+}
+
+test "saga refuses duplicate steps and unsupported action contracts before execution" {
+    let step = saga_step("a", "book", "undo")
+    let duplicate = try {
+        let _ = Saga { steps: [step.clone(), step.clone()] }.make("invalid")?
+        false
+    } catch {
+        PatternError { code, message, .. } => code == "invalid_decorator" && message == "Saga step ids must be unique",
+        other => fail other,
+    }
+    assert duplicate
+    let options = Saga { steps: [step.clone()] }
+    options.steps[0].compensation.declaration.replayable = false
+    let refused = try { let _ = options.make("invalid")?; false } catch {
+        smithers.workflow.WorkflowError.InvalidDefinition => true, other => fail other,
+    }
+    assert refused
+}
+
+test "saga stops on infrastructure failure and refuses implementation drift even in skipped arms" {
+    provide { Recorded, Scripted, Runtime, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = Saga { steps: [saga_step("a", "book", "undo"), saga_step("b", "lost", "unused")] }
+        options.steps[1].compensation.declaration.version = "changed"
+        let drift = options.make("drift")?
+        let changed = try { let _ = drift.execute("drift", r#"{"input":"x"}"#)?; false } catch {
+            smithers.workflow.WorkflowError.PlanChanged => true, other => fail other,
+        }
+        assert changed
+        assert Calls.names().is_empty()
+        options.steps[1].compensation.declaration.version = "v1"
+        let flow = options.make("error")?
+        let interrupted = try { let _ = flow.execute("error", r#"{"input":"x"}"#)?; false } catch {
+            smithers.workflow.WorkflowError.PersistenceFailed => true, other => fail other,
+        }
+        assert interrupted
+        assert std.json.encode(Calls.names()) == r#"["book","lost"]"#
+    }
+}

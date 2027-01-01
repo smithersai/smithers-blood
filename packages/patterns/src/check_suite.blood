@@ -1,0 +1,143 @@
+namespace smithers.patterns;
+
+pub struct Check { pub id: str, pub member: Member }
+
+pub struct CheckSuite {
+    pub checks: Vec<Check>,
+    pub strategy: Strategy,
+    pub concurrency: u64,
+    pub continue_on_fail: bool = false,
+}
+
+pub struct Discovered {
+    pub check: Member,
+    pub strategy: Strategy,
+    pub concurrency: u64,
+    pub on_empty: OnEmptyChecks,
+    pub continue_on_fail: bool = false,
+}
+
+@derive(std.Json)
+priv struct BatchReport {
+    pub ids: Vec<str>,
+    pub values: std.json.Value,
+    pub strategy: Strategy,
+    pub tolerant: bool,
+}
+
+@derive(std.Json)
+priv struct Discovery {
+    pub ids: Vec<str>,
+    pub request: std.json.Value,
+}
+
+priv fn report_checks(input: BatchReport) -> smithers.workflow.ActionResult {
+    let keys: Vec<str> = []
+    for i in 0..input.ids.len() { keys.push("check-$i") }
+    let results = rows(input.values, keys, input.tolerant)
+    for i in 0..results.len() { results[i].id = input.ids[i].clone() }
+    succeeded(verdict(results, input.strategy))
+}
+
+// The graph was built from this particular payload. Never silently use the
+// old graph to report a different set of checks as covered.
+priv fn confirm_discovery(input: Discovery) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+    let checks = if input.request.get_view("checks") is .Some(value) { value.to_owned() } else { std.json.Value.Null }
+    let ids = try { discovered_ids(checks)? } catch {
+        error => return .Failed { error: std.json.encode(error) },
+    }
+    if ids != input.ids { fail smithers.workflow.WorkflowError.PlanChanged }
+    let .Some(payload) = input.request.get_view("input") else { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    succeeded(payload.to_owned())
+}
+
+priv fn check_bound(concurrency: u64) fails { PatternError } {
+    if concurrency == 0 || concurrency > 9007199254740991 {
+        fail PatternError { code: "invalid_decorator", message: "CheckSuite concurrency must be a positive safe integer" }
+    }
+}
+
+priv fn check_call(check: Check, position: u64, input: smithers.flow.Planned, tolerant: bool)
+    -> smithers.flow.Node fails { smithers.workflow.WorkflowError } {
+    let id = std.json.encode(check.id)
+    let payload = smithers.flow.Input.json("{\"check\":$id,\"input\":null}")?
+    payload.bind(["input"], input)
+    if !tolerant { return check.member.call("check-$position", payload) }
+    let .Action { action } = check.member else { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    captured(action)?.call("check-$position", payload)
+}
+
+priv fn joined_suite(options: CheckSuite, name: str, discovery: Option<OnEmptyChecks>) -> smithers.flow.Flow
+    fails { smithers.workflow.WorkflowError } {
+    if options.checks.len() > 256 { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let ids: Vec<str> = []
+    for check in options.checks { ids.push(check.id.clone()) }
+    let request = smithers.flow.Node.input("request")
+    let input = request.planned().get("input")
+    let body: Vec<smithers.flow.Node> = [request.clone()]
+    if discovery is .Some(on_empty) {
+        let payload = smithers.flow.Input.literal(Discovery { ids: ids.clone(), request: .Null })
+        payload.bind(["request"], request.planned())
+        let confirm = primitive("discover").call("discover", payload)
+        input = confirm.planned()
+        body.push(move confirm)
+        if ids.is_empty() {
+            let result = smithers.flow.Input.literal(empty_verdict(options.strategy, on_empty))
+            let empty = smithers.flow.Node.succeed("empty", result)
+            empty.after(input)
+            body.push(move empty)
+            return smithers.flow.Flow.make(name, body)?
+        }
+    }
+    let calls: Vec<smithers.flow.Node> = []
+    for i in 0..ids.len() { calls.push(check_call(options.checks[i], i, input, options.continue_on_fail)?) }
+    // Concurrency is an upper bound. Never exceed the native scheduler's cap.
+    let width = std.num.min(options.concurrency, 64u64)
+    let joined = Bounded { concurrency: width }.all("joined", calls)?
+    let report = smithers.flow.Input.literal(BatchReport { ids: move ids, values: .Null,
+        strategy: options.strategy, tolerant: options.continue_on_fail })
+    report.bind(["values"], joined.planned())
+    body.push(move joined)
+    body.push(primitive("report").call("report", report))
+    let flow = smithers.flow.Flow.make(name, body)?
+    flow.concurrency = width
+    move flow
+}
+
+/// Object.entries puts canonical array indices first and leaves all other
+/// check ids in declaration order. Positional step names preserve odd keys.
+pub fn CheckSuite.make(options: CheckSuite, name: str) -> smithers.flow.Flow
+    fails { PatternError, smithers.workflow.WorkflowError } {
+    if options.checks.is_empty() {
+        fail PatternError { code: "invalid_decorator", message: "CheckSuite requires at least one check" }
+    }
+    check_bound(options.concurrency)?
+    let seen: Set<str> = Set.new<str>()
+    for check in options.checks {
+        if check.id.is_empty() { fail PatternError { code: "invalid_decorator", message: "CheckSuite check ids must not be empty" } }
+        if seen.contains(check.id) { fail PatternError { code: "invalid_decorator", message: "CheckSuite check ids must be unique" } }
+        seen.insert(check.id.clone())
+    }
+    let declared = options.clone()
+    declared.checks.sort_by { left, right => array_index(left.id).cmp(array_index(right.id)) }
+    joined_suite(declared, name, .None)?
+}
+
+/// Discovered check names are payload data. Freeze them at graph-build time,
+/// retaining list order even for integer keys. Invalid data is a failed node.
+pub fn make_discovered(options: Discovered, name: str, checks: std.json.Value) -> smithers.flow.Flow
+    fails { PatternError, smithers.workflow.WorkflowError } {
+    check_bound(options.concurrency)?
+    let ids = try { discovered_ids(checks)? } catch {
+        error => {
+            let failure = smithers.flow.Node.fail_with("invalid", smithers.flow.Input.literal(error))
+            return smithers.flow.Flow.make(name, [move failure])?
+        },
+    }
+    if ids.len() > 256 { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let declared: Vec<Check> = []
+    for id in ids { declared.push(Check { id: id.clone(), member: options.check.clone() }) }
+    let suite = CheckSuite { checks: move declared, strategy: options.strategy, concurrency: options.concurrency,
+        continue_on_fail: options.continue_on_fail }
+    joined_suite(suite, name, .Some(options.on_empty))?
+}
