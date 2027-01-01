@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [CI replay timing](packages/ci/report/TIMING.md) | Project observed and comparable timings separately, check coverage and counts on every commit, and recompute cache reuse advice | Evaluates v1 reports. Does not run jobs, disable checks or change CI settings |
 | [Signed CI hosts](packages/ci/execution/host/SIGNING.md) | Apply the configured issuer policy at measurement, replay, projection and audit. Test a real file comparison across process restarts | Stage 7 draft. Trusted host code supplies keys, allowed issuers and engine isolation. The stock CLI uses the legacy policy |
 | [OpenCode parent and merge](packages/ci/report/PAIR.md) | Plan and run matching batches on clean checkouts or convert colorless Bun logs to bounded receipts, match repeated failures within batches and export a self-contained red comparison page | The caller supplies isolated, trusted checkouts or previously recorded logs. No promotion or causal inference |
 | [CI execution evidence](packages/ci/adapters/README.md) | Reconcile individual attempts, cache use and process outcomes. Isolate cold runs and read versioned receipts | Stage 7 draft. The host must supply the engine and authenticate the measurements |

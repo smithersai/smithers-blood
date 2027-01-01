@@ -1,0 +1,437 @@
+namespace ci.report.timing;
+
+priv fn measured(walls: Vec<(f64, f64)>) -> ReplayReport {
+    let jobs = Jobs { replayed: 2, total: 2 }
+    let pairs: Vec<ReplayCommit> = []
+    for i in 0..walls.len() {
+        let (before, after) = walls[i]
+        let baseline = RunTotals {
+            ok: true, wall_ms: before, work_ms: 120000.0, cpu_ms: .Some(90000.0),
+            counts: StatusCounts { hit: 0, ran: 4, failed: 0, skipped: 0 },
+        }
+        let normal = RunTotals {
+            ok: true, wall_ms: after, work_ms: 60000.0, cpu_ms: .Some(100000.0),
+            counts: StatusCounts { hit: 2, ran: 2, failed: 0, skipped: 0 },
+        }
+        pairs.push(ReplayCommit {
+            commit: "commit-$i", changed_files: 1, jobs: .Some(jobs), baseline, normal, mismatches: [],
+        })
+    }
+    // Deliberately stale totals. Ratios and recommendations must not use them.
+    ReplayReport {
+        version: 1, repository: "example/widget", commits: pairs, jobs: .Some(jobs),
+        baseline_wall_ms: 42000.0, normal_wall_ms: 1000.0, speedup: 42.0, mismatches: 0,
+    }
+}
+
+priv fn gain() -> ReplayReport {
+    measured([(50000.0, 45000.0), (50000.0, 45000.0), (50000.0, 45000.0)])
+}
+
+test "compute a trial from pairs at both exact thresholds while preserving the CPU regression" {
+    let report = gain()
+    let advice = recommendation_of(report)
+    assert advice.decision is .Trial && advice.wall_saved_ms == .Some(5000.0)
+    assert advice.work_saved_ms == .Some(60000.0) && advice.cpu_saved_ms == .Some(-10000.0)
+    let view = evaluate(std.json.encode(report))?
+    assert view.timing.speed == .Some(150000.0 / 135000.0)
+    assert view.timing.modes[0].ms == 150000.0 && view.timing.modes[1].ms == 135000.0
+    assert view.timing.guidance[1] == "Mean per commit · elapsed 5.0s less · summed target time 1m 00s less · CPU time 10.0s more"
+    assert view.timing.guidance[4] == "Keep every required check enabled."
+    assert view.target_counts[1] == "normal targets · 3 commits · 6 cache hits · 6 ran · 0 failed · 0 skipped"
+    assert std.json.encode(view.recommendation) == std.json.encode(advice)
+    report.commits[0].normal.cpu_ms = .None
+    let saved = std.json.encode(recommendation_of(report))
+    assert !saved.contains("cpuSavedMs") && saved.contains("\"decision\":\"trial\"")
+}
+
+test "only the report-level comparison admits null and the output keeps that distinction" {
+    let raw = r#"{"version":1,"repository":"a/b","commits":[],"baselineWallMs":0,"normalWallMs":0,"speedup":0,"mismatches":0,"comparison":null}"#
+    let report = decode_report(raw)?
+    assert report.comparison is .Clear
+    let out = evaluate(raw)?
+    let encoded = std.json.encode(out)
+    assert encoded.contains("\"sample\":null") && encoded.contains("\"observed\":null")
+    assert !encoded.contains("\"speed\"") && !encoded.contains("\"ratio\"")
+    assert out.recommendation.decision is .InsufficientEvidence
+    for bad in ["null", "{}", "[]", "0", "\"false\""] {
+        let candidate = raw.replace("\"comparison\":null", "\"asked\":$bad")
+        assert (try decode_report(candidate)) is .Err(.Invalid)
+    }
+    assert (try evaluate(raw.replace("\"version\":1", "\"version\":2"))) is .Err(.Invalid)
+    assert (try evaluate(raw.replace("\"version\":1", "\"version\":1,\"versi\\u006fn\":1"))) is .Err(.Invalid)
+    assert (try evaluate(raw.replace("\"a/b\"", "\"\\uD800\""))) is .Err(.Invalid)
+    assert (try evaluate(raw.replace("\"a/b\"", "\"\""))) is .Err(.Invalid)
+}
+
+test "one unchanged check and two meaningful wins only suffice if the mean also wins" {
+    for report in [
+        measured([(6000.0, 1001.0), (6000.0, 1001.0), (6000.0, 1001.0)]),
+        measured([(60000.0, 55000.0), (60000.0, 55000.0), (60000.0, 55000.0)]),
+        measured([(60000.0, 1000.0), (60000.0, 1000.0), (60000.0, 59999.0), (60000.0, 59999.0)]),
+        measured([(60000.0, 1000.0), (60000.0, 1000.0), (60000.0, 300000.0)]),
+    ] {
+        assert recommendation_of(report).decision is .NoChange
+    }
+    let trial = measured([(60000.0, 1000.0), (60000.0, 1000.0), (60000.0, 61000.0)])
+    assert recommendation_of(trial).decision is .Trial
+    trial.commits[1].commit = trial.commits[0].commit.clone()
+    assert recommendation_of(trial).decision is .InsufficientEvidence
+}
+
+test "partial imported coverage can describe a distribution but cannot authorize ratios" {
+    let report = measured([(5000.0, 5000.0), (0.0, 0.0), (10000.0, 5001.0)])
+    report.commits[1].baseline.ok = false
+    report.commits[1].normal.ok = false
+    report.speedup_commits = .Some(2)
+    let .Some(observed) = observed_timings(report) else { fail ReportError.Invalid }
+    assert observed.commits == 2 && observed.normal_median_ms == 5000.5 && observed.baseline_median_ms == 7500.0
+    assert observed.within_five_seconds == 1 && observed.slower == 0
+    report.comparison = .Set { value: observed }
+    report.recommendation = .Some(recommendation_of(gain()))
+    let view = evaluate(std.json.encode(report))?
+    assert view.observed.is_some() && view.timing.sample.is_none() && view.timing.speed.is_none()
+    assert view.timing.modes[0].ms == 15000.0 && view.timing.modes[1].ms == 10001.0
+    assert view.timing.modes[1].ratio.is_none()
+    assert view.timing.limits == ["Totals for replayed work only · 2 of 3 commits",
+        "Median for 2 passing commits · baseline 7.5s · normal 5.0s"]
+    assert view.recommendation.reason == "A failed run can finish early."
+    report.speedup_commits = .Some(1)
+    assert observed_timings(report).is_none()
+    let interrupted = timing_of(report)
+    assert interrupted.modes[0].ms == 42000.0 && interrupted.modes[1].ms == 1000.0
+    assert interrupted.modes[1].ratio.is_none() && interrupted.limits.len() == 1
+}
+
+test "coverage is checked at the report and each commit even when all job counts agree" {
+    let report = gain()
+    report.commits[1].not_replayed = .Some([NotReplayed { job: "test / windows", reasons: [] }])
+    assert comparison_of(report).is_none()
+    report.commits[1].not_replayed = .Some([])
+    report.commits[2].jobs = .Some(Jobs { replayed: 3, total: 3 })
+    assert comparison_of(report).is_none()
+    report.commits[2].jobs = .None
+    assert comparison_of(report).is_none()
+    report.targets = .Some([])
+    assert comparison_of(report).is_none()
+    report.targets = .Some(["//:test"])
+    assert comparison_of(report).is_some()
+    assert recommendation_of(report).next.contains("smithers-ci check")
+    report.jobs = .Some(Jobs { replayed: 0, total: 0 })
+    assert comparison_of(report).is_none()
+    report.jobs = .None
+    report.first_run = .Some(FirstRun { commit: "earlier", baseline_ms: 4.0 })
+    assert recommendation_of(report).reason == "The requested warmup did not finish."
+    report.first_run = .Some(FirstRun { commit: "earlier", baseline_ms: 4.0, normal_ms: .Some(0.0) })
+    assert comparison_of(report).is_some()
+    report.commits[1].normal.counts.skipped = 1
+    report.withheld = .Some(["cache"])
+    report.tool_versions = .Some([ToolVersion { job: "unit", asked: "22", found: "26", tool: "node" }])
+    report.asked = .Some(Asked { jobs: ["unit"], needed: [], not_asked: 2 })
+    let view = timing_of(report)
+    assert view.sample.is_none() && view.speed.is_none()
+    assert view.limits[0] == "Totals for replayed work only · 1 job asked for · tool versions differ · remote cache unavailable · steps skipped"
+}
+
+test "no-change groups use paired deltas and no-hit trials advise reversing the run order" {
+    let report = measured([(50000.0, 53000.0), (50000.0, 49000.0), (50000.0, 53000.0),
+        (50000.0, 49000.0), (50000.0, 53000.0)])
+    for i in 0..report.commits.len() {
+        report.commits[i].normal.work_ms = 125000.0
+        if i % 2 == 0 {
+            report.commits[i].normal.counts.hit = 0
+            report.commits[i].normal.counts.ran = 4
+        }
+    }
+    let advice = recommendation_of(report)
+    assert advice.decision is .NoChange
+    assert advice.next == "Keep the current workflow. 2 commits with cache hits averaged 1.0s less than baseline. 3 commits without cache hits averaged 3.0s more than baseline."
+    for i in 0..report.commits.len() { report.commits[i].normal.wall_ms = 50000.0 }
+    assert recommendation_of(report).next.contains("the same elapsed time as baseline")
+    for i in 0..report.commits.len() {
+        report.commits[i].normal.counts.hit = 0
+        report.commits[i].normal.counts.ran = 4
+    }
+    assert recommendation_of(report).next.contains("Inspect why steps ran again")
+    for i in 0..report.commits.len() { report.commits[i].normal.wall_ms = 40000.0 }
+    let trial = recommendation_of(report)
+    assert trial.decision is .Trial && trial.next.contains("run order reversed") && trial.next.contains("apply --check")
+    report.flaky = .Some(1)
+    assert !recommendation_of(report).next.contains("cache hits")
+}
+
+test "fast totals require every passing pair but target counts include every available run" {
+    let report = gain()
+    report.fast_wall_ms = .Some(9876.0)
+    let fast = RunTotals { ok: true, wall_ms: 50.0, work_ms: 90.0,
+        counts: StatusCounts { hit: 1, ran: 1, failed: 0, skipped: 0 } }
+    report.commits[0].fast = .Some(fast.clone())
+    assert timing_of(report).modes.len() == 2
+    assert target_counts(report)[2] == "fast targets · 1 commit · 1 cache hit · 1 ran · 0 failed · 0 skipped"
+    report.commits[1].fast = .Some(fast.clone())
+    report.commits[2].normal.ok = false
+    report.commits[2].baseline.ok = false
+    report.commits[2].baseline.counts.failed = 1
+    report.commits[2].normal.counts.cancelled = .Some(2)
+    let view = snapshot_of(report)
+    assert view.timing.modes.len() == 3 && view.timing.modes[2].ms == 100.0 && view.timing.modes[2].ratio.is_none()
+    assert view.target_counts[0].contains("1 failed") && view.target_counts[1].ends_with("2 cancelled")
+    report.commits[2].baseline.ok = true
+    report.commits[2].normal.ok = true
+    report.commits[2].fast = .Some(move fast)
+    let complete = timing_of(report)
+    assert complete.modes[2].ratio == .Some(1000.0)
+    assert recommendation_of(report).decision is .InsufficientEvidence
+    report.stopped = .Some("space")
+    let interrupted = timing_of(report)
+    assert interrupted.modes[2].ms == 9876.0 && interrupted.modes[2].ratio.is_none()
+}
+
+test "a mismatch wins over an interruption and only a normal mismatch without a cause changes coverage text" {
+    let report = gain()
+    report.stopped = .Some("disk")
+    report.flaky = .Some(2)
+    report.mismatches = 1
+    let item = Mismatch { label: "unit", mode: .Normal, baseline: .Pass, got: .Fail }
+    report.commits[0].mismatches.push(item.clone())
+    let result = snapshot_of(report)
+    assert result.observed.is_none() && result.timing.sample.is_none() && result.timing.limits.len() == 1
+    assert result.timing.limits[0] == "Totals for replayed work only · 0 of 3 commits"
+    assert result.recommendation.reason == "Check results disagree."
+    report.commits[0].mismatches[0].cause = .Some("generated workflow")
+    assert timing_of(report).limits[0] == "Totals for replayed work only"
+    report.commits[0].mismatches[0].mode = .Fast
+    report.commits[0].mismatches[0].cause = .None
+    assert timing_of(report).limits[0] == "Totals for replayed work only"
+}
+
+test "startup must be observed for every commit and parallel work takes precedence" {
+    let report = measured([(2000.0, 1990.0), (2000.0, 2000.0), (2000.0, 1980.0)])
+    for i in 0..report.commits.len() {
+        let ms = Map.new<str, f64>()
+        ms.insert("start", 950.0)
+        report.commits[i].normal.parts = .Some(Parts { ms })
+        report.commits[i].baseline.work_ms = 1900.0
+        report.commits[i].normal.work_ms = 500.0
+    }
+    assert evaluate(std.json.encode(report))?.recommendation.next.contains("1.0s on startup per commit")
+    report.commits[1].normal.parts = .None
+    assert recommendation_of(report).next.contains("outside the measured targets")
+    report.commits[2].baseline.work_ms = 5000.0
+    assert recommendation_of(report).next.contains("critical path")
+}
+
+test "ties suppress just the headline and zero durations do not invent a ratio" {
+    for (before, after) in [(1000.0f64, 1000.0f64), (1000.0, 1049.0), (1049.0, 1000.0)] {
+        let view = timing_of(measured([(before, after)]))
+        assert view.speed.is_none() && view.modes[1].ratio == .Some(before / after)
+    }
+    for (before, after) in [(1050.0f64, 1000.0f64), (1000.0, 1050.0)] {
+        assert timing_of(measured([(before, after)])).speed == .Some(before / after)
+    }
+    for (before, after) in [(0.0f64, 0.0f64), (0.0, 1.0), (1.0, 0.0)] {
+        let view = timing_of(measured([(before, after)]))
+        assert view.speed.is_none() && view.modes[1].ratio.is_none()
+    }
+    for (ms, value) in [(0.5f64, "1ms"), (949.5, "950ms"), (950.0, "1.0s"), (1050.0, "1.1s"),
+        (59949.0, "59.9s"), (59950.0, "1m 00s"), (3599499.0, "59m 59s"), (3599500.0, "1h 00m"),
+        (3900000.0, "1h 05m")] { assert duration(ms) == value }
+}
+
+test "schema checks precede recommendations and integer syntax never rewrites quoted fields" {
+    let raw = std.json.encode(gain())
+    let version = "\"version\":1"
+    let integer = raw.replace(version, "\"version\":1.0").replace("\"hit\":0", "\"hit\":-0")
+        .replace("\"mismatches\":0", "\"mismatches\":0e2")
+        .replace("example/widget", "𝒳\\\" / version:1.0 \\\\ 0e1")
+    let decoded = decode_report(integer)?
+    assert decoded.repository == "𝒳\" / version:1.0 \\ 0e1" && recommendation_of(decoded).decision is .Trial
+    for value in ["-1", "1.5", "9007199254740992", "true", "null", "\"0\""] {
+        let bad = raw.replace("\"hit\":0", "\"hit\":$value")
+        assert (try evaluate(bad)) is .Err(.Invalid)
+    }
+    let malformed = raw.replace("\"hit\":0", "\"hit\":0,\"h\\u0069t\":4")
+    assert (try evaluate(malformed)) is .Err(.Invalid)
+    let unsupported = raw.replace(version, "\"version\":1,\"selection\":{\"rows\":-2}")
+    assert (try evaluate(unsupported)) is .Err(.Invalid)
+    let interrupted = raw.replace(version, "\"version\":1,\"stopped\":null")
+    assert (try evaluate(interrupted)) is .Err(.Invalid)
+    let giant = std.text.repeat(" ", max_bytes + 1)
+    assert (try evaluate(giant)) is .Err(.ResourceLimit)
+}
+
+test "invalid run details are refused even when the same runs look competitive" {
+    let report = gain()
+    report.commits[0].normal.not_reused = .Some([StepNotReused { step: "check", reason: "", kept: true }])
+    assert !valid(report)
+    report.commits[0].normal.not_reused = .None
+    report.commits[0].normal.wall_ms = -1.0
+    assert !valid(report)
+    report.commits[0].normal.wall_ms = 40000.0
+    report.commits[0].skipped = .Some([PredictedSafe { label: "unit", skip_reason: .PredictedSafe, score: .Some(1.1) }])
+    assert !valid(report)
+    report.commits[0].skipped = .Some([])
+    report.reruns = .Some(Reruns { count: 1, ms: 10.0 })
+    assert valid(report) && comparison_of(report).is_some()
+    assert recommendation_of(report).decision is .InsufficientEvidence
+}
+
+test "finite extreme pairs retain overflow-safe means but a non-finite display total fails wire evaluation" {
+    let report = measured([(1.0e308, 9.0e307), (1.1e308, 8.0e307)])
+    let .Some(sample) = comparison_of(report) else { fail ReportError.Invalid }
+    assert std.f64.is_finite(sample.baseline_mean_ms) && sample.baseline_median_ms == sample.baseline_mean_ms
+    assert sample.normal_slowest_ms == 9.0e307
+    assert (try evaluate(std.json.encode(report))) is .Err(.Invalid)
+}
+
+test "generated trials require a strict majority and a single omitted job always withholds the comparison" (seed: u64, mut tape: std.Tape) {
+    // A win here always saves 30 s. With a majority, the mean necessarily
+    // exceeds both thresholds by a wide margin. Count wins independently.
+    let n = tape.pick(32) + 3
+    let pairs: Vec<(f64, f64)> = []
+    let wins = 0u64
+    for _ in 0..n {
+        let won = tape.pick(2) == 1
+        if won { wins += 1 }
+        pairs.push((40000.0, if won { 10000.0 } else { 40000.0 }))
+    }
+    let report = measured(pairs)
+    let expected = 40000u64 * n - wins * 30000
+    let view = snapshot_of(report)
+    assert (view.recommendation.decision == .Trial) == (wins * 2 > n)
+    assert view.timing.modes[1].ms == expected.to_f64()
+    report.commits[seed % n].jobs = .Some(Jobs { replayed: 1, total: 2 })
+    let partial = snapshot_of(report)
+    assert partial.observed.is_some() && partial.timing.sample.is_none()
+    assert partial.timing.modes[1].ms == expected.to_f64() && partial.timing.speed.is_none()
+    assert partial.recommendation.decision is .InsufficientEvidence
+}
+
+test "all 254 arrangements of hit and miss groups keep their own paired deltas" {
+    let examined = 0u64
+    for n in 1u64..8u64 {
+        for mask in 0u64..(1u64 << n) {
+            let pairs: Vec<(f64, f64)> = []
+            let hits = 0u64
+            for i in 0u64..n {
+                let baseline = 2000.0 + i.to_f64() * 10000.0
+                let hit = mask & (1u64 << i) != 0
+                if hit { hits += 1 }
+                pairs.push((baseline, if hit { baseline - 1000.0 } else { baseline + 3000.0 }))
+            }
+            let report = measured(pairs)
+            for i in 0u64..n {
+                report.commits[i].normal.counts.hit = (mask >> i) & 1
+                report.commits[i].normal.counts.ran = 4 - report.commits[i].normal.counts.hit
+                report.commits[i].normal.work_ms = 120000.0
+            }
+            let message = reuse_timing(report.commits)
+            if hits == 0 { assert message.starts_with("No cache hits.") }
+            else {
+                assert message.contains("${count(hits, "commit")} with cache hits averaged 1.0s less than baseline.")
+                if hits == n { assert !message.contains("without cache hits") }
+                else { assert message.contains("${count(n - hits, "commit")} without cache hits averaged 3.0s more than baseline.") }
+            }
+            examined += 1
+        }
+    }
+    assert examined == 254
+}
+
+test "known optional nulls are invalid while extension metadata is ignored" {
+    let raw = std.json.encode(gain())
+    let root = "\"version\":1"
+    let unknown = raw.replace(root, "\"version\":1,\"future\":{\"flaky\":null,\"parts\":[null]}")
+    assert std.json.encode(evaluate(unknown)?) == std.json.encode(evaluate(raw)?)
+    let malformed = raw.replace("\"hit\":0", "\"hit\":0,\"cancelled\":null")
+    assert (try evaluate(malformed)) is .Err(.Invalid)
+    for extra in [
+        "\"firstRun\":{\"commit\":\"x\",\"baselineMs\":0,\"normalMs\":null}",
+        "\"asked\":{\"jobs\":[],\"needed\":[],\"notAsked\":1,\"variant\":null}",
+        "\"model\":{\"ms\":1,\"questions\":null}",
+        "\"recorder\":{\"name\":\"none\",\"why\":null}",
+        "\"recommendation\":{\"decision\":\"trial\",\"reason\":\"x\",\"next\":\"y\",\"wallSavedMs\":null}",
+    ] {
+        let candidate = raw.replace(root, "$root,$extra")
+        assert (try decode_report(candidate)) is .Err(.Invalid)
+    }
+    let oversized = "[${std.text.repeat("0,", max_values)}0]"
+    assert (try evaluate(oversized)) is .Err(.ResourceLimit)
+    let nested_value = "${std.text.repeat("[", 65)}1${std.text.repeat("]", 65)}"
+    let nested_report = raw.replace(root, "$root,\"future\":$nested_value")
+    assert (try evaluate(nested_report)) is .Err(.Invalid)
+}
+
+test "the host snapshot includes no input strings or saved advisory text" {
+    let report = gain()
+    let marker = "PRIVATE_FIXTURE"
+    report.repository = marker.clone()
+    report.commits[0].commit = marker.clone()
+    report.commits[0].normal.failures = .Some([
+        StepFailure { step: marker.clone(), reason: marker.clone(), command: .Some(marker.clone()) },
+    ])
+    report.recommendation = .Some(Advice { decision: .Trial, reason: marker.clone(), next: marker.clone() })
+    let raw = std.json.encode(report)
+    assert raw.contains(marker)
+    let result = evaluate(raw)?
+    assert result.recommendation.decision is .InsufficientEvidence
+    assert !std.json.encode(result).contains(marker)
+}
+
+test "ran plus cache hits must match on each commit even when differences cancel in aggregate" {
+    let report = gain()
+    let before = target_counts(report)
+    report.commits[0].normal.counts.ran = 1
+    report.commits[1].normal.counts.ran = 3
+    assert before == target_counts(report)
+    let out = evaluate(std.json.encode(report))?
+    assert out.observed is .Some(sample) && sample.commits == 3
+    assert out.timing.sample.is_none() && out.timing.speed.is_none()
+    for mode in out.timing.modes { assert mode.ratio.is_none() }
+    assert out.recommendation.decision is .InsufficientEvidence
+    assert out.recommendation.reason == "Baseline and normal mode reported different target counts."
+    assert out.recommendation.next == "Compare executed targets plus cache hits on each commit before comparing elapsed times."
+    assert out.recommendation.wall_saved_ms.is_none()
+    report.cold = .Some("parent unavailable")
+    assert recommendation_of(report).reason == "The requested warmup did not finish."
+    report.withheld = .Some(["remote"])
+    assert recommendation_of(report).reason == "The toolchain or cache differs from CI."
+}
+
+test "a hit is one executed target and fast mode never fills a missing normal target" {
+    let report = gain()
+    report.commits[0].baseline.counts.ran = 40
+    report.commits[0].normal.counts.hit = 33
+    report.commits[0].fast = .Some(report.commits[0].baseline.clone())
+    for ran in [6u64, 7, 8] {
+        report.commits[0].normal.counts.ran = ran
+        assert different_target_counts(report.commits[0]) == (ran != 7)
+        assert observed_timings(report).is_some()
+        assert comparison_of(report).is_some() == (ran == 7)
+        assert (recommendation_of(report).decision == .Trial) == (ran == 7)
+    }
+    report.commits[0].baseline.counts.ran = 0
+    report.commits[0].baseline.counts.hit = 41
+    assert !different_target_counts(report.commits[0])
+    assert recommendation_of(report).decision is .Trial
+}
+
+test "typed JavaScript count parity cannot silently approve a rounded target mismatch at the wire boundary" {
+    let report = gain()
+    report.commits[0].baseline.counts = StatusCounts { hit: max_int, ran: 0, failed: 0, skipped: 0 }
+    report.commits[0].normal.counts = report.commits[0].baseline.counts
+    assert evaluate(std.json.encode(report))?.recommendation.decision is .Trial
+    report.commits[0].baseline.counts.ran = 1
+    report.commits[0].normal.counts.ran = 2
+    // 2^53 and 2^53+1 round to the same binary64 value.
+    let raw = std.json.encode(report)
+    let decoded = decode_report(raw)?
+    assert valid(decoded) && !different_target_counts(decoded.commits[0])
+    assert recommendation_of(decoded).decision is .Trial
+    assert (try evaluate(raw)) is .Err(.Invalid)
+    report.commits[0].baseline.counts.ran = 0
+    assert (try evaluate(std.json.encode(report))) is .Err(.Invalid)
+    report.commits[0].baseline.counts.ran = 1
+    report.commits[0].normal.counts.ran = 0
+    assert (try evaluate(std.json.encode(report))) is .Err(.Invalid)
+}

@@ -1,0 +1,144 @@
+namespace ci.report.timing;
+
+priv fn describe(advice: Advice) -> Vec<str> {
+    let title = match advice.decision {
+        .NoChange => "Keep CI unchanged",
+        .InsufficientEvidence => "Keep CI unchanged for now · insufficient evidence",
+        .Trial => "Try normal mode alongside CI",
+    }
+    let lines: Vec<str> = [title]
+    if advice.wall_saved_ms is .Some(elapsed) && advice.work_saved_ms is .Some(work) {
+        let line = "Mean per commit · elapsed ${delta(elapsed)} · summed target time ${delta(work)}"
+        if advice.cpu_saved_ms is .Some(cpu) { line.push(" · CPU time ${delta(cpu)}") }
+        lines.push(move line)
+    }
+    lines.push(advice.reason.clone())
+    lines.push(advice.next.clone())
+    lines.push("Keep every required check enabled.")
+    move lines
+}
+
+priv fn speedup_commits(report: ReplayReport) -> u64 {
+    for pair in report.commits {
+        for mismatch in pair.mismatches {
+            if mismatch.mode is .Normal && mismatch.cause.is_none() { return 0 }
+        }
+    }
+    report.speedup_commits ?? report.commits.len()
+}
+
+priv fn limited(report: ReplayReport, observed: Option<Sample>) -> Vec<str> {
+    let n = if observed is .Some(sample) { sample.commits } else { speedup_commits(report) }
+    let line = "Totals for replayed work only"
+    if n < report.commits.len() { line.push(" · $n of ${count(report.commits.len(), "commit")}") }
+    if report.asked is .Some(asked) { line.push(" · ${count(asked.jobs.len(), "job")} asked for") }
+    else if report.jobs is .Some(jobs) && jobs.replayed != jobs.total {
+        line.push(" · ${jobs.replayed} of ${count(jobs.total, "job")}")
+    }
+    if populated(report.tool_versions) { line.push(" · tool versions differ") }
+    if populated(report.withheld) { line.push(" · remote cache unavailable") }
+    for pair in report.commits {
+        if pair.baseline.ok && (pair.baseline.counts.skipped > 0 || pair.normal.counts.skipped > 0) {
+            line.push(" · steps skipped")
+            break
+        }
+    }
+    let limits: Vec<str> = [move line]
+    if observed is .Some(sample) {
+        let baseline = duration(sample.baseline_median_ms)
+        let normal = duration(sample.normal_median_ms)
+        limits.push("Median for ${count(n, "passing commit")} · baseline $baseline · normal $normal")
+    }
+    move limits
+}
+
+priv fn compare(eligible: bool, baseline: f64, ms: f64) -> Option<f64> {
+    if !eligible || baseline == 0.0 || ms <= 0.0 { return .None }
+    .Some(baseline / ms)
+}
+
+priv fn timing(report: ReplayReport, observed: Option<Sample>, sample: Option<Sample>, advice: Advice) -> Timing {
+    let baseline = 0.0
+    let normal = 0.0
+    let fast = 0.0
+    let complete_fast = report.fast_wall_ms.is_some()
+    for pair in report.commits {
+        if !pair.baseline.ok { continue }
+        baseline += pair.baseline.wall_ms
+        normal += pair.normal.wall_ms
+        if pair.fast is .Some(run) { fast += run.wall_ms } else { complete_fast = false }
+    }
+    // A saved total is only for raw display if no distribution could be
+    // reconstructed. Such a total can never participate in a ratio.
+    if observed.is_none() {
+        baseline = report.baseline_wall_ms
+        normal = report.normal_wall_ms
+        fast = report.fast_wall_ms ?? 0.0
+    }
+    let speed = compare(sample.is_some(), baseline, normal)
+    let modes: Vec<Mode> = [Mode { name: .Baseline, ms: baseline }, Mode { name: .Normal, ms: normal, ratio: speed }]
+    if complete_fast {
+        modes.push(Mode { name: .Fast, ms: fast, ratio: compare(sample.is_some(), baseline, fast) })
+    }
+    // Format.times scales the headline to at least one, then uses toFixed(1).
+    // 1.05 is the first binary64 value at or above the exact 1.05 cutoff.
+    // Retain the actual mode ratio when the displayed headline would be 1.0×.
+    let headline = speed
+    if speed is .Some(value) && value > 0.0 {
+        let scale = if value < 1.0 { 1.0 / value } else { value }
+        if scale < 1.05 { headline = .None }
+    }
+    Timing {
+        sample, speed: headline, modes, guidance: describe(advice),
+        limits: if sample.is_some() { [] } else { limited(report, observed) },
+    }
+}
+
+pub fn timing_of(report: ReplayReport) -> Timing {
+    let observed = observed_timings(report)
+    let sample = eligible(report, observed)
+    timing(report, observed, sample, advise(report, sample))
+}
+
+/// Include failed commits and partial fast-mode runs. Their target counts
+/// remain useful even when there is no comparable duration.
+pub fn target_counts(report: ReplayReport) -> Vec<str> {
+    let lines: Vec<str> = []
+    for name in ["baseline", "normal", "fast"] {
+        let commits = 0u64
+        // Schema.Int limits individual counts to safe integers. The JS
+        // renderer adds them as binary64 even when the sum exceeds 2^53.
+        let hits = 0.0
+        let ran = 0.0
+        let failed = 0.0
+        let skipped = 0.0
+        let cancelled = 0.0
+        for pair in report.commits {
+            let counts = if name == "baseline" { pair.baseline.counts }
+                else if name == "normal" { pair.normal.counts }
+                else if pair.fast is .Some(run) { run.counts } else { continue }
+            commits += 1
+            hits += counts.hit.to_f64()
+            ran += counts.ran.to_f64()
+            failed += counts.failed.to_f64()
+            skipped += counts.skipped.to_f64()
+            cancelled += (counts.cancelled ?? 0).to_f64()
+        }
+        if commits == 0 { continue }
+        let noun = if hits == 1.0 { "cache hit" } else { "cache hits" }
+        let line = "$name targets · ${count(commits, "commit")} · ${decimal(hits)} $noun"
+        line.push(" · ${decimal(ran)} ran · ${decimal(failed)} failed · ${decimal(skipped)} skipped")
+        if cancelled > 0.0 { line.push(" · ${decimal(cancelled)} cancelled") }
+        lines.push(move line)
+    }
+    move lines
+}
+
+/// Compute the distribution once when projecting all three report views.
+pub fn snapshot_of(report: ReplayReport) -> Snapshot {
+    let observed = observed_timings(report)
+    let sample = eligible(report, observed)
+    let recommendation = advise(report, sample)
+    let view = timing(report, observed, sample, recommendation)
+    Snapshot { observed, recommendation, timing: view, target_counts: target_counts(report) }
+}

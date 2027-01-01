@@ -1,0 +1,159 @@
+namespace ci.report.timing;
+
+priv fn insufficient(reason: str, next: str) -> Advice {
+    Advice { decision: .InsufficientEvidence, reason: reason.clone(), next: next.clone() }
+}
+
+priv fn explain(report: ReplayReport) -> Advice {
+    let disagreement = report.mismatches > 0
+    let failed = false
+    let different = false
+    for pair in report.commits {
+        if !pair.mismatches.is_empty() { disagreement = true }
+        if !pair.baseline.ok || !pair.normal.ok { failed = true }
+        if different_target_counts(pair) { different = true }
+    }
+    if disagreement { return insufficient("Check results disagree.", "Resolve the mismatches before comparing times.") }
+    if report.commits.is_empty() {
+        return insufficient("No commits completed replay.", "Check which jobs can run here with smithers-ci inventory.")
+    }
+    if report.stopped.is_some() {
+        return insufficient("Replay stopped early.", "Resolve the interruption and replay the same commits.")
+    }
+    if (report.flaky ?? 0) != 0 {
+        return insufficient("A result was flaky.", "Investigate the inconsistent check before measuring again.")
+    }
+    if failed { return insufficient("A failed run can finish early.", "Restore passing checks before comparing times.") }
+    if populated(report.tool_versions) || populated(report.withheld) {
+        return insufficient("The toolchain or cache differs from CI.", "Measure with the same tools and cache access.")
+    }
+    if missing_warmup(report) {
+        return insufficient("The requested warmup did not finish.", "Include the preceding commit and repeat the replay.")
+    }
+    if different {
+        return insufficient("Baseline and normal mode reported different target counts.",
+            "Compare executed targets plus cache hits on each commit before comparing elapsed times.")
+    }
+    insufficient("Replay did not establish complete coverage.", "Check omitted jobs, steps and commits against CI.")
+}
+
+priv fn meaningful(baseline: f64, saved: f64) -> bool {
+    saved >= 5000.0 && saved >= baseline / 10.0
+}
+
+priv fn incomplete_run(run: RunTotals) -> bool {
+    let counts = run.counts
+    run.wall_ms == 0.0 || (counts.cancelled ?? 0) > 0 || counts.failed > 0 ||
+        (counts.hit == 0 && counts.ran == 0) || populated(run.failures)
+}
+
+priv fn describe_group(size: u64, label: str, mean_ms: f64) -> str {
+    let change = if mean_ms == 0.0 { "the same elapsed time as" } else { "${delta(mean_ms)} than" }
+    "${count(size, "commit")} $label cache hits averaged $change baseline."
+}
+
+// Within each group, compare each commit to its own baseline. The split
+// describes an association, not which part of the run caused the difference.
+priv fn reuse_timing(pairs: Vec<ReplayCommit>) -> str {
+    let hits = 0u64
+    let misses = 0u64
+    let with_hits = 0.0
+    let without_hits = 0.0
+    for pair in pairs {
+        let saved = pair.baseline.wall_ms - pair.normal.wall_ms
+        if pair.normal.counts.hit > 0 {
+            hits += 1
+            with_hits += (saved - with_hits) / hits.to_f64()
+        } else {
+            misses += 1
+            without_hits += (saved - without_hits) / misses.to_f64()
+        }
+    }
+    if hits == 0 { return "No cache hits. Inspect why steps ran again and which inputs changed." }
+    let text = describe_group(hits, "with", with_hits)
+    if misses > 0 { text.push(" "); text.push(describe_group(misses, "without", without_hits)) }
+    move text
+}
+
+priv fn investigate(pairs: Vec<ReplayCommit>, work_saved_ms: f64) -> str {
+    if work_saved_ms <= 0.0 { return "Keep the current workflow. ${reuse_timing(pairs)}" }
+    for pair in pairs {
+        if pair.baseline.work_ms > pair.baseline.wall_ms {
+            return "Parallel work can overlap. Check scheduling and the last required job on the critical path."
+        }
+    }
+    let start = 0.0
+    for i in 0..pairs.len() {
+        if pairs[i].normal.parts is .Some(parts) && parts.ms.get_cloned_str("start") is .Some(ms) && ms >= 0.0 {
+            start += (ms - start) / (i + 1).to_f64()
+        } else { return "Check setup and scheduling time outside the measured targets." }
+    }
+    "Normal mode spent ${duration(start)} on startup per commit. Compare setup costs with the work saved."
+}
+
+priv fn advise(report: ReplayReport, sample: Option<Sample>) -> Advice {
+    let .Some(measured) = sample else { return explain(report) }
+    if (report.reruns is .Some(reruns) && reruns.count > 0) || report.fast_not_measured.is_some() {
+        return insufficient("A retry or unfinished mode affected the replay.", "Investigate the run and repeat it cleanly.")
+    }
+    let seen = Set.new<str>()
+    for pair in report.commits { let _ = seen.insert(pair.commit.clone()) }
+    if measured.commits < 3 || seen.len() != report.commits.len() {
+        return insufficient("A trial needs at least three distinct commits.",
+            "Replay representative changes with smithers-ci replay --commits 3.")
+    }
+    let baseline_work = 0.0
+    let normal_work = 0.0
+    let baseline_cpu = 0.0
+    let normal_cpu = 0.0
+    let measured_cpu = true
+    let reused = false
+    let wins = 0u64
+    let total = report.commits.len()
+    for i in 0..total {
+        let pair = report.commits[i]
+        if incomplete_run(pair.baseline) || incomplete_run(pair.normal) {
+            return insufficient("A run lacks a positive duration or complete results.",
+                "Check the target counts and replay again.")
+        }
+        let n = (i + 1).to_f64()
+        // Work and CPU means are computed separately in replay order. One
+        // unreadable CPU measurement suppresses that delta across both modes.
+        baseline_work += (pair.baseline.work_ms - baseline_work) / n
+        normal_work += (pair.normal.work_ms - normal_work) / n
+        if pair.baseline.cpu_ms is .Some(before) && pair.normal.cpu_ms is .Some(after) {
+            baseline_cpu += (before - baseline_cpu) / n
+            normal_cpu += (after - normal_cpu) / n
+        } else { measured_cpu = false }
+        if meaningful(pair.baseline.wall_ms, pair.baseline.wall_ms - pair.normal.wall_ms) { wins += 1 }
+        if pair.normal.counts.hit > 0 { reused = true }
+    }
+    let elapsed = measured.baseline_mean_ms - measured.normal_mean_ms
+    let work = baseline_work - normal_work
+    let result = Advice {
+        decision: .NoChange, reason: "", next: "",
+        wall_saved_ms: .Some(elapsed), work_saved_ms: .Some(work),
+        cpu_saved_ms: if measured_cpu { .Some(baseline_cpu - normal_cpu) } else { .None },
+    }
+    if !meaningful(measured.baseline_mean_ms, elapsed) || wins <= total / 2 {
+        result.reason = if elapsed <= 0.0 { "Normal mode did not reduce average elapsed time." } else {
+            "$wins of $total commits saved at least 5s and 10%. A trial needs both on average and on most commits."
+        }
+        result.next = investigate(report.commits, work)
+    } else {
+        result.decision = .Trial
+        result.reason = "Elapsed time fell by at least 5s and 10% on average and on $wins of $total commits."
+        if !reused {
+            result.next.push("No cache hits. Repeat with the run order reversed before attributing the gain to reuse. ")
+        }
+        if report.targets.is_none() {
+            result.next.push("Preview with smithers-ci apply --check. Compare both workflows on the same commits before switching.")
+        } else {
+            result.next.push("Compare smithers-ci check with current CI on the same commits for these targets.")
+        }
+    }
+    move result
+}
+
+/// Advice is derived from the current pairs even if the report includes it.
+pub fn recommendation_of(report: ReplayReport) -> Advice { advise(report, comparison_of(report)) }
