@@ -26,7 +26,7 @@ def embedded(page, element):
 with TemporaryDirectory(prefix="offline-report-") as scratch:
     root = Path(scratch)
 
-    def generate(run, factory=None, error=None):
+    def generate(run, factory=None, error=None, replays=None):
         source = root / "run.json"
         target = root / "report.html"
         target.unlink(missing_ok=True)
@@ -36,6 +36,10 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
             snapshot = root / "factory.json"
             snapshot.write_text(json.dumps(factory))
             command.extend(["--factory", str(snapshot)])
+        if replays is not None:
+            history = root / "replays.json"
+            history.write_text(json.dumps(replays))
+            command.extend(["--replays", str(history)])
         result = subprocess.run(command, capture_output=True, text=True, timeout=20)
         if error:
             assert result.returncode != 0 and error in result.stderr and not target.exists(), result.stderr
@@ -47,6 +51,17 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         return page
 
     assert embedded(generate(recorded), "factory-data") is None
+    observations = {"commit": recorded["commit"], "runs": [
+        {"label": "Original", "state": "passed", "passed": 210, "skipped": 7, "failed": 0, "timeouts": 0},
+        {"label": "<interrupted>", "state": "interrupted", "passed": None, "skipped": None, "failed": None, "timeouts": 7}
+    ]}
+    replay = generate(recorded, replays=observations)
+    assert "1 interrupted · 7 ShellTool timeouts" in replay and "&lt;interrupted&gt;" in replay
+    assert "<interrupted>" not in replay and "Test totals unavailable" in replay
+    observations["runs"][0]["passed"] = 1
+    generate(recorded, error="match the recorded Bun log", replays=observations)
+    observations["commit"] = "other"
+    generate(recorded, error="must refer to", replays=observations)
     invalid = deepcopy(recorded)
     next(d for d in invalid["decisions"] if d["reason"] == "flagged")["score"] = 0
     generate(invalid, error="Recorded reason is inconsistent")

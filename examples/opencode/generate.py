@@ -112,6 +112,62 @@ def parse_factory(path):
     }
 
 
+def replay_disclosure(path, log):
+    """Render independent Bun observations without mutating the recorded plan."""
+    if path is None:
+        return {"REPLAY_HIDDEN": "hidden", "REPLAY_SUMMARY": "", "REPLAY_ROWS": ""}
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or data.get("commit") != MERGE:
+        raise ValueError("Repeat runs must refer to the OpenCode #77775 merge")
+    runs = data.get("runs")
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("Expected a recorded run followed by repeat observations")
+
+    states = {"passed": "Passed", "failed": "Failed", "interrupted": "Interrupted", "running": "Running at capture"}
+    fields = ("passed", "skipped", "failed")
+    rows, labels = [], set()
+    for index, run in enumerate(runs):
+        if not isinstance(run, dict) or not isinstance(run.get("state"), str) or run["state"] not in states:
+            raise ValueError("Invalid repeat run state")
+        state, label = run["state"], run.get("label")
+        if not isinstance(label, str) or not label.strip() or not label.isprintable() or label.strip() in labels:
+            raise ValueError("Expected distinct, nonempty run labels")
+        labels.add(label.strip())
+        for field in (*fields, "timeouts"):
+            value = run.get(field)
+            if field not in run or (value is not None and (type(value) is not int or value < 0)):
+                raise ValueError("Expected nonnegative run counts or null")
+        if state == "passed" and (run["failed"] or run["timeouts"]):
+            raise ValueError("A passing run cannot report failures or timeouts")
+        if index == 0 and (state != "passed" or run["timeouts"] != 0
+                           or [run[key] for key in fields] != log["counts"][:3]):
+            raise ValueError("The first replay record must match the recorded Bun log")
+        totals = [f"{run[key]:,} {key}" for key in fields if run[key] is not None]
+        summary = " · ".join(totals) or "Test totals unavailable"
+        timeouts = run["timeouts"]
+        context = run.get("context", "")
+        if not isinstance(context, str) or (context and not context.isprintable()):
+            raise ValueError("Expected plain text for a repeat run context")
+        if timeouts:
+            summary += f" · {timeouts:,} ShellTool timeout" + ("s" if timeouts != 1 else "")
+        if context:
+            summary += " · " + context
+        rows.append(f'<li><b>{html.escape(label)}</b><span class="replay-{state}">{states[state]}</span>'
+                    f'<span>{html.escape(summary)}</span></li>')
+
+    repeats = runs[1:]
+    outcomes = []
+    for state, name in states.items():
+        n = sum(run["state"] == state for run in repeats)
+        if n:
+            outcomes.append(f"{n} {name.lower()}")
+    timeouts = sum(run["timeouts"] or 0 for run in repeats)
+    if timeouts:
+        outcomes.append(f"{timeouts:,} ShellTool timeout" + ("s" if timeouts != 1 else ""))
+    return {"REPLAY_HIDDEN": "", "REPLAY_SUMMARY": " · ".join(outcomes) or "No repeats recorded",
+            "REPLAY_ROWS": "".join(rows)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
@@ -119,6 +175,8 @@ def main():
     parser.add_argument("--log", type=Path)
     parser.add_argument("--factory", type=Path,
                         help="Optional local status, revision and all checks from the same #77775 inspection")
+    parser.add_argument("--replays", type=Path,
+                        help="Optional recorded run and later Bun observations for the same merge")
     args = parser.parse_args()
     factory = parse_factory(args.factory) if args.factory else None
     plan = validate(json.loads(args.input.read_text()))
@@ -130,6 +188,7 @@ def main():
     def data(value):
         return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     parts = {
+        **replay_disclosure(args.replays, log),
         "WORDMARK": asset("bloody-smithers.svg"), "MARK": asset("mark.svg"),
         "CUTOFF": (HERE / "cutoff.mjs").read_text(),
         "CSS": (HERE / "style.css").read_text(), "JS": (HERE / "viewer.js").read_text(),

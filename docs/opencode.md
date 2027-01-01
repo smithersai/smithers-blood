@@ -101,3 +101,8 @@ Open `run.html` locally. Choose **Simulate cutoff** and use the slider or **More
 The **Factory** drawer is independent. It accepts a matching `status`, `revision` and the full `checks` array across every page. Filter by blocked checks to find a hosted workflow using the runner's temporary directory, or search any path, job, unit or check ID. Required workflow checks and Bun test files have different identities. A selected-file pass cannot satisfy the factory.
 
 For a disposable local CLI demonstration, set `BLOODY_CI` to the absolute path of the executable and run `examples/opencode/demo.sh`. It creates a temporary Git repository, inspects the first commit, advances the line, replays events and removes its own fixture. The packaged tour can also query the saved report with Anomaly Code Mode when Bun is available.
+
+
+### Repeat runs
+
+Pass `--replays attempts.json` to show later attempts separately from the recorded metrics. Use the full merge OID in `commit` and an ordered `runs` array. The first row must match the recorded Bun log. Give each row a distinct `label`, a `state` of `passed`, `failed`, `interrupted` or `running`, and counts for `passed`, `skipped`, `failed` and ShellTool `timeouts`. Use null for unavailable counts. An optional `context` string explains the observation. These supplied observations never change the exported plan or the verification state.
