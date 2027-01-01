@@ -1,0 +1,82 @@
+namespace platform_node;
+
+/// Native argument-vector execution shared by the Node and Bun hosts.
+/// The caller explicitly supplies both the process effect and child environment.
+pub fn stream(program: str, cwd: str, args: Vec<str>, files: Vec<str>, env: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    cmd.args = args.clone()
+    for file in files { std.sys.arg(mut cmd, file) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+    // Drain stdout incrementally so even verbose test runs leave stdout
+    // available for one JSON report without buffering their logs.
+    let chunk = std.bytes.Bytes.new()
+    try {
+        while child.read_stdout_some(mut chunk)? != 0 {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(chunk.view_of())?
+            chunk.clear()
+        }
+    } catch {
+        error => { child.abort(); fail error },
+    }
+    match child.wait()? { .Code { code } => code, _ => 1 }
+}
+
+/// Run a Node entry point with an explicit environment, capturing stdout and
+/// stderr independently. A nonzero exit is a result, transport errors fail.
+pub fn run(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ms: u64) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if timeout_ms > std.u64.MAX / 1000000 { fail std.sys.io(.Invalid, "timeout_ms") }
+    let cmd = std.sys.command("node")
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = timeout_ms * 1000000
+    std.sys.Process.run_status(cmd)?
+}
+
+pub struct Owner { pub host_id: str, pub pid: u64, pub nonce: Option<str> = .None }
+pub struct Liveness {
+    pub host_id: str,
+    pub cross_host_lease: bool = false,
+    pub probe_same_pid: bool = false,
+}
+
+/// Only ESRCH proves process absence. A permission failure cannot reclaim a
+/// lease. Different nonces distinguish two incarnations under the same PID.
+pub fn is_alive(options: Liveness, owner: Owner, claimant: Option<Owner>) -> bool needs { std.sys.Process } {
+    if owner.host_id != options.host_id { return !options.cross_host_lease }
+    if owner.pid == 0 || owner.pid > 2147483647 { return true }
+    if !options.probe_same_pid && claimant is .Some(next) {
+        if owner.host_id == next.host_id && owner.pid == next.pid &&
+            owner.nonce.is_some() && next.nonce.is_some() && owner.nonce != next.nonce { return false }
+    }
+    try { std.sys.Process.kill(owner.pid, 0)?; true } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+}
+
+pub const default_shutdown_timeout_ms: u64 = 30000
+pub const maximum_shutdown_timeout_ms: u64 = 2147483647
+@derive(Copy)
+pub struct Shutdown { started_ns: u64, budget_ns: u64, pub exit_code: u8 }
+
+pub fn signal_exit_code(signal: u8) -> u8 {
+    if signal == 0 || signal > 127 { 143 } else { 128 + signal }
+}
+
+/// Start the graceful shutdown budget on the caller's monotonic clock. The
+/// embedding program owns signal handlers and cleanup of outstanding work.
+pub fn shutdown(signal: u8, timeout_ms: u64) -> Shutdown needs { std.sys.Clock } fails { std.sys.IoError } {
+    if timeout_ms > maximum_shutdown_timeout_ms { fail std.sys.io(.Invalid, "shutdownTimeoutMs") }
+    Shutdown { started_ns: std.sys.Clock.now(), budget_ns: timeout_ms * 1000000, exit_code: signal_exit_code(signal) }
+}
+
+pub fn Shutdown.expired(timer: Shutdown) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now >= timer.started_ns && now - timer.started_ns >= timer.budget_ns
+}

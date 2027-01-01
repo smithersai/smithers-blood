@@ -1,0 +1,191 @@
+namespace ci.chain.repair;
+
+@derive(Copy, Eq)
+pub enum Trigger { Guard, Failure, Audit, CacheCatastrophic, Sync, Queue }
+
+/// A fresh run ID identifies one independent observation. Reuses never count
+/// as controls, reproductions or evidence for clearing an intermittent failure.
+@derive(Eq)
+pub enum Outcome { Passed { digest: str }, Failed { fingerprint: str }, Infrastructure }
+
+pub struct Trial { pub run: str, pub outcome: Outcome, pub fresh: bool = true }
+
+/// One immutable point on the captured first-parent spine. Set recovery_from
+/// only after a recorded fix or recovery. Retain the original failed trials.
+pub struct Point {
+    pub oid: str,
+    pub certified: bool = false,
+    pub tainted: bool = false,
+    pub trials: Vec<Trial> = [],
+    pub recovery_from: Option<u64> = .None,
+}
+
+/// A passing tip with the suspect omitted is necessary but insufficient.
+/// The suspect must independently reproduce the same failure on a clean base.
+pub struct Controls {
+    pub tip: str,
+    pub parent: str,
+    pub suspect: str,
+    pub minus_suspect: Trial,
+    pub isolated: Trial,
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Tip, Midpoint, PrefixAudit, Reproduce, Predecessor, Counterfactual }
+
+@derive(Copy, Eq)
+pub enum Stop { InvalidSpine, NoAnchor, Infrastructure, Flake, Interaction, InvalidEvidence }
+
+@derive(Copy, Eq)
+pub enum Probe {
+    Run { index: u64, phase: Phase },
+    Halt { index: u64, reason: Stop },
+    Quarantine { index: u64 },
+    SameOid,
+    Clean,
+}
+
+@derive(Copy, Eq)
+priv enum Status { Unknown, Green, Red, Flake, Infra, Invalid }
+
+priv fn status(point: Point) -> Status {
+    let recovering = point.recovery_from.is_some()
+    let start = point.recovery_from ?? 0
+    if recovering && (start == 0 || start > point.trials.len()) { return .Invalid }
+    let seen = Map.new<str, bool>()
+    let first: Option<Outcome> = .None
+    let count = 0u64
+    for i in 0..point.trials.len() {
+        let trial = point.trials[i]
+        if !trial.fresh { continue }
+        if trial.run.is_empty() || seen.contains_str(trial.run) { return .Invalid }
+        seen.insert(trial.run.clone(), true)
+        if i < start { continue }
+        match trial.outcome {
+            .Infrastructure => return .Infra,
+            .Passed(digest) => { if digest.is_empty() { return .Invalid } },
+            .Failed(fingerprint) => { if fingerprint.is_empty() { return .Invalid } },
+        }
+        if first is .Some(previous) && previous != trial.outcome { return .Flake }
+        first = .Some(trial.outcome.clone())
+        count += 1
+    }
+    if recovering && (count < 2 || !(first is .Some(.Passed))) { return .Flake }
+    match first { .None => .Unknown, .Some(.Passed) => .Green, _ => .Red }
+}
+
+/// Return the last independently certified, untainted anchor strictly before
+/// the first suspect cache lineage. Never return an empty tip-to-tip bracket.
+pub fn anchor(spine: Vec<Point>, before: u64) -> Option<u64> {
+    if before >= spine.len() { return .None }
+    let i = before
+    while i > 0 {
+        i -= 1
+        let point = spine[i]
+        if point.certified && !point.tainted && status(point) is .Unknown | .Green { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pending(state: Status, index: u64, phase: Phase) -> Option<Probe> {
+    match state {
+        .Green | .Red => .None,
+        .Unknown => .Some(.Run { index, phase }),
+        .Flake => .Some(.Halt { index, reason: .Flake }),
+        .Infra => .Some(.Halt { index, reason: .Infrastructure }),
+        .Invalid => .Some(.Halt { index, reason: .InvalidEvidence }),
+    }
+}
+
+priv fn confirm(spine: Vec<Point>, index: u64, controls: Option<Controls>) -> Probe {
+    let suspect = spine[index]
+    let parent = spine[index - 1]
+    let runs = Map.new<str, bool>()
+    for trial in suspect.trials { if trial.fresh { runs.insert(trial.run.clone(), true) } }
+    if runs.len() < 2 { return .Run { index, phase: .Reproduce } }
+    if pending(status(parent), index - 1, .Predecessor) is .Some(probe) { return probe }
+    if status(parent) != .Green { return .Halt { index, reason: .InvalidEvidence } }
+    for trial in parent.trials {
+        if !trial.fresh { continue }
+        if runs.contains_str(trial.run) { return .Halt { index, reason: .InvalidEvidence } }
+        runs.insert(trial.run.clone(), true)
+    }
+    let .Some(check) = controls else { return .Run { index, phase: .Counterfactual } }
+    if check.suspect != suspect.oid || check.parent != parent.oid || check.tip != spine[spine.len() - 1].oid ||
+        !check.minus_suspect.fresh || !check.isolated.fresh || check.isolated.run.is_empty() ||
+        check.minus_suspect.run.is_empty() || check.isolated.run == check.minus_suspect.run ||
+        runs.contains_str(check.isolated.run) || runs.contains_str(check.minus_suspect.run) {
+        return .Halt { index, reason: .InvalidEvidence }
+    }
+    if check.minus_suspect.outcome is .Infrastructure || check.isolated.outcome is .Infrastructure {
+        return .Halt { index, reason: .Infrastructure }
+    }
+    if !(check.minus_suspect.outcome is .Passed(digest) && !digest.is_empty()) {
+        return .Halt { index, reason: .Interaction }
+    }
+    for trial in suspect.trials {
+        if trial.fresh && trial.outcome != check.isolated.outcome {
+            return .Halt { index, reason: .Interaction }
+        }
+    }
+    .Quarantine(index)
+}
+
+/// The result is a request for one fresh observation or a conservative verdict.
+/// Midpoints only order probes. Inspect the unknown prefix before assigning
+/// blame and call again on the rebuilt spine to discover any later failures.
+pub fn next_probe(trigger: Trigger, spine: Vec<Point>, before: u64, controls: Option<Controls>) -> Probe {
+    let ids = Map.new<str, bool>()
+    for i in 0..spine.len() {
+        let oid = spine[i].oid
+        if oid.is_empty() || ids.contains_str(oid) { return .Halt { index: i, reason: .InvalidSpine } }
+        ids.insert(oid.clone(), true)
+    }
+    let .Some(base) = anchor(spine, before) else { return .Halt { index: 0, reason: .NoAnchor } }
+    let lo = base
+    let hi = spine.len() - 1
+    let tip = status(spine[hi])
+    if pending(tip, hi, .Tip) is .Some(request) { return request }
+    if tip == .Red {
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2
+            let result = status(spine[mid])
+            if pending(result, mid, .Midpoint) is .Some(request) { return request }
+            if result == .Green { lo = mid } else { hi = mid }
+        }
+    }
+    for i in base + 1..=hi {
+        let result = status(spine[i])
+        if pending(result, i, .PrefixAudit) is .Some(request) { return request }
+        if result == .Red { return confirm(spine, i, controls) }
+    }
+    if trigger is .Guard | .CacheCatastrophic | .Audit { .SameOid } else { .Clean }
+}
+
+/// Last common certified ancestor on the local spine. Workspace bytes and
+/// private commits never enter this operation.
+pub fn common_base(local: Vec<Point>, host: Vec<Point>) -> Option<str> {
+    let certified = Map.new<str, bool>()
+    for point in host {
+        if point.certified && !point.tainted && !point.oid.is_empty() && status(point) is .Unknown | .Green {
+            certified.insert(point.oid.clone(), true)
+        }
+    }
+    let i = local.len()
+    while i > 0 {
+        i -= 1
+        let point = local[i]
+        if point.certified && !point.tainted && certified.contains_str(point.oid) && status(point) is .Unknown | .Green {
+            return .Some(point.oid.clone())
+        }
+    }
+    .None
+}
+
+/// Index where queue withdrawal, reordering or source replacement first
+/// requires replay. Each Proposal.id denotes the pull request identity.
+pub fn queue_prefix(previous: Vec<Proposal>, current: Vec<Proposal>) -> u64 {
+    let n = 0u64
+    while n < previous.len() && n < current.len() && previous[n] == current[n] { n += 1 }
+    n
+}

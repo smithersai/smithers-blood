@@ -1,0 +1,90 @@
+namespace ci
+
+@derive(std.Json)
+pub struct Decision {
+    pub file: str,
+    pub project: str,
+    pub distance: i64,
+    pub score: f64,
+    pub reason: str,
+    pub run: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Plan {
+    pub runner: str = "Bun",
+    pub commit: str,
+    pub base: str,
+    pub changed: Vec<str>,
+    pub disabled: bool,
+    pub syntax_hits: u64,
+    pub syntax_misses: u64,
+    pub classifier: str,
+    pub threshold: f64,
+    pub selected: u64,
+    pub total: u64,
+    pub decisions: Vec<Decision>,
+    pub planning_ms: f64 = 0.0,
+}
+
+priv fn score_file(model: Option<scoring.Model>, change: Option<scoring.Change>, snapshot: Snapshot, file: graph.Test) -> f64 {
+    if model is .Some(m) && change is .Some(c) {
+        return scoring.score(m, c, file.path, file.project, file.distance)
+    }
+    scoring.prior(snapshot.changed, file.path, file.project, file.distance)
+}
+
+pub fn select_file_tests(snapshot: Snapshot, config: PredictiveConfig, opts: Options, model: Option<scoring.Model>,
+    commands: Map<str, Script>, graph_info: graph.Analysis, at: u64) -> Plan fails { Error } {
+    for project in opts.targets {
+        if !commands.contains_str(project) { fail Error { message: "Unsupported Bun test script for $project" } }
+    }
+    let disabled = model.is_none()
+    let threshold = if disabled { 0.0 } else { opts.threshold }
+    let classifier = if model is .Some(m) { scoring.digest(m) } else { "structural-prior" }
+    let change: Option<scoring.Change> = if model is .Some(m) { .Some(scoring.describe(m, snapshot.changed, at)) } else { .None }
+    let decisions: Vec<Decision> = []
+    let selected = 0u64
+    for file in graph_info.tests {
+        if !opts.targets.is_empty() && !opts.targets.contains(file.project) { continue }
+        let .Some(command) = commands.get_view_str(file.project) else { continue }
+        if command.source_only {
+            let prefix = if file.project == "." { "src/" } else { "${file.project}/src/" }
+            if !file.path.starts_with(prefix) { continue }
+        }
+        let score = score_file(model, change, snapshot, file)
+        let reason = if file.distance == 0 { "edited" } else if is_mandatory_target(file.path, config.mandatory) {
+            "mandatory"
+        } else if score >= threshold { "flagged" } else { "predicted-skip" }
+        let run = reason != "predicted-skip"
+        if run { selected += 1 }
+        decisions.push(Decision { file: file.path.clone(), project: file.project.clone(), distance: file.distance, score, reason, run })
+    }
+    if decisions.is_empty() { fail Error { message: "No Bun test files in the requested packages." } }
+    for project in opts.targets {
+        if !(decisions.any { d => d.project == project }) { fail Error { message: "No Bun test files in $project" } }
+    }
+    Plan {
+        commit: snapshot.commit.clone(), base: snapshot.base.clone(), changed: snapshot.changed.clone(), disabled,
+        syntax_hits: graph_info.hits, syntax_misses: graph_info.misses, classifier, threshold, selected,
+        total: decisions.len(), decisions,
+    }
+}
+
+priv fn projects(plan: Plan, commands: Map<str, Script>, run: bool) -> Vec<flows.Project> fails { Error } {
+    let batches: Vec<flows.Project> = []
+    let index: Map<str, u64> = Map.new()
+    for d in plan.decisions {
+        if d.run != run { continue }
+        let offset = if d.project == "." { 0u64 } else { d.project.len() + 1 }
+        let file = "./${d.file[offset..]}"
+        if index.get_cloned_str(d.project) is .Some(i) { batches[i].files.push(move file) }
+        else {
+            let .Some(command) = commands.get_view_str(d.project) else { fail Error { message: "Missing Bun command." } }
+            index.insert(d.project.clone(), batches.len())
+            batches.push(flows.Project { project: d.project.clone(), cwd: d.project.clone(), args: command.args.clone(), files: [file] })
+        }
+    }
+    move batches
+}

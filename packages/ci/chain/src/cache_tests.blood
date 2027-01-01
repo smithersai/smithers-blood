@@ -1,0 +1,151 @@
+namespace ci.chain.cache
+
+priv const miss: str = r#"{"severity":"non_catastrophic","kind":"unexpected_cache_miss","source":"strict_bazel","decisionId":"d1","epoch":1,"oid":"c1","target":"lib","causeFingerprint":"stamp","detail":"volatile stamp"}"#
+priv const poison: str = r#"{"severity":"catastrophic","kind":"false_hit_soundness_break","source":"strict_bazel","decisionId":"d1","epoch":1,"oid":"c1","target":"lib","causeFingerprint":"stamp","quarantinedKeys":["key1"],"detail":"cold mismatch"}"#
+
+test "wire schemas reject wrong severity, extra fields, null optionals and empty key text" {
+    assert decode_signal(miss)? is .Efficiency { .. }
+    assert decode_signal(poison)? is .Catastrophic { .. }
+    for invalid in [
+        miss.replace("unexpected_cache_miss", "false_hit_soundness_break"),
+        miss.replace("strict_bazel", "another"),
+        miss.replace("}", ",\"ignored\":true}"),
+        miss.replace("}", ",\"notReusedReason\":null}"),
+        poison.replace("key1", ""),
+        poison.replace("catastrophic", "non_catastrophic"),
+        poison.replace("false_hit_soundness_break", "recurring_benign_hit"),
+    ] {
+        let parsed = try decode_signal(invalid)
+        assert parsed.is_err()
+    }
+}
+
+priv fn sample_scope() -> Scope {
+    Scope { obligation_scope: "lib-v1", toolset_scope: "compiler", model_scope: "model", trust_scope: "shared" }
+}
+
+priv fn row(n: u64) -> CacheLookupRecord {
+    CacheLookupRecord { tenant: "A", repo: "repo", line: "main", epoch: 1, oid: "c$n", decision_id: "d$n",
+        source: .StrictBazel, obligation: "unit", target: "lib", key_class: "ac", input_fingerprint: "input",
+        expected_reuse: true, actual_outcome: .Miss, not_reused_reason: .Some("stamp"), witness_digest: "w$n" }
+}
+
+priv fn report(mut ledger: Ledger, n: u64, scope: Scope, accepted: bool) -> Option<Demand> fails { Invalid } {
+    let index = record(mut ledger, row(n), scope, if accepted { .Some(n) } else { .None })?
+    let event = decode_signal(miss.replace("d1", "d$n").replace("c1", "c$n"))?
+    triage(mut ledger, index, event)?
+}
+
+priv fn silent(mut ledger: Ledger) -> CacheSilenceRule fails { Invalid } {
+    let .Some(.ProposeCacheFix(first)) = report(mut ledger, 1, sample_scope(), true)? else { fail .Decision }
+    if report(mut ledger, 1, sample_scope(), true)?.is_some() { fail .Decision }
+    if report(mut ledger, 2, sample_scope(), false)?.is_some() { fail .Decision }
+    let .Some(.JudgeBenignRecurrence(next)) = report(mut ledger, 3, sample_scope(), true)? else { fail .Decision }
+    if next.case_id != first.case_id { fail .Decision }
+    let .Some(rule) = judge(mut ledger, next, .Inherent { rationale: "version stamp", model_digest: "model" })?
+        else { fail .Decision }
+    move rule
+}
+
+test "ledger counts ordinary hits and misses, memo, omission, bypass and unrun separately" {
+    let ledger = empty("A", "repo", "main", 1)?
+    for outcome in [Outcome.Hit, .Miss, .MemoHit, .PredictedOmission, .Executed, .Bypass, .Unrun] {
+        let item = row(1)
+        item.actual_outcome = outcome
+        if outcome is .MemoHit | .PredictedOmission | .Unrun { item.source = .Classifier }
+        let decoded = decode_lookup(std.json.encode(item))?
+        let _ = record(mut ledger, decoded, sample_scope(), .Some(1))?
+        let _ = record(mut ledger, decoded, sample_scope(), .Some(1))?
+    }
+    assert lookup_count(ledger) == 7 && case_count(ledger) == 0
+    assert count(ledger, .Classifier, .Hit) == 0 && count(ledger, .StrictBazel, .Hit) == 1
+    assert count(ledger, .Classifier, .MemoHit) == 1 && count(ledger, .Classifier, .Unrun) == 1
+    let other = empty("B", "repo", "main", 1)?
+    let invalid = try record(mut other, row(1), sample_scope(), .Some(1))
+    assert invalid is .Err(.Scope)
+}
+
+test "silence survives restart and unrelated edits, never crosses an obligation, and can be revoked" {
+    let ledger = empty("A", "repo", "main", 1)?
+    let rule = silent(mut ledger)?
+    assert rule.distinct_commits_at_silence == 2 && rule.silenced_at_order == 3
+    let wire = std.json.encode(rule)
+    assert decode_silence(wire)? == rule
+    let critical = try decode_silence(wire.replace("unexpected_cache_miss", "cas_integrity_mismatch"))
+    let shallow = try decode_silence(wire.replace("AtSilence\":2", "AtSilence\":1"))
+    assert critical.is_err() && shallow.is_err()
+    let restored = std.json.decode<Ledger>(std.json.encode(ledger))?
+    assert report(mut restored, 4, sample_scope(), true)?.is_none()
+    assert report(mut restored, 4, sample_scope(), true)?.is_none()
+    assert suppressed_investigations(restored) == 1
+    let updated = sample_scope()
+    updated.obligation_scope = "lib-v2"
+    assert report(mut restored, 5, updated, true)? is .Some(.ProposeCacheFix { .. })
+    assert revoke(mut restored, rule.id)
+    assert report(mut restored, 6, sample_scope(), true)? is .Some(.JudgeBenignRecurrence { .. })
+    assert case_count(restored) == 2
+}
+
+test "late catastrophic evidence bypasses an active silence and fences delayed writers before recovery" {
+    let ledger = empty("A", "repo", "main", 1)?
+    let _ = silent(mut ledger)?
+    let event = decode_signal(poison)?
+    let stale = try triage(mut ledger, 1, event)
+    assert stale is .Err(.Decision)
+    assert triage(mut ledger, 0, event)? is .Some(.QuarantineCache { .. })
+    assert triage(mut ledger, 0, event)?.is_none()
+    assert generation(ledger, "shared") == 1 && !permitted(ledger, "shared", "key1", 0)
+    assert permitted(ledger, "other", "key1", 0)
+    let other = empty("B", "repo", "main", 1)?
+    assert permitted(other, "shared", "key1", 0)
+    let ack = FenceReceipt { tenant: "A", repo: "repo", line: "main", epoch: 1, trust_scope: "shared",
+        generation: 1, local: true, peer: true, coordinator: false, shared: true }
+    let writers: Vec<Writer> = [Writer { key: "key1", recorded_run_id: "r", recorded_event_seq: 42, witness_digest: "w1" }]
+    let premature = try recovery(ledger, ack, writers)
+    assert premature is .Err(.Unfenced)
+    ack.coordinator = true
+    let actions = recovery(ledger, ack, writers)?
+    assert actions.len() == 4 && actions[0] is .ConditionalDelete { .. }
+    assert actions[1] is .RevokeProofsAndLabels { .. } && actions[2] is .Diverged { .. } && actions[3] is .Reconcile { .. }
+    assert !permitted(ledger, "shared", "key1", 0)
+}
+
+test "independent perturbation evidence is required and an unavailable judge leaves the case visible" {
+    let ledger = empty("A", "repo", "main", 1)?
+    let .Some(.ProposeCacheFix(first)) = report(mut ledger, 1, sample_scope(), true)? else { fail Invalid.Decision }
+    let proof = FixEvidence { structural_equivalence: true, perturbed_inputs: false, cold_parity: true,
+        reuse_before_ppm: 0, reuse_after_ppm: 1000000 }
+    let alternative = ledger.clone()
+    assert !evaluate_fix(mut ledger, first, "unsafe", proof)?
+    proof.perturbed_inputs = true
+    assert evaluate_fix(mut alternative, first, "upgrade", proof)?
+    assert phase(alternative, first.case_id) == .Some(.Improved)
+    let .Some(.JudgeBenignRecurrence(next)) = report(mut ledger, 2, sample_scope(), true)? else { fail Invalid.Decision }
+    assert judge(mut ledger, next, .Outage)?.is_none()
+    assert phase(ledger, first.case_id) == .Some(.Pending)
+    let late = try evaluate_fix(mut ledger, first, "late", proof)
+    assert late is .Err(.Stale)
+    assert report(mut ledger, 3, sample_scope(), true)? is .Some(.JudgeBenignRecurrence { .. })
+}
+
+test "classifier omission and CAS mismatch both issue a quarantine even without an efficiency case" {
+    let ledger = empty("A", "repo", "main", 1)?
+    let item = row(1)
+    item.source = .Classifier
+    item.actual_outcome = .PredictedOmission
+    let index = record(mut ledger, item, sample_scope(), .Some(1))?
+    let omitted = poison.replace("false_hit_soundness_break", "false_omission_soundness_break")
+        .replace("strict_bazel", "classifier").replace("[\"key1\"]", "[]")
+    let event = decode_signal(omitted)?
+    assert triage(mut ledger, index, event)? is .Some(.QuarantineCache { .. })
+    assert !permitted(ledger, "shared", "arbitrary", 0)
+    let strict = record(mut ledger, row(1), sample_scope(), .Some(1))?
+    let corrupt = decode_signal(poison.replace("false_hit_soundness_break", "cas_integrity_mismatch"))?
+    assert triage(mut ledger, strict, corrupt)? is .Some(.QuarantineCache { .. })
+    assert generation(ledger, "shared") == 2 && case_count(ledger) == 0
+}
+
+test "strict decoding rejects duplicate fields" {
+    let duplicate = try decode_signal(miss.replace("}", ",\"severity\":\"non_catastrophic\"}"))
+    assert duplicate.is_err()
+}

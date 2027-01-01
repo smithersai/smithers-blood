@@ -1,0 +1,166 @@
+namespace sync
+
+pub const protocol_version: u64 = 1
+pub const max_read_limit: u64 = 1024
+pub const max_subscribe_credit: u64 = 4096
+pub const default_max_frame_bytes: u64 = 2097152
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Entry {
+    pub run_id: str,
+    pub seq: u64,
+    pub event_id: str,
+    pub source_id: str,
+    pub source_seq: u64,
+    pub emitted_at_ms: u64,
+    pub event_type: str,
+    pub payload: std.json.Value,
+    pub meta: std.json.Value,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EntriesFrame {
+    @std.Json(rename: "_tag")
+    pub tag: str = "Entries",
+    pub run_id: str,
+    pub generation: u64,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    pub entries: Vec<Entry>,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunCursor {
+    pub run_id: str,
+    pub after_seq: u64,
+    pub generation: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum SyncError {
+    InvalidRequest, DuplicateCursor, ForeignRun, SequenceOrder, InvalidInterval, FrameTooLarge, LineageChanged,
+    Gap { expected: u64, received: u64 }, ApplyFailed,
+}
+
+pub enum Scope { Workspace, Run { run_id: str } }
+
+pub struct Client {
+    priv scope: Scope,
+    priv max_bytes: u64,
+    priv positions: Map<str, RunCursor>,
+    priv delivered: Map<str, RunCursor>,
+    priv applied: Map<str, RunCursor>,
+}
+
+priv fn covers(scope: Scope, id: str) -> bool {
+    match scope { .Workspace => true, .Run(run_id) => run_id == id }
+}
+
+pub fn subscribe(scope: Scope, cursors: Vec<RunCursor>, credit: u64, max_bytes: u64 = default_max_frame_bytes)
+    -> Client fails { SyncError } {
+    if credit == 0 || credit > max_subscribe_credit || max_bytes == 0 { fail .InvalidRequest }
+    let positions = Map.new<str, RunCursor>()
+    for cursor in cursors {
+        if positions.contains(cursor.run_id) { fail .DuplicateCursor }
+        if !covers(scope, cursor.run_id) || cursor.after_seq >= 9007199254740991 { fail .InvalidRequest }
+        positions.insert(cursor.run_id.clone(), cursor.clone())
+    }
+    Client { scope: scope.clone(), max_bytes, positions: move positions, delivered: Map.new(), applied: Map.new() }
+}
+
+pub service Projection {
+    fn apply(entry: Entry) fails { SyncError }
+}
+
+priv fn canonical(positions: Map<str, RunCursor>) -> Vec<RunCursor> {
+    let cursors: Vec<RunCursor> = []
+    for key in positions.keys_view() {
+        if positions.get_view(key) is .Some(value) { cursors.push(value.to_owned()) }
+    }
+    cursors.sort_by { left, right =>
+        std.slice.cmp<u16>(std.utf16.utf8_to_utf16(left.run_id), std.utf16.utf8_to_utf16(right.run_id))
+    }
+    move cursors
+}
+
+pub fn snapshot(client: Client) -> Vec<RunCursor> { canonical(client.positions) }
+pub fn delivered(client: Client) -> Vec<RunCursor> { canonical(client.delivered) }
+pub fn applied(client: Client) -> Vec<RunCursor> { canonical(client.applied) }
+
+priv fn validate(client: Client, frame: EntriesFrame) -> u64 fails { SyncError } {
+    if frame.tag != "Entries" || frame.run_id.is_empty() || frame.to_seq < frame.from_seq || frame.to_seq >= 9007199254740991 {
+        fail .InvalidInterval
+    }
+    if !covers(client.scope, frame.run_id) { fail .ForeignRun }
+    let bytes = 0u64
+    let previous: Option<u64> = .None
+    for entry in frame.entries {
+        bytes += std.json.encode(entry).len()
+        if bytes > client.max_bytes { fail .FrameTooLarge }
+        if entry.run_id != frame.run_id { fail .ForeignRun }
+        if previous is .Some(seq) && entry.seq <= seq { fail .SequenceOrder }
+        if entry.seq < frame.from_seq || entry.seq > frame.to_seq { fail .InvalidInterval }
+        previous = .Some(entry.seq)
+    }
+    let next = 0u64
+    if client.positions.get_view(frame.run_id) is .Some(cursor) {
+        if cursor.generation != frame.generation { fail .LineageChanged }
+        next = cursor.after_seq + 1
+    }
+    if frame.from_seq > next { fail .Gap { expected: next, received: frame.from_seq } }
+    next
+}
+
+priv fn commit(mut client: Client, frame: EntriesFrame, seq: u64, applied: bool) {
+    let cursor = RunCursor { run_id: frame.run_id.clone(), after_seq: seq, generation: frame.generation }
+    client.positions.insert(frame.run_id.clone(), cursor.clone())
+    client.delivered.insert(frame.run_id.clone(), cursor.clone())
+    if applied { client.applied.insert(frame.run_id.clone(), move cursor) }
+}
+
+// Validate the entire interval before side effects. Commit each application
+// separately, so reconnecting after failure replays only the unfinished suffix.
+pub fn receive(mut client: Client, frame: EntriesFrame, apply: bool = true)
+    -> Vec<Entry> needs { Projection } fails { SyncError } {
+    let next = validate(client, frame)?
+    let emitted: Vec<Entry> = []
+    for entry in frame.entries {
+        if entry.seq < next { continue }
+        if apply { Projection.apply(entry)? }
+        commit(mut client, frame, entry.seq, apply)
+        emitted.push(entry.clone())
+        next = entry.seq + 1
+    }
+    // Filtered frames may cover entries the subscriber cannot see.
+    if frame.to_seq >= next { commit(mut client, frame, frame.to_seq, apply) }
+    move emitted
+}
+
+pub layer Projection.Observe: Projection {
+    fn apply(entry: Entry) {}
+}
+
+pub struct Catalog {
+    priv ids: Set<str>,
+    priv changes: Vec<str> = [],
+    priv capacity: u64,
+}
+
+pub fn catalog(capacity: u64 = 1024) -> Catalog fails { SyncError } {
+    if capacity == 0 { fail .InvalidRequest }
+    Catalog { ids: Set.new(), capacity }
+}
+
+pub fn register(mut catalog: Catalog, id: str) {
+    if !catalog.ids.insert(id.clone()) { return }
+    if catalog.changes.len() == catalog.capacity {
+        catalog.changes = catalog.changes.slice(1, catalog.capacity)
+    }
+    catalog.changes.push(id.clone())
+}
+
+pub fn list(catalog: Catalog) -> Vec<str> { catalog.ids.items_view().to_vec() }
+pub fn changes(catalog: Catalog) -> Vec<str> { catalog.changes.clone() }

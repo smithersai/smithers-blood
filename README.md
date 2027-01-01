@@ -1,15 +1,42 @@
-# Smithers Blood (DEPRECATED · ARCHIVED)
+<p align="center"><img src="docs/bloody-smithers.svg" width="750" alt="Bloody Smithers"></p>
 
-> [!CAUTION]
-> **Deprecated and archived (2026-12-28).** All Anomaly Blood experiments across the portfolio have been discontinued following the failed Blood performance evaluation. This repository is archived and unmaintained. Use [smithersai/smithers](https://github.com/smithersai/smithers) instead.
+**Run the Bun tests most likely to matter for an OpenCode change.** Inspect every file decision, run the selection, then audit the omissions independently. The selector and workflow engine compile to native code with [Blood](https://github.com/anomalyco/blood).
 
-This was an experiment to rewrite the non-UI parts of Smithers in Anomaly's Blood. It targeted Smithers revision `22e35152` with Effect 4.1.1. [Smithers source](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6) · [Blood parity inventory](PORTING.md)
+On [OpenCode #77775](https://github.com/anomalyco/opencode/pull/77775), the Blood selector agreed with the original Smithers plan on all 1,320 files. Bun ran five files, including four unedited tests. **210 passed, 7 skipped, 0 failed.** These results cover the selection. Keep the project's required full checks.
+
+## Try the OpenCode selector
+
+Use macOS arm64 or Linux x86-64 with [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang, Git, Python 3 and Bun 1.4.5. Install the SQLite development library for the durable runtime. From this checkout, build and run the self-contained regression fixture.
+
+```sh
+blood pkg fetch
+mkdir -p dist
+blood build ci.main -o dist/smithers-ci
+cp packages/ci/models/opencode-model.json dist/
+python3 test/opencode_e2e.py dist/smithers-ci
+export BLOODY_CI="$PWD/dist/smithers-ci"
+```
+
+In an OpenCode Git checkout, preview the previous commit's changes. The first command produces JSON without running tests. The second runs real test code. Use an isolated, trusted checkout with its dependencies installed and no credentials.
+
+```sh
+"$BLOODY_CI" opencode --base HEAD^1
+"$BLOODY_CI" opencode --base HEAD^1 --targets packages/core --run
+```
+
+Add `--audit` to the second command to also run the omitted files. A failure in either phase exits 1. Bad input or setup exits 2. If the selection passes and the omissions fail, the report records `falseGreen: true`. A prediction never supplies a verified build result.
+
+[OpenCode API and replay](docs/opencode.md) · [Package coverage](PORTING.md) · [Authored flows](packages/flow/src/flow_tests.blood) · [Proof checks](packages/targets/src/proof_tests.blood)
+
+## Durable workflow runtime
+
+The original runtime targeted [Smithers 22e35152](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6) and Effect 4.1.1. Its command-line examples follow. Existing SQLite databases keep their schema. Back up state before upgrades and keep the previous executable available until the new one passes your replay tests.
 
 The first slice is an offline Control flow catalog. `catalog replay` reads recorded flow pages from standard input, follows opaque cursors, bounds the catalog, preserves input schemas, filters reserved flows, and shows the public fields of discovery warnings. Blood's `Control` service separates the catalog reader from the replay adapter. Standard input, output, and map seeding also use injected services.
 
 ## Build and try it
 
-Install Blood 0.0.19, Clang 16 or newer, and the SQLite 3.37 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Install Blood 0.0.30, Clang 16 or newer, and the SQLite 3.37 or newer system library. The Linux build links against the SQLite development package. The initial targets are macOS arm64 and Linux x86-64. [Blood release notes and downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
 
 ```sh
 mkdir -p dist
@@ -90,7 +117,7 @@ smithers-blood database migrate --state state.sqlite --json
 
 The command installs the pinned SQLite schema for the journal, run store, step cache, engine, and plan store. It creates a new file with owner-only permissions and returns the migrations applied by the call. An up-to-date database returns `[]`. Existing databases keep their migration names, including the recognized step-cache alias, and their SQLite journal mode. Upgrades can append to an installed package block after a later block has advanced the ledger. Missing earlier migrations, unrecognized names at known IDs, and legacy databases without a ledger are refused. Schema changes, data backfills, and new receipts commit together. The legacy journal backfill inspects up to 100,000 rows per source.
 
-The SQLite definitions in `src/engine_schema.blood` come from the pinned Smithers migration sets run through the Effect Bun SQLite driver. From that checkout, regenerate the file with `bun --preload vibelang/bun /path/to/smithers-blood/verify/schema/generate.ts`. The runtime uses Blood and SQLite directly.
+The SQLite definitions in `packages/engine-store/src/engine_schema.blood` come from the pinned Smithers migration sets run through the Effect Bun SQLite driver. From that checkout, regenerate the file with `bun --preload vibelang/bun /path/to/smithers-blood/verify/schema/generate.ts`. The runtime uses Blood and SQLite directly.
 
 Use `database migrate --state state.sqlite --json --time-travel` to include the pinned time-travel schema. The upgrade assigns existing legacy archive entries to generation zero and initializes the current generation where needed. The time-travel SQL definitions use the same generator with its `time-travel` argument.
 
@@ -614,7 +641,7 @@ bash verify/check.sh
 
 The verification script compiles every model with Lean 4.35.0 and warnings treated as errors. A separate importer checks the expected theorem count and inspects transitive axiom dependencies. The audit accepts only `propext`, `Classical.choice` and `Quot.sound`. An extra axiom and a mismatched theorem count must both fail the audit. The bundled `leanchecker` rechecks each compiled model. Set `LEAN_BIN` to point to the Lean installation. [Lean 4.35.0 release notes](https://lean-lang.org/doc/reference/latest/releases/v4.35.0/)
 
-The Lean 4.35.0 proof models `reserve` in `src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
+The Lean 4.35.0 proof models `reserve` in `packages/core/src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.
 
 `DiscoveryBounds.lean` models the depth guard in the directory walker, cursor bounds in the fence scanner, and EOF admission for a capped prefix. Native tests exercise those guards against a real filesystem, including an exact-length frontmatter document, a capped look-alike, an oversized entry, symlinks, and a FIFO. The proof assumes valid decoded UTF-8 and the operating system's descriptor semantics.
 

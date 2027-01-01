@@ -1,0 +1,93 @@
+namespace platform_cloudflare;
+
+/// A bridge to an already-provisioned Container. The embedding must apply
+/// stdout_limit while draining pipes and close the lease on release.
+pub service Container {
+    fn acquire(id: str) -> str fails { sandbox.Error };
+    fn release(remote_id: str) fails { sandbox.Error };
+    fn exec(remote_id: str, request: Exec) -> sandbox.Output fails { sandbox.Error };
+}
+
+pub struct Options {
+    pub workdir: str,
+    pub user: Option<str> = .None,
+    pub env: Map<str, str> = Map.new(),
+    pub max_file_bytes: u64 = 4194304,
+}
+
+pub struct Exec {
+    pub argv: Vec<str>,
+    pub cwd: str,
+    pub user: Option<str>,
+    pub env: Map<str, str>,
+    pub stdin: Option<Vec<u8>>,
+    pub stdout_limit: Option<u64>,
+}
+
+priv fn valid_user(user: str) -> bool {
+    let parts = std.text.split_views(user, ":")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 10 { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return false } }
+    }
+    true
+}
+
+priv fn quote(path: str) -> str fails { sandbox.Error } {
+    if !path.starts_with("/") || path.contains("\0") { fail sandbox.Error.InvalidPath }
+    let escaped = std.text.replace(path, "'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn dispatch(options: Options, session: sandbox.Session, command: sandbox.Command, limit: Option<u64>)
+    -> sandbox.Output needs { Container } fails { sandbox.Error } {
+    let env = options.env.clone()
+    let keys = command.env.keys_view()
+    let values = command.env.values_view()
+    for i in 0..keys.len() { env.insert(keys[i].clone(), values[i].clone()) }
+    for key in env.keys_view() {
+        if !sandbox.valid_name(key) { fail sandbox.Error.InvalidEnvironment }
+    }
+    for value in env.values_view() {
+        if value.contains("\0") { fail sandbox.Error.InvalidEnvironment }
+    }
+    let request = Exec {
+        argv: ["sh", "-c", command.text.clone()], cwd: sandbox.guest_path(session.workdir, command.cwd)?,
+        user: options.user.clone(), env: move env, stdin: command.stdin.clone(), stdout_limit: limit,
+    }
+    let result = Container.exec(session.remote_id, request)?
+    if limit is .Some(n) && result.stdout.len() > n { fail sandbox.Error.FileTooLarge }
+    move result
+}
+
+pub layer ContainerSession(move options: Options): sandbox.Provider needs { Container } {
+    fn acquire(id: str) -> sandbox.Session fails { sandbox.Error } {
+        if options.max_file_bytes == 0 || options.max_file_bytes >= 9007199254740991 ||
+            !options.workdir.starts_with("/") || options.workdir.contains("\0") { fail sandbox.Error.InvalidLimits }
+        if options.user is .Some(user) && !valid_user(user) { fail sandbox.Error.InvalidSession }
+        sandbox.Session { id: id.clone(), remote_id: Container.acquire(id)?, workdir: options.workdir.clone() }
+    }
+    fn release(session: sandbox.Session) fails { sandbox.Error } {
+        Container.release(session.remote_id)?
+    }
+    fn execute(session: sandbox.Session, command: sandbox.Command) -> sandbox.Output fails { sandbox.Error } {
+        dispatch(options, session, command, .None)?
+    }
+    fn read(session: sandbox.Session, path: str) -> Vec<u8> fails { sandbox.Error } {
+        let p = quote(path)?
+        let text = "[ -f $p ] || exit 44; head -c ${options.max_file_bytes + 1} -- $p"
+        let out = dispatch(options, session, sandbox.Command { text: move text }, .Some(options.max_file_bytes))?
+        if out.code == 44 { fail sandbox.Error.NotFound }
+        if out.code != 0 { fail sandbox.Error.CommandFailed }
+        move out.stdout
+    }
+    fn write(session: sandbox.Session, path: str, bytes: Vec<u8>) fails { sandbox.Error } {
+        if bytes.len() > options.max_file_bytes { fail sandbox.Error.FileTooLarge }
+        let p = quote(path)?
+        let text = "mkdir -p -- \"$$(dirname -- $p)\" && cat >$p"
+        let command = sandbox.Command { text: move text, stdin: .Some(bytes.clone()) }
+        let out = dispatch(options, session, command, .Some(options.max_file_bytes))?
+        if out.code != 0 { fail sandbox.Error.CommandFailed }
+    }
+}

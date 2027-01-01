@@ -1,0 +1,114 @@
+namespace smithers.workflow;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StepIdentity {
+    pub id: str,
+    pub step_key_digest: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanIdentity {
+    pub workflow_key: str,
+    pub attempts: Vec<StepIdentity>,
+}
+
+priv fn prepare_submission(input: Submission) -> Prepared
+    needs { Actions, smithers.keys.Digest, std.sys.Random } fails { WorkflowError, std.sys.IoError } {
+    if !smithers.run_store.durable_identifier(input.run_id) { fail WorkflowError.InvalidDefinition }
+    if input.parent is .Some(parent) &&
+        (!smithers.run_store.durable_identifier(parent) || parent == input.run_id) { fail WorkflowError.InvalidDefinition }
+    let payload = if input.payload.is_empty() { "" } else { canonical_value(input.payload)? }
+    prepare_at_depth(input.definition, input.run_id, payload, 0)?
+}
+
+/// Resolve the same workflow key and ordinary attempt digests as the durable
+/// engine, without claiming the execution or touching any store.
+pub fn inspect(input: Submission) -> PlanIdentity
+    needs { Actions, smithers.keys.Digest, std.sys.Random } fails { WorkflowError, std.sys.IoError } {
+    let prepared = prepare_submission(input)?
+    let attempts: Vec<StepIdentity> = []
+    for i in 0..input.definition.steps.len() {
+        let step = input.definition.steps[i]
+        if system_action(step.action) { continue }
+        let tier = if prepared.declarations[i].replayable { "compensable" } else { "irreversible" }
+        attempts.push(StepIdentity { id: step.node.id.clone(), step_key_digest: attempt_key(input.run_id, step, tier)? })
+    }
+    PlanIdentity { workflow_key: prepared.key.clone(), attempts: move attempts }
+}
+
+priv fn local_action(submission: Submission, prepared: Prepared, slots: Vec<Option<StepValue>>, order: u64)
+    -> Option<ActionResult> needs { Actions } fails { WorkflowError } {
+    let step = submission.definition.steps[order]
+    if !branch_admits(prepared, step, order, slots)? { return .None }
+    for binding in prepared.references[order] {
+        if slots[binding.reference.source].is_none() { return .None }
+    }
+    if step.action == "system/input" { return .Some(.Succeeded { value: prepared.payload.clone() }) }
+    let input = resolve_action_input(prepared, slots, order)?
+    match value_kind(step.action) {
+        .Some(.Succeed) => .Some(.Succeeded { value: move input }),
+        .Some(.Fail) => .Some(.Failed { error: move input }),
+        .None => .Some(Actions.invoke(Call {
+            run_id: submission.run_id.clone(), step: step.node.id.clone(), action: step.action.clone(),
+            attempt: 1, input: move input, dependencies: dependency_values(prepared, step, slots)?,
+        })?),
+    }
+}
+
+/// Store-free execution is restricted to replayable, single-attempt actions
+/// and value nodes. Check the entire graph before invoking even the first
+/// action. Suspensions, retries and irreversible actions require run().
+pub fn run_local(input: Submission, expected_key: str) -> RunResult
+    needs { Actions, smithers.keys.Digest, std.sys.Random, std.tasks.Tasks } fails { WorkflowError, std.sys.IoError } {
+    let prepared = prepare_submission(input)?
+    if prepared.key != expected_key { fail WorkflowError.PlanChanged }
+    let slots: Vec<Option<StepValue>> = []
+    for i in 0..input.definition.steps.len() {
+        if prepared.waits[i].is_some() || !prepared.declarations[i].replayable ||
+            input.definition.steps[i].retry.is_some() { fail WorkflowError.InvalidDefinition }
+        slots.push(.None)
+    }
+    let result = RunResult { status: "completed", outputs: [] }
+    let remaining = result_budget
+    while !prepared.graph.complete() {
+        let batch = prepared.graph.admit(prepared.policy)
+        if batch.is_empty() { fail WorkflowError.InvalidDefinition }
+        let wave = std.tasks.for_n_bounded<Result<Option<ActionResult>, WorkflowError>>(batch.len(), prepared.policy.step_limit()) { i =>
+            try local_action(input, prepared, slots, batch[i].order)
+        }
+        let i = 0u64
+        for action in move wave {
+            let order = batch[i].order
+            i += 1
+            let id = input.definition.steps[order].node.id
+            match action? {
+                .Some(.Succeeded { value }) => {
+                    let output = StepValue { id: id.clone(), value: bounded_result(id, value, remaining)? }
+                    remaining -= std.json.encode(output).len()
+                    result.outputs.push(output.clone())
+                    slots[order] = .Some(move output)
+                },
+                .Some(.Failed { error }) => {
+                    if result.failed_step.is_none() {
+                        let raw = bounded_result(id, error, remaining)?
+                        result.cause = bounded_result(id, smithers.run_store.typed_attempt_cause(raw), remaining)?
+                        remaining -= result.cause.len()
+                        result.failed_step = .Some(id.clone())
+                        result.status = "failed"
+                    }
+                },
+                .None => {
+                    let size = smithers.canonical.encoded_text_bytes(id) + 1
+                    if size > remaining { fail WorkflowError.OutputLimit }
+                    remaining -= size
+                    result.skipped.push(id.clone())
+                },
+            }
+            try { prepared.graph.settle(order)? } catch { _ => fail WorkflowError.InvalidDefinition }
+        }
+        if result.failed_step.is_some() { break }
+    }
+    move result
+}

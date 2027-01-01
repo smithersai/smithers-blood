@@ -1,0 +1,89 @@
+namespace smithers.patterns;
+
+priv fn action(name: str) -> Member { .Action { action: smithers.flow.Action.make(name, "v1") } }
+
+priv layer smithers.workflow.Actions.Members: smithers.workflow.Actions {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        match action {
+            "echo" | "map" | "allow" | "deny" => .Some(smithers.workflow.ActionDeclaration { version: "v1", replayable: true }),
+            _ => .None,
+        }
+    }
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        match call.action {
+            "echo" => .Succeeded { value: call.input.clone() },
+            "allow" => .Succeeded { value: "\"approved\"" },
+            "deny" => .Succeeded { value: "true" },
+            "map" => {
+                let parsed = try { std.json.decode<MapCall>(call.input)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+                .Succeeded { value: std.json.encode(parsed.shard) }
+            },
+            _ => fail smithers.workflow.WorkflowError.UnknownAction,
+        }
+    }
+}
+
+test "bounded uses stable priority batches and explicit predecessor edges" {
+    let slow = smithers.flow.Node.input("slow")
+    let first = smithers.flow.Node.input("first")
+    first.priority(2)
+    let second = smithers.flow.Node.input("second")
+    second.priority(2)
+    let options = Bounded { concurrency: 2 }
+    let joined = options.all("join", [move slow, move first, move second])?
+    let definition = smithers.flow.Flow.make("batch", [move joined])?.definition()
+    assert definition.steps[0].node.id == "first"
+    assert definition.steps[1].node.id == "second"
+    let deps: Vec<str> = ["first", "second"]
+    assert definition.steps[2].node.depends_on == deps
+}
+
+test "map-reduce preserves shard order and distinguishes all three empty policies" {
+    provide { smithers.workflow.Actions.Members, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let pattern = MapReduce { map: action("map"), reduce: action("echo"), concurrency: 2, on_empty: .Reduce }
+        let shards: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>("[2,1,0]")?
+        let result = pattern.make("example", shards)?.execute("run", "null")?
+        assert result.outputs[4].value == r#"{"input":{"shards":[2,1,0]},"mapped":[2,1,0]}"#
+        let reduced = pattern.make("empty", [])?.execute("reduce", "null")?
+        assert reduced.outputs[0].value == r#"{"input":{"shards":[]},"mapped":[]}"#
+        pattern.on_empty = .Succeed
+        let success = pattern.make("empty", [])?.execute("succeed", "null")?
+        assert success.outputs[0].value == "[]"
+        pattern.on_empty = .Fail
+        let failure = pattern.make("empty", [])?.execute("fail", "null")?
+        assert failure.status == "failed"
+        assert failure.cause.contains("exhausted")
+    }
+}
+
+test "panel preserves own names and role envelopes through the moderator" {
+    provide { smithers.workflow.Actions.Members, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let panel = Panel {
+            concurrency: 1, moderator: action("echo"), panelists: [
+                Panelist { name: "__proto__", member: action("echo") },
+                Panelist { name: "ops", member: action("echo"), role: .Some("review") },
+            ],
+        }
+        let result = panel.make("panel")?.execute("one", r#"{"input":true}"#)?
+        assert result.outputs[4].value == r#"{"input":true,"opinions":{"__proto__":true,"ops":{"input":true,"role":"review"}}}"#
+    }
+}
+
+test "runbook requires exact approval and passes prior output to the critical step" {
+    provide { smithers.workflow.Actions.Members, smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let options = Runbook { approval: action("allow"), steps: [
+            Step { id: "check", member: action("echo"), risk: .Safe },
+            Step { id: "send", member: action("echo"), risk: .Critical },
+        ] }
+        let good = options.make("book")?.execute("one", r#"{"input":1}"#)?
+        assert good.status == "completed"
+        assert good.outputs[3].value.contains("\"elevated\":true")
+        assert good.outputs[3].value.contains("\"previous\":{")
+        assert good.outputs[4].value.contains("\"ran\":[\"check\",\"send\"]")
+        options.approval = action("deny")
+        let refused = options.make("book")?.execute("two", r#"{"input":1}"#)?
+        assert refused.failed_step == .Some("denied/send")
+        assert refused.outputs.len() == 3
+        assert refused.cause.contains("\"decision\":true")
+    }
+}

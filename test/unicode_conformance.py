@@ -65,7 +65,7 @@ def main():
         sources = package / "src"
         sources.mkdir()
         for name in ("unicode.blood", "unicode_data.blood"):
-            shutil.copyfile(root / "src" / name, sources / name)
+            shutil.copyfile(root / "packages" / "canonical" / "src" / name, sources / name)
         shutil.copyfile(root / "test/fixtures/unicode_conformance.blood", sources / "unicode_conformance.blood")
         binary = package / "unicode-conformance"
         args_ = ["blood", "build", "smithers.unicode_conformance.main", "-o", binary]

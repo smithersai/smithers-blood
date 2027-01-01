@@ -1,0 +1,196 @@
+namespace ci.chain.repair;
+
+priv fn green(run: str) -> Trial { Trial { run: run.clone(), outcome: .Passed("ok") } }
+priv fn red(run: str) -> Trial { Trial { run: run.clone(), outcome: .Failed("failure-A") } }
+
+priv fn line(n: u64) -> Vec<Point> {
+    let points: Vec<Point> = [Point { oid: "C0", certified: true, trials: [green("base")] }]
+    for i in 1..=n { points.push(Point { oid: "C$i" }) }
+    move points
+}
+
+priv fn controls(tip: str, parent: str, suspect: str) -> Controls {
+    Controls { tip: tip.clone(), parent: parent.clone(), suspect: suspect.clone(),
+        minus_suspect: green("minus"), isolated: red("alone") }
+}
+
+test "repair uses four midpoint probes at most on every monotone 16-commit break" {
+    for failing in 1..=16u64 {
+        let points = line(16)
+        points[16].trials.push(red("tip"))
+        let probes = 0u64
+        let finished = false
+        for _ in 0..24u64 {
+            match next_probe(.Failure, points, 1, .None) {
+                .Run { index, phase } => {
+                    if phase == .Midpoint { probes += 1 }
+                    if phase == .Counterfactual { assert index == failing; finished = true; break }
+                    let id = "$index-${points[index].trials.len()}"
+                    if index >= failing { points[index].trials.push(red(id)) }
+                    else { points[index].trials.push(green(id)) }
+                },
+                _ => { assert false; break },
+            }
+        }
+        assert finished && probes <= 4
+    }
+}
+
+test "repair audits hidden red then green before unrelated red and asks for independent controls" {
+    let points = line(16)
+    for i in [8u64, 10, 11] { points[i].trials.push(green("green-$i")) }
+    for i in [12u64, 16] {
+        points[i].trials.push(Trial { run: "fail-$i", outcome: .Failed("unrelated") })
+    }
+    assert next_probe(.Failure, points, 1, .None) == .Run { index: 1, phase: .PrefixAudit }
+    points[1].trials.push(green("one"))
+    points[2].trials.push(green("two"))
+    points[3].trials.push(red("three"))
+    points[4].trials.push(red("four"))
+    points[5].trials.push(green("fixed"))
+    assert next_probe(.Failure, points, 1, .None) == .Run { index: 3, phase: .Reproduce }
+    points[3].trials.push(red("repeat"))
+    let valid = controls("C16", "C2", "C3")
+    assert next_probe(.Failure, points, 1, .Some(valid.clone())) == .Quarantine(3)
+    valid.isolated = green("alone")
+    assert next_probe(.Failure, points, 1, .Some(move valid)) == .Halt { index: 3, reason: .Interaction }
+    let stale = controls("C15", "C2", "C3")
+    assert next_probe(.Failure, points, 1, .Some(move stale)) == .Halt { index: 3, reason: .InvalidEvidence }
+}
+
+test "repair cold anchors precede cache taint and uncertain results stop blame" {
+    let points = line(2)
+    points[2].certified = true
+    points[1].certified = true
+    points[1].tainted = true
+    assert anchor(points, 2) == .Some(0)
+    assert anchor(points, 0).is_none()
+    points[1].trials.push(green("first"))
+    points[2].trials.push(Trial { run: "timeout", outcome: .Infrastructure })
+    assert next_probe(.Audit, points, 2, .None) == .Halt { index: 2, reason: .Infrastructure }
+    points[2].trials.push(green("pass-1"))
+    points[2].recovery_from = .Some(1)
+    assert next_probe(.Audit, points, 2, .None) == .Halt { index: 2, reason: .Flake }
+    points[2].trials.push(green("pass-2"))
+    assert next_probe(.CacheCatastrophic, points, 2, .None) == .SameOid
+    points[2].trials[2].run = "pass-1"
+    assert next_probe(.Guard, points, 2, .None) == .Halt { index: 2, reason: .InvalidEvidence }
+    points[2].recovery_from = .None
+    points[2].trials = [green("before"), red("after")]
+    assert next_probe(.Failure, points, 2, .None) == .Halt { index: 2, reason: .Flake }
+}
+
+priv fn head() -> Head { Head { oid: "C1", epoch: 5, generation: 9 } }
+priv fn unchanged() -> Replay {
+    let points = line(1)
+    points[1].trials.push(green("tip"))
+    Replay { id: "intent", spine: move points, before: 1, mapping: [
+        Mapping { original: "C0", replacement: .Some("C0") },
+        Mapping { original: "C1", replacement: .Some("C1") },
+    ] }
+}
+
+test "repair rejects stale writers, ABA heads, rolled-back clocks and exact lease expiry" {
+    let authority = open(head(), .Guard, "incident", 40)?
+    assert authority.frozen()
+    let lock = acquire(mut authority, head(), "a", 0)?
+    assert (try acquire(mut authority, head(), "b", 1)) is .Err(.Busy)
+    assert !lock.renewal_due(9999) && lock.renewal_due(10000)
+    let next = renew(mut authority, lock, 10000)?
+    assert (try renew(mut authority, lock, 10001)) is .Err(.Stale)
+    assert (try renew(mut authority, next, 40000)) is .Err(.Expired)
+    assert (try renew(mut authority, next, 39999)) is .Err(.ClockRegression)
+    let takeover = acquire(mut authority, head(), "b", 40000)?
+    assert takeover.fence == 42
+    assert (try prepare(mut authority, next, 40000, unchanged())) is .Err(.Stale)
+    let intent = prepare(mut authority, takeover, 40001, unchanged())?
+    assert intent.next.oid == "C1" && intent.next.epoch == 6 && intent.next.generation == 10
+    let aba = head()
+    aba.generation += 2
+    assert (try authorize(mut authority, intent, aba, 40002)) is .Err(.Stale)
+    authorize(mut authority, intent, head(), 40003)?
+    assert (try acquire(mut authority, head(), "c", 70000)) is .Err(.NeedRecovery)
+    assert (try authorize(mut authority, intent, head(), 70000)) is .Err(.Expired)
+    reconcile(mut authority, intent.next, 70001)?
+    reconcile(mut authority, intent.next, 70002)?
+    assert (try authorize(mut authority, intent, head(), 70003)) is .Err(.Stale)
+    assert (try projected(mut authority, takeover, intent.next, head())) is .Err(.Stale)
+    projected(mut authority, takeover, intent.next, intent.next)?
+    assert (try verified(mut authority, intent.next, false)) is .Err(.Unproved)
+    assert authority.frozen()
+    verified(mut authority, intent.next, true)?
+    assert !authority.frozen()
+}
+
+test "repair queues arrivals after one recapture, keeps survivors and drains exactly once" {
+    let a = open(head(), .Failure, "incident", 0)?
+    let p = Proposal { id: "p2", source_oid: "S2" }
+    let q = Proposal { id: "p3", source_oid: "S3" }
+    let r = Proposal { id: "p4", source_oid: "S4" }
+    assert admit(mut a, p, "C2")? == .Recapture
+    assert admit(mut a, q, "")? == .Held
+    assert admit(mut a, q, "")? == .Duplicate
+    assert (try acquire(mut a, head(), "observer", 0)) is .Err(.Stale)
+    let captured = a.head.clone()
+    let lease = acquire(mut a, captured, "owner", 0)?
+    assert admit(mut a, r, "")? == .Held
+    let points = line(2)
+    points[1].trials = [red("bad"), red("reproduced")]
+    points[2].trials = [red("tip")]
+    let plan = Replay { id: "intent", spine: move points, before: 1, controls: .Some(controls("C2", "C0", "C1")),
+        mapping: [Mapping { original: "C0", replacement: .Some("C0") },
+            Mapping { original: "C1", replacement: .None },
+            Mapping { original: "C2", replacement: .Some("C2-rebuilt") }] }
+    let incomplete = plan.clone()
+    incomplete.mapping.truncate(2)
+    assert (try prepare(mut a, lease, 1, incomplete)) is .Err(.Invalid)
+    let intent = prepare(mut a, lease, 2, plan)?
+    assert intent.recovery_oid == "C2" && intent.next.oid == "C2-rebuilt"
+    authorize(mut a, intent, captured, 3)?
+    reconcile(mut a, intent.next, 4)?
+    projected(mut a, lease, intent.next, intent.next)?
+    assert (try verified(mut a, intent.next, true)) is .Err(.Stale)
+    assert (try drain(mut a, intent.next, r, "wrong")) is .Err(.Stale)
+    drain(mut a, intent.next, q, "C3-rebuilt")?
+    let after_q = a.head.clone()
+    assert (try drain(mut a, after_q, q, "duplicate")) is .Err(.Stale)
+    drain(mut a, after_q, r, "C4-rebuilt")?
+    assert (try verified(mut a, intent.next, true)) is .Err(.Stale)
+    let ready = a.head.clone()
+    verified(mut a, ready, true)?
+    assert !a.frozen() && a.pending().is_none()
+}
+
+test "repair abandoned intent and textual conflict preserve the entire old tip" {
+    let a = open(head(), .Guard, "incident", 7)?
+    let lease = acquire(mut a, head(), "owner", 0)?
+    let plan = unchanged()
+    plan.retention_ms = minimum_retention_ms - 1
+    assert (try prepare(mut a, lease, 0, plan)) is .Err(.Invalid)
+    let _ = prepare(mut a, lease, 1, unchanged())?
+    assert (try reconcile(mut a, head(), 5)) is .Err(.Busy)
+    reconcile(mut a, head(), lease_ms)?
+    let next = acquire(mut a, head(), "other", lease_ms)?
+    block(mut a, next, lease_ms, "conflicted survivor")?
+    assert a.frozen() && a.head == head() && a.lock.is_none() && a.intent.is_none()
+    assert a.stage == .Blocked && a.blocked_work == .Some("conflicted survivor")
+}
+
+test "repair sync and queue derive a certified shared base without editing either source" {
+    let a = line(4)
+    let b = line(4)
+    a[1].certified = true
+    b[1].certified = true
+    a[2].certified = true
+    b[2].certified = true
+    b[2].tainted = true
+    assert common_base(a, b) == .Some("C1")
+    let p = Proposal { id: "41", source_oid: "a" }
+    let q = Proposal { id: "42", source_oid: "b" }
+    let r = Proposal { id: "43", source_oid: "c" }
+    let old: Vec<Proposal> = [p.clone(), move q, r.clone()]
+    let fresh = Proposal { id: "42", source_oid: "updated" }
+    assert queue_prefix(old, [p.clone(), r.clone()]) == 1
+    assert queue_prefix(old, [p.clone(), move fresh, r.clone()]) == 1
+    assert queue_prefix(old, old) == 3
+}

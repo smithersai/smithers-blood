@@ -1,0 +1,260 @@
+namespace ci.chain.repair;
+
+pub const lease_ms: u64 = 30000
+pub const renewal_ms: u64 = 10000
+pub const minimum_retention_ms: u64 = 2592000000
+
+@derive(Copy, Eq)
+pub enum Refusal { Invalid, Stale, Busy, Expired, ClockRegression, Exhausted, Blocked, Unproved, NeedRecovery }
+
+@derive(Eq)
+pub struct Head {
+    pub oid: str,
+    pub epoch: u64,
+    pub generation: u64,
+    pub intent: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct Lease {
+    pub head: Head, pub incident: str, pub owner: str, pub fence: u64,
+    pub renewed_ms: u64, pub expires_ms: u64,
+}
+
+@derive(Eq)
+pub struct Proposal { pub id: str, pub source_oid: str }
+
+/// One entry per original point in topological order. A missing replacement
+/// marks the single independently confirmed suspect.
+@derive(Eq)
+pub struct Mapping { pub original: str, pub replacement: Option<str> }
+
+/// Pure description of one indivisible internal transaction. The adapter
+/// chooses its private ref names. There is no worktree or public ref parameter.
+@derive(Eq)
+pub struct Intent {
+    pub lease: Lease,
+    pub next: Head,
+    pub mapping: Vec<Mapping>,
+    pub recovery_oid: str,
+    pub retention_ms: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Probing, Locked, Prepared, Issued, Committed, Verifying, Blocked, Settled }
+
+@derive(Copy, Eq)
+pub enum Admission { Recapture, Held, Duplicate }
+
+/// Reducer state. The host must persist the state and clock, serialize
+/// transitions, and read the actual generation and intent after an interruption.
+pub struct Authority {
+    pub head: Head,
+    pub trigger: Trigger,
+    pub incident: str,
+    pub last_fence: u64,
+    pub stage: Stage = .Probing,
+    pub lock: Option<Lease> = .None,
+    pub intent: Option<Intent> = .None,
+    pub blocked_work: Option<str> = .None,
+    priv observed_ms: u64 = 0,
+    priv holding: bool = false,
+    priv seen: Map<str, str> = Map.new(),
+    priv held: Vec<Proposal> = [],
+    priv cursor: u64 = 0,
+}
+
+pub fn open(head: Head, trigger: Trigger, incident: str, last_fence: u64) -> Authority fails { Refusal } {
+    if head.oid.is_empty() || incident.is_empty() { fail Refusal.Invalid }
+    Authority { head: head.clone(), trigger, incident: incident.clone(), last_fence }
+}
+
+pub fn Authority.frozen(a: Authority) -> bool { a.stage != .Settled }
+
+/// Invalidate exactly one capture, then queue subsequent proposals. Deliveries
+/// carrying the same ID are idempotent only when the source is unchanged.
+pub fn admit(mut a: Authority, proposal: Proposal, integrated_oid: str) -> Admission fails { Refusal } {
+    if proposal.id.is_empty() || proposal.source_oid.is_empty() { fail Refusal.Invalid }
+    if a.seen.get_cloned_str(proposal.id) is .Some(oid) {
+        if oid != proposal.source_oid { fail Refusal.Stale }
+        return .Duplicate
+    }
+    if a.stage == .Settled { fail Refusal.Stale }
+    let advance = a.stage == .Probing && !a.holding
+    if advance {
+        if integrated_oid.is_empty() || integrated_oid == a.head.oid { fail Refusal.Invalid }
+        if a.head.generation == std.u64.MAX { fail Refusal.Exhausted }
+        a.head.oid = integrated_oid.clone()
+        a.head.generation += 1
+        a.head.intent = .None
+    } else { a.held.push(proposal.clone()) }
+    a.holding = true
+    a.seen.insert(proposal.id.clone(), proposal.source_oid.clone())
+    if advance { .Recapture } else { .Held }
+}
+
+priv fn observe(mut a: Authority, now: u64) fails { Refusal } {
+    if now < a.observed_ms { fail Refusal.ClockRegression }
+    a.observed_ms = now
+}
+
+priv fn active(mut a: Authority, lease: Lease, now: u64) fails { Refusal } {
+    observe(mut a, now)?
+    let .Some(lock) = a.lock else { fail Refusal.Stale }
+    if lock != lease || lease.head != a.head || lease.incident != a.incident ||
+        lease.fence != a.last_fence { fail Refusal.Stale }
+    if now >= lease.expires_ms { fail Refusal.Expired }
+}
+
+/// Acquisition must compare the complete observed head, including its
+/// generation when an OID has returned to an earlier value.
+pub fn acquire(mut a: Authority, expected: Head, owner: str, now: u64) -> Lease fails { Refusal } {
+    observe(mut a, now)?
+    if expected != a.head || owner.is_empty() { fail Refusal.Stale }
+    if a.stage is .Prepared | .Issued | .Committed { fail Refusal.NeedRecovery }
+    if !(a.stage is .Probing | .Locked) { fail Refusal.Blocked }
+    if a.lock is .Some(held) && now < held.expires_ms { fail Refusal.Busy }
+    if now > std.u64.MAX - lease_ms || a.last_fence == std.u64.MAX { fail Refusal.Exhausted }
+    a.last_fence += 1
+    let lease = Lease { head: expected.clone(), incident: a.incident.clone(), owner: owner.clone(),
+        fence: a.last_fence, renewed_ms: now, expires_ms: now + lease_ms }
+    a.lock = .Some(lease.clone())
+    a.holding = true
+    a.stage = .Locked
+    move lease
+}
+
+pub fn Lease.renewal_due(lease: Lease, now: u64) -> bool {
+    now >= lease.renewed_ms && now - lease.renewed_ms >= renewal_ms
+}
+
+pub fn renew(mut a: Authority, lease: Lease, now: u64) -> Lease fails { Refusal } {
+    active(mut a, lease, now)?
+    if a.stage != .Locked { fail Refusal.Busy }
+    if now > std.u64.MAX - lease_ms { fail Refusal.Exhausted }
+    let next = lease.clone()
+    next.renewed_ms = now
+    next.expires_ms = now + lease_ms
+    a.lock = .Some(next.clone())
+    move next
+}
+
+/// A textual conflict stops before any intent. Preserve the old tip and
+/// identify the survivor that could not be replayed.
+pub fn block(mut a: Authority, lease: Lease, now: u64, work: str) fails { Refusal } {
+    active(mut a, lease, now)?
+    if a.stage != .Locked || work.is_empty() { fail Refusal.Invalid }
+    a.blocked_work = .Some(work.clone())
+    a.lock = .None
+    a.stage = .Blocked
+}
+
+pub struct Replay {
+    pub id: str, pub spine: Vec<Point>, pub before: u64, pub controls: Option<Controls> = .None,
+    pub mapping: Vec<Mapping>, pub retention_ms: u64 = minimum_retention_ms,
+}
+
+priv fn rebuilt(trigger: Trigger, replay: Replay) -> str fails { Refusal } {
+    let spine = replay.spine
+    let remove = match next_probe(trigger, spine, replay.before, replay.controls) {
+        .Quarantine(index) => index,
+        .SameOid => spine.len(),
+        _ => fail Refusal.Unproved,
+    }
+    let seen = Map.new<str, bool>()
+    let last = ""
+    for i in 0..spine.len() {
+        let entry = replay.mapping[i]
+        if entry.original != spine[i].oid { fail Refusal.Invalid }
+        if i == remove {
+            if entry.replacement.is_some() { fail Refusal.Invalid }
+            continue
+        }
+        let .Some(oid) = entry.replacement else { fail Refusal.Invalid }
+        if oid.is_empty() || seen.contains_str(oid) || (i < remove && oid != entry.original) ||
+            (i > remove && oid == entry.original) { fail Refusal.Invalid }
+        if remove < spine.len() && oid == spine[remove].oid { fail Refusal.Invalid }
+        seen.insert(oid.clone(), true)
+        last = oid.clone()
+    }
+    move last
+}
+
+/// Validate the complete original-to-rebuilt map. Persist this intent before
+/// the transaction. Same-OID cold repairs advance both counters.
+pub fn prepare(mut a: Authority, lease: Lease, now: u64, replay: Replay) -> Intent fails { Refusal } {
+    active(mut a, lease, now)?
+    if a.stage != .Locked || replay.id.is_empty() || a.head.intent == .Some(replay.id.clone()) ||
+        replay.retention_ms < minimum_retention_ms || replay.spine.is_empty() ||
+        replay.spine.len() != replay.mapping.len() { fail Refusal.Invalid }
+    if replay.spine[replay.spine.len() - 1].oid != a.head.oid { fail Refusal.Stale }
+    if a.head.generation == std.u64.MAX || a.head.epoch == std.u64.MAX { fail Refusal.Exhausted }
+    let next = Head { oid: rebuilt(a.trigger, replay)?, generation: a.head.generation + 1,
+        epoch: a.head.epoch + 1, intent: .Some(replay.id.clone()) }
+    let intent = Intent { lease: lease.clone(), next: move next, mapping: replay.mapping.clone(),
+        recovery_oid: a.head.oid.clone(), retention_ms: replay.retention_ms }
+    a.intent = .Some(intent.clone())
+    a.stage = .Prepared
+    move intent
+}
+
+/// Evaluate this predicate inside the serialized ref transaction. A pending
+/// intent alone confers no right to write after expiry.
+pub fn authorize(mut a: Authority, intent: Intent, actual: Head, now: u64) fails { Refusal } {
+    active(mut a, intent.lease, now)?
+    let .Some(pending) = a.intent else { fail Refusal.Stale }
+    if a.stage != .Prepared || pending != intent || actual != a.head { fail Refusal.Stale }
+    a.stage = .Issued
+}
+
+/// Consume authoritative readback, even if the writer expired after a lost
+/// acknowledgement. Only the exact proposed tuple proves a committed intent.
+/// The old tuple is safe to abandon only after expiry.
+pub fn reconcile(mut a: Authority, actual: Head, now: u64) fails { Refusal } {
+    observe(mut a, now)?
+    let .Some(intent) = a.intent else { fail Refusal.Stale }
+    if a.stage == .Committed && actual == a.head { return }
+    if !(a.stage is .Prepared | .Issued) { fail Refusal.Stale }
+    if actual == intent.next {
+        if a.stage != .Issued { fail Refusal.NeedRecovery }
+        a.head = actual.clone()
+        a.stage = .Committed
+        return
+    }
+    if actual != a.head { fail Refusal.NeedRecovery }
+    if now < intent.lease.expires_ms { fail Refusal.Busy }
+    a.stage = .Probing
+    a.lock = .None
+    a.intent = .None
+}
+
+/// Release only after the matching receipt has reached both durable outputs.
+pub fn projected(mut a: Authority, lease: Lease, step: Head, outbox: Head) fails { Refusal } {
+    let .Some(held) = a.lock else { fail Refusal.Stale }
+    if a.stage != .Committed || held != lease || a.head != step || a.head != outbox { fail Refusal.Stale }
+    a.lock = .None
+    a.stage = .Verifying
+}
+
+pub fn Authority.pending(a: Authority) -> Option<Proposal> {
+    if a.cursor >= a.held.len() { .None } else { .Some(a.held[a.cursor].clone()) }
+}
+
+/// Integrate only the next buffered proposal against the current internal tip.
+pub fn drain(mut a: Authority, expected: Head, proposal: Proposal, oid: str) fails { Refusal } {
+    if a.stage != .Verifying || expected != a.head || a.pending() != .Some(proposal.clone()) ||
+        oid.is_empty() || oid == a.head.oid { fail Refusal.Stale }
+    if a.head.generation == std.u64.MAX { fail Refusal.Exhausted }
+    a.head.oid = oid.clone()
+    a.head.generation += 1
+    a.head.intent = .None
+    a.cursor += 1
+}
+
+/// The caller supplies the deterministic proof verifier's verdict for exactly
+/// this head. A failed or stale proof never unfreezes settlement.
+pub fn verified(mut a: Authority, subject: Head, complete: bool) fails { Refusal } {
+    if a.stage != .Verifying || a.lock.is_some() || subject != a.head || a.pending().is_some() { fail Refusal.Stale }
+    if !complete { fail Refusal.Unproved }
+    a.stage = .Settled
+}

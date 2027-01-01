@@ -1,0 +1,332 @@
+namespace ci.chain.cache
+
+// One ledger per tenant/repository/line/epoch. The reducer has no clock,
+// agent or provider capabilities. Persist this state with its ordered inputs.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Scope {
+    pub obligation_scope: str,
+    pub toolset_scope: str,
+    pub model_scope: str,
+    pub trust_scope: str,
+}
+
+priv fn digest(tuple: Vec<str>) -> str { std.enc.hex_str(std.crypto.sha256(std.json.encode(tuple))) }
+
+pub fn scope_digest(scope: Scope) -> str {
+    digest([scope.obligation_scope.clone(), scope.toolset_scope.clone(), scope.model_scope.clone(), scope.trust_scope.clone()])
+}
+
+@derive(std.Json)
+priv struct Lookup {
+    row: CacheLookupRecord,
+    scope: Scope,
+    order: Option<u64>,
+    events: Vec<CacheSignalEvent> = [],
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Phase { Propose, Judge, Pending, Silenced, Improved, Open }
+
+@derive(std.Json)
+priv struct Investigation {
+    id: str,
+    source: Source,
+    kind: Efficiency,
+    target: str,
+    cause: str,
+    scope: Scope,
+    commits: Vec<str> = [],
+    latest_order: u64,
+    latest_oid: str,
+    phase: Phase = .Propose,
+    rule: Option<CacheSilenceRule> = .None,
+    revision: u64 = 0,
+    upgrade: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Quarantine {
+    pub trust_scope: str,
+    pub generation: u64,
+    pub keys: Vec<str>,
+    pub decision_id: str,
+    pub witness_digest: str,
+    pub incident: Break,
+}
+
+@derive(Eq, std.Json)
+pub struct Ticket {
+    pub case_id: str,
+    pub revision: u64,
+    pub scope_digest: str,
+}
+
+pub enum Demand {
+    ProposeCacheFix { ticket: Ticket },
+    JudgeBenignRecurrence { ticket: Ticket },
+    QuarantineCache { fence: Quarantine },
+}
+
+@derive(std.Json)
+pub struct Ledger {
+    priv tenant: str,
+    priv repo: str,
+    priv line: str,
+    priv epoch: u64,
+    priv lookups: Vec<Lookup> = [],
+    priv cases: Vec<Investigation> = [],
+    priv quarantines: Vec<Quarantine> = [],
+    priv suppressed: u64 = 0,
+}
+
+pub fn empty(tenant: str, repo: str, line: str, epoch: u64) -> Ledger fails { Invalid } {
+    if tenant.is_empty() || repo.is_empty() || line.is_empty() { fail .Scope }
+    Ledger { tenant: tenant.clone(), repo: repo.clone(), line: line.clone(), epoch }
+}
+
+pub fn lookup_count(ledger: Ledger) -> u64 { ledger.lookups.len() }
+pub fn suppressed_investigations(ledger: Ledger) -> u64 { ledger.suppressed }
+pub fn case_count(ledger: Ledger) -> u64 { ledger.cases.len() }
+
+pub fn count(ledger: Ledger, source: Source, outcome: Outcome) -> u64 {
+    let n = 0u64
+    for item in ledger.lookups {
+        if item.row.source == source && item.row.actual_outcome == outcome { n += 1 }
+    }
+    n
+}
+
+// A missing order denotes a probe. It contributes to lookup telemetry but
+// never increments the count of distinct accepted commits.
+pub fn record(mut ledger: Ledger, row: CacheLookupRecord, scope: Scope, order: Option<u64>) -> u64 fails { Invalid } {
+    if !valid_lookup(row) { fail .Lookup }
+    if row.tenant != ledger.tenant || row.repo != ledger.repo || row.line != ledger.line || row.epoch != ledger.epoch ||
+        scope.obligation_scope.is_empty() || scope.toolset_scope.is_empty() ||
+        scope.model_scope.is_empty() || scope.trust_scope.is_empty() { fail .Scope }
+    for i in 0..ledger.lookups.len() {
+        let item = ledger.lookups[i]
+        if item.row == row {
+            if item.scope != scope || item.order != order { fail .Decision }
+            return i
+        }
+    }
+    let index = ledger.lookups.len()
+    ledger.lookups.push(Lookup { row: row.clone(), scope: scope.clone(), order })
+    index
+}
+
+priv fn joins(row: CacheLookupRecord, epoch: u64, oid: str, decision: str, source: Source, target: str) -> bool {
+    row.epoch == epoch && row.oid == oid && row.decision_id == decision && row.source == source && row.target == target
+}
+
+priv fn case_id(item: Lookup, event: Signal) -> str {
+    let row = item.row
+    digest([row.tenant.clone(), row.repo.clone(), row.line.clone(), "${row.epoch}", std.json.encode(row.source),
+        row.obligation.clone(), row.target.clone(), std.json.encode(event.kind), event.cause_fingerprint.clone(),
+        scope_digest(item.scope)])
+}
+
+priv fn case_index(ledger: Ledger, id: str) -> Option<u64> {
+    for i in 0..ledger.cases.len() { if ledger.cases[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn ticket(item: Investigation) -> Ticket {
+    Ticket { case_id: item.id.clone(), revision: item.revision, scope_digest: scope_digest(item.scope) }
+}
+
+priv fn efficiency(mut ledger: Ledger, index: u64, event: Signal) -> Option<Demand> {
+    let .Some(order) = ledger.lookups[index].order else { return .None }
+    let id = case_id(ledger.lookups[index], event)
+    if case_index(ledger, id) is .Some(i) {
+        if ledger.cases[i].phase == .Silenced {
+            ledger.suppressed += 1
+            return .None
+        }
+        if ledger.cases[i].commits.contains(event.oid) { return .None }
+        ledger.cases[i].commits.push(event.oid.clone())
+        if order > ledger.cases[i].latest_order {
+            ledger.cases[i].latest_order = order
+            ledger.cases[i].latest_oid = event.oid.clone()
+        }
+        if ledger.cases[i].phase is .Judge | .Improved { return .None }
+        ledger.cases[i].phase = .Judge
+        ledger.cases[i].revision += 1
+        return .Some(.JudgeBenignRecurrence(ticket(ledger.cases[i])))
+    }
+    let item = Investigation { id: move id, source: event.source, kind: event.kind, target: event.target.clone(),
+        cause: event.cause_fingerprint.clone(), scope: ledger.lookups[index].scope.clone(), commits: [event.oid.clone()],
+        latest_order: order, latest_oid: event.oid.clone() }
+    let demand = Demand.ProposeCacheFix(ticket(item))
+    ledger.cases.push(move item)
+    .Some(move demand)
+}
+
+pub fn generation(ledger: Ledger, trust_scope: str) -> u64 {
+    let latest = 0u64
+    for fence in ledger.quarantines {
+        if fence.trust_scope == trust_scope { latest = std.num.max(latest, fence.generation) }
+    }
+    latest
+}
+
+pub fn permitted(ledger: Ledger, trust_scope: str, key: str, writer_generation: u64) -> bool {
+    for fence in ledger.quarantines {
+        if fence.trust_scope == trust_scope && writer_generation < fence.generation &&
+            (fence.keys.is_empty() || fence.keys.contains(key)) { return false }
+    }
+    true
+}
+
+// Late verified evidence follows exactly the same join as immediate signals.
+// The catastrophic branch never consults an investigation or a silence.
+pub fn triage(mut ledger: Ledger, index: u64, event: CacheSignalEvent) -> Option<Demand> fails { Invalid } {
+    if index >= ledger.lookups.len() { fail .Decision }
+    if ledger.lookups[index].events.contains(event) { return .None }
+    match event {
+        .Catastrophic(e) => {
+            if !valid_incident(e) || !joins(ledger.lookups[index].row, e.epoch, e.oid, e.decision_id, e.source, e.target) {
+                fail .Decision
+            }
+            let trust = ledger.lookups[index].scope.trust_scope.clone()
+            let fence = Quarantine { generation: generation(ledger, trust) + 1, trust_scope: trust.clone(),
+                keys: e.quarantined_keys.clone(), decision_id: e.decision_id.clone(),
+                witness_digest: ledger.lookups[index].row.witness_digest.clone(), incident: e.kind }
+            ledger.lookups[index].events.push(event.clone())
+            ledger.quarantines.push(fence.clone())
+            .Some(.QuarantineCache(move fence))
+        },
+        .Efficiency(e) => {
+            if !valid_signal(e) || !joins(ledger.lookups[index].row, e.epoch, e.oid, e.decision_id, e.source, e.target) {
+                fail .Decision
+            }
+            ledger.lookups[index].events.push(event.clone())
+            efficiency(mut ledger, index, e)
+        },
+    }
+}
+
+priv fn matching(ledger: Ledger, ticket: Ticket, expected: Phase) -> u64 fails { Invalid } {
+    let .Some(i) = case_index(ledger, ticket.case_id) else { fail .Stale }
+    let item = ledger.cases[i]
+    if item.revision != ticket.revision || item.phase != expected || scope_digest(item.scope) != ticket.scope_digest {
+        fail .Stale
+    }
+    i
+}
+
+pub enum Judgment { Inherent { rationale: str, model_digest: str }, Uncertain, Outage, Actionable }
+
+pub fn judge(mut ledger: Ledger, ticket: Ticket, verdict: Judgment) -> Option<CacheSilenceRule> fails { Invalid } {
+    let i = matching(ledger, ticket, .Judge)?
+    match verdict {
+        .Uncertain | .Outage => { ledger.cases[i].phase = .Pending; .None },
+        .Actionable => { ledger.cases[i].phase = .Open; .None },
+        .Inherent { rationale, model_digest } => {
+            let item = ledger.cases[i]
+            if item.commits.len() < 2 || rationale.is_empty() || model_digest != item.scope.model_scope { fail .Verdict }
+            let rule = CacheSilenceRule {
+                id: digest([item.id.clone(), "${item.revision}"]), source: item.source, allowed_severity: .NonCatastrophic,
+                kind: item.kind, target_pattern: item.target.clone(), cause_fingerprint: item.cause.clone(),
+                obligation_scope: item.scope.obligation_scope.clone(), scope_digest: scope_digest(item.scope),
+                rationale: rationale.clone(), model_digest: model_digest.clone(), distinct_commits_at_silence: item.commits.len(),
+                silenced_at_order: item.latest_order, silenced_at_oid: item.latest_oid.clone(),
+            }
+            ledger.cases[i].phase = .Silenced
+            ledger.cases[i].rule = .Some(rule.clone())
+            .Some(move rule)
+        },
+    }
+}
+
+pub fn revoke(mut ledger: Ledger, id: str) -> bool {
+    for item in mut ledger.cases {
+        if item.rule is .Some(rule) && rule.id == id {
+            item.phase = .Open
+            item.rule = .None
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct FixEvidence {
+    pub structural_equivalence: bool,
+    pub perturbed_inputs: bool,
+    pub cold_parity: bool,
+    pub reuse_before_ppm: u64,
+    pub reuse_after_ppm: u64,
+}
+
+pub fn evaluate_fix(mut ledger: Ledger, ticket: Ticket, upgrade_digest: str, evidence: FixEvidence)
+    -> bool fails { Invalid } {
+    let i = matching(ledger, ticket, .Propose)?
+    let ok = evidence.structural_equivalence && evidence.perturbed_inputs && evidence.cold_parity &&
+        evidence.reuse_after_ppm > evidence.reuse_before_ppm && evidence.reuse_after_ppm <= 1000000 &&
+        !upgrade_digest.is_empty()
+    if ok {
+        ledger.cases[i].phase = .Improved
+        ledger.cases[i].upgrade = .Some(upgrade_digest.clone())
+    } else {
+        ledger.cases[i].phase = .Open
+    }
+    ok
+}
+
+pub fn phase(ledger: Ledger, case_id: str) -> Option<Phase> {
+    if case_index(ledger, case_id) is .Some(i) { return .Some(ledger.cases[i].phase) }
+    .None
+}
+
+// This receipt is supplied by the authority after fencing all read paths.
+// A recovery plan never contains a bare delete. A provider must compare both
+// recorded writer coordinates atomically before it can remove an action.
+pub struct FenceReceipt {
+    pub tenant: str,
+    pub repo: str,
+    pub line: str,
+    pub epoch: u64,
+    pub trust_scope: str,
+    pub generation: u64,
+    pub local: bool,
+    pub peer: bool,
+    pub coordinator: bool,
+    pub shared: bool,
+}
+
+pub struct Writer {
+    pub key: str,
+    pub recorded_run_id: str,
+    pub recorded_event_seq: u64,
+    pub witness_digest: str,
+}
+
+pub enum Recovery {
+    ConditionalDelete { writer: Writer },
+    RevokeProofsAndLabels { decision_id: str },
+    Diverged { decision_id: str },
+    Reconcile { decision_id: str },
+}
+
+pub fn recovery(ledger: Ledger, receipt: FenceReceipt, writers: Vec<Writer>) -> Vec<Recovery> fails { Invalid } {
+    if ledger.tenant != receipt.tenant || ledger.repo != receipt.repo || ledger.line != receipt.line ||
+        ledger.epoch != receipt.epoch || !receipt.local || !receipt.peer || !receipt.coordinator || !receipt.shared {
+        fail .Unfenced
+    }
+    for fence in ledger.quarantines {
+        if fence.generation != receipt.generation || fence.trust_scope != receipt.trust_scope { continue }
+        let actions: Vec<Recovery> = []
+        for writer in writers {
+            if writer.recorded_run_id.is_empty() || writer.witness_digest != fence.witness_digest ||
+                !fence.keys.contains(writer.key) { fail .Unfenced }
+            actions.push(.ConditionalDelete(writer.clone()))
+        }
+        actions.push(.RevokeProofsAndLabels(fence.decision_id.clone()))
+        actions.push(.Diverged(fence.decision_id.clone()))
+        actions.push(.Reconcile(fence.decision_id.clone()))
+        return move actions
+    }
+    fail .Unfenced
+}

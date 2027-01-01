@@ -1,0 +1,120 @@
+namespace ci.scoring
+
+priv const day: u64 = 86400000
+
+// Commit churn depends on the changed paths and the prediction time, not
+// on the candidate. Like file-to-test evidence it considers the first 64 paths.
+pub fn describe(model: Model, files: Vec<str>, at: u64) -> Change {
+    let change = paths(files, at)
+    for i in 0..std.num.min(files.len(), 64) {
+        let .Some(commits) = model.history.file_commits.get_view(files[i]) else { continue }
+        let c14 = 0u64
+        let c56 = 0u64
+        for time in commits {
+            if time >= at { continue }
+            let age = at - time
+            if age <= 56 * day { c56 += 1 }
+            if age <= 14 * day { c14 += 1 }
+        }
+        change.churn14 = std.num.max(change.churn14, c14)
+        change.churn56 = std.num.max(change.churn56, c56)
+    }
+    move change
+}
+
+priv fn smooth(failures: f64, runs: f64, base: f64, strength: f64) -> f64 {
+    (failures + strength * base) / (runs + strength)
+}
+
+priv fn max_rate(pairs: Map<str, Pair>, paths: Set<str>, target: str, base: f64, strength: f64) -> f64 {
+    let max: f64 = 0.0
+    for path in paths.items_view() {
+        if pairs.get_view("$path\0$target") is .Some(pair) && pair.runs > 0.0 {
+            max = std.f64.max(max, smooth(pair.failures, pair.runs, base, strength))
+        }
+    }
+    max
+}
+
+priv struct Evidence {
+    file_max: f64 = 0.0,
+    noisy_or: f64 = 0.0,
+    ever_failed: bool = false,
+    recency: f64 = 0.0,
+    dir_max: f64 = 0.0,
+    ext_max: f64 = 0.0,
+    project_max: f64 = 0.0,
+    fail7: f64 = 0.0,
+    fail14: f64 = 0.0,
+    fail28: f64 = 0.0,
+    fail56: f64 = 0.0,
+    decayed: f64 = 0.0,
+    streak_log: f64 = 0.0,
+    flake28: f64 = 0.0,
+    novelty: f64 = 1.0,
+    transition: f64 = 0.01,
+    duration: f64 = 1000.0,
+}
+
+priv fn elapsed(at: u64, time: u64) -> f64 {
+    if time < at { (at - time).to_f64() } else { 0.0 }
+}
+
+priv fn ratio(count: f64, total: f64) -> f64 {
+    if total > 0.0 { count / total } else { 0.0 }
+}
+
+priv fn target_history(mut evidence: Evidence, stats: Target, at: u64, base: f64) {
+    let windows: [u64; 4] = [7 * day, 14 * day, 28 * day, 56 * day]
+    let counts = [0.0f64; 4]
+    let failures = [0.0f64; 4]
+    let flakes = 0.0f64
+    for result in stats.recent {
+        if result[0] >= at { continue }
+        let age = at - result[0]
+        for i in 0..4 {
+            if age <= windows[i] {
+                counts[i] += 1.0
+                if result[1] == 1 { failures[i] += 1.0 }
+            }
+        }
+        if age <= 28 * day && result[1] == 2 { flakes += 1.0 }
+    }
+    evidence.fail7 = ratio(failures[0], counts[0])
+    evidence.fail14 = ratio(failures[1], counts[1])
+    evidence.fail28 = ratio(failures[2], counts[2])
+    evidence.fail56 = ratio(failures[3], counts[3])
+    evidence.flake28 = ratio(flakes, counts[2])
+    let decay = std.f64.pow(0.5, elapsed(at, stats.last_at) / (7 * day).to_f64())
+    evidence.decayed = smooth(stats.decayed_fails * decay, stats.decayed_runs * decay, base, 2.0)
+    evidence.streak_log = std.f64.log1p(stats.streak)
+    evidence.novelty = 1.0 / (1.0 + stats.runs)
+    if stats.trans_runs > 0.0 { evidence.transition = smooth(stats.trans_fails, stats.trans_runs, base, 5.0) }
+    if stats.duration_ema_ms > 0.0 { evidence.duration = stats.duration_ema_ms }
+}
+
+priv fn evidence(history: History, change: Change, file: str, project: str) -> Evidence {
+    let base = (history.total_fails + 1.0) / (history.total_runs + 100.0)
+    let out = Evidence {
+        dir_max: max_rate(history.dir_targets, change.dirs, file, base, 3.0),
+        ext_max: max_rate(history.ext_targets, change.extensions, file, base, 5.0),
+        project_max: max_rate(history.project_pairs, change.projects, project, base, 4.0),
+        transition: base,
+    }
+    let miss = 1.0f64
+    for i in 0..std.num.min(change.files.len(), 64) {
+        let .Some(pair) = history.file_targets.get_view("${change.files[i]}\0$file") else { continue }
+        if pair.runs <= 0.0 { continue }
+        let rate = smooth(pair.failures, pair.runs, base, 2.0)
+        out.file_max = std.f64.max(out.file_max, rate)
+        miss *= 1.0 - std.f64.min(0.999, rate)
+        if pair.failures > 0.0 {
+            out.ever_failed = true
+            let age = elapsed(change.at, pair.last_fail_at)
+            out.recency = std.f64.max(out.recency, std.f64.exp(-age / (14 * day).to_f64()))
+        }
+    }
+    out.noisy_or = 1.0 - miss
+    if history.targets.get_view(file) is .Some(stats) { target_history(mut out, stats, change.at, base) }
+    move out
+}

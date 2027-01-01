@@ -1,0 +1,113 @@
+namespace flows;
+
+/// One project per package per phase. Arguments follow "bun" and file names
+/// are already relative to the package directory, including the "./" prefix.
+pub struct Project {
+    pub project: str,
+    pub cwd: str,
+    pub args: Vec<str>,
+    pub files: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Batch {
+    pub project: str,
+    pub files: Vec<str>,
+    pub exit_code: u8,
+    pub elapsed_ms: f64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Phase {
+    pub batches: Vec<Batch>,
+    pub failed: bool,
+    pub elapsed_ms: f64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Report {
+    pub result: Phase,
+    @std.Json(omit_empty) pub audit: Option<Phase>,
+    @std.Json(omit_empty) pub false_green: Option<bool>,
+    pub exit_code: u8,
+}
+
+/// Fields to merge into the predictive command's JSON object.
+pub fn fields(report: Report) -> str {
+    let text = std.json.encode(report)
+    text[1..text.len() - 1].clone()
+}
+
+/// Only the action can launch a process. The flow can be run with a test layer.
+pub shareable service Action {
+    fn execute(project: Project, files: Vec<str>) -> u8 fails { std.sys.IoError };
+}
+
+// FileTestCommand.ts counts JS string lengths in UTF-16 code units and
+// reserves three units of overhead after each file already in the batch.
+priv fn arguments(paths: Vec<str>) -> Vec<Vec<str>> {
+    let groups: Vec<Vec<str>> = []
+    let files: Vec<str> = []
+    let length: u64 = 0
+    for path in paths {
+        let n = std.text.utf16_count(path)
+        if !files.is_empty() && length + n > 24000 {
+            groups.push(move files)
+            files = []
+            length = 0
+        }
+        files.push(path.clone())
+        length += n + 3
+    }
+    if !files.is_empty() { groups.push(move files) }
+    move groups
+}
+
+priv fn elapsed(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1000000.0
+}
+
+priv fn run_project(project: Project, completed: std.sync.Mutex<Vec<Batch>>)
+    needs { Action, std.sys.Clock } fails { std.sys.IoError } {
+    let groups = arguments(project.files)
+    for files in move groups {
+        let start = std.sys.Clock.now()
+        let code = Action.execute(project, files)?
+        let ms = elapsed(start)
+        completed.with { mut batches =>
+            batches.push(Batch { project: project.project.clone(), files: files.clone(), exit_code: code, elapsed_ms: ms })
+        }
+    }
+}
+
+priv fn run_batches(projects: Vec<Project>) -> Phase
+    needs { Action, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let completed = std.sync.Mutex.new<Vec<Batch>>([])
+    // Retain completion order. Never overlap two batches of the same package.
+    let workers = std.tasks.for_n_bounded<Result<(), std.sys.IoError>>(projects.len(), 3) { i =>
+        try run_project(projects[i], completed)
+    }
+    let batches = std.sync.Mutex.into_inner(move completed)
+    for status in move workers { let _ = status? }
+    let failed = batches.any { batch => batch.exit_code != 0 }
+    Phase { batches: move batches, failed, elapsed_ms: elapsed(start) }
+}
+
+/// A nonzero test result still allows the independent audit to run.
+/// Infrastructure errors propagate after the running workers have joined.
+pub fn execute(selected: Vec<Project>, audit: Option<Vec<Project>>) -> Report
+    needs { Action, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let result = run_batches(selected)?
+    let checked: Option<Phase> = match audit {
+        .Some(skipped) => .Some(run_batches(skipped)?),
+        .None => .None,
+    }
+    let failed = checked is .Some(phase) && phase.failed
+    let false_green: Option<bool> = if checked.is_some() && !result.failed { .Some(failed) } else { .None }
+    let exit_code: u8 = if result.failed || failed { 1 } else { 0 }
+    Report { result: move result, audit: move checked, false_green, exit_code }
+}

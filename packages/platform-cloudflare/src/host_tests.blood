@@ -1,0 +1,62 @@
+namespace platform_cloudflare;
+
+priv layer Container.Test: Container {
+    fn acquire(id: str) -> str { "container/$id" }
+    fn release(_remote_id: str) {}
+    fn exec(remote_id: str, request: Exec) -> sandbox.Output fails { sandbox.Error } {
+        if remote_id != "container/build" || request.argv.len() != 3 || request.argv[0] != "sh" ||
+            request.argv[1] != "-c" || request.user != .Some("10:12") { fail sandbox.Error.InvalidSession }
+        let command = request.argv[2]
+        if command == "build" {
+            if request.cwd != "/work/sub" || request.env.get_cloned_str("CI") != .Some("yes") {
+                fail sandbox.Error.InvalidEnvironment
+            }
+            return sandbox.Output { code: 0, stdout: request.stdin.clone() ?? [] }
+        }
+        if command.starts_with("mkdir -p") && request.stdin is .Some(bytes) && bytes.len() == 2 {
+            return sandbox.Output { code: 0 }
+        }
+        if command.contains("/work/absent") { return sandbox.Output { code: 44 } }
+        if command.contains("/work/large") { return sandbox.Output { code: 0, stdout: [1, 2, 3] } }
+        if command == "[ -f '/work/a'\\''b' ] || exit 44; head -c 3 -- '/work/a'\\''b'" {
+            return sandbox.Output { code: 0, stdout: [255, 0] }
+        }
+        fail sandbox.Error.Unavailable
+    }
+}
+
+priv layer Store.Test: Store {
+    fn collect(cutoff_ms: i64, limit: u64, pinned: str) -> u64 fails { sandbox.Error } {
+        if pinned != "active" || cutoff_ms != 2000 || limit != 100 { fail sandbox.Error.Unavailable }
+        3
+    }
+}
+
+test "Cloudflare scoped container pipes bytes, quotes file names and checks limits" {
+    let options = Options { workdir: "/work", user: .Some("10:12"), max_file_bytes: 2 }
+    provide { Container.Test, ContainerSession(move options) } {
+        sandbox.scoped("build") { session =>
+            let bytes: Vec<u8> = [255, 0]
+            session.write_file("a'b", bytes)?
+            assert session.read_file("a'b")? == bytes
+            assert (try session.read_file("absent")) is .Err(.NotFound)
+            assert (try session.read_file("large")) is .Err(.FileTooLarge)
+            assert (try session.write_file("large", [1, 2, 3])) is .Err(.FileTooLarge)
+            let cmd = sandbox.Command { text: "build", cwd: "sub", stdin: .Some(bytes.clone()) }
+            cmd.env.insert("CI", "yes")
+            assert session.run(cmd)?.stdout == bytes
+        }?
+    }
+}
+
+test "Cloudflare worker refuses local resources and pins the runtime during retention" {
+    provide { Worker.Edge, Store.Test, std.sys.Clock.Test } {
+        assert (try Worker.read("x")) is .Err(.Unsupported)
+        assert (try Worker.spawn(sandbox.Command { text: "cmd" })) is .Err(.Unsupported)
+        assert (try Worker.jj([])) is .Err(.Unsupported)
+        let runtime = Runtime { host_id: "object", execution_id: "active" }
+        assert runtime.can_execute("active") && !runtime.can_execute("other")
+        std.sys.Clock.Test.advance(std.time.millis(5000))
+        assert runtime.retain(Retention { older_than_ms: 3000 }) == .Some(3)
+    }
+}

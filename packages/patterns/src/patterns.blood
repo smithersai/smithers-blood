@@ -1,0 +1,141 @@
+namespace smithers.patterns;
+
+pub enum Member {
+    Action { action: smithers.flow.Action },
+    Flow { flow: smithers.flow.Flow },
+}
+
+pub fn Member.call(member: Member, id: str, input: smithers.flow.Input) -> smithers.flow.Node {
+    match member {
+        .Action { action } => action.call(id, input),
+        .Flow { flow } => flow.call(id, input),
+    }
+}
+
+pub struct Bounded { pub concurrency: u64 }
+
+priv fn check_width(width: u64) fails { smithers.workflow.WorkflowError } {
+    if width == 0 || width > 64 { fail smithers.workflow.WorkflowError.InvalidDefinition }
+}
+
+/// Gates are part of the plan. A faster scheduler cannot start batch n + 1
+/// until every member of batch n has settled. Ties keep declaration order.
+pub fn Bounded.all(options: Bounded, id: str, members: Vec<smithers.flow.Node>) -> smithers.flow.Node
+    fails { smithers.workflow.WorkflowError } {
+    check_width(options.concurrency)?
+    if members.is_empty() || members.len() > 256 { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let ranked = members.clone()
+    ranked.sort_by { a, b => b.declared_priority().cmp(a.declared_priority()) }
+    let previous: Vec<smithers.flow.Planned> = []
+    let batch: Vec<smithers.flow.Planned> = []
+    for node in mut ranked {
+        for predecessor in previous { node.after(predecessor) }
+        batch.push(node.planned())
+        if batch.len() == options.concurrency {
+            previous = move batch
+            batch = []
+        }
+    }
+    smithers.flow.Node.all(id, ranked)?
+}
+
+@derive(std.Json)
+pub struct PatternError {
+    @std.Json(rename: "_tag") pub tag: str = "flows/patterns/PatternError",
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Copy)
+pub enum OnEmpty { Reduce, Succeed, Fail }
+
+pub struct MapReduce {
+    pub map: Member,
+    pub reduce: Member,
+    pub concurrency: u64,
+    pub on_empty: OnEmpty,
+}
+
+@derive(std.Json)
+priv struct Shards { pub shards: Vec<std.json.Value> }
+
+@derive(std.Json)
+priv struct MapCall { pub shard: std.json.Value, pub index: u64, pub input: Shards }
+
+@derive(std.Json)
+priv struct ReduceCall { pub input: Shards, pub mapped: Vec<std.json.Value> }
+
+/// MapReduce receives literal shards at graph construction. The reducer
+/// observes ordinal order even when workers finish in the opposite order.
+pub fn MapReduce.make(options: MapReduce, name: str, shards: Vec<std.json.Value>) -> smithers.flow.Flow
+    fails { smithers.workflow.WorkflowError } {
+    check_width(options.concurrency)?
+    if shards.len() > 256 { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let input = Shards { shards: shards.clone() }
+    let body: Vec<smithers.flow.Node> = []
+    if shards.is_empty() {
+        body.push(match options.on_empty {
+            .Reduce => options.reduce.call("reduce", smithers.flow.Input.literal(ReduceCall { input: move input, mapped: [] })),
+            .Succeed => {
+                let empty: Vec<std.json.Value> = []
+                smithers.flow.Node.succeed("empty", smithers.flow.Input.literal(empty))
+            },
+            .Fail => smithers.flow.Node.fail_with("empty", smithers.flow.Input.literal(PatternError {
+                code: "exhausted", message: "MapReduce received no shards",
+            })),
+        })
+    } else {
+        let calls: Vec<smithers.flow.Node> = []
+        let slots: Vec<std.json.Value> = []
+        for i in 0..shards.len() {
+            let request = MapCall { shard: shards[i].clone(), index: i, input: input.clone() }
+            calls.push(options.map.call("shard-$i", smithers.flow.Input.literal(request)))
+            slots.push(.Null)
+        }
+        let bounded = Bounded { concurrency: options.concurrency }
+        let joined = bounded.all("mapped", calls)?
+        let payload = smithers.flow.Input.literal(ReduceCall { input: move input, mapped: move slots })
+        for i in 0..shards.len() { payload.bind(["mapped", "$i"], joined.planned().get("shard-$i")) }
+        body.push(move joined)
+        body.push(options.reduce.call("reduce", payload))
+    }
+    let flow = smithers.flow.Flow.make(name, body)?
+    flow.concurrency = options.concurrency
+    move flow
+}
+
+pub struct Panelist {
+    pub name: str,
+    pub member: Member,
+    pub role: Option<str> = .None,
+}
+
+pub struct Panel {
+    pub panelists: Vec<Panelist>,
+    pub moderator: Member,
+    pub concurrency: u64,
+}
+
+pub fn Panel.make(options: Panel, name: str) -> smithers.flow.Flow fails { smithers.workflow.WorkflowError } {
+    let request = smithers.flow.Node.input("request")
+    let input = request.planned().get("input")
+    let calls: Vec<smithers.flow.Node> = []
+    for panelist in options.panelists {
+        let payload = if panelist.role is .Some(role) {
+            let value = std.json.encode(role)
+            let payload = smithers.flow.Input.json("{\"role\":$value,\"input\":null}")?
+            payload.bind(["input"], input)
+            move payload
+        } else { smithers.flow.Input.from(input) }
+        calls.push(panelist.member.call(panelist.name, payload))
+    }
+    let bounded = Bounded { concurrency: options.concurrency }
+    let opinions = bounded.all("opinions", calls)?
+    let payload = smithers.flow.Input.json(r#"{"input":null,"opinions":null}"#)?
+    payload.bind(["input"], input)
+    payload.bind(["opinions"], opinions.planned())
+    let moderator = options.moderator.call("moderate", payload)
+    let flow = smithers.flow.Flow.make(name, [move request, move opinions, move moderator])?
+    flow.concurrency = options.concurrency
+    move flow
+}

@@ -1,0 +1,164 @@
+namespace smithers.flow;
+
+priv layer smithers.workflow.Actions.Example: smithers.workflow.Actions {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        if action == "echo" || action == "double" || action == "reject" || action == "merge" {
+            return .Some(smithers.workflow.ActionDeclaration { version: "v1", replayable: true })
+        }
+        .None
+    }
+
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        match call.action {
+            "echo" => .Succeeded { value: call.input.clone() },
+            "double" => {
+                let n = try { std.json.decode<u64>(call.input)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+                .Succeeded { value: std.json.encode(n * 2) }
+            },
+            "merge" => {
+                if call.dependencies.len() != 1 { fail smithers.workflow.WorkflowError.InvalidResult }
+                .Succeeded { value: call.dependencies[0].value.clone() }
+            },
+            "reject" => .Failed { error: call.input.clone() },
+            _ => fail smithers.workflow.WorkflowError.UnknownAction,
+        }
+    }
+}
+
+priv fn example_report() -> Flow fails { smithers.workflow.WorkflowError } {
+    let payload = Node.input("request")
+    let twice = Action.make("double", "v1").call("double", Input.from(payload.planned().get("n")))
+    let record = Input.json(r#"{"calculated":[null],"name":null}"#)?
+    record.bind(["calculated", "0"], twice.planned())
+    record.bind(["name"], payload.planned().get("name"))
+    let report = Action.make("echo", "v1").call("report", record)
+    Flow.make("example/report", [move payload, move twice, move report])?
+}
+
+test "authored calls resolve planned fields and survive the engine wire round trip" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.workflow.Actions.Example } {
+        let report = example_report()?
+        let payload = r#"{"name":"🧪","n":2}"#
+        assert report.execution_id("date|a")? == "ad21f65555d233ea0eeb3eb728a4b1bd371639fb64edac3e596f454ee996f3c3"
+        assert report.derived_id(payload)? == "1f4d1cd6de674071607df310ae209180eb36519682e7998b812cdfe9b3090187"
+        let plan = report.plan("run", payload)?
+        let again = report.plan("run", r#"{"n":2,"name":"🧪"}"#)?
+        assert std.json.encode(plan) == std.json.encode(again)
+        assert plan.identity.attempts.len() == 2
+        assert plan.identity.attempts[0].step_key_digest != plan.identity.attempts[1].step_key_digest
+        let other = report.plan("another", payload)?
+        assert other.identity.workflow_key == plan.identity.workflow_key
+        assert other.identity.attempts[0].step_key_digest != plan.identity.attempts[0].step_key_digest
+        let restored = std.json.decode<Plan>(std.json.encode(plan))?
+        let result = restored.execute()?
+        assert result.status == "completed"
+        assert result.outputs[2].value == r#"{"calculated":[4],"name":"🧪"}"#
+        restored.submission.payload = "null"
+        let changed = try { let _ = restored.verify()?; false } catch {
+            smithers.workflow.WorkflowError.PlanChanged => true, _ => ?,
+        }
+        assert changed
+    }
+}
+
+test "inline calls namespace every reference and join results by name" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.workflow.Actions.Example } {
+        let report = example_report()?
+        let a = report.call("a", Input.json(r#"{"n":2,"name":"A"}"#)?)
+        let b = report.call("b", Input.json(r#"{"n":5,"name":"B"}"#)?)
+        let joined = Node.all("all", [move a, move b])?
+        let pair = Flow.make("pair", [move joined])?
+        pair.concurrency = 2
+        let result = pair.execute("pair/1", "null")?
+        assert result.outputs.len() == 7
+        assert result.outputs[6].value == r#"{"a":{"calculated":[4],"name":"A"},"b":{"calculated":[10],"name":"B"}}"#
+    }
+}
+
+test "guards skip unchosen actions and domain failures retain their typed cause" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.workflow.Actions.Example } {
+        let condition = Node.input("flag")
+        let ok = Node.succeed("ok", Input.literal("done"))
+        ok.when(condition.planned(), true, false)?
+        let reject = Action.make("reject", "v1").call("reject", Input.json(r#"{"_tag":"Refused"}"#)?)
+        reject.when(condition.planned(), true, true)?
+        let check = Flow.make("check", [move condition, move ok, move reject])?
+        let passed = check.execute("yes", "true")?
+        assert passed.status == "completed"
+        assert passed.skipped[0] == "reject"
+        let failed = check.execute("no", "false")?
+        assert failed.status == "failed"
+        assert failed.failed_step == .Some("reject")
+        assert failed.cause == r#"{"reasons":[{"_tag":"Fail","error":{"_tag":"Refused"}}]}"#
+    }
+}
+
+test "planning rejects cycles, duplicate ids, dangling edges, and invalid placeholders" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed } {
+        let a = Node.input("a")
+        let b = Node.succeed("b", Input.from(a.planned()))
+        let dangling = Flow.make("dangling", [b.clone()])?
+        let duplicate = Flow.make("duplicate", [a.clone(), a.clone()])?
+        let template = Input.json(r#"{"value":42}"#)?
+        template.bind(["value"], a.planned())
+        let invalid = Flow.make("invalid", [a.clone(), Node.succeed("bad", template)])?
+        a.after(b.planned())
+        let cyclic = Flow.make("cycle", [move a, move b])?
+        let broken: Vec<Flow> = [move dangling, move duplicate, move invalid, move cyclic]
+        for item in broken {
+            let plan: Option<Plan> = try item.plan("run", "{}")
+            assert plan.is_none()
+        }
+    }
+}
+
+test "implementation drift is refused before a local action runs" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.workflow.Actions.Example } {
+        let stale = Action.make("echo", "v0").call("stale", Input.literal(true))
+        let body = Flow.make("stale", [move stale])?
+        let changed = try { let _ = body.execute("stale", "null")?; false } catch {
+            smithers.workflow.WorkflowError.PlanChanged => true, _ => ?,
+        }
+        assert changed
+    }
+}
+
+test "durable child, catch, quorum, wait and timer use engine preflight and refuse local execution" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.workflow.Actions.Example } {
+        let child = example_report()?
+        let data = Node.input("payload")
+        let one = child.child("first", Input.from(data.planned()))?
+        let rescue = child.catch_failure("protected", "{}", child, .Some("BadRequest"))?
+        let group: Vec<Member> = [Member { name: "left", flow: child.clone() }, Member { name: "right", flow: child.clone() }]
+        let options = Node.quorum("choose", 2, group)?
+        let parent = Flow.make("parent", [move data, move one, move rescue, move options, Node.sleep("pause", 50),
+            Node.wait_for("signal", "ready")])?
+        let pending = parent.plan("run", "null")?
+        pending.verify()?
+        let refused = try { let _ = pending.execute()?; false } catch {
+            smithers.workflow.WorkflowError.InvalidDefinition => true, _ => ?,
+        }
+        assert refused
+        let impossible = Flow.make("bad", [Node.quorum("choose", 3, group)?])?
+        let rejected = try { let _ = impossible.plan("run", "null")?; false } catch {
+            smithers.workflow.WorkflowError.InvalidDefinition => true, _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "a planned continuation receives only the selected branch through the join" {
+    provide { smithers.keys.Digest.Native, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.workflow.Actions.Example } {
+        let choice = Node.branch(Node.input("source"), Input.literal("left"),
+            Node.succeed("left", Input.literal(2u64)), Node.succeed("right", Input.literal(9u64)),
+            Action.make("merge", "v1").call("merge", Input.literal(false)))?
+        let body = choice.bind_planned { value =>
+            Action.make("double", "v1").call("double", Input.from(value))
+        }
+        let check = Flow.make("choice", [move body])?
+        let yes = check.execute("yes", "\"left\"")?
+        assert yes.outputs[3].value == "4"
+        let no = check.execute("no", "\"right\"")?
+        assert no.outputs[3].value == "18"
+    }
+}

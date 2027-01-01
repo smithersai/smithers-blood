@@ -1,0 +1,128 @@
+namespace merge_queue
+
+pub fn estimate(config: Config, state: State, check: u64) -> u64 {
+    let times: Vec<u64> = []
+    for sample in state.history { if sample.check == check { times.push(sample.duration) } }
+    if times.is_empty() { return config.default_duration }
+    times.sort()
+    times[times.len() / 2]
+}
+
+pub fn schedule(config: Config, state: State) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    let estimates: Vec<u64> = []
+    for i in 0..config.required.len() {
+        positions.push(i)
+        estimates.push(estimate(config, state, config.required[i]))
+    }
+    positions.sort_by { a, b =>
+        if estimates[a] == estimates[b] { a.cmp(b) } else { estimates[b].cmp(estimates[a]) }
+    }
+    let order: Vec<u64> = []
+    for i in positions { order.push(config.required[i]) }
+    move order
+}
+
+pub fn remaining(config: Config, state: State, run: Run) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for check in schedule(config, state) { if !answered(run, check) { order.push(check) } }
+    move order
+}
+
+pub fn eta(config: Config, state: State, run: Run) -> u64 {
+    let next = remaining(config, state, run)
+    if next.is_empty() { 0 } else { estimate(config, state, next[0]) }
+}
+
+priv fn evidence(state: State, run: Run) -> bool {
+    for change in state.changes {
+        if change.status is .Fixing(id) && run.id == id { return true }
+    }
+    false
+}
+
+pub fn wants_ci(config: Config, state: State, run: Run) -> bool {
+    !complete(config, run) && (!failed(run) || evidence(state, run))
+}
+
+priv fn is_prefix(batch: Vec<Part>, waiting: Vec<Part>) -> bool {
+    if batch.len() > waiting.len() { return false }
+    for i in 0..batch.len() { if batch[i] != waiting[i] { return false } }
+    true
+}
+
+// Prefer a proven landing, then isolate a single failure, then release
+// obsolete runs. Use free CI slots to divide the first failing prefix.
+pub fn plan(config: Config, state: State) -> Option<Event> {
+    let waiting = ready(state)
+    let best: Option<u64> = .None
+    let longest = 0u64
+    let blame_run: Option<u64> = .None
+    let shortest: Option<u64> = .None
+    let unordered = false
+    for run in state.runs {
+        let .Some(batch) = live(state, run) else { continue }
+        if green(config, run) && batch.len() > longest {
+            best = .Some(run.id)
+            longest = batch.len()
+        }
+        if failed(run) && batch.len() == 1 && blame_run.is_none() { blame_run = .Some(run.id) }
+        if is_prefix(batch, waiting) {
+            if failed(run) { shortest = .Some(std.num.min(shortest ?? batch.len(), batch.len())) }
+        } else if pending(config, run) && run.batch.len() != 1 { unordered = true }
+    }
+    if pushing_index(state).is_none() && best is .Some(id) { return .Some(.Push(id)) }
+    if blame_run is .Some(id) { return .Some(.Blame(id)) }
+    let tested = 0u64
+    for run in state.runs {
+        let .Some(batch) = live(state, run) else {
+            if !evidence(state, run) { return .Some(.Cancel(run.id)) }
+            continue
+        }
+        let prefix = is_prefix(batch, waiting)
+        let doomed = if prefix { shortest is .Some(limit) && limit < batch.len() } else { failed(run) }
+        if doomed && state.pushing != .Some(run.id) { return .Some(.Cancel(run.id)) }
+        if prefix && !failed(run) && batch.len() < (shortest ?? (waiting.len() + 1)) {
+            tested = std.num.max(tested, batch.len())
+        }
+    }
+    let active = pending_count(config, state)
+    if active >= config.max_runs { return .None }
+    if !unordered {
+        if shortest is .Some(bound) {
+            if tested + 1 < bound {
+                let free = config.max_runs - active
+                let gap = bound - tested
+                let count = if free >= gap { 1u64 } else { 1 + (gap - 1) / (free + 1) }
+                return .Some(.Start(tested + count))
+            }
+        } else if tested < waiting.len() {
+            return .Some(.Start(tested + std.num.min(std.num.max(config.max_batch, 1), waiting.len() - tested)))
+        }
+    }
+    for part in waiting { if !known(state, [part]) { return .Some(.Probe(part.id)) } }
+    .None
+}
+
+pub fn settle(config: Config, mut state: State, fuel: u64) {
+    for _ in 0..fuel {
+        let .Some(event) = plan(config, state) else { return }
+        step(config, mut state, event)
+    }
+}
+
+@derive(Copy)
+pub struct AppendFailed {}
+
+// Commit the decision before changing state. A failed append can be retried
+// without losing the pending action or generating a new run ID.
+pub service Journal {
+    fn append(event: Event) fails { AppendFailed }
+}
+
+pub fn advance(config: Config, mut state: State) -> bool needs { Journal } fails { AppendFailed } {
+    let .Some(event) = plan(config, state) else { return false }
+    Journal.append(event)?
+    step(config, mut state, event)
+    true
+}

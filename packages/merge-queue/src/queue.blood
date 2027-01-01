@@ -1,0 +1,272 @@
+namespace merge_queue
+
+@derive(Copy, Eq, std.Json)
+pub struct Part { pub id: u64, pub rev: u64 = 0 }
+
+@derive(Copy, Eq, std.Json)
+pub struct Check { pub check: u64, pub passed: bool }
+
+@derive(Copy, Eq, std.Json)
+pub struct Sample { pub check: u64, pub duration: u64 }
+
+@derive(Eq, std.Json)
+pub enum Status {
+    Queued, Fixing { run: u64 }, Merged, Withdrawn,
+    Unmergeable { exhausted: bool, detail: str, failures: Vec<u64> },
+}
+
+@derive(Eq, std.Json)
+pub struct Change {
+    pub part: Part,
+    pub priority: i64,
+    pub seq: u64,
+    pub attempts: u64 = 0,
+    pub status: Status = .Queued,
+}
+
+@derive(Eq, std.Json)
+pub struct Run {
+    pub id: u64,
+    pub base: Vec<Part>,
+    pub batch: Vec<Part>,
+    pub results: Vec<Check> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct Landing { pub run: Run, pub foreign: bool }
+
+@derive(std.Json)
+pub struct Config {
+    pub required: Vec<u64>,
+    pub max_attempts: u64,
+    pub max_batch: u64,
+    pub max_runs: u64,
+    pub window: u64,
+    pub default_duration: u64,
+}
+
+@derive(Eq, std.Json)
+pub struct State {
+    pub main: Vec<Part> = [],
+    pub changes: Vec<Change> = [],
+    pub runs: Vec<Run> = [],
+    pub next_run: u64 = 0,
+    pub next_seq: u64 = 0,
+    pub landed: Vec<Landing> = [],
+    pub history: Vec<Sample> = [],
+    pub pushing: Option<u64> = .None,
+}
+
+@derive(Eq, std.Json)
+pub enum Event {
+    Enqueue { id: u64, priority: i64 }, Withdraw { id: u64 },
+    Result { run: u64, check: u64, passed: bool, duration: u64 },
+    Fixed { id: u64, attempt: u64 }, GaveUp { id: u64, attempt: u64, detail: str },
+    Foreign { id: u64 }, Start { count: u64 }, Push { run: u64 }, Probe { id: u64 },
+    Land { run: u64 }, Blame { run: u64 }, Cancel { run: u64 },
+}
+
+pub fn answered(run: Run, check: u64) -> bool {
+    for item in run.results { if item.check == check { return true } }
+    false
+}
+
+pub fn failed(run: Run) -> bool {
+    for item in run.results { if !item.passed { return true } }
+    false
+}
+
+pub fn complete(config: Config, run: Run) -> bool {
+    for check in config.required { if !answered(run, check) { return false } }
+    true
+}
+
+pub fn green(config: Config, run: Run) -> bool {
+    !config.required.is_empty() && !failed(run) && complete(config, run)
+}
+
+pub fn pending(config: Config, run: Run) -> bool { !failed(run) && !complete(config, run) }
+
+pub fn pending_count(config: Config, state: State) -> u64 {
+    let n = 0u64
+    for run in state.runs { if pending(config, run) { n += 1 } }
+    n
+}
+
+priv fn by_id(state: State, id: u64) -> Option<u64> {
+    for i in 0..state.changes.len() { if state.changes[i].part.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn run_index(state: State, id: u64) -> Option<u64> {
+    for i in 0..state.runs.len() { if state.runs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn ready(state: State) -> Vec<Part> {
+    let order: Vec<u64> = []
+    for i in 0..state.changes.len() { if state.changes[i].status is .Queued { order.push(i) } }
+    order.sort_by { a, b =>
+        let left = state.changes[a]
+        let right = state.changes[b]
+        if left.priority == right.priority { left.seq.cmp(right.seq) } else { right.priority.cmp(left.priority) }
+    }
+    let parts: Vec<Part> = []
+    for i in order { parts.push(state.changes[i].part) }
+    move parts
+}
+
+pub fn tree(run: Run) -> Vec<Part> {
+    let parts = run.base.clone()
+    for part in run.batch { parts.push(part) }
+    move parts
+}
+
+// A prior prefix may already have landed. Reuse evidence only for an exact
+// extension of main whose entire remaining suffix is still queued at that rev.
+pub fn live(state: State, run: Run) -> Option<Vec<Part>> {
+    let parts = tree(run)
+    let start = state.main.len()
+    if parts.len() <= start { return .None }
+    for i in 0..start { if parts[i] != state.main[i] { return .None } }
+    for i in start..parts.len() {
+        let .Some(j) = by_id(state, parts[i].id) else { return .None }
+        if state.changes[j].part != parts[i] || !(state.changes[j].status is .Queued) { return .None }
+    }
+    .Some(parts.slice(start, parts.len()))
+}
+
+priv fn pushing_index(state: State) -> Option<u64> {
+    let .Some(run) = state.pushing else { return .None }
+    let .Some(i) = run_index(state, run) else { return .None }
+    if live(state, state.runs[i]).is_some() { .Some(i) } else { .None }
+}
+
+priv fn failures(state: State, id: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    if run_index(state, id) is .Some(i) {
+        for item in state.runs[i].results { if !item.passed { result.push(item.check) } }
+    }
+    move result
+}
+
+priv fn known(state: State, batch: Vec<Part>) -> bool {
+    let candidate = state.main.clone()
+    for part in batch { candidate.push(part) }
+    for existing in state.runs { if tree(existing) == candidate { return true } }
+    false
+}
+
+priv fn start(config: Config, mut state: State, move batch: Vec<Part>) {
+    if batch.is_empty() || pending_count(config, state) >= config.max_runs || known(state, batch) { return }
+    state.runs.push(Run { id: state.next_run, base: state.main.clone(), batch: move batch })
+    state.next_run += 1
+}
+
+priv fn introduce(mut state: State, id: u64, priority: i64, foreign: bool) {
+    if by_id(state, id).is_some() { return }
+    let part = Part { id }
+    state.changes.push(Change { part, priority, seq: state.next_seq, status: if foreign { .Merged } else { .Queued } })
+    state.next_seq += 1
+    if foreign {
+        state.landed.push(Landing { run: Run { id: 0, base: state.main.clone(), batch: [part] }, foreign: true })
+        state.main.push(part)
+    }
+}
+
+priv fn record(config: Config, mut state: State, run: u64, check: u64, passed: bool, duration: u64) {
+    let .Some(i) = run_index(state, run) else { return }
+    if !config.required.contains(check) || answered(state.runs[i], check) { return }
+    state.runs[i].results.push(Check { check, passed })
+    let retained: Vec<Sample> = []
+    let count = 0u64
+    for sample in state.history { if sample.check == check { count += 1 } }
+    for sample in state.history {
+        if sample.check == check && count >= config.window { count -= 1 } else { retained.push(sample) }
+    }
+    if config.window > 0 { retained.push(Sample { check, duration }) }
+    state.history = move retained
+}
+
+priv fn remove_run(mut state: State, id: u64) {
+    let next: Vec<Run> = []
+    for run in state.runs { if run.id != id { next.push(run.clone()) } }
+    state.runs = move next
+}
+
+priv fn land(config: Config, mut state: State, run: u64) {
+    if state.pushing != .Some(run) { return }
+    let .Some(i) = run_index(state, run) else { return }
+    if !green(config, state.runs[i]) { return }
+    let .Some(batch) = live(state, state.runs[i]) else { return }
+    for change in mut state.changes {
+        if batch.contains(change.part) { change.status = .Merged }
+    }
+    state.landed.push(Landing { run: Run { id: run, base: state.main.clone(), batch: move batch,
+        results: state.runs[i].results.clone() }, foreign: false })
+    state.main = tree(state.runs[i])
+    state.pushing = .None
+    remove_run(mut state, run)
+}
+
+priv fn blame(config: Config, mut state: State, run: u64) {
+    let .Some(i) = run_index(state, run) else { return }
+    let .Some(batch) = live(state, state.runs[i]) else { return }
+    if batch.len() != 1 || !failed(state.runs[i]) { return }
+    let .Some(j) = by_id(state, batch[0].id) else { return }
+    if state.changes[j].attempts < config.max_attempts {
+        state.changes[j].attempts += 1
+        state.changes[j].status = .Fixing(run)
+    } else {
+        state.changes[j].status = .Unmergeable { exhausted: true, detail: "still failing after every allowed fix attempt",
+            failures: failures(state, run) }
+    }
+}
+
+pub fn step(config: Config, mut state: State, event: Event) {
+    match event {
+        .Enqueue { id, priority } => introduce(mut state, id, priority, false),
+        .Foreign(id) => introduce(mut state, id, 0, true),
+        .Withdraw(id) => {
+            let .Some(i) = by_id(state, id) else { return }
+            if pushing_index(state) is .Some(j) && state.runs[j].batch.contains(state.changes[i].part) { return }
+            if state.changes[i].status is .Queued | .Fixing { .. } { state.changes[i].status = .Withdrawn }
+        },
+        .Start(count) => {
+            let waiting = ready(state)
+            if count <= waiting.len() { start(config, mut state, waiting.slice(0, count)) }
+        },
+        .Probe(id) => {
+            if by_id(state, id) is .Some(i) && state.changes[i].status is .Queued {
+                let part = state.changes[i].part
+                start(config, mut state, [part])
+            }
+        },
+        .Result { run, check, passed, duration } => record(config, mut state, run, check, passed, duration),
+        .Push(run) => {
+            if pushing_index(state).is_some() { return }
+            if run_index(state, run) is .Some(i) && green(config, state.runs[i]) && live(state, state.runs[i]).is_some() {
+                state.pushing = .Some(run)
+            }
+        },
+        .Land(run) => land(config, mut state, run),
+        .Cancel(run) => remove_run(mut state, run),
+        .Blame(run) => blame(config, mut state, run),
+        .Fixed { id, attempt } => {
+            let .Some(i) = by_id(state, id) else { return }
+            if state.changes[i].status is .Fixing { .. } && state.changes[i].attempts == attempt {
+                state.changes[i].part.rev += 1
+                state.changes[i].seq = state.next_seq
+                state.next_seq += 1
+                state.changes[i].status = .Queued
+            }
+        },
+        .GaveUp { id, attempt, detail } => {
+            let .Some(i) = by_id(state, id) else { return }
+            if !detail.is_empty() && state.changes[i].status is .Fixing(run) && state.changes[i].attempts == attempt {
+                let checks = failures(state, run)
+                state.changes[i].status = .Unmergeable { exhausted: false, detail: detail.clone(), failures: move checks }
+            }
+        },
+    }
+}

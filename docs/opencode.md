@@ -1,0 +1,52 @@
+# OpenCode CI in Blood
+
+The reference is the [Smithers file command at 6f2a69c](https://github.com/smithersai/smithers/blob/6f2a69ca1f9d6b22fee783c7ac08813bc5257c51/packages/ci/src/predictive/FileTestCommand.ts), with the OpenCode wrapper, trained model and decision threshold from the December 31 replay. The local model contains 262 training changes and 6,667 observations. The ranking score is time-dependent and is not a calibrated promise about a new pull request.
+
+## Minimal API used by the experiment
+
+| TypeScript call or effect | Blood implementation | Contract used here |
+| --- | --- | --- |
+| `parsePredictArgs` | [ci.parse_predict_args](../packages/ci/src/options.blood) | `opencode` or `predict bun`, base, package directories, score cutoff, run, audit, model and JSON |
+| `defaultPredictiveConfig`, `PredictiveConfig`, `Schema.decodeUnknownSync`, `killSwitchActive` | [Blood workspace](../packages/ci/src/WORKSPACE.config.blood) and [packages](../packages/ci/src/PACKAGE.config.blood) | Typed, compiled defaults, mandatory rules and environment switches |
+| `split(env).short`, `fileTestHost.read/execute` | [platform-bun](../packages/platform-bun/src/host.blood), [checkout](../packages/ci/src/checkout.blood) | Filter process environment, capture Git, invoke Bun with explicit argv and cwd |
+| `fileTestCommand`, `checkout`, `scripts` | [ci.file_test_command](../packages/ci/src/main.blood), [scripts](../packages/ci/src/scripts.blood) | Resolve both OIDs, include unstaged and untracked changes, restrict to supported package scripts |
+| `bunGraph`, `affected`, import fingerprint/cache | [ci.graph.discover_cached](../packages/ci/src/graph.blood) | Cache literal import syntax by content and resolve edges anew. Breadth-first reverse distance, with edited = 0 and unreachable = −1 |
+| `fileChange`, `selectFileTests`, `isMandatoryTarget`, `matchesPattern` | [ci.select_file_tests](../packages/ci/src/selection.blood), [targets](../packages/targets/src/analysis.blood) | One decision per eligible file. Precedence is edited, mandatory, threshold, predicted skip |
+| `sealVerifiedModel`, `HistoryIndex.fromSummary/extract`, `structuralPrior`, `predictVector`, `sigmoid` | [model and inference](../packages/ci/src/scoring.blood), [history](../packages/ci/src/scoring_history.blood) | Verify the pinned file digest, decode model v2, extract 51 features and blend boosted trees with structural odds. No runtime training |
+| `runBatches`, `Promise.allSettled` | [flows.run](../packages/flows/src/bun.blood) and [flows.execute](../packages/flows/src/flows.blood) | At most three concurrent packages, serial argument batches per package, independent audit, JSON stdout and test logs on stderr |
+| `S.Workspace`, `S.Cache`, `S.Runtime.Bun`, `S.PackageManager.BunPackages`, `S.Npm.NodeModules`, `S.Host`, `S.Sandboxes`, `S.Sandbox.None` | Separate deterministic build experiment | Identify the workspace, host tooling, dependency inputs, local cache, execution isolation and runtime |
+| `S.Package`, `S.Bun.Test`, `S.file` | Separate deterministic build experiment | Eight explicit source and test file pairs, `--only-failures` and a distinct result key for each pair |
+
+The original portable wrapper never imported `@smthrs/flows` directly. The Blood runner uses the [flows](../packages/flows) package for the two execution phases. Jest, offline model training, web artifact restoration and the historical job simulator are separate from this Bun command.
+
+## Reproduce the five files
+
+Follow the [build instructions](../README.md#try-the-opencode-selector) and keep the selector outside the test repository. A trusted maintainer can replay the merge in a disposable environment with no production credentials.
+
+```sh
+git clone --filter=blob:none --no-checkout https://github.com/anomalyco/opencode.git oc-replay
+cd oc-replay
+git fetch --depth=2 origin 025b02e3367c01a4de32f6bcf8242af75e1123e2
+git checkout --detach FETCH_HEAD
+git rev-parse HEAD^1
+bun install --frozen-lockfile --ignore-scripts --filter '@opencode/core'
+"$BLOODY_CI" opencode --base HEAD^1 --run > ../opencode-report.json
+```
+
+The first parent is `89dabb2182e3c1d0c6db460d43a7e27b9a978121`. The local comparison used the merge's tracked sources, package manifests, Bun and TypeScript configs, and the core workspace dependencies. Compare the actual list before assuming the selection remains identical over time.
+
+| Selected path under packages/core/test | Import distance | Reason |
+| --- | ---: | --- |
+| plugin/provider-azure.test.ts | 2 | flagged |
+| plugin/warming.test.ts | 0 | edited |
+| session-project-fallback.test.ts | 4 | flagged |
+| tool-shell.test.ts | 3 | flagged |
+| tool-subagent.test.ts | 3 | flagged |
+
+## Configure and recover
+
+Edit the trusted Blood sources linked above and rebuild the binary. The `.config.blood` suffix distinguishes these files from Blood's own package and workspace manifests on case-insensitive disks. A checkout's package scripts supply the test flags. Explicit `--targets` takes the directories left after Turbo filtering. Omit the step when Turbo has no remaining packages.
+
+The historical default cutoff is 0.009109759700355323. In the original replay it missed five of nine failing file observations. Use `--threshold 0.0052743961074482185` for a less aggressive plan or `SMITHERS_PREDICTIVE_CI=off` for every eligible file. Neither mode covers unsupported packages or non-Bun checks. A selected run with no matching files launches no Bun process. A requested package with no supported script or no tests is an error.
+
+Place the matching model next to the executable, or pass `--model PATH` for another copy of the same verified bytes. Keep both together when upgrading. The derived syntax index at `$(git rev-parse --absolute-git-dir)/smithers-ci/predictive/bun-imports-blood-v1.json` can be removed to force a cold parse. It contains import names. Never restore that cache from a different trust boundary. If the previous selector stored a custom policy in that directory, migrate its mandatory patterns and disable switch into the trusted Blood workspace and archive the old policy before running.

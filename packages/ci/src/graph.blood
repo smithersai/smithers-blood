@@ -1,0 +1,144 @@
+namespace ci.graph;
+
+/// Distance is the shortest number of runtime import edges to a changed file.
+/// An edited test is zero. An unreachable test is -1.
+@derive(std.Json, Eq)
+pub struct Test { pub path: str, pub project: str, pub distance: i64 }
+
+pub struct Analysis { pub tests: Vec<Test>, pub hits: u64, pub misses: u64 }
+
+priv fn code_file(path: str) -> bool {
+    let dot = std.text.rfind(path, ".") ?? 0
+    if dot == 0 { return false }
+    match std.text.ascii_lower_str(path[dot + 1..].clone()) {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vibe" | "vibex" => true,
+        _ => false,
+    }
+}
+
+priv fn test_file(path: str) -> bool {
+    let dot = std.text.rfind(path, ".") ?? 0
+    if dot < 5 { return false }
+    match path[dot + 1..] {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {},
+        _ => return false,
+    }
+    let stem = path[..dot]
+    (stem.ends_with(".test") || stem.ends_with("_test") || stem.ends_with(".spec") || stem.ends_with("_spec")) &&
+        !path.starts_with("node_modules/") && !path.contains("/node_modules/")
+}
+
+priv fn project_of(files: Map<str, str>, path: str) -> str {
+    let .Some(id) = nearest(files, path, "package.json") else { return "." }
+    directory(files.keys_view()[id])
+}
+
+// Entry indices in the immutable snapshot serve as dense file IDs. The growing
+// queue visits each reachable module once, even through cycles and re-exports.
+priv struct Walk {
+    queue: Vec<u64> = [],
+    seen: Vec<bool>,
+    reverse: Vec<Vec<u64>>,
+}
+
+priv fn link(mut walk: Walk, files: Map<str, str>, parent: u64, target: Option<u64>) {
+    let .Some(id) = target else { return }
+    walk.reverse[id].push(parent)
+    if !walk.seen[id] && code_file(files.keys_view()[id]) {
+        walk.seen[id] = true
+        walk.queue.push(id)
+    }
+}
+
+priv fn distances(files: Map<str, str>, changed: Vec<str>, reverse: Vec<Vec<u64>>) -> Vec<i64> {
+    let depths = Vec.filled<i64>(files.len(), -1)
+    let queue: Vec<u64> = []
+    for path in changed {
+        let .Some(id) = files.index_of_str_opt(path) else { continue }
+        if depths[id] >= 0 { continue }
+        depths[id] = 0
+        queue.push(id)
+    }
+    let i = 0u64
+    while i < queue.len() {
+        let id = queue[i]
+        let next = depths[id] + 1
+        for parent in reverse[id] {
+            if depths[parent] >= 0 { continue }
+            depths[parent] = next
+            queue.push(parent)
+        }
+        i += 1
+    }
+    move depths
+}
+
+/// Build an advisory graph from a snapshot. Source and setup files are data.
+priv fn discover(files: Map<str, str>, changed: Vec<str>) -> Vec<Test> {
+    let cache = Map.new<str, Vec<str>>()
+    let result = analyze(files, changed, mut cache, false)
+    move result.tests
+}
+
+/// Cache only syntax by content. Resolve all imports against this revision,
+/// then drop entries no longer reachable from any test.
+pub fn discover_cached(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec<str>>) -> Analysis {
+    analyze(files, changed, mut cache, true)
+}
+
+priv fn analyze(files: Map<str, str>, changed: Vec<str>, mut cache: Map<str, Vec<str>>, reuse: bool) -> Analysis {
+    let resolver = configure(files)
+    let paths = files.keys_view()
+    let sources = files.values_view()
+    let walk = Walk { seen: Vec.filled(files.len(), false), reverse: Vec.filled<Vec<u64>>(files.len(), []) }
+    for id in 0..paths.len() {
+        if test_file(paths[id]) {
+            walk.queue.push(id)
+            walk.seen[id] = true
+        }
+    }
+    let count = walk.queue.len()
+    for i in 0..count {
+        let id = walk.queue[i]
+        let .Some(setup) = nearest(files, paths[id], "bunfig.toml") else { continue }
+        link(mut walk, files, id, .Some(setup))
+        if resolver.setup.get_view(setup) is .Some(preload) {
+            for target in preload { link(mut walk, files, id, resolve(files, resolver, paths[setup], target)) }
+        }
+    }
+    let active = Map.new<str, Vec<str>>()
+    let misses = 0u64
+    let i = 0u64
+    while i < walk.queue.len() {
+        let id = walk.queue[i]
+        let syntax = if reuse {
+            let digest = std.enc.hex_32(std.crypto.sha256(sources[id]))
+            if active.get_cloned_str(digest) is .Some(existing) { existing }
+            else {
+                let parsed = if cache.remove(digest) is .Some(hit) { hit }
+                    else { misses += 1; imports(sources[id]) }
+                active.insert(move digest, parsed.clone())
+                move parsed
+            }
+        } else {
+            misses += 1
+            imports(sources[id])
+        }
+        for specifier in syntax {
+            link(mut walk, files, id, resolve(files, resolver, paths[id], specifier))
+        }
+        i += 1
+    }
+    cache = move active
+    let depth = distances(files, changed, walk.reverse)
+    let tests: Vec<Test> = []
+    for j in 0..count {
+        let id = walk.queue[j]
+        tests.push(Test { path: paths[id].clone(), project: project_of(files, paths[id]), distance: depth[id] })
+    }
+    tests.sort_by { a, b =>
+        if std.text.is_ascii(a.path) || std.text.is_ascii(b.path) { std.text.cmp(a.path, b.path) }
+        else { std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a.path), std.utf16.utf8_to_utf16(b.path)) }
+    }
+    Analysis { tests: move tests, hits: i - misses, misses }
+}

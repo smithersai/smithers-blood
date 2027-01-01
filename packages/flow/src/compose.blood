@@ -1,0 +1,165 @@
+namespace smithers.flow;
+
+priv fn scoped_id(id: str, terminal: str, value: str) -> str {
+    if value == terminal { id.clone() } else { "$id/$value" }
+}
+
+/// Inline the callee with a distinct scope per call. A call's planned result
+/// names its last node. Explicit child() creates a separate durable run.
+pub fn Flow.call(flow: Flow, id: str, payload: Input) -> Node {
+    let terminal = flow.steps[flow.steps.len() - 1].node.id
+    let steps = flow.steps.clone()
+    for step in mut steps {
+        step.node.id = scoped_id(id, terminal, step.node.id)
+        for dep in mut step.node.depends_on { dep = scoped_id(id, terminal, dep) }
+        if step.condition.clone() is .Some(guard) {
+            let next = guard.clone()
+            next.step = scoped_id(id, terminal, guard.step)
+            step.condition = .Some(move next)
+        }
+        if step.action == "system/input" {
+            let next = step_for(step.node.id, "system/succeed", payload)
+            for dep in next.node.depends_on { add_dependency(mut step.node.depends_on, dep) }
+            step.input = next.input.clone()
+            step.input_from = next.input_from.clone()
+            step.input_bindings = next.input_bindings.clone()
+            step.action = "system/succeed"
+        } else {
+            if step.input_from.clone() is .Some(reference) {
+                step.input_from = .Some(smithers.workflow.InputReference {
+                    from: scoped_id(id, terminal, reference.from), path: reference.path.clone(),
+                })
+            }
+            for binding in mut step.input_bindings { binding.from = scoped_id(id, terminal, binding.from) }
+        }
+    }
+    Node { steps: move steps, actions: flow.actions.clone() }
+}
+
+pub fn Node.sleep(id: str, millis: u64) -> Node {
+    system_node(id, "system/sleep", Input { json: "{\"millis\":$millis}" })
+}
+
+pub fn Node.wait_for(id: str, name: str) -> Node {
+    let encoded = std.json.encode(name)
+    system_node(id, "system/wait-for", Input { json: "{\"name\":$encoded}" })
+}
+
+pub fn Node.human_task(id: str, request: Input) -> Node {
+    system_node(id, "system/human-task", request)
+}
+
+@derive(std.Json)
+priv struct Child {
+    pub definition: smithers.workflow.Definition,
+    @std.Json(raw: true) pub payload: str,
+}
+
+pub fn Flow.child(flow: Flow, id: str, payload: Input) -> Node fails { smithers.workflow.WorkflowError } {
+    if payload.source.is_some() && !payload.bindings.is_empty() { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let input = Input.literal(Child { definition: flow.definition(), payload: payload.json.clone() })
+    if payload.source is .Some(source) {
+        input.bind(["payload"], Planned { from: source.from.clone(), path: source.path.clone() })
+    }
+    for binding in payload.bindings {
+        if binding.at.is_empty() { fail smithers.workflow.WorkflowError.InvalidDefinition }
+        let at: Vec<str> = ["payload"]
+        for key in binding.at { at.push(key.clone()) }
+        input.bind(at, Planned { from: binding.from.clone(), path: binding.path.clone() })
+    }
+    Node { steps: [step_for(id, "system/child", input)], actions: flow.actions.clone() }
+}
+
+@derive(std.Json)
+priv struct Catch {
+    pub protected: Child,
+    pub recovery: smithers.workflow.Definition,
+    @std.Json(omit_empty) pub tag: Option<str>,
+}
+
+pub fn Flow.catch_failure(flow: Flow, id: str, payload: str, recovery: Flow, tag: Option<str>) -> Node
+    fails { smithers.workflow.WorkflowError } {
+    let child = Child { definition: flow.definition(), payload: Input.json(payload)?.json.clone() }
+    let input = Input.literal(Catch { protected: move child, recovery: recovery.definition(), tag: tag.clone() })
+    let actions = flow.actions.clone()
+    for action in recovery.actions { actions.push(action.clone()) }
+    Node { steps: [step_for(id, "system/catch", input)], actions: move actions }
+}
+
+pub struct Member {
+    pub name: str,
+    pub flow: Flow,
+    pub payload: str = "null",
+}
+
+@derive(std.Json)
+priv struct NamedChild { pub name: str, pub child: Child }
+
+@derive(std.Json)
+priv struct Race { pub mode: str, pub count: u64, pub members: Vec<NamedChild> }
+
+priv fn race_node(id: str, mode: str, count: u64, members: Vec<Member>) -> Node fails { smithers.workflow.WorkflowError } {
+    let actions: Vec<Action> = []
+    let group: Vec<NamedChild> = []
+    for member in members {
+        let payload = Input.json(member.payload)?
+        group.push(NamedChild { name: member.name.clone(), child: Child {
+            definition: member.flow.definition(), payload: payload.json.clone(),
+        } })
+        for action in member.flow.actions { actions.push(action.clone()) }
+    }
+    let input = Input.literal(Race { mode: mode.clone(), count, members: move group })
+    Node { steps: [step_for(id, "system/race", input)], actions: move actions }
+}
+
+pub fn Node.race(id: str, members: Vec<Member>) -> Node fails { smithers.workflow.WorkflowError } {
+    race_node(id, "race", 1, members)?
+}
+
+pub fn Node.any(id: str, members: Vec<Member>) -> Node fails { smithers.workflow.WorkflowError } {
+    race_node(id, "any", 1, members)?
+}
+
+pub fn Node.quorum(id: str, count: u64, members: Vec<Member>) -> Node fails { smithers.workflow.WorkflowError } {
+    race_node(id, "quorum", count, members)?
+}
+
+/// Sequence independent subgraphs while preserving the second result.
+pub fn Node.and_then(first: Node, second: Node) -> Node {
+    let output = first.clone()
+    let next = second.clone()
+    next.after(first.planned())
+    for step in next.steps { output.steps.push(step.clone()) }
+    for action in next.actions { output.actions.push(action.clone()) }
+    move output
+}
+
+/// The continuation runs once while building the graph. At that point its
+/// only input is a symbolic reference to the predecessor's result.
+pub fn Node.bind_planned(first: Node, then: |Planned| -> Node from {} fails E) -> Node fails E {
+    first.and_then(then(first.planned())?)
+}
+
+/// The chosen arm is visible to the join through Call.dependencies.
+pub fn Node.branch(subject: Node, expected: Input, yes: Node, no: Node, join: Node) -> Node
+    fails { smithers.workflow.WorkflowError } {
+    if expected.source.is_some() || !expected.bindings.is_empty() || join.steps.len() != 1 {
+        fail smithers.workflow.WorkflowError.InvalidDefinition
+    }
+    let value = try { smithers.canonical.parse(expected.json)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let left = yes.clone()
+    let right = no.clone()
+    left.when(subject.planned(), value, false)?
+    right.when(subject.planned(), value, true)?
+    let merge = join.clone()
+    merge.after(left.planned())
+    merge.after(right.planned())
+    merge.steps[0].allow_skipped_dependencies = .Some(true)
+    let result = subject.clone()
+    let children: Vec<Node> = [move left, move right, move merge]
+    for part in children {
+        for step in part.steps { result.steps.push(step.clone()) }
+        for action in part.actions { result.actions.push(action.clone()) }
+    }
+    move result
+}

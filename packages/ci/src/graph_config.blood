@@ -1,0 +1,155 @@
+namespace ci.graph;
+
+priv struct Rule { pattern: str, paths: Vec<str> }
+priv struct Aliases { file: str, base: Option<str> = .None, rules: Vec<Rule> = [] }
+priv struct Resolver {
+    setup: Map<u64, Vec<str>> = Map.new(),
+    configs: Map<u64, Aliases> = Map.new(),
+    packages: Map<str, Aliases> = Map.new(),
+}
+
+// Remove comments and trailing commas only outside quoted strings, retaining
+// escapes and literal URL/path text. Invalid input contributes no aliases.
+priv fn config_json(text: str) -> std.json.Value {
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    let quoted = false
+    let comma = false
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if quoted {
+            clean.push_byte(c)
+            if c == '\\' && i < text.len() { clean.push_byte(text.byte(i)); i += 1 }
+            else if c == '"' { quoted = false }
+            continue
+        }
+        if c == '/' && i < text.len() {
+            if text.byte(i) == '/' {
+                i = std.text.find_byte_in(text, i, text.len(), '\n')
+                continue
+            }
+            if text.byte(i) == '*' {
+                let .Some(end) = std.text.find_sub_in(text, i + 1, text.len(), "*/") else { return .Null }
+                i = end + 2
+                continue
+            }
+        }
+        if std.text.is_ascii_space(c) { continue }
+        if comma && c != '}' && c != ']' { clean.push_byte(',') }
+        comma = c == ','
+        if !comma { clean.push_byte(c) }
+        quoted = c == '"'
+    }
+    std.json.Value.parse_bytes(clean.view_of()) ?? std.json.Value.Null
+}
+
+priv fn targets(value: std.json.Value) -> Vec<str> {
+    let paths: Vec<str> = []
+    match value {
+        .Str(path) => paths.push(path.clone()),
+        .List(items) => {
+            for item in std.buf.view_of(items) {
+                if item is .Str(path) { paths.push(path.clone()) }
+            }
+        },
+        .Object { .. } => {
+            for key in ["bun", "import", "node", "default", "require"] {
+                if value.get_view(key) is .Some(entry) && !entry.is_null() { return targets(entry) }
+            }
+        },
+        _ => {},
+    }
+    move paths
+}
+
+priv fn rules(value: std.json.Value) -> Vec<Rule> {
+    let result: Vec<Rule> = []
+    if value is .Object { keys, values } {
+        let names = std.buf.view_of(keys)
+        let entries = std.buf.view_of(values)
+        for i in 0..names.len() {
+            result.push(Rule { pattern: names[i].clone(), paths: targets(entries[i]) })
+        }
+    }
+    move result
+}
+
+priv fn exports(data: std.json.Value) -> Vec<Rule> {
+    if data.get_view("exports") is .Some(entries) {
+        let mapping = rules(entries)
+        for entry in mapping {
+            if entry.pattern.starts_with(".") { return move mapping }
+        }
+    }
+    let root: Vec<str> = ["src/index", "index"]
+    for key in ["exports", "module", "main"] {
+        if data.get_view(key) is .Some(entry) && !entry.is_null() { root = targets(entry); break }
+    }
+    [Rule { pattern: ".", paths: move root }, Rule { pattern: "./*", paths: ["src/*", "*"] }]
+}
+
+// Read literal strings from a top-level preload or [test] preload declaration.
+// Only the nearest bunfig applies, including an empty one.
+priv fn preloads(text: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let active = true
+    let array = false
+    for line in std.text.split_views(text, "\n") {
+        let part = line.trim_start()
+        let i = 0u64
+        if !array {
+            if part.starts_with("[") {
+                active = part.starts_with("[test]")
+                continue
+            }
+            if !active || !part.starts_with("preload") { continue }
+            i = part.skip_bytes(7) { c => std.text.is_ascii_space(c) }
+            if i == part.len() || part.byte(i) != '=' { continue }
+            i = part.skip_bytes(i + 1) { c => std.text.is_ascii_space(c) }
+            if i < part.len() && part.byte(i) == '[' { array = true; i += 1 }
+        }
+        while i < part.len() {
+            let c = part.byte(i)
+            i += 1
+            if c == '#' { break }
+            if c == ']' { array = false; break }
+            if c == '"' || c == '\'' {
+                let end = std.text.find_byte_in(part, i, part.len(), c)
+                if end == part.len() { break }
+                if end > i { result.push(part[i..end].clone()) }
+                i = end + 1
+                if !array { break }
+            } else if !array { break }
+        }
+    }
+    move result
+}
+
+priv fn configure(files: Map<str, str>) -> Resolver {
+    let index = Resolver {}
+    let paths = files.keys_view()
+    let texts = files.values_view()
+    for id in 0..paths.len() {
+        let path = paths[id]
+        if path == "bunfig.toml" || path.ends_with("/bunfig.toml") {
+            index.setup.insert(id, preloads(texts[id]))
+        } else if path == "tsconfig.json" || path.ends_with("/tsconfig.json") {
+            let data = config_json(texts[id])
+            let opts = data.get("compilerOptions") ?? std.json.Value.Null
+            let base = (opts.get("baseUrl") ?? std.json.Value.Null).as_str()
+            let mapping = rules(opts.get("paths") ?? std.json.Value.Null)
+            index.configs.insert(id, Aliases { file: path.clone(), base: move base, rules: move mapping })
+        } else if path == "package.json" || path.ends_with("/package.json") {
+            let data = config_json(texts[id])
+            let mapping = rules(data.get("imports") ?? std.json.Value.Null)
+            index.configs.insert(id, Aliases { file: path.clone(), rules: move mapping })
+            let .Some(name) = (data.get("name") ?? std.json.Value.Null).as_str() else { continue }
+            let full = "/$path"
+            if full.contains("/node_modules/") || full.contains("/fixtures/") ||
+                full.contains("/__fixtures__/") || full.contains("/test/") { continue }
+            index.packages.insert(move name, Aliases { file: path.clone(), rules: exports(data) })
+        }
+    }
+    move index
+}

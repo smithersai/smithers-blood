@@ -23,7 +23,7 @@ if (platform.system(), platform.machine()) != (system, arch):
     raise SystemExit(
         f"Expected {system} {arch}, got {platform.system()} {platform.machine()}"
     )
-check_tool("blood", "blood 0.0.19")
+check_tool("blood", "blood 0.0.30")
 check_tool(jj, "jj 0.39.0")
 
 # The CLI refuses a symlink in any ancestor of the state database.

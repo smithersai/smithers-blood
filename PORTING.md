@@ -1,7 +1,23 @@
-# Smithers Blood parity (DEPRECATED · ARCHIVED)
+# Bloody Smithers package coverage
 
-> [!CAUTION]
-> **Deprecated and archived (2026-12-28).** All Anomaly Blood projects have been discontinued. This porting inventory is frozen as a historical record.
+The package split follows [Smithers bf3be09](https://github.com/smithersai/smithers/tree/bf3be09c2aae2c45024e80e3fd82e1cb2e6407b2/packages/smithers/flows). All 29 workflow package names have Blood manifests. The dependency graph and executable contracts expose partial native coverage. Do not infer production equivalence from package count.
+
+## Current additions
+
+| Package | Exercised here | Remaining boundary |
+| --- | --- | --- |
+| [flow](packages/flow), [patterns](packages/patterns) | Planned bindings, nested calls, branching, timers, approvals, race/quorum, bounded composition and replay | Complete TypeScript schema and authoring parity |
+| [flows](packages/flows) | Injected actions, bounded parallel batches and audit results | Full engine re-export and runtime parity |
+| [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Public store and journal services with shared SQLite implementation | Remote backends and distributed conformance |
+| [merge-queue](packages/merge-queue), [sync](packages/sync) | Queue reducer, replay, scheduling, interval validation, UTF-16 edits | Live JJ, RPC and hosted adapters |
+| [platform-bun](packages/platform-bun), [platform-node](packages/platform-node) | Host processes, file updates, timers, environment | Complete JavaScript host interoperation |
+| [platform-browser](packages/platform-browser), [platform-cloudflare](packages/platform-cloudflare), [sandbox](packages/sandbox) | In-memory storage and injected interpreter, worker and container contracts | Vendor integration and live deployment |
+| [secrets](packages/secrets), [observability](packages/observability) | Scoped bindings, whole-message masking and local telemetry | Streaming and external transport |
+| [smithers-ci](packages/ci), [targets](packages/targets) | [OpenCode selector](docs/opencode.md), cache triage and deterministic proof validation | End-to-end authenticated evidence, training, hosted execution and settlement |
+
+## Prior inventory
+
+The following inventory describes the baseline before the package split. Use the current additions above for changes to those entries.
 
 The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect `4.1.1`. This inventory follows its declared workspace package paths. Blood's [README](README.md#verify) identifies executable fixtures, replay seeds, and the limits of each verified model. A native slice can pass those checks while the rest of its package still needs a port. [Pinned Smithers workspace](https://github.com/smithersai/smithers/tree/22e35152356d4d1a9f46e8e93a26be620af7a1a6)
 

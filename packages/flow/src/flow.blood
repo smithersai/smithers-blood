@@ -1,0 +1,192 @@
+namespace smithers.flow;
+
+/// A declaration carries no callback. The host supplies its implementation
+/// through smithers.workflow.Actions when it executes the compiled plan.
+pub struct Action {
+    pub name: str,
+    pub declaration: smithers.workflow.ActionDeclaration,
+    pub retry_policy: Option<smithers.retry.RetryPolicy> = .None,
+}
+
+pub fn Action.make(name: str, implementation_version: str) -> Action {
+    Action { name: name.clone(), declaration: smithers.workflow.ActionDeclaration {
+        version: implementation_version.clone(), replayable: true,
+    } }
+}
+
+/// A planned value is a direct reference. Field access never reads a result
+/// at planning time and never invokes an action.
+pub struct Planned {
+    pub from: str,
+    pub path: Vec<str> = [],
+}
+
+pub fn Planned.get(value: Planned, key: str) -> Planned {
+    let copy = value.clone()
+    copy.path.push(key.clone())
+    move copy
+}
+
+pub struct Input {
+    priv json: str = "null",
+    priv source: Option<smithers.workflow.InputReference> = .None,
+    priv bindings: Vec<smithers.workflow.InputBinding> = [],
+}
+
+pub fn Input.literal<T: std.Json>(value: T) -> Input {
+    Input { json: std.json.encode(value) }
+}
+
+pub fn Input.json(encoded: str) -> Input fails { smithers.workflow.WorkflowError } {
+    let json = try { smithers.canonical.encode(smithers.canonical.parse(encoded)?)? } catch {
+        _ => fail smithers.workflow.WorkflowError.InvalidDefinition,
+    }
+    Input { json: move json }
+}
+
+pub fn Input.from(value: Planned) -> Input {
+    Input { source: .Some(smithers.workflow.InputReference { from: value.from.clone(), path: value.path.clone() }) }
+}
+
+/// The durable engine accepts only disjoint, existing null leaves as targets.
+pub fn Input.bind(mut input: Input, at: Vec<str>, value: Planned) {
+    input.bindings.push(smithers.workflow.InputBinding {
+        at: at.clone(), from: value.from.clone(), path: value.path.clone(),
+    })
+}
+
+pub struct Node {
+    priv steps: Vec<smithers.workflow.Step>,
+    priv actions: Vec<Action>,
+}
+
+priv fn add_dependency(mut deps: Vec<str>, id: str) {
+    if !deps.contains(id) { deps.push(id.clone()) }
+}
+
+priv fn step_for(id: str, action: str, input: Input) -> smithers.workflow.Step {
+    let deps: Vec<str> = []
+    if input.source is .Some(source) { add_dependency(mut deps, source.from) }
+    for binding in input.bindings { add_dependency(mut deps, binding.from) }
+    smithers.workflow.Step {
+        node: smithers.scheduling.PlanNode { id: id.clone(), kind: "step", priority: 0, depends_on: move deps },
+        action: action.clone(), input: input.json.clone(), input_from: input.source.clone(),
+        input_bindings: input.bindings.clone(),
+    }
+}
+
+pub fn Action.call(action: Action, id: str, input: Input) -> Node {
+    let step = step_for(id, action.name, input)
+    step.retry = action.retry_policy.clone()
+    if action.declaration.contract_digest is .Some(digest) {
+        step.imported_contract = .Some(smithers.workflow.ActionContract {
+            version: action.declaration.version.clone(), digest: digest.clone(),
+        })
+    }
+    Node { steps: [move step], actions: [action.clone()] }
+}
+
+priv fn system_node(id: str, name: str, input: Input) -> Node {
+    Node { steps: [step_for(id, name, input)], actions: [] }
+}
+
+pub fn Node.input(id: str) -> Node { system_node(id, "system/input", Input {}) }
+
+pub fn Node.succeed(id: str, input: Input) -> Node { system_node(id, "system/succeed", input) }
+
+pub fn Node.fail_with(id: str, error: Input) -> Node { system_node(id, "system/fail", error) }
+
+pub fn Node.planned(node: Node) -> Planned {
+    Planned { from: node.steps[node.steps.len() - 1].node.id.clone() }
+}
+
+/// Add an ordering edge to every constituent, including the roots of an
+/// inline flow. A previously bound value already implies this edge.
+pub fn Node.after(mut node: Node, predecessor: Planned) {
+    for step in mut node.steps { add_dependency(mut step.node.depends_on, predecessor.from) }
+}
+
+pub fn Node.priority(mut node: Node, priority: i64) {
+    for step in mut node.steps { step.node.priority = priority }
+}
+
+pub fn Node.when<T: std.Json>(mut node: Node, subject: Planned, expected: T, negate: bool)
+    fails { smithers.workflow.WorkflowError } {
+    if !subject.path.is_empty() { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    for step in node.steps {
+        if step.condition.is_some() { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    }
+    node.after(subject)
+    for step in mut node.steps {
+        step.condition = .Some(smithers.workflow.BranchGuard {
+            step: subject.from.clone(), expected: std.json.encode(expected), negate,
+        })
+    }
+}
+
+/// Join named results into an object. Its field order is independent of
+/// completion order and duplicate names fail validation.
+pub fn Node.all(id: str, members: Vec<Node>) -> Node fails { smithers.workflow.WorkflowError } {
+    let object = "{"
+    let steps: Vec<smithers.workflow.Step> = []
+    let actions: Vec<Action> = []
+    for member in members {
+        let key = std.json.encode(member.planned().from)
+        if object.len() != 1 { object.push(",") }
+        object.push("$key:null")
+        for step in member.steps { steps.push(step.clone()) }
+        for action in member.actions { actions.push(action.clone()) }
+    }
+    object.push("}")
+    let input = Input.json(object)?
+    for member in members {
+        let reference = member.planned()
+        input.bind([reference.from.clone()], reference)
+    }
+    steps.push(step_for(id, "system/succeed", input))
+    Node { steps: move steps, actions: move actions }
+}
+
+pub struct Flow {
+    priv name: str,
+    priv steps: Vec<smithers.workflow.Step>,
+    priv actions: Vec<Action>,
+    pub concurrency: u64 = 1,
+}
+
+/// The body is frozen as steps. Composition can no longer mutate a caller's
+/// vectors or change a previously authored flow.
+pub fn Flow.make(name: str, body: Vec<Node>) -> Flow fails { smithers.workflow.WorkflowError } {
+    if body.is_empty() { fail smithers.workflow.WorkflowError.InvalidDefinition }
+    let steps: Vec<smithers.workflow.Step> = []
+    let actions: Vec<Action> = []
+    for node in body {
+        if node.steps.len() > smithers.scheduling.maximum_plan_nodes - steps.len() {
+            fail smithers.workflow.WorkflowError.InvalidDefinition
+        }
+        for step in node.steps { steps.push(step.clone()) }
+        for action in node.actions {
+            if action.name.starts_with("system/") { fail smithers.workflow.WorkflowError.InvalidDefinition }
+            let exists = false
+            for prior in actions {
+                if prior.name != action.name { continue }
+                if std.json.encode(prior.declaration) != std.json.encode(action.declaration) {
+                    fail smithers.workflow.WorkflowError.ActionContractMismatch
+                }
+                exists = true
+                break
+            }
+            if !exists { actions.push(action.clone()) }
+        }
+    }
+    Flow { name: name.clone(), steps: move steps, actions: move actions }
+}
+
+pub fn Flow.definition(flow: Flow) -> smithers.workflow.Definition {
+    smithers.workflow.Definition {
+        name: flow.name.clone(), steps: flow.steps.clone(),
+        concurrency: .Some(smithers.scheduling.Concurrency { steps: .Some(flow.concurrency), agents: .Some(flow.concurrency) }),
+    }
+}
+
+pub fn Node.declared_priority(node: Node) -> i64 { node.steps[node.steps.len() - 1].node.priority }

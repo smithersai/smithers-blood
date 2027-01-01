@@ -1,0 +1,212 @@
+namespace ci.scoring
+
+// The v3 JSON artifact uses parallel arrays for each tree and NUL-separated
+// keys for history pairs. Decode only the values used during file selection.
+@derive(Copy)
+pub struct InvalidModel {}
+
+@derive(std.Json)
+priv struct Tree {
+    feature: Vec<i64>,
+    threshold: Vec<f64>,
+    left: Vec<i64>,
+    right: Vec<i64>,
+    value: Vec<f64>,
+}
+
+@derive(Copy, std.Json)
+priv struct Calibration { slope: f64, intercept: f64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Receipt { model_digest: str }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Pair { runs: f64, @std.Json(rename: "fails") failures: f64, last_fail_at: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Target {
+    runs: f64,
+    streak: f64,
+    last_at: u64,
+    decayed_runs: f64,
+    decayed_fails: f64,
+    duration_ema_ms: f64,
+    trans_runs: f64 = 0.0,
+    trans_fails: f64 = 0.0,
+    recent: Vec<Vec<u64>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct History {
+    total_runs: f64,
+    total_fails: f64,
+    targets: Map<str, Target>,
+    file_targets: Map<str, Pair>,
+    dir_targets: Map<str, Pair>,
+    ext_targets: Map<str, Pair>,
+    project_pairs: Map<str, Pair>,
+    file_commits: Map<str, Vec<u64>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Model {
+    priv schema_version: u64,
+    priv feature_version: str,
+    priv trees: Vec<Tree>,
+    priv calibrator: Calibration,
+    priv receipt: Receipt,
+    priv history: History,
+    priv base_log_odds: f64,
+    priv gbdt_weight: f64,
+}
+
+pub fn load(json: str) -> Model fails { InvalidModel } {
+    let model = try { std.json.decode<Model>(json)? } catch { _ => fail InvalidModel {} }
+    if model.schema_version != 2 || model.feature_version != "predictive-features-v3" ||
+        model.gbdt_weight < 0.0 || model.gbdt_weight > 1.0 || model.calibrator.slope <= 0.0 {
+        fail InvalidModel {}
+    }
+    for tree in model.trees {
+        let n = tree.feature.len()
+        if n == 0 || tree.threshold.len() != n || tree.left.len() != n || tree.right.len() != n || tree.value.len() != n {
+            fail InvalidModel {}
+        }
+        for i in 0..n {
+            if tree.feature[i] == -1 { continue }
+            if tree.feature[i] < 0 || tree.feature[i] >= 51 || tree.left[i] <= i.to_i64() ||
+                tree.right[i] <= i.to_i64() || tree.left[i] >= n.to_i64() || tree.right[i] >= n.to_i64() {
+                fail InvalidModel {}
+            }
+        }
+    }
+    model.history.targets.for_each { _, target =>
+        for item in target.recent {
+            if item.len() != 2 || item[1] > 2 { fail InvalidModel {} }
+        }
+    }
+    move model
+}
+
+pub fn digest(model: Model) -> str { model.receipt.model_digest.clone() }
+
+priv struct Features {
+    distance: i64,
+    normalized: f64,
+    same_project: bool,
+    prefix: f64,
+    overlap: f64,
+    label: Label,
+    history: Evidence,
+}
+
+priv fn features(change: Change, file: str, project: str, distance: i64, move history: Evidence) -> Features {
+    Features {
+        distance, normalized: if distance < 0 { 1.0 } else { distance.to_f64() / (1.0 + distance.to_f64()) },
+        same_project: change.prefixes.contains(project),
+        prefix: prefix_ratio(change, project),
+        overlap: dice(change, file, project),
+        label: label_signals(change, file),
+        history: move history,
+    }
+}
+
+priv fn flag(value: bool) -> f64 { if value { 1.0 } else { 0.0 } }
+
+// predictive-features-v3 order from Signals.ts. Bun candidates are individual
+// tests, so input and import signals are derived from their graph distance.
+// The unused suite counts and compiler analysis fields remain zero.
+priv fn vector(f: Features, change: Change) -> [f64; 51] {
+    let h = f.history
+    let reachable = flag(f.distance >= 0)
+    let edited = flag(f.distance == 0)
+    [
+        f.normalized, reachable, flag(f.same_project), f.prefix, f.overlap, edited, f.label.kind,
+        flag(change.all_docs), flag(change.all_docs && f.label.docs), flag(change.config),
+        0.0, std.f64.log1p(change.files.len().to_f64()), std.f64.log1p(change.projects.len().to_f64()),
+        0.0, std.f64.log1p(h.duration / 1000.0), 0.0, 0.0,
+        h.file_max, h.noisy_or, flag(h.ever_failed), h.recency, h.dir_max, h.ext_max, h.project_max,
+        h.fail7, h.fail14, h.fail28, h.fail56, h.decayed, h.streak_log, h.flake28, h.novelty,
+        std.f64.log1p(change.churn14.to_f64()), std.f64.log1p(change.churn56.to_f64()),
+        edited, edited, 0.0, reachable, f.normalized, 0.0, std.f64.log1p(reachable), reachable,
+        0.0, 0.0, 0.0, 0.0, 0.0, flag(f.distance == 0 || f.distance == 1),
+        flag(h.streak_log > 0.0), h.transition, flag(f.label.affinity),
+    ]
+}
+
+priv fn structural(f: Features, change: Change) -> f64 {
+    let h = f.history
+    let margin = -3.4f64
+    if change.all_docs && !change.config { margin += if f.label.docs { 3.0 } else { -2.0 } }
+    if change.config { margin += 2.3 }
+    if f.distance == 0 { margin += 2.4 }
+    if f.same_project { margin += 1.8 }
+    if f.distance >= 0 {
+        margin += 1.5 * (1.0 - f.normalized)
+    } else if !f.same_project && f.prefix < 0.05 && f.overlap < 0.05 && !change.config {
+        margin -= 2.1
+    }
+    margin += 1.2 * f.prefix
+    margin += 1.4 * f.overlap
+    margin += (f.label.kind - 0.5) * 1.6
+    if f.distance == 0 {
+        margin += 1.5
+        margin += 0.9
+    }
+    if f.distance >= 0 {
+        margin += 1.1
+        margin += 2.2 * (1.0 - f.normalized)
+        if f.distance <= 1 { margin += 1.8 }
+        margin += 0.9
+    }
+    margin += 3.4 * h.file_max
+    margin += 1.6 * h.noisy_or
+    if h.ever_failed { margin += 1.1 }
+    margin += 1.3 * h.recency
+    margin += 2.0 * h.dir_max
+    margin += h.ext_max
+    margin += 1.4 * h.project_max
+    margin += 1.8 * h.fail7
+    margin += 2.2 * h.decayed
+    margin += 0.5 * h.streak_log
+    margin += 1.6 * h.transition
+    if f.label.affinity { margin += 1.8 }
+    if h.flake28 > 0.2 && h.fail7 < 0.05 { margin -= 0.5 * h.flake28 }
+    if h.novelty > 0.5 { margin += 0.6 * h.novelty }
+    margin
+}
+
+priv fn sigmoid(value: f64) -> f64 {
+    if value >= 20.0 { return 1.0 - 1e-9 }
+    if value <= -20.0 { return 1e-9 }
+    1.0 / (1.0 + std.f64.exp(-value))
+}
+
+priv fn ensemble(model: Model, inputs: [f64; 51], prior_margin: f64) -> f64 {
+    if model.gbdt_weight == 0.0 || model.trees.is_empty() { return prior_margin }
+    let margin = model.base_log_odds
+    for tree in model.trees {
+        let index = 0u64
+        while tree.feature[index] != -1 {
+            let value = inputs[tree.feature[index].to_u64()]
+            index = if value <= tree.threshold[index] { tree.left[index].to_u64() } else { tree.right[index].to_u64() }
+        }
+        margin += tree.value[index]
+    }
+    model.gbdt_weight * margin + (1.0 - model.gbdt_weight) * prior_margin
+}
+
+pub fn score(model: Model, change: Change, file: str, project: str, distance: i64) -> f64 {
+    let f = features(change, file, project, distance, evidence(model.history, change, file, project))
+    let margin = ensemble(model, vector(f, change), structural(f, change))
+    sigmoid(model.calibrator.slope * margin + model.calibrator.intercept)
+}
+
+pub fn prior(files: Vec<str>, file: str, project: str, distance: i64) -> f64 {
+    let change = paths(files, 0)
+    sigmoid(structural(features(change, file, project, distance, Evidence {}), change))
+}

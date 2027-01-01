@@ -1,0 +1,101 @@
+namespace observability
+
+@derive(Copy)
+pub enum Signal { Traces, Metrics, Logs }
+
+@derive(Copy)
+pub struct InvalidExporterEndpoint {}
+
+pub fn endpoint(input: str) -> str fails { InvalidExporterEndpoint } {
+    if std.text.utf16_count(input) > 2048 { fail InvalidExporterEndpoint {} }
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b <= 32 || b == '?' || b == '#' || b == '\\' { fail InvalidExporterEndpoint {} }
+    }
+    let lower = std.text.ascii_lower_str(input)
+    let prefix = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 }
+        else { fail InvalidExporterEndpoint {} }
+    if input.len() <= prefix || input.byte(prefix) == '/' { fail InvalidExporterEndpoint {} }
+    let url = try { std.url.parse(input)? } catch { _ => fail InvalidExporterEndpoint {} }
+    if url.host.is_empty() || !url.userinfo.is_empty() { fail InvalidExporterEndpoint {} }
+    let end = input.len()
+    while end > prefix && input.byte(end - 1) == '/' { end -= 1 }
+    input[..end].clone()
+}
+
+pub fn signal_url(input: str, signal: Signal) -> str fails { InvalidExporterEndpoint } {
+    let base = endpoint(input)?
+    let path = match signal { .Traces => "traces", .Metrics => "metrics", .Logs => "logs" }
+    "$base/v1/$path"
+}
+
+@derive(Copy, Eq)
+pub enum Metric {
+    RunThroughput, ActiveSeats, QuotaParks, StructuredOutputRejections, StructuredOutputExhausted,
+    DroppedLogRecords, RelayedRecords, RelayDroppedRecords,
+}
+
+pub fn name(metric: Metric) -> str {
+    match metric {
+        .RunThroughput => "flows_run_throughput",
+        .ActiveSeats => "flows_seat_active",
+        .QuotaParks => "flows_quota_park",
+        .StructuredOutputRejections => "flows_agent_structured_output_rejections",
+        .StructuredOutputExhausted => "flows_agent_structured_output_exhausted",
+        .DroppedLogRecords => "flows_observability_log_dropped",
+        .RelayedRecords => "flows_observability_otlp_relayed",
+        .RelayDroppedRecords => "flows_observability_otlp_relay_dropped",
+    }
+}
+
+pub struct Registry { priv values: Map<str, u64> }
+pub fn registry() -> Registry { Registry { values: Map.new() } }
+pub fn value(registry: Registry, metric: Metric) -> u64 { registry.values.lookup(name(metric)) ?? 0 }
+
+pub fn record(mut registry: Registry, metric: Metric, amount: u64) {
+    let current = value(registry, metric)
+    let next = if metric == .ActiveSeats { amount } else { current + std.num.min(std.u64.MAX - current, amount) }
+    registry.values.insert(name(metric), next)
+}
+
+@derive(Copy, Eq)
+pub enum Acknowledgement { Accepted, Rejected { count: u64 }, Invalid, HttpFailure { status: u64 } }
+
+priv fn count(field: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if field.kind()? is .Str {
+        let digits = field.as_str()?
+        if digits.is_empty() || digits.len() > 16 { return std.u64.MAX }
+        for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return std.u64.MAX } }
+        return std.num.parse_u64(digits) ?? std.u64.MAX
+    }
+    field.as_u64()?
+}
+
+// A successful status may still report partial loss. Never include the
+// collector's free-form errorMessage in local diagnostics.
+pub fn inspect(signal: Signal, status: u64, content_type: str, body: str) -> Acknowledgement {
+    if status < 200 || status >= 300 { return .HttpFailure(status) }
+    let mime = content_type.split(";")
+    if status == 204 || status == 205 || !std.text.eq_ignore_ascii_case(mime[0].trim(), "application/json") {
+        return .Accepted
+    }
+    if body.len() > 8192 { return .Invalid }
+    let key = match signal {
+        .Logs => "rejectedLogRecords", .Traces => "rejectedSpans", .Metrics => "rejectedDataPoints",
+    }
+    try {
+        let root = std.json.Cursor.new(body)
+        let _ = std.json.decode<std.json.Value>(body)?
+        let .Some(partial) = root.get_field("partialSuccess")? else { return .Accepted }
+        let rejected = 0u64
+        for field in ["rejectedLogRecords", "rejectedSpans", "rejectedDataPoints"] {
+            if partial.get_field(field)? is .Some(item) {
+                let n = count(item)?
+                if n == std.u64.MAX { return .Invalid }
+                if field == key { rejected = n }
+            }
+        }
+        if rejected > 9007199254740991 { return .Invalid }
+        if rejected == 0 { Acknowledgement.Accepted } else { Acknowledgement.Rejected(rejected) }
+    } catch { std.json.Bad { .. } => Acknowledgement.Invalid }
+}
