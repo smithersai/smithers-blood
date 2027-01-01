@@ -1,0 +1,101 @@
+namespace smithers.markdown;
+
+/// Register executable code and policy locally. The only part of the
+/// invocation recovered from the database is the typed argument string.
+pub struct Registration {
+    pub flow: Flow,
+    pub context: Context = Context {},
+    pub version: str,
+}
+
+/// The action may already have crossed an external boundary. This is not
+/// a domain failure and must never be converted to a successful string.
+@derive(Copy, Show)
+pub struct UnknownOutcome {}
+
+pub shareable service DurableHost {
+    fn version(name: str) -> Option<str>;
+    fn invoke(request: Invocation) -> str fails { HostError, UnknownOutcome };
+}
+
+priv struct Dispatch {
+    request: Invocation,
+    submission: smithers.workflow.Submission,
+    declaration: smithers.workflow.ActionDeclaration,
+    key: str,
+}
+
+// Observation and identity checks never ask a live host for a version
+// and cannot invoke the registered implementation.
+priv layer Declared(move name: str, move declaration: smithers.workflow.ActionDeclaration): smithers.workflow.Actions {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        if action == name { .Some(declaration.clone()) } else { .None }
+    }
+    fn invoke(_call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        fail smithers.workflow.WorkflowError.UnknownAction
+    }
+}
+
+priv fn prepare(registration: Registration, run_id: str, input: Input) -> Dispatch
+    needs { std.sys.Random, smithers.keys.Digest } fails { flows.Error, std.sys.IoError } {
+    let plan = registration.flow.call(input, registration.context).plan(run_id)?
+    let request = plan.invocation()
+    let submission = try { std.json.decode<smithers.workflow.Submission>(plan.submission_json())? }
+        catch { _ => fail flows.Error { code: "invalid_definition" } }
+    // Keep the declaration, rendered prompt inputs, capability ceilings
+    // and argument identity in the ordinary engine key. A version change
+    // in the host implementation invalidates it as well.
+    let version = smithers.crypto.digest_sync(std.json.encode(("markdown-durable@1", plan.key(), registration.version.clone())))
+    let declaration = smithers.workflow.ActionDeclaration {
+        version: move version, replayable: false, effect_kind: .Some(request.flow.name.clone()),
+    }
+    let identity = provide { Declared(request.flow.name.clone(), declaration.clone()) } {
+        try { smithers.workflow.inspect(submission)? } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+            error => fail flows.Error { code: error.diagnostic() },
+        }
+    }
+    Dispatch { request: move request, submission: move submission, declaration: move declaration, key: move identity.workflow_key }
+}
+
+priv fn check_host(registration: Registration) needs { DurableHost } fails { flows.Error } {
+    let .Some(version) = DurableHost.version(registration.flow.name) else { fail flows.Error { code: "unknown_action" } }
+    if version != registration.version { fail flows.Error { code: "plan_changed" } }
+}
+
+// The engine is responsible for admission, leases and the effect journal.
+// Only this action is bound. No retry, peer or fallback model is selected.
+priv layer Registered(move expected: Invocation, move declaration: smithers.workflow.ActionDeclaration):
+    smithers.workflow.Actions needs { DurableHost } {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        if action == expected.flow.name { .Some(declaration.clone()) } else { .None }
+    }
+
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        let .Ok(input) = try std.json.decode<Input>(call.input) else { fail smithers.workflow.WorkflowError.PlanChanged }
+        if call.run_id != expected.run_id || call.step != expected.step || call.action != expected.flow.name ||
+            call.attempt != expected.attempt || !call.dependencies.is_empty() || input.args != expected.input.args {
+            fail smithers.workflow.WorkflowError.PlanChanged
+        }
+        try {
+            .Succeeded { value: std.json.encode(DurableHost.invoke(expected)?) }
+        } catch {
+            UnknownOutcome {} => fail smithers.workflow.WorkflowError.UnresolvedAttempt,
+            error => .Failed { error: std.json.encode(error) },
+        }
+    }
+}
+
+priv fn output(run: smithers.workflow.RunResult) -> str fails { flows.Error, HostError } {
+    if run.status == "completed" {
+        for item in run.outputs {
+            if item.id == "root" {
+                return try { std.json.decode<str>(item.value)? } catch { _ => fail flows.Error { code: "invalid_output" } }
+            }
+        }
+    }
+    if run.status == "failed" && run.failed_step == .Some("root.flow") &&
+        HostError.from_cause(run.cause) is .Some(error) { fail error.clone() }
+    if run.status == "cancelled" { fail flows.Error { code: "cancelled" } }
+    fail flows.Error { code: "markdown_run_failed" }
+}

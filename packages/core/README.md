@@ -74,10 +74,16 @@ let context = smithers.markdown.Context {
 - Check `request.allows(action, resource)` before performing any protected operation. Each group is a union, and every group must allow the request. The flow and action each add their declared ceiling. Without any caller or declaration ceilings, recognized operations are unrestricted by this check. Pass `ceilings: [[]]` to deny all. Malformed patterns grant nothing. In particular, `fs:read` needs a resource such as `fs:read:src/**`. A host still needs its own authority for every operation.
 - Missing implementations fail preflight with `flows.Error` code `unknown_action`. A typed `HostError` returns through the failure channel. Successful output is always a string, even when it resembles an encoded error.
 
+## Durable Markdown and skill runs
+
+Use the optional [core-sqlite adapter](sqlite/README.md) for a persistent top-level invocation. It accepts the same lowered `Flow`, `Input` and trusted `Context`. A local registration pins the host implementation version. The engine records a non-replayable action, restores completed values or typed domain failures and refuses a second dispatch if the first outcome is unknown.
+
+The [offline example](example/src/main.blood) reads a synthetic response from standard input. The [restart check](example/check_restart.py) submits and reopens both kinds of flow in separate processes and verifies their SQLite attempt and effect records.
+
 ## Scope and limits
 
 The frontmatter reader looks for a closing fence within 64 KiB after the opening line and limits YAML to depth 32, 8192 nodes and 64 aliases. It rejects duplicate or reserved mapping keys, non-scalar keys, cyclic aliases and unknown fields inside effects, budgets and sandbox selections. Deadlines accept positive whole milliseconds or whole units from milliseconds through weeks. A legacy budget deadline is validated and discarded. At least one actual budget ceiling must remain.
 
-Execution uses the store-free, replayable subset of `flows`. A host may be invoked again by a repeated execution. The declared action tier defaults to `.Irreversible`, so only supply a replay-safe implementation and refuse irreversible work. The host must enforce or refuse placement, sandbox, budget, deadline and effect requirements before starting work. Core does not load TypeScript or Vibe modules, start agents, enforce wall-clock timeouts or provision remote execution.
+`Plan.execute` uses the store-free, replayable subset of `flows`. Repeating that call may invoke its host again. The declared action tier defaults to `.Irreversible`, so supply only replay-safe implementations to `Plan.execute` and refuse irreversible work there. The host must enforce or refuse placement, sandbox, budget, deadline and effect requirements before starting work. Core does not load TypeScript or Vibe modules, start agents, enforce wall-clock timeouts or provision remote execution.
 
 The package requires no ambient capabilities. Native tests use the scheduler and fixed randomness. Run `blood test --guard --engine native --all-reaching packages/core/src/` from the workspace root. The reference tests compare 60 ordered graph projections and three prompt renderings against Smithers' Markdown and registry implementations.

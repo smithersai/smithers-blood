@@ -1,0 +1,238 @@
+namespace durable_markdown_tests;
+
+// Short tests never require a lease pulse. An unexpected delay fails
+// closed instead of pretending an unverified lease was renewed.
+priv const helper: str = "/usr/bin/false"
+
+priv fn review() -> smithers.markdown.Registration fails { smithers.markdown.Error } {
+    let flow = smithers.markdown.lower_markdown("---\nname: review\nmodel: [smart, pro]\nflows: [check]\ncapabilities: ['fs:read:src/**']\nbudget: {tokens: 20}\ndeadline: 5 seconds\neffects: {tier: sealed}\n---\nPrompt\n")?
+    let context = smithers.markdown.Context { caller: .Model, ceilings: [["fs:*:src/lib/**"]] }
+    smithers.markdown.Registration { flow: move flow, context: move context, version: "v1" }
+}
+
+priv fn skill() -> smithers.markdown.Registration fails { smithers.markdown.Error } {
+    let flow = smithers.markdown.lower_skill("---\nname: quote\ndescription: Quote\nallowed-tools: Read Shell\n---\nEcho")?
+    let context = smithers.markdown.Context { caller: .Model, ceilings: [[]], base_directory: .Some("/skills/quote") }
+    smithers.markdown.Registration { flow: move flow, context: move context, version: "v1" }
+}
+
+priv fn input() -> smithers.markdown.Input { smithers.markdown.Input { args: "東京\0🚀\r\n{\"error\":\"text\"}" } }
+
+priv layer Echo: smithers.markdown.DurableHost {
+    fn version(name: str) -> Option<str> {
+        if name == "review" || name == "quote" { .Some("v1") } else { .None }
+    }
+
+    fn invoke(request: smithers.markdown.Invocation) -> str {
+        let args = request.input.args
+        assert request.step == "root.flow" && request.attempt == 1 && args == input().args
+        assert request.context.caller == .Model
+        if request.flow.name == "quote" {
+            assert request.prompt.contains("- Base directory: /skills/quote")
+            assert request.prompt.ends_with(args) && request.tier == .Irreversible
+            assert request.flow.models == ["smart"] && request.flow.flows == ["Read", "Shell"]
+            assert !request.allows("fs:read", "src/lib/mod.blood")
+        } else {
+            assert request.flow.name == "review" && request.tier == .Sealed
+            assert request.prompt == "Prompt\n\n\n$args"
+            assert request.flow.models == ["smart", "pro"] && request.flow.flows == ["check"]
+            assert request.flow.budget is .Some(limit) && limit.tokens == .Some(20)
+            assert request.flow.deadline_ms == .Some(5000)
+            assert request.allows("fs:read", "src/lib/mod.blood")
+            assert !request.allows("fs:read", "src/other.blood")
+            assert !request.allows("fs:write", "src/lib/mod.blood")
+        }
+        args.clone()
+    }
+}
+
+priv layer NoRepeat(move revision: str): smithers.markdown.DurableHost {
+    fn version(_name: str) -> Option<str> {
+        if revision.is_empty() { .None } else { .Some(revision.clone()) }
+    }
+    fn invoke(_request: smithers.markdown.Invocation) -> str { assert false; "" }
+}
+
+priv layer Never: smithers.markdown.DurableHost {
+    fn version(_name: str) -> Option<str> { assert false; .None }
+    fn invoke(_request: smithers.markdown.Invocation) -> str { assert false; "" }
+}
+
+test "both source forms submit to SQLite and restore exact Unicode arguments across fresh handles" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "dispatch 雪.db")
+            let examples = [review()?, skill()?]
+            for registration in examples {
+                let id = registration.flow.name
+                let store = smithers.markdown.sqlite(registration, path, "writer", helper)?
+                assert store.observe(id)?.is_none()
+                let receipt = provide { NoRepeat("v1") } { store.submit(id, input())? }
+                assert receipt.status == "pending" && receipt.run_id == id && !receipt.workflow_key.is_empty()
+                let reopened = smithers.markdown.sqlite(registration, path, "worker", helper)?
+                assert reopened.observe(id)? is .Some(row) && row.workflow_key == receipt.workflow_key
+                provide { Echo } {
+                    assert reopened.submit(id, input())?.workflow_key == receipt.workflow_key
+                    assert reopened.resume(id)? == input().args
+                }
+                let last = smithers.markdown.sqlite(registration, path, "reader", helper)?
+                provide { NoRepeat("v1") } {
+                    assert last.submit(id, input())?.status == "completed"
+                    assert last.resume(id)? == input().args && last.run(id, input())? == input().args
+                }
+                let .Some(status) = last.observe(id)? else { fail flows.Error { code: "missing" } }
+                assert status.status == "completed" && status.workflow_key == receipt.workflow_key
+            }
+        })?
+    }
+}
+
+test "a changed payload, registration or caller cannot reach even the host version lookup" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let binding = review()?
+            let store = smithers.markdown.sqlite(binding, path, "a", helper)?
+            provide { NoRepeat("v1") } { let _ = store.submit("r", input())? }
+            provide { Never } {
+                let changed = smithers.markdown.Input { args: "replacement" }
+                assert try { let _ = store.run("r", changed)?; false } catch {
+                    flows.Error { code } => code == "plan_changed", _ => ?,
+                }
+                for i in 0u64..10 {
+                    let next = binding.clone()
+                    match i {
+                        0 => next.flow.prompt.push("!"),
+                        1 => next.flow.models.push("fast"),
+                        2 => next.flow.flows.clear(),
+                        3 => next.flow.capabilities = .Some([]),
+                        4 => next.context.caller = .Direct,
+                        5 => next.context.base_directory = .Some("/other"),
+                        6 => next.context.ceilings.clear(),
+                        7 => next.context.ceilings.push([]),
+                        8 => next.flow.deadline_ms = .Some(5001),
+                        _ => next.version = "v2",
+                    }
+                    let other = smithers.markdown.sqlite(next, path, "b", helper)?
+                    assert try { let _ = other.resume("r")?; false } catch {
+                        flows.Error { code } => code == "plan_changed", _ => ?,
+                    }
+                    assert try { let _ = other.observe("r")?; false } catch {
+                        flows.Error { code } => code == "plan_changed", _ => ?,
+                    }
+                }
+                assert try { let _ = store.resume("missing")?; false } catch {
+                    flows.Error { code } => code == "run_not_found", _ => ?,
+                }
+                binding.flow.model_invocable = false
+                assert try {
+                    let other = smithers.markdown.sqlite(binding, path, "b", helper)?
+                    let _ = other.run("new", input())?
+                    false
+                } catch { flows.Error { code } => code == "model_invocation_denied", _ => ? }
+            }
+            for revision in ["", "v2"] {
+                provide { NoRepeat(revision.clone()) } {
+                    let reason = try { let _ = store.submit("new", input())?; "" }
+                        catch { flows.Error { code } => code.clone(), _ => ? }
+                    assert reason == if revision.is_empty() { "unknown_action" } else { "plan_changed" }
+                    assert store.observe("new")?.is_none()
+                }
+            }
+            assert store.observe("r")? is .Some(row) && row.status == "pending"
+            provide { Echo } { assert store.resume("r")? == input().args }
+        })?
+    }
+}
+
+priv layer Failures: smithers.markdown.DurableHost {
+    fn version(_name: str) -> Option<str> { .Some("v1") }
+    fn invoke(request: smithers.markdown.Invocation) -> str
+        fails { smithers.markdown.HostError, smithers.markdown.UnknownOutcome } {
+        if request.run_id == "lost" { fail smithers.markdown.UnknownOutcome {} }
+        fail smithers.markdown.HostError { code: "refused", message: "declined \"action\"\n雪" }
+    }
+}
+
+test "typed failures persist and an unknown outcome never redispatches on resume or run" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let store = smithers.markdown.sqlite(skill()?, path, "a", helper)?
+            provide { Failures } {
+                assert try { let _ = store.run("refused", input())?; false } catch {
+                    smithers.markdown.HostError { code, message } => code == "refused" && message == "declined \"action\"\n雪",
+                    _ => ?,
+                }
+                assert try { let _ = store.run("lost", input())?; false } catch {
+                    flows.Error { code } => code == "unresolved_attempt", _ => ?,
+                }
+            }
+            let next = smithers.markdown.sqlite(skill()?, path, "b", helper)?
+            assert next.observe("refused")? is .Some(failed) && failed.status == "failed"
+            assert next.observe("lost")? is .Some(lost) && lost.status == "suspended"
+            provide { NoRepeat("v1") } {
+                assert try { let _ = next.resume("refused")?; false } catch {
+                    smithers.markdown.HostError { code, message } => code == "refused" && message == "declined \"action\"\n雪",
+                    _ => ?,
+                }
+                assert try { let _ = next.resume("lost")?; false } catch {
+                    flows.Error { code } => code == "unresolved_attempt", _ => ?,
+                }
+                assert try { let _ = next.run("lost", input())?; false } catch {
+                    flows.Error { code } => code == "unresolved_attempt", _ => ?,
+                }
+            }
+        })?
+    }
+}
+
+test "a changed document cannot select code or supply replacement arguments to the live host" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let store = smithers.markdown.sqlite(review()?, path, "a", helper)?
+            let ids: Vec<str> = ["input", "tag", "identity", "child"]
+            provide { NoRepeat("v1") } {
+                for id in ids { let _ = store.submit(id, smithers.markdown.Input { args: "constant" })? }
+            }
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, "UPDATE flows_runs SET state_json=json_set(state_json,'$.payload.args','other') WHERE run_id='input'")?
+                smithers.sqlite.execute(db, "UPDATE flows_runs SET state_json=json_set(state_json,'$.definition.steps[0].action','other') WHERE run_id='tag'")?
+                smithers.sqlite.execute(db, "UPDATE flows_runs SET state_json=json_set(state_json,'$.bloodWorkflow','different') WHERE run_id='identity'")?
+                smithers.sqlite.execute(db, "UPDATE flows_runs SET state_json=json_set(state_json,'$.forkKeyRunIds',json_array('parent')) WHERE run_id='child'")?
+            }
+            provide { Never } {
+                for id in ids {
+                    let code = try { let _ = store.resume(id)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                    assert code == if id == "child" { "invalid_run" } else { "plan_changed" }
+                }
+            }
+        })?
+    }
+}
+
+test "host paths and version must be configured before opening an engine database" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let registration = skill()?
+            assert try { let _ = smithers.markdown.sqlite(registration, "relative", "a", helper)?; false }
+                catch { flows.Error { code } => code == "invalid_database_path", _ => ? }
+            assert try { let _ = smithers.markdown.sqlite(registration, path, "a", dir)?; false }
+                catch { flows.Error { code } => code == "invalid_lease_executable", _ => ? }
+            assert try { let _ = smithers.markdown.sqlite(registration, path, "", helper)?; false }
+                catch { flows.Error { code } => code == "invalid_host", _ => ? }
+            registration.version = ""
+            assert try { let _ = smithers.markdown.sqlite(registration, path, "a", helper)?; false }
+                catch { flows.Error { code } => code == "invalid_version", _ => ? }
+            assert try { let _ = std.sys.Fs.lstat(path)?; false } catch { std.sys.IoError { kind: .NotFound, .. } => true, _ => ? }
+        })?
+    }
+}

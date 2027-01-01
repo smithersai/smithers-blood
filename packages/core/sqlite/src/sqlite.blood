@@ -1,0 +1,130 @@
+namespace smithers.markdown;
+
+pub struct Durable {
+    priv registration: Registration,
+    priv path: str,
+    priv host_id: str,
+    priv lease_executable: str,
+}
+
+priv fn resolve_helper(path: str) -> str needs { std.sys.Fs } fails { flows.Error, std.sys.IoError } {
+    if !path.starts_with("/") || path.contains("\0") { fail flows.Error { code: "invalid_lease_executable" } }
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        let info = std.sys.Fs.lstat(real)?
+        if !(info.kind is .File) || info.mode & 0o111u16 == 0 { fail flows.Error { code: "invalid_lease_executable" } }
+        move real
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail flows.Error { code: "invalid_lease_executable" },
+        _ => ?,
+    }
+}
+
+/// The application owns the absolute database path, the local registration
+/// and the trusted Smithers executable used for lease renewal.
+pub fn sqlite(registration: Registration, path: str, host_id: str, lease_executable: str) -> Durable
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Random }
+    fails { flows.Error, std.sys.IoError } {
+    if registration.context.caller == .Model && !registration.flow.model_invocable {
+        fail flows.Error { code: "model_invocation_denied" }
+    }
+    if !smithers.run_store.durable_identifier(registration.version) { fail flows.Error { code: "invalid_version" } }
+    if !smithers.run_store.durable_identifier(host_id) { fail flows.Error { code: "invalid_host" } }
+    let parent = std.path.parent(path) ?? ""
+    let leaf = std.path.file_name(path) ?? ""
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("\0") ||
+        parent.is_empty() || leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail flows.Error { code: "invalid_database_path" }
+    }
+    let helper = resolve_helper(lease_executable)?
+    let database = std.path.join(std.sys.Fs.resolve(parent)?, leaf)
+    provide { std.mem.Arena, smithers.keys.Digest.Native } {
+        try { let _ = smithers.migrations.run(database, .Engine)? } catch {
+            std.sys.IoError { path: source, kind } => fail std.sys.IoError { path: source.clone(), kind },
+            smithers.sqlite.Error { .. } => fail flows.Error { code: "persistence_failed" },
+            smithers.migrations.MigrationError.UnsupportedDatabase => fail flows.Error { code: "unsupported_database" },
+            _ => fail flows.Error { code: "migration_failed" },
+        }
+    }
+    Durable { registration: registration.clone(), path: move database, host_id: host_id.clone(), lease_executable: move helper }
+}
+
+priv layer Journals = {
+    smithers.run_store.Consensus.Sqlite, smithers.journal.Redaction.Durable,
+    smithers.journal.OwnershipJournal.Sqlite, smithers.journal.ClockJournal.Sqlite,
+    smithers.journal.WorkflowDecisionJournal.Sqlite,
+}
+
+// Read the engine's document in one snapshot. Do not trust any stored
+// definition to select a handler, placement or caller policy.
+@derive(std.Json)
+priv struct Stored {
+    @std.Json(rename: "flowName") flow_name: str,
+    @std.Json(rename: "bloodWorkflow") workflow_key: str,
+    definition: smithers.workflow.Definition,
+    @std.Json(raw: true) payload: str,
+    @std.Json(rename: "forkKeyRunIds") forks: Vec<str> = [],
+    result: Option<smithers.workflow.RunResult> = .None,
+}
+
+priv struct Saved { dispatch: Dispatch, status: str }
+
+priv fn load(registration: Registration, id: str) -> Option<Saved>
+    needs { smithers.run_store.RunStore, smithers.keys.Digest, std.sys.Random }
+    fails { flows.Error, std.sys.IoError } {
+    let row = try { smithers.run_store.RunStore.document(id)? } catch { error => fail flows.Error { code: error.label() } }
+    let .Some(record) = move row else { return .None }
+    let stored = try { std.json.decode<Stored>(record.state)? } catch { _ => fail flows.Error { code: "decode_failed" } }
+    if record.metadata.run_id != id || record.metadata.parent_run_id.is_some() || !stored.forks.is_empty() {
+        fail flows.Error { code: "invalid_run" }
+    }
+    let input = try { std.json.decode<Input>(stored.payload)? } catch { _ => fail flows.Error { code: "invalid_input" } }
+    let actual = prepare(registration, id, input)?
+    if stored.flow_name != registration.flow.name || stored.workflow_key != actual.key ||
+        stored.payload != actual.submission.payload ||
+        std.json.encode(stored.definition) != std.json.encode(actual.submission.definition) {
+        fail flows.Error { code: "plan_changed" }
+    }
+    let status = record.metadata.status
+    if stored.result is .Some(result) {
+        if result.status != status || (status != "completed" && status != "failed" && status != "cancelled") {
+            fail flows.Error { code: "persistence_failed" }
+        }
+    } else if status == "completed" || status == "failed" { fail flows.Error { code: "persistence_failed" } }
+    .Some(Saved { dispatch: move actual, status: status.clone() })
+}
+
+/// Observe without selecting a live implementation or claiming the run.
+pub fn Durable.observe(store: Durable, run_id: str) -> Option<flows.Receipt>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { flows.Error, std.sys.IoError } {
+    provide { std.mem.Arena, smithers.keys.Digest.Native, Journals,
+        smithers.run_store.RunStore.Sqlite(store.path.clone(), .Live) } {
+        let .Some(saved) = load(store.registration, run_id)? else { return .None }
+        .Some(flows.Receipt { run_id: run_id.clone(), workflow_key: move saved.dispatch.key, status: move saved.status })
+    }
+}
+
+/// A repeated submission with the same ID and binding returns its current
+/// receipt. No call to DurableHost.invoke is possible during submission.
+pub fn Durable.submit(store: Durable, run_id: str, input: Input) -> flows.Receipt
+    needs { DurableHost, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { flows.Error, std.sys.IoError } {
+    provide { std.mem.Arena, smithers.keys.Digest.Native, Journals,
+        smithers.run_store.RunStore.Sqlite(store.path.clone(), .Writer) } {
+        let dispatch = prepare(store.registration, run_id, input)?
+        if load(store.registration, run_id)? is .Some(previous) && previous.dispatch.key != dispatch.key {
+            fail flows.Error { code: "plan_changed" }
+        }
+        check_host(store.registration)?
+        provide { Declared(dispatch.request.flow.name.clone(), move dispatch.declaration) } {
+            let receipt = try { smithers.workflow.submit(dispatch.submission)? } catch {
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+                smithers.workflow.WorkflowError.PlanChanged => fail flows.Error { code: "plan_changed" },
+                smithers.run_store.RunStoreError.InvalidRun => fail flows.Error { code: "invalid_run" },
+                _ => fail flows.Error { code: "persistence_failed" },
+            }
+            flows.Receipt { run_id: move receipt.run_id, workflow_key: move receipt.workflow_key, status: move receipt.status }
+        }
+    }
+}
