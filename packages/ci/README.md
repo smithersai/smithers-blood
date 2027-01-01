@@ -16,7 +16,7 @@ To explain one failure from saved streams or a build transcript, use [`smithers-
 
 ## Follow one check
 
-The [real comparison test](execution/explicit/src/engine_tests.blood) creates two commits in a private fixture. A native tool compares two files at the first commit. The verifier accepts the proof. The next commit changes one file. Its failure opens an incident and leaves the safe head on the original commit. The [speculative test](execution/explicit/src/audit_tests.blood) exercises the same tools without moving a head or starting a repair. The [measurement view](local/README.md#show-actual-attempts) keeps the audit result separate from the proof that established the safe head.
+The [real comparison test](execution/explicit/src/engine_tests.blood) creates two commits in a private fixture. A native tool compares two files at the first commit. The verifier accepts the proof. The next commit changes one file. Its failure opens an incident and leaves the safe head on the original commit. The [speculative tests](execution/explicit/src/audit_tests.blood) replay each combination of tool and outcome without moving a head or starting a repair. Each case owns a temporary repository and a fresh journal. The [measurement view](local/README.md#show-actual-attempts) keeps the audit result separate from the proof that established the safe head.
 
 Run these from the workspace root with Blood 0.0.30, Git, Clang and SQLite. The comparison tests use local `/usr/bin/cmp` and `/usr/bin/diff`. They inspect their own fixture manifests as data and execute only the approved native binaries.
 
