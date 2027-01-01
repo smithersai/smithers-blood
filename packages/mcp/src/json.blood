@@ -1,0 +1,182 @@
+namespace smithers.mcp;
+
+priv fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_str()
+}
+
+priv fn number(value: std.json.Value) -> Option<i64> {
+    if !(value is .Number { .. }) { return .None }
+    let .Some(n) = value.as_f64() else { return .None }
+    if !std.f64.is_finite(n) || std.f64.abs(n) > 9007199254740991.0 || n.floor() != n { return .None }
+    .Some(n.to_i64())
+}
+
+@derive(Copy)
+priv enum Boundary { Depth, Number, Duplicate, Size }
+
+@derive(Copy)
+priv struct Budget { pub bytes: u64, pub values: u64 = max_json_values }
+
+priv fn spend(mut budget: Budget, bytes: u64) fails { Boundary } {
+    if bytes > budget.bytes { fail Boundary.Size }
+    budget.bytes -= bytes
+}
+
+// std.json.Number is publicly constructible. Numeric conversion accepts
+// spellings such as leading zeroes that are not valid JSON number tokens.
+priv fn decimal(text: str) -> bool {
+    let i = if text.starts_with("-") { 1u64 } else { 0u64 }
+    if i >= text.len() || !std.text.is_ascii_digit(text.byte(i)) { return false }
+    if text.byte(i) == '0' { i += 1 } else {
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    }
+    if i < text.len() && text.byte(i) == '.' {
+        i += 1
+        let begin = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if begin == i { return false }
+    }
+    if i < text.len() && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1
+        if i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+        let begin = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if begin == i { return false }
+    }
+    i == text.len()
+}
+
+@derive(Copy)
+priv struct Member { rank: u64, offset: u64 }
+
+// Array-index property names enumerate first. All other own properties
+// retain their original insertion order, including "03" and "4294967295".
+priv fn member_rank(name: str, offset: u64) -> u64 {
+    let ordinary = 4294967295u64 + offset
+    if name.is_empty() || name.len() > 10 || !std.text.is_ascii_digit(name.byte(0)) { return ordinary }
+    let index: Option<u64> = try std.num.parse_u64(name)
+    if index is .Some(n) && n < 4294967295 && "$n" == name { return n }
+    ordinary
+}
+
+// The host authorizes the same owned snapshot that goes on the wire.
+priv fn snapshot(server: str, value: std.json.Value) -> std.json.Value fails { Error } {
+    match value {
+        .Number { value: raw } => {
+            let text = try { smithers.json_decimal(raw.text)? } catch {
+                _ => fail protocol(server, "could not encode a JSON number"),
+            }
+            if text == "null" { fail protocol(server, "could not encode a JSON number") }
+            .Number { value: std.json.Number { text: move text } }
+        },
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let children = std.buf.new<std.json.Value>()
+            let order: Vec<Member> = []
+            let sorted = true
+            for i in 0..keys.len() {
+                let rank = member_rank(keys[i], i)
+                if i > 0 && rank < order[i - 1].rank { sorted = false }
+                order.push(Member { rank, offset: i })
+            }
+            if !sorted { order.sort_by { a, b => a.rank.cmp(b.rank) } }
+            for entry in order {
+                let i = entry.offset
+                std.buf.push(mut names, keys[i].clone())
+                std.buf.push(mut children, snapshot(server, values[i])?)
+            }
+            .Object { keys: move names, values: move children }
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for child in std.buf.view_of(items) { std.buf.push(mut out, snapshot(server, child)?) }
+            .List { items: move out }
+        },
+        _ => value.clone(),
+    }
+}
+
+// Bound argument expansion before invoking either the policy or serializer.
+// Container depth counts the request and params envelopes as well.
+priv fn inspect(value: std.json.Value, depth: u64, mut budget: Budget) fails { Boundary } {
+    if budget.values == 0 { fail Boundary.Size }
+    budget.values -= 1
+    match value {
+        .Null => spend(mut budget, 4)?,
+        .Bool { value: b } => spend(mut budget, if b { 4u64 } else { 5u64 })?,
+        .Str { value: text } => spend(mut budget, smithers.canonical.encoded_text_bytes(text))?,
+        .Number { value: n } => {
+            spend(mut budget, n.text.len())?
+            if !decimal(n.text) { fail Boundary.Number }
+            let parsed: Option<f64> = try std.num.parse_f64(n.text)
+            if !(parsed is .Some(x) && std.f64.is_finite(x)) { fail Boundary.Number }
+        },
+        .List { items } => {
+            if depth >= max_json_depth { fail Boundary.Depth }
+            spend(mut budget, 2 + if items.len() == 0 { 0u64 } else { items.len() - 1 })?
+            for item in std.buf.view_of(items) { inspect(item, depth + 1, mut budget)? }
+        },
+        .Object { keys, values } => {
+            if depth >= max_json_depth { fail Boundary.Depth }
+            if keys.len() != values.len() { fail Boundary.Duplicate }
+            spend(mut budget, 2)?
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                spend(mut budget, smithers.canonical.encoded_text_bytes(keys[i]) + if i == 0 { 1u64 } else { 2u64 })?
+                if !seen.insert(keys[i].clone()) { fail Boundary.Duplicate }
+                inspect(values[i], depth + 1, mut budget)?
+            }
+        },
+    }
+}
+
+priv fn check_arguments(options: Options, value: std.json.Value) fails { Error } {
+    let budget = Budget { bytes: options.max_outbound_frame_bytes }
+    let server = options.server
+    try { inspect(value, 2, mut budget)? } catch {
+        issue => {
+            let detail = match issue {
+                .Depth => "JSON nesting exceeds 128 containers",
+                .Number => "a non-finite number",
+                .Duplicate => "an ambiguous object",
+                .Size => "JSON expansion exceeds the outbound frame budget",
+            }
+            fail protocol(server, "was sent a tool argument that is not JSON: $detail; property path withheld")
+        },
+    }
+    if !(value is .Object { .. }) { fail protocol(server, "tool arguments must be a JSON object") }
+}
+
+// Leading stdout logs carry no authority. A claimed JSON-RPC frame must
+// have one interpretation and must fit the same bounds as a request.
+priv fn parse_frame(server: str, line: str) -> Vec<std.json.Value> fails { Error } {
+    if !smithers.canonical.value_starts_at_most(line, max_json_values) {
+        fail protocol(server, "sent more than 100000 JSON values")
+    }
+    let doc: Option<std.json.Doc> = try std.json.Doc.parse_with(line, std.json.ParseOptions { surrogates: .Reject })
+    let .Some(document) = doc else {
+        if line.contains("\"jsonrpc\"") { fail protocol(server, "sent invalid JSON") }
+        return []
+    }
+    let root = document.root()
+    if !smithers.canonical.unique_members(root, max_json_depth + 1) {
+        fail protocol(server, "sent an ambiguous or over-deep JSON-RPC message")
+    }
+    let values: Vec<std.json.Value> = []
+    if root.is_array() {
+        let iter = root.elems()
+        while iter.next(root) is .Some(node) {
+            if node.is_object() && node.get("jsonrpc").is_some() { values.push(node.to_value()) }
+        }
+    } else if root.is_object() && root.get("jsonrpc").is_some() { values.push(root.to_value()) }
+    for message in values {
+        let budget = Budget { bytes: max_safe }
+        try { inspect(message, 0, mut budget)? } catch {
+            Boundary.Depth => fail protocol(server, "sent invalid JSON: JSON nesting exceeds 128 containers"),
+            Boundary.Number => fail protocol(server, "sent invalid JSON: a JSON number is outside the finite range"),
+            _ => fail protocol(server, "sent an ambiguous or oversized JSON-RPC message"),
+        }
+    }
+    move values
+}

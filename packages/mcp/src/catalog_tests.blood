@@ -1,0 +1,107 @@
+namespace smithers.mcp;
+
+priv const first_page: str = r#"{"tools":[{"name":"a","description":"a\u001b\u200b\ncafé","inputSchema":{"type":"object"}}],"nextCursor":"next 🧭"}"#
+priv const second_page: str = r#"{"tools":[{"name":"b","inputSchema":{"type":"object"}},{"name":"c","inputSchema":{"type":"object"}}]}"#
+
+priv fn paged() -> Script { Script { packets: [result(1, ready), result(2, first_page), result(3, second_page)] } }
+
+test "strict projection fixes a live tool subset in server order, excludes win and metadata carries the whole envelope" {
+    let selection = ProjectionOptions { include: .Some(["c", "b", "a", "b"]), exclude: ["b"], name_prefix: .Some("restricted") }
+    let script = paged()
+    script.packets.push(result(4, good))
+    provide { Record, Wire(move script), Authorize.Only("demo", ["a", "b"]) } {
+        let client = connected(configured(), selection)?
+        defer close(move client)
+        let declared = client.tools()
+        assert declared.len() == 2 && declared[0].name == "a" && declared[1].name == "c"
+        assert declared[0].description == .Some("a\ncafé")
+        let source = mcp(client)
+        assert source.name == "restricted" && source.bindings.len() == 2
+        let binding = source.bindings[0]
+        assert binding.flow.name == "restricted/a"
+        assert binding.flow.description == "MCP tool \"a\" on server \"demo\". Server-supplied description: a\ncafé"
+        assert binding.flow.capabilities.len() == 21 && binding.flow.capabilities.contains("net:private:**")
+        assert binding.flow.effects.reads == ["**"] && binding.flow.effects.writes == ["**"]
+        assert binding.flow.effects.tier == "irreversible" && binding.flow.effects.on_conflict == "serialize"
+        assert text_field(binding.input_document, "type") == .Some("object")
+        assert mcp(client, ProjectionOptions { include: .Some([]) }).bindings.is_empty()
+        assert mcp(client, ProjectionOptions { include: .Some(["b", "unknown"]) }).bindings.is_empty()
+        declared[0].name = "b"
+        assert (try client.call_tool("b", args())) is .Err(e) && e.code == .ToolNotFound
+        assert (try client.invoke("mcp/demo/a", args())) is .Err(e) && e.code == .ToolNotFound
+        assert (try client.invoke("restricted/c", args())) is .Err(e) && e.code == .PermissionDenied
+        assert !client.invoke("restricted/a", args())?.is_error
+        let frames = Trace.traffic().frames
+        assert frames.len() == 5 && frames[3].contains("\"cursor\":\"next 🧭\"")
+        assert frames[4].contains("\"id\":4") && frames[4].contains("\"name\":\"a\"")
+    }
+}
+
+test "strict filters reject typos and release the acquired session while empty prefixes fail before acquisition" {
+    let selections: Vec<ProjectionOptions> = [
+        ProjectionOptions { include: .Some(["not offered"]) }, ProjectionOptions { exclude: ["not offered"] },
+    ]
+    for selection in selections {
+        provide { Record, Wire(opening()) } {
+            assert (try exercise(configured(), selection)) is .Err(e) && e.code == .ToolNotFound &&
+                !e.message.contains("not offered")
+            assert Trace.traffic().starts == 1 && Trace.traffic().stops == 1
+        }
+    }
+    provide { Record, Wire(opening()) } {
+        assert (try exercise(configured(), ProjectionOptions { name_prefix: .Some("") })) is .Err(e) && e.code == .ProtocolError
+        assert Trace.traffic().starts == 0
+    }
+}
+
+test "catalog admission checks UTF-8 sizes, page totals, cumulative counts and cursor cycles" {
+    let schema = r#"{"type":"object"}"#
+    let exact = schema.len() + "a\ncafé".len()
+    let opts = Options { server: "demo", max_tool_document_bytes: exact,
+        max_catalog_document_bytes: exact + schema.len() * 2, max_catalog_pages: 2, max_tools: 3 }
+    provide { Record, Wire(paged()) } { exercise(opts)? }
+    for i in 0..4 {
+        let limited = opts.clone()
+        match i {
+            0 => limited.max_tools -= 1,
+            1 => limited.max_catalog_pages -= 1,
+            2 => limited.max_tool_document_bytes -= 1,
+            _ => limited.max_catalog_document_bytes -= 1,
+        }
+        provide { Record, Wire(paged()) } {
+            assert (try exercise(limited)) is .Err(e) && e.code == .InvalidResponse
+            assert Trace.traffic().stops == 1
+        }
+    }
+    let final_pages: Vec<str> = [r#"{"tools":[],"nextCursor":"next 🧭"}"#, r#"{"tools":[],"nextCursor":0}"#,
+        r#"{"tools":[{"name":"a","inputSchema":{"type":"object"}}]}"#, r#"{"tools":[{"name":"b","inputSchema":{}}]}"#]
+    for page in final_pages {
+        let script = Script { packets: [result(1, ready), result(2, first_page), result(3, page)] }
+        provide { Record, Wire(move script) } {
+            assert (try exercise(configured())) is .Err(e) && e.code == .InvalidResponse
+            assert Trace.traffic().stops == 1
+        }
+    }
+}
+
+test "unsupported versions, missing tool capabilities and private remote errors never surface response bodies" {
+    let malformed: Vec<str> = [r#"{"protocolVersion":"private","capabilities":{"tools":{}}}"#,
+        r#"{"protocolVersion":"2025-06-18","capabilities":{"private":true}}"#,
+        r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":[]}}"#]
+    for value in malformed {
+        provide { Record, Wire(Script { packets: [result(1, value)] }) } {
+            assert (try exercise(configured())) is .Err(e) && e.code == .ProtocolError && !e.message.contains("private")
+            assert Trace.traffic().frames.len() == 1 && Trace.traffic().stops == 1
+        }
+    }
+    let script = opening()
+    script.packets.push(packet("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"unknown tool private\",\"data\":\"sensitive\"}}\n"))
+    script.packets.push(result(4, good))
+    provide { Record, Wire(move script), Authorize.Only("demo", ["lookup"]) } {
+        let client = connect(configured())?
+        defer close(move client)
+        assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .ToolNotFound &&
+            !std.json.encode(e).contains("private") && !std.json.encode(e).contains("sensitive")
+        assert !client.call_tool("lookup", args())?.is_error
+    }
+}

@@ -1,0 +1,105 @@
+namespace smithers.mcp;
+
+priv struct Exchange {
+    bytes_left: u64,
+    messages_left: u64,
+    requests_left: u64,
+    answer: Option<Answer> = .None,
+}
+
+priv fn respond(session: Session, timer: Deadline, id: std.json.Value, method: str)
+    needs { Transport } fails { Error } {
+    let identifier = std.json.encode(id)
+    let frame = if method == "ping" {
+        "{\"jsonrpc\":\"2.0\",\"id\":$identifier,\"result\":{}}\n"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":$identifier,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n"
+    }
+    bounded(session.options.server, "server-response", frame, session.options.max_outbound_frame_bytes)?
+    send(session, timer, frame)?
+}
+
+priv fn accept(session: Session, mut exchange: Exchange, id: i64, move answer: Answer) fails { Error } {
+    // A partial line that predates the request cannot anticipate its id.
+    if session.began_at != session.next_id || id != session.next_id.to_i64() { return }
+    if exchange.answer.is_some() { fail protocol(session.options.server, "sent duplicate replies for a single request") }
+    exchange.answer = .Some(move answer)
+}
+
+priv fn line(session: Session, timer: Deadline, mut exchange: Exchange) needs { Transport } fails { Error } {
+    let server = session.options.server
+    let bytes = session.line.view_of()
+    let end = if bytes.len() != 0 && bytes[bytes.len() - 1] == 13 { bytes.len() - 1 } else { bytes.len() }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes[..end])
+    let .Some(raw) = text else { fail protocol(server, "sent invalid UTF-8") }
+    let messages = parse_frame(server, raw)?
+    let cost = if messages.is_empty() { 1u64 } else { messages.len() }
+    if cost > exchange.messages_left { fail protocol(server, "exceeded the per-request message budget") }
+    exchange.messages_left -= cost
+    for message in messages {
+        match move classify(message) {
+            .Notification | .UncorrelatedError => {},
+            .Malformed { reason } => fail protocol(server, "sent a malformed JSON-RPC reply: $reason"),
+            .Request { id, method } => {
+                if exchange.requests_left == 0 { fail protocol(server, "exceeded the server request budget") }
+                exchange.requests_left -= 1
+                respond(session, timer, id, method)?
+            },
+            .Error { id, code, message: detail } => accept(session, mut exchange, id, .Remote { code, message: move detail })?,
+            .Result { id, result } => accept(session, mut exchange, id, .Value { value: move result })?,
+        }
+    }
+}
+
+priv fn collect(mut session: Session, data: [u8]) fails { Error } {
+    if data.is_empty() { return }
+    let existing = session.line.len()
+    let maximum = session.options.max_frame_bytes
+    let count = if data[data.len() - 1] == 13 { data.len() - 1 } else { data.len() }
+    if existing > maximum || count > maximum - existing {
+        fail Error { server: session.options.server.clone(), code: .ProtocolError, message: "MCP frame exceeded $maximum bytes" }
+    }
+    if existing == 0 { session.began_at = session.next_id }
+    session.line.push_bytes(data)
+}
+
+priv fn ingest(mut session: Session, timer: Deadline, mut exchange: Exchange, data: [u8]) needs { Transport } fails { Error } {
+    let start = 0u64
+    for i in 0..data.len() {
+        if data[i] != 10 { continue }
+        collect(mut session, data[start..i])?
+        line(session, timer, mut exchange)?
+        session.line.clear()
+        start = i + 1
+    }
+    collect(mut session, data[start..])?
+}
+
+// A response is published only after every message in its received batch
+// has been classified. Noise and unknown ids still spend exchange budget.
+priv fn receive(mut session: Session, timer: Deadline) -> Answer needs { Transport } fails { Error } {
+    let server = session.options.server.clone()
+    let channel = handle(session)?
+    let exchange = Exchange { bytes_left: session.options.max_exchange_bytes,
+        messages_left: session.options.max_messages, requests_left: session.options.max_server_requests }
+    loop {
+        if exchange.bytes_left == 0 { fail protocol(server, "exceeded the per-request byte budget") }
+        let limit = if exchange.bytes_left > 65536 { 65536u64 } else { exchange.bytes_left }
+        let remaining = left(server, timer)?
+        let bytes = try { Transport.read(channel, limit, remaining)? } catch {
+            fault => fail transport_error(server, timer, fault),
+        }
+        let _ = left(server, timer)?
+        if bytes.len() > limit { fail protocol(server, "transport exceeded the read limit") }
+        if bytes.is_empty() {
+            if !session.line.is_empty() { line(session, timer, mut exchange)? }
+            shutdown(mut session)
+            if exchange.answer.is_none() { fail closed(server) }
+        } else {
+            exchange.bytes_left -= bytes.len()
+            ingest(mut session, timer, mut exchange, bytes.view_of())?
+        }
+        let _ = left(server, timer)?
+        if exchange.answer is .Some(result) { return result.clone() }
+    }
+}

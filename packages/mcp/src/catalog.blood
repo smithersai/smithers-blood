@@ -1,0 +1,116 @@
+namespace smithers.mcp;
+
+priv struct Tool { declaration: ToolDescription, validator: Option<Validator> = .None }
+
+priv struct Catalog {
+    tools: Vec<Tool> = [],
+    names: Set<str>,
+    remaining: u64,
+    schema_bytes: u64,
+}
+
+priv fn negotiate(server: str, result: std.json.Value) -> str fails { Error } {
+    let reason = "returned a malformed initialize result"
+    if !(result is .Object { .. }) { fail protocol(server, "$reason: result is not an object") }
+    let .Some(version) = text_field(result, "protocolVersion") else {
+        fail protocol(server, "$reason: protocolVersion is not a string")
+    }
+    let supported = supported_protocol_versions()
+    if !supported.contains(version) {
+        let versions = std.text.join(supported, ", ")
+        fail protocol(server, "speaks an unsupported protocol version; this client speaks $versions")
+    }
+    let .Some(capabilities) = result.get_view("capabilities") else {
+        fail protocol(server, "$reason: capabilities is not an object")
+    }
+    if !(capabilities is .Object { .. }) { fail protocol(server, "$reason: capabilities is not an object") }
+    if !(capabilities.get_view("tools") is .Some(.Object { .. })) {
+        fail protocol(server, "does not serve tools: its initialize result declares no tools capability")
+    }
+    version.clone()
+}
+
+priv fn document_bytes(server: str, schema: std.json.Value) -> u64 fails { Error } {
+    let encoded = try { smithers.canonical.encode(schema)? } catch {
+        _ => fail invalid(server, "returned a schema outside the JSON limits"),
+    }
+    encoded.len()
+}
+
+priv fn add_tool(options: Options, mut catalog: Catalog, index: u64, item: std.json.Value) fails { Error } {
+    let server = options.server
+    let maximum = options.max_tools
+    if catalog.tools.len() >= maximum { fail invalid(server, "returned more than $maximum tools") }
+    if !(item is .Object { .. }) { fail invalid(server, "returned tools[$index], which is not an object") }
+    let name = text_field(item, "name") ?? ""
+    if name.is_empty() { fail invalid(server, "returned tools[$index] with no name") }
+    let width = options.max_tool_name_bytes
+    if name.len() > width { fail invalid(server, "returned a tool name longer than $width bytes") }
+    if !valid_name(name, width) {
+        fail invalid(server, r#"returned a tool name that is "." or "..", is not NFC, starts with a combining mark, or contains "/", a leading, trailing, or doubled space, or an invisible or control character"#)
+    }
+    if !catalog.names.insert(name.clone()) {
+        fail invalid(server, "returned a duplicate tool name at catalog index $index")
+    }
+    let missing_schema = r#"returned a tool whose inputSchema is not a JSON Schema object of type "object""#
+    let .Some(input) = item.get_view("inputSchema") else { fail invalid(server, missing_schema) }
+    if text_field(input, "type") != .Some("object") { fail invalid(server, missing_schema) }
+    let bytes = document_bytes(server, input)?
+    let description: Option<str> = .None
+    if text_field(item, "description") is .Some(raw) {
+        let clean = visible(raw)
+        bytes += clean.len()
+        description = .Some(move clean)
+    }
+    let limit = options.max_tool_document_bytes
+    if bytes > limit {
+        fail invalid(server, "returned a tool description and inputSchema longer than $limit bytes")
+    }
+    if bytes > catalog.remaining {
+        let total = options.max_catalog_document_bytes
+        fail invalid(server, "returned a catalog whose descriptions and inputSchemas are longer than $total bytes")
+    }
+    catalog.remaining -= bytes
+    let tool = Tool { declaration: ToolDescription { name: name.clone(), input_schema: input.to_owned(),
+        description: move description } }
+    if item.get_view("outputSchema") is .Some(output) {
+        if !(output is .Object { .. }) { fail invalid(server, "returned a tool whose outputSchema is not a JSON object") }
+        let retained = document_bytes(server, output)?
+        if retained > catalog.schema_bytes { fail invalid(server, "exceeded the output schema budget") }
+        catalog.schema_bytes -= retained
+        tool.validator = .Some(compile_output(server, output)?)
+        tool.declaration.output_schema = .Some(output.to_owned())
+    }
+    catalog.tools.push(move tool)
+}
+
+priv fn page(options: Options, mut catalog: Catalog, result: std.json.Value) -> Option<str> fails { Error } {
+    let server = options.server
+    let .Some(.List { items }) = result.get_view("tools") else {
+        fail invalid(server, "returned a tools/list result with no tools array")
+    }
+    for i in 0..items.len() { add_tool(options, mut catalog, i, items[i])? }
+    if result.get_view("nextCursor").is_none() { return .None }
+    let cursor = text_field(result, "nextCursor") ?? ""
+    if cursor.is_empty() { fail invalid(server, "returned a tools/list cursor that is not a non-empty string") }
+    .Some(move cursor)
+}
+
+priv fn discover(mut session: Session) -> Vec<Tool> needs { Transport } fails { Error } {
+    let opts = session.options.clone()
+    let server = opts.server
+    let catalog = Catalog { names: Set.new<str>(), remaining: opts.max_catalog_document_bytes,
+        schema_bytes: opts.max_output_schema_bytes }
+    let cursors = Set.new<str>()
+    let params = "{}"
+    let maximum = opts.max_catalog_pages
+    for i in 0..maximum {
+        let raw = request(mut session, "tools/list", params, opts.handshake_timeout_ms)?
+        let next = page(opts, mut catalog, raw)?
+        let .Some(cursor) = next else { return move catalog.tools }
+        if !cursors.insert(cursor.clone()) { fail invalid(server, "repeated a tools/list cursor") }
+        let text = std.json.encode(cursor)
+        params = "{\"cursor\":$text}"
+    }
+    fail invalid(server, "returned more than $maximum tools/list pages")
+}

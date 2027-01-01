@@ -1,0 +1,165 @@
+namespace smithers.mcp;
+
+priv struct Packet { data: std.bytes.Bytes, delay: u64 = 0, fault: Option<Fault> = .None }
+priv struct Traffic {
+    starts: u64 = 0, stops: u64 = 0, now: u64 = 0,
+    frames: Vec<str> = [], writes: Vec<u64> = [], reads: Vec<u64> = [],
+}
+
+priv service Trace {
+    fn start();
+    fn stop();
+    fn frame(text: str, timeout: u64) -> u64;
+    fn receive(timeout: u64) -> u64;
+    fn advance(amount: u64);
+    fn now() -> u64;
+    fn traffic() -> Traffic;
+}
+
+priv layer Record: Trace {
+    let record: std.sync.Mutex<Traffic> = std.sync.Mutex.new(Traffic {})
+    fn start() { record.with { mut t => t.starts += 1 } }
+    fn stop() { record.with { mut t => t.stops += 1 } }
+    fn frame(text: str, timeout: u64) -> u64 {
+        record.with { mut t =>
+            let index = t.frames.len()
+            t.frames.push(text.clone())
+            t.writes.push(timeout)
+            index
+        }
+    }
+    fn receive(timeout: u64) -> u64 {
+        record.with { mut t => let index = t.reads.len(); t.reads.push(timeout); index }
+    }
+    fn advance(amount: u64) { record.with { mut t => t.now += amount } }
+    fn now() -> u64 { record.with { mut t => t.now } }
+    fn traffic() -> Traffic { record.with { mut t => t.clone() } }
+}
+
+priv struct Script {
+    packets: Vec<Packet> = [],
+    fail_open: bool = false,
+    fail_write: Option<u64> = .None,
+}
+
+priv layer Wire(move script: Script): Transport needs { Trace } {
+    fn open(_server: str, _timeout_ms: u64) -> u64 fails { Fault } {
+        Trace.start()
+        if script.fail_open { fail Fault.StartFailed }
+        41
+    }
+    fn now_ms() -> u64 { Trace.now() }
+    fn write(channel: u64, frame: str, timeout_ms: u64) fails { Fault } {
+        if channel != 41 { fail Fault.Closed }
+        let at = Trace.frame(frame, timeout_ms)
+        if script.fail_write == .Some(at) { fail Fault.Failed }
+    }
+    fn read(channel: u64, _max_bytes: u64, timeout_ms: u64) -> std.bytes.Bytes fails { Fault } {
+        if channel != 41 { fail Fault.Closed }
+        let at = Trace.receive(timeout_ms)
+        if at >= script.packets.len() { return std.bytes.Bytes.new() }
+        let packet = script.packets[at]
+        Trace.advance(packet.delay)
+        if packet.fault is .Some(cause) { fail cause }
+        packet.data.clone()
+    }
+    fn close(_channel: u64) { Trace.stop() }
+}
+
+priv fn bytes(data: [u8]) -> Packet {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    Packet { data: move out }
+}
+
+priv fn packet(line: str, delay: u64 = 0) -> Packet {
+    let row = bytes(std.bytes.of_str(line))
+    row.delay = delay
+    move row
+}
+
+priv fn result(id: u64, text: str) -> Packet { packet("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$text}\n") }
+
+priv const ready: str = r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}"#
+priv const offered: str = r#"{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}"#
+priv const good: str = r#"{"content":[{"type":"text","text":"ok"}]}"#
+
+priv fn configured() -> Options { Options { server: "demo" } }
+priv fn args() -> std.json.Value { std.json.object().finish() }
+
+priv fn opening() -> Script { Script { packets: [result(1, ready), result(2, offered)] } }
+
+priv fn exercise(options: Options, filter: ProjectionOptions = ProjectionOptions {}) needs { Transport } fails { Error } {
+    let client = connected(options, filter)?
+    close(move client)
+}
+
+test "negotiation and serial calls use exact wire bytes, ids and host deadlines" {
+    let script = opening()
+    script.packets.push(result(3, good))
+    let options = Options { server: "demo", handshake_timeout_ms: 97, request_timeout_ms: 201 }
+    provide { Record, Wire(move script), Authorize.Only("demo", ["lookup"]) } {
+        {
+            let client = connect(options)?
+            defer close(move client)
+            assert client.is_open() && client.protocol() == "2025-06-18" && client.server() == "demo"
+            assert client.tools().len() == 1 && client.tools()[0].name == "lookup"
+            assert (try client.call_tool("missing", args())) is .Err(e) && e.code == .ToolNotFound
+            assert (try client.call_tool("lookup", .Null)) is .Err(e) && e.code == .ProtocolError
+            let reply = client.call_tool("lookup", args())?
+            assert !reply.is_error && reply.content.len() == 1 && text_field(reply.content[0], "text") == .Some("ok")
+        }
+        let log = Trace.traffic()
+        assert log.starts == 1 && log.stops == 1
+        assert log.writes == [97, 97, 97, 201] && log.reads == [97, 97, 201]
+        let expected: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smithers","version":"1.0.0-rc.31"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lookup","arguments":{}}}"#,
+        ]
+        for i in 0..expected.len() {
+            let line = expected[i]
+            assert log.frames[i] == "$line\n"
+        }
+    }
+}
+
+test "one aggregate deadline includes interleaved noise, cancellation and the next request rejects stale replies" {
+    let script = opening()
+    script.packets.push(packet("info\n", 7))
+    script.packets.push(packet("more\n", 3))
+    script.packets.push(result(3, r#"{"content":[],"isError":true}"#))
+    script.packets.push(result(4, good))
+    let options = Options { server: "demo", request_timeout_ms: 10 }
+    provide { Record, Wire(move script), Authorize.Only("demo", ["lookup"]) } {
+        let client = connect(options)?
+        defer close(move client)
+        assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .Timeout
+        assert client.is_open() && !client.call_tool("lookup", args())?.is_error
+        let log = Trace.traffic()
+        assert log.reads == [10000, 10000, 10, 3, 10, 10]
+        assert log.frames.len() == 6 && log.frames[4] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3,\"reason\":\"request no longer awaited\"}}\n"
+        assert log.frames[5].contains("\"id\":4")
+    }
+}
+
+test "startup and transport faults close exactly once and bad options do not acquire a host session" {
+    provide { Record, Wire(Script { fail_open: true }) } {
+        assert (try exercise(Options { server: "bad/name" })) is .Err(e) && e.code == .ProtocolError
+        assert Trace.traffic().starts == 0
+        assert (try exercise(configured())) is .Err(e) && e.code == .SpawnFailed
+        assert Trace.traffic().starts == 1 && Trace.traffic().stops == 0
+    }
+    let failures: Vec<Script> = [
+        Script {}, Script { fail_write: .Some(0) }, Script { packets: [result(1, ready)], fail_write: .Some(1) },
+        Script { packets: [result(1, "{}")] }, Script { packets: [result(1, ready), result(2, "{}")] },
+        Script { packets: [packet("{\"jsonrpc\":\"2.0\",\"id\":1}\n")] },
+    ]
+    for script in failures {
+        provide { Record, Wire(script.clone()) } {
+            assert (try exercise(configured())) is .Err
+            assert Trace.traffic().starts == 1 && Trace.traffic().stops == 1
+        }
+    }
+}

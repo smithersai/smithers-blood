@@ -1,0 +1,105 @@
+namespace smithers.mcp;
+
+priv struct Session {
+    options: Options,
+    channel: Option<u64>,
+    next_id: u64 = 0,
+    line: std.bytes.Bytes,
+    began_at: u64 = 0,
+}
+
+priv fn shutdown(mut session: Session) needs { Transport } {
+    if session.channel is .Some(channel) { Transport.close(channel); session.channel = .None }
+}
+
+priv fn closed(server: str) -> Error { issue(server, .ConnectionClosed, "connection closed") }
+
+priv fn handle(session: Session) -> u64 fails { Error } {
+    let .Some(channel) = session.channel else { fail closed(session.options.server) }
+    channel
+}
+
+priv struct Deadline { method: str, start: u64, limit: u64 }
+
+priv fn transport_error(server: str, timer: Deadline, cause: Fault) -> Error {
+    let method = timer.method
+    let limit = timer.limit
+    match cause {
+        .Timeout => issue(server, .Timeout, "did not answer $method within ${limit}ms"),
+        .Cancelled => issue(server, .Cancelled, "request was cancelled"),
+        .StartFailed => Error { server: server.clone(), code: .SpawnFailed,
+            message: "Failed to start MCP server \"$server\"; process details withheld" },
+        _ => closed(server),
+    }
+}
+
+priv fn left(server: str, timer: Deadline) -> u64 needs { Transport } fails { Error } {
+    let now = Transport.now_ms()
+    if now < timer.start { fail closed(server) }
+    let elapsed = now - timer.start
+    if elapsed >= timer.limit { fail transport_error(server, timer, .Timeout) }
+    timer.limit - elapsed
+}
+
+priv fn bounded(server: str, method: str, frame: str, maximum: u64) fails { Error } {
+    if frame.len() > maximum { fail protocol(server, "tried to send a $method frame larger than $maximum bytes") }
+}
+
+priv fn send(session: Session, timer: Deadline, frame: str) needs { Transport } fails { Error } {
+    let server = session.options.server
+    let channel = handle(session)?
+    let remaining = left(server, timer)?
+    try { Transport.write(channel, frame, remaining)? } catch {
+        fault => fail transport_error(server, timer, fault),
+    }
+    let _ = left(server, timer)?
+}
+
+priv fn initialized(session: Session) needs { Transport } fails { Error } {
+    let method = "notifications/initialized"
+    let frame = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+    bounded(session.options.server, method, frame, session.options.max_outbound_frame_bytes)?
+    let timer = Deadline { method, start: Transport.now_ms(), limit: session.options.handshake_timeout_ms }
+    send(session, timer, frame)?
+}
+
+// Cancellation is best-effort and cannot supersede the original failure.
+// A timed-out operation is never retried automatically.
+priv fn cancel(mut session: Session) needs { Transport } {
+    let .Some(channel) = session.channel else { return }
+    let id = session.next_id
+    let frame = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":\"request no longer awaited\"}}\n"
+    if frame.len() <= session.options.max_outbound_frame_bytes {
+        let attempted: Result<(), Fault> = try Transport.write(channel, frame, 1)
+        if attempted is .Err(cause) && cause != .Cancelled && cause != .Timeout { shutdown(mut session) }
+    }
+}
+
+priv enum Answer { Value { value: std.json.Value }, Remote { code: i64, message: str } }
+
+priv fn request(mut session: Session, method: str, params: str, timeout_ms: u64) -> std.json.Value
+    needs { Transport } fails { Error } {
+    let _ = handle(session)?
+    let server = session.options.server.clone()
+    if session.next_id == max_safe { fail protocol(server, "exhausted its request id space") }
+    session.next_id += 1
+    let id = session.next_id
+    let name = std.json.encode(method)
+    let frame = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":$name,\"params\":$params}\n"
+    bounded(server, method, frame, session.options.max_outbound_frame_bytes)?
+    let timer = Deadline { method: method.clone(), start: Transport.now_ms(), limit: timeout_ms }
+    let answer = try {
+        send(session, timer, frame)?
+        receive(mut session, timer)?
+    } catch {
+        detail => {
+            if detail.code == .Timeout || detail.code == .Cancelled { cancel(mut session) }
+            else { shutdown(mut session) }
+            fail detail
+        },
+    }
+    match move answer {
+        .Value { value } => move value,
+        .Remote { code, message } => fail remote_error(server, method, code, message),
+    }
+}

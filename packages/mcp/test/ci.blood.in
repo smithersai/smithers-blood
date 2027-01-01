@@ -1,0 +1,95 @@
+namespace offline_ci;
+
+// This consumer links the real CI protocol server. Only its public settings
+// outcome is synthetic. Refuse any request to dispatch another method.
+priv const settings: str = r#"{"ok":true,"value":{"confidenceBps":9900,"budgetMinutes":null,"throughput":"balanced","ultra":"auto","coldHours":24,"settlement":"safe","context":false,"hasHint":false,"rev":0},"replayed":false}"#
+
+priv struct Mailbox { reply: str = "", offset: u64 = 0 }
+
+priv layer Server(move options: ci.api.mcp.Options): smithers.mcp.Transport {
+    let pending: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox {})
+    fn now_ms() -> u64 { 0 }
+    fn open(_server: str, _timeout_ms: u64) -> u64 fails { smithers.mcp.Fault } { 1 }
+    fn close(_channel: u64) {}
+    fn write(_channel: u64, frame: str, _timeout_ms: u64) fails { smithers.mcp.Fault } {
+        let output = match ci.api.mcp.frame(options, frame) {
+            .Silent => return,
+            .Reply { json } => json.clone(),
+            .Dispatch { call } => {
+                if call.name != "settings" || std.json.encode(call.input) != "{}" { fail smithers.mcp.Fault.Failed }
+                let .Some(text) = ci.api.mcp.finish(call, settings) else { fail smithers.mcp.Fault.Failed }
+                text.clone()
+            },
+        }
+        let stored = pending.with { mut box =>
+            if box.offset != box.reply.len() { false }
+            else { box = Mailbox { reply: "$output\n" }; true }
+        }
+        if !stored { fail smithers.mcp.Fault.Failed }
+    }
+    fn read(_channel: u64, max_bytes: u64, _timeout_ms: u64) -> std.bytes.Bytes fails { smithers.mcp.Fault } {
+        pending.with { mut box =>
+            let wire = std.bytes.of_str(box.reply)
+            let count = if max_bytes < 127 { max_bytes } else { 127u64 }
+            let end = if box.offset + count < wire.len() { box.offset + count } else { wire.len() }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(wire[box.offset..end])
+            box.offset = end
+            move out
+        }
+    }
+}
+
+priv fn show_settings() -> smithers.mcp.ToolResult needs { smithers.mcp.Transport, smithers.mcp.Authorize }
+    fails { smithers.mcp.Error } {
+    let select = smithers.mcp.ProjectionOptions { include: .Some(["ci_settings"]) }
+    let client = smithers.mcp.connected(smithers.mcp.Options { server: "factory" }, select)?
+    defer smithers.mcp.close(move client)
+    client.invoke("mcp/factory/ci_settings", std.json.object().finish())?
+}
+
+test "a typed read crosses the public MCP client, factory dispatcher and validated finish path" {
+    provide { Server(ci.api.mcp.Options { version: "fixture", page_bytes: 1 }),
+        smithers.mcp.Authorize.Only("factory", ["ci_settings"]) } {
+        let reply = show_settings()?
+        assert !reply.is_error && reply.content.len() == 1
+        let expected = std.json.Value.parse(settings)?.get("value")?
+        assert std.json.encode(reply.structured_content) == std.json.encode(expected)
+        assert reply.content[0].get("text")?.as_str() == .Some(std.json.encode(expected))
+    }
+}
+
+test "catalog ordering, all schemas and grant filtering survive pagination and arbitrary read boundaries" {
+    let options = smithers.mcp.Options { server: "factory" }
+    let profiles: Vec<Vec<str>> = [["read"], ci.api.scopes()]
+    for grants in profiles {
+        let server = ci.api.mcp.Options { version: "fixture", page_bytes: 1, grants: grants.clone() }
+        provide { Server(move server), smithers.mcp.Authorize.Deny } {
+            let client = smithers.mcp.connect(options)?
+            defer smithers.mcp.close(move client)
+            assert client.protocol() == ci.api.mcp.protocol_version
+            let advertised = client.tools()
+            let expected = ci.api.tools(grants)
+            assert advertised.len() == expected.len() && advertised.len() == (if grants.len() == 1 { 10u64 } else { 20u64 })
+            for i in 0..expected.len() {
+                assert advertised[i].name == expected[i].name
+                assert std.json.encode(advertised[i].input_schema) == std.json.encode(expected[i].input_schema)
+                assert std.json.encode(advertised[i].output_schema) == std.json.encode(expected[i].output_schema)
+            }
+            assert (try client.call_tool("ci_settings", std.json.object().finish())) is .Err(e) && e.code == .PermissionDenied
+        }
+    }
+}
+
+test "missing, denied and tool-reported CI failures are distinct" {
+    provide { Server(ci.api.mcp.Options { version: "fixture" }), smithers.mcp.Authorize.Only("factory", ["ci_settings"]) } {
+        let client = smithers.mcp.connect(smithers.mcp.Options { server: "factory" })?
+        defer smithers.mcp.close(move client)
+        assert (try client.call_tool("ci_verify", std.json.object().finish())) is .Err(e) && e.code == .ToolNotFound
+        assert (try client.call_tool("ci_status", std.json.object().finish())) is .Err(e) && e.code == .PermissionDenied
+        let invalid = std.json.Value.parse(r#"{"unexpected":true}"#)?
+        let denied = client.call_tool("ci_settings", invalid)?
+        assert denied.is_error && denied.structured_content.is_none()
+        assert std.json.encode(denied.content).contains("invalid")
+    }
+}

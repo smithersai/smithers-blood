@@ -1,0 +1,163 @@
+namespace smithers.mcp;
+
+// The MCP client checks the same success-only subset as McpClient.ts.
+// Keep nodes flat so one catalog need not copy a recursive schema per call.
+pub const max_validation_work: u64 = 1000000
+
+priv struct Child { key: str, at: u64 }
+priv struct Node {
+    lookup_work: u64 = 0,
+    types: Vec<str> = [],
+    choices: Option<Set<str>> = .None,
+    required: Vec<str> = [],
+    properties: Vec<Child> = [],
+    items: Option<u64> = .None,
+}
+priv struct Validator { nodes: Vec<Node>, root: u64 }
+
+priv fn add_type(mut node: Node, value: std.json.Value) {
+    let .Some(name) = value.as_str() else { return }
+    match name {
+        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null" => {
+            if !node.types.contains(name) { node.types.push(name.clone()) }
+        },
+        _ => {},
+    }
+}
+
+priv fn key_of(server: str, item: std.json.Value) -> str fails { Error } {
+    try { smithers.canonical.encode(item)? } catch {
+        _ => fail invalid(server, "returned an enum comparison outside the JSON limits"),
+    }
+}
+
+priv fn compile_node(server: str, schema: std.json.Value, mut nodes: Vec<Node>) -> u64 fails { Error } {
+    let node = Node {}
+    if schema.get_view("type") is .Some(raw) {
+        if raw is .List { items } {
+            for value in std.buf.view_of(items) { add_type(mut node, value) }
+        } else { add_type(mut node, raw) }
+    }
+    if schema.get_view("enum") is .Some(.List { items }) {
+        let choices = Set.new<str>()
+        for value in std.buf.view_of(items) { let _ = choices.insert(key_of(server, value)?) }
+        node.choices = .Some(move choices)
+    }
+    if schema.get_view("required") is .Some(.List { items }) {
+        for value in std.buf.view_of(items) {
+            if value is .Str { value: name } {
+                node.lookup_work += name.len() + 1
+                node.required.push(name.clone())
+            }
+        }
+    }
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if !(values[i] is .Object { .. }) { continue }
+            let at = compile_node(server, values[i], mut nodes)?
+            node.lookup_work += keys[i].len() + 1
+            node.properties.push(Child { key: keys[i].clone(), at })
+        }
+    }
+    if schema.get_view("items") is .Some(items) && items is .Object { .. } {
+        node.items = .Some(compile_node(server, items, mut nodes)?)
+    }
+    let index = nodes.len()
+    nodes.push(move node)
+    index
+}
+
+priv fn compile_output(server: str, schema: std.json.Value) -> Validator fails { Error } {
+    let nodes: Vec<Node> = []
+    let root = compile_node(server, schema, mut nodes)?
+    Validator { nodes: move nodes, root }
+}
+
+priv fn accepts(value: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => value is .Object { .. },
+        "array" => value is .List { .. },
+        "string" => value is .Str { .. },
+        "number" => value is .Number { .. },
+        "boolean" => value is .Bool { .. },
+        "integer" => value is .Number { .. } && value.as_f64() is .Some(n) && n.floor() == n,
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+priv fn mismatch(server: str, reason: str) -> Error {
+    invalid(server, "returned structuredContent that its own outputSchema rejects: $reason; property path withheld")
+}
+
+priv fn charge(server: str, mut remaining: u64, amount: u64) fails { Error } {
+    if remaining < amount { fail invalid(server, "exceeded the structured output validation budget") }
+    remaining -= amount
+}
+
+priv fn validate_node(server: str, validator: Validator, at: u64, value: std.json.Value, mut remaining: u64)
+    fails { Error } {
+    let node = validator.nodes[at]
+    charge(server, mut remaining, 1)?
+    if node.choices is .Some(choices) && !choices.contains(key_of(server, value)?) {
+        fail mismatch(server, "expected a declared enum value")
+    }
+    if !node.types.is_empty() {
+        let valid = for kind in node.types { if accepts(value, kind) { break true } } else { false }
+        if !valid { fail mismatch(server, "expected ${std.text.join(node.types, " or ")}") }
+    }
+    if value is .Object { keys, values } {
+        if node.lookup_work == 0 { return }
+        // A short array element can require many long schema-key lookups.
+        // Charge their full byte cost before each repeated traversal.
+        charge(server, mut remaining, node.lookup_work)?
+        let indexes = Map.new<str, u64>()
+        for i in 0..keys.len() { indexes.insert(keys[i].clone(), i) }
+        for name in node.required {
+            if !indexes.contains_str(name) { fail mismatch(server, "required property is missing") }
+        }
+        for property in node.properties {
+            if indexes.get_view(property.key) is .Some(index) {
+                validate_node(server, validator, property.at, values[index], mut remaining)?
+            }
+        }
+    } else if value is .List { items } && node.items is .Some(index) {
+        for item in std.buf.view_of(items) { validate_node(server, validator, index, item, mut remaining)? }
+    }
+}
+
+priv fn tool_result(server: str, result: std.json.Value, validator: Option<Validator>) -> ToolResult fails { Error } {
+    if !(result is .Object { .. }) { fail invalid(server, "returned a tools/call result that is not an object") }
+    let output = ToolResult {}
+    let structured = result.get_view("structuredContent")
+    if result.get_view("content") is .Some(content) {
+        let .List { items } = content else { fail invalid(server, "returned a tools/call result with no content array") }
+        for i in 0..items.len() {
+            if !(items[i] is .Object { .. }) {
+                fail invalid(server, "returned a tools/call result whose content[$i] is not an object")
+            }
+            output.content.push(items[i].clone())
+        }
+    } else if structured.is_none() {
+        fail invalid(server, "returned a tools/call result with no content array")
+    }
+    if result.get_view("isError") is .Some(flag) {
+        let .Some(value) = flag.as_bool() else {
+            fail invalid(server, "returned a tools/call result whose isError is not a boolean")
+        }
+        output.is_error = value
+    }
+    if structured is .Some(value) {
+        if !(value is .Object { .. }) {
+            fail invalid(server, "returned a tools/call result whose structuredContent is not a JSON object")
+        }
+        if !output.is_error && validator is .Some(check) {
+            let remaining = max_validation_work
+            validate_node(server, check, check.root, value, mut remaining)?
+        }
+        output.structured_content = .Some(value.to_owned())
+    } else if !output.is_error && validator.is_some() {
+        fail invalid(server, "returned no structuredContent for a tool that declares an outputSchema")
+    }
+    move output
+}
