@@ -102,6 +102,7 @@ The **Factory** drawer is independent. It accepts a matching `status`, `revision
 
 For a disposable local CLI demonstration, set `BLOODY_CI` to the absolute path of the executable and run `examples/opencode/demo.sh`. It creates a temporary Git repository, inspects the first commit, advances the line, replays events and removes its own fixture. The packaged tour can also query the saved report with Anomaly Code Mode when Bun is available.
 
+The [tour test](../test/opencode_demo.py) runs the packaged script from a path with spaces and checks cleanup after success and failure. Run `python3 test/opencode_demo.py dist/smithers-ci`. It checks both recorded commit IDs, consecutive events, the absence of a verified head and preservation of the caller's directory. The [report generator tests](../test/opencode_report.py) cover mismatched run records, and the [cutoff tests](../test/opencode_report.mjs) cover ties and exact boundaries.
 
 ### Repeat runs
 
