@@ -8,7 +8,7 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | --- | --- | --- |
 | [flow](packages/flow), [patterns](packages/patterns) | Planned bindings, nested calls, branching, timers, approvals, race/quorum, bounded composition and replay | Complete TypeScript schema and authoring parity |
 | [flows](packages/flows) | Typed declarations, plan preflight, local execution, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe, resume and five typed human question kinds | Local execution uses one attempt. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
-| [core](packages/core) | Strict skill and Markdown metadata, model seats, placement, budgets and discovery | Markdown graph execution and enforcement on a remote host |
+| [core](packages/core) | Skill and Markdown lowering, two-node call graphs, model gating, capability ceilings and replayable execution through an injected host | Durable dispatch, provider adapters and remote enforcement |
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped in-memory grants, request handling, tagged events | Durable grants, asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
 | [ci.execution](packages/ci/execution) | Drive the two-phase derivation loop on an isolated commit | Remote scheduling and authenticated measurement |
@@ -40,7 +40,7 @@ The reference is Smithers `22e35152356d4d1a9f46e8e93a26be620af7a1a6` with Effect
 | `@smthrs/artifacts` | Local binary content-addressed storage and verification, shared filesystem layout and publication fencing, and effect preflight | Remote tiers, transfer and retention, crash cleanup, and artifact-backed workflow outcomes |
 | `@smthrs/canonical` | Canonical JSON and persisted key vectors, including numeric, surrogate, and duplicate-key cases | Schema adapters and JavaScript-only payload codecs used by flow declarations |
 | `@smthrs/capability` | Claim parsing, normalization, bounded glob matching, permission and authorization previews | Apply grants and ceilings at every production dispatch boundary |
-| `@smthrs/core` | Bounded Markdown flow discovery | Metadata parity, Markdown lowering, placement, and callable declaration discovery |
+| `@smthrs/core` | Bounded Markdown discovery, skill and Markdown metadata, call planning and a replayable host | Callable declaration discovery and durable provider execution |
 | `@smthrs/crypto` | Injected native digest and compatible key format | Full digest service contract and platform conformance |
 | `@smthrs/database` | Native SQLite and the pinned engine migration ladder, including rollback and populated JS upgrades | Compose the remaining package ladders and implement supported remote backends |
 | `@smthrs/engine` | Local compiled workflow execution, wake inventory, cancellation, and same-host recovery | Authored-flow execution, registration, remote routing, round and handoff execution, and cross-host recovery |

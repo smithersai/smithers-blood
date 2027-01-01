@@ -28,8 +28,56 @@ Review the supplied arguments.
 
 Models and called flows retain declaration order. Capabilities and effect paths are sorted and deduplicated. A missing capability ceiling inherits caller policy. An explicit empty list denies every capability. A sandbox selection implies sandbox placement and conflicts with local, client or remote placement. `smithers.placement.Placement` supports the four serialized upstream tags and optional image, profile and target on remote or sandbox placements.
 
+## Running a Markdown call
+
+Both loaders return a `smithers.markdown.Flow`. Author a call with one typed argument, plan it without an implementation, then provide a named host to run it. This example previews the prompt entirely in memory.
+
+```blood
+namespace preview;
+
+priv layer smithers.markdown.Host.Preview: smithers.markdown.Host {
+    fn supports(name: str) -> bool { name == "preview" }
+
+    fn invoke_replayable(request: smithers.markdown.Invocation) -> str fails { smithers.markdown.HostError } {
+        let flow = request.flow
+        if flow.placement.is_some() || flow.sandbox.is_some() || flow.budget.is_some() || flow.deadline_ms.is_some() {
+            fail smithers.markdown.HostError { code: "unsupported", message: "Preview cannot enforce runtime limits" }
+        }
+        request.prompt.clone()
+    }
+}
+
+test "preview a Markdown prompt" {
+    let flow = smithers.markdown.lower_markdown("---\nname: preview\ncapabilities: []\n---\nReview")?
+    let call = flow.call(smithers.markdown.Input { args: "change 42" })
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.markdown.Host.Preview } {
+        let plan = call.plan("preview-42")?
+        assert plan.execute()? == "Review\n\nchange 42"
+    }
+}
+```
+
+`call.graph()` projects the authored graph. The namesake action at `root.flow` receives `{"args":"…"}`. Its string result flows to `root` along a value edge. Both nodes retain the payload, placement and ordered ceiling groups. The projection omits internal engine records and upstream diagnostics. The native workflow key binds the input, declaration and caller context. It uses Blood's engine format.
+
+Supply an optional second argument to `flow.call` for a model caller or a constrained host.
+
+```blood
+let context = smithers.markdown.Context {
+    caller: .Model,
+    ceilings: [["fs:read:src/**"], ["fs:read:src/docs/**"]],
+    base_directory: .Some("/trusted/skills/review"),
+}
+```
+
+- The default caller is `.Direct`. A model caller cannot plan a flow with `modelInvocable: false`. The optional resource directory is included in the rendered prompt. Core opens no resources. Empty arguments add no suffix. Otherwise two newlines and the exact argument text follow the body or resource block.
+- Use `request.flow.models` and `request.flow.flows` for the ordered advisory seats and collaborators. Core never selects a provider, retries another seat or runs a collaborator. The original prompt and typed arguments remain available in `request.flow.prompt` and `request.input`.
+- Check `request.allows(action, resource)` before performing any protected operation. Each group is a union, and every group must allow the request. The flow and action each add their declared ceiling. Without any caller or declaration ceilings, recognized operations are unrestricted by this check. Pass `ceilings: [[]]` to deny all. Malformed patterns grant nothing. In particular, `fs:read` needs a resource such as `fs:read:src/**`. A host still needs its own authority for every operation.
+- Missing implementations fail preflight with `flows.Error` code `unknown_action`. A typed `HostError` returns through the failure channel. Successful output is always a string, even when it resembles an encoded error.
+
 ## Scope and limits
 
 The frontmatter reader looks for a closing fence within 64 KiB after the opening line and limits YAML to depth 32, 8192 nodes and 64 aliases. It rejects duplicate or reserved mapping keys, non-scalar keys, cyclic aliases and unknown fields inside effects, budgets and sandbox selections. Deadlines accept positive whole milliseconds or whole units from milliseconds through weeks. A legacy budget deadline is validated and discarded. At least one actual budget ceiling must remain.
 
-These APIs produce metadata. They do not load TypeScript or Vibe modules, compile an executable flow graph, invoke a model, provision a sandbox or enforce the declared runtime policy.
+Execution uses the store-free, replayable subset of `flows`. A host may be invoked again by a repeated execution. The declared action tier defaults to `.Irreversible`, so only supply a replay-safe implementation and refuse irreversible work. The host must enforce or refuse placement, sandbox, budget, deadline and effect requirements before starting work. Core does not load TypeScript or Vibe modules, start agents, enforce wall-clock timeouts or provision remote execution.
+
+The package requires no ambient capabilities. Native tests use the scheduler and fixed randomness. Run `blood test --guard --engine native --all-reaching packages/core/src/` from the workspace root. The reference tests compare 60 ordered graph projections and three prompt renderings against Smithers' Markdown and registry implementations.

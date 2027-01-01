@@ -1,0 +1,111 @@
+namespace markdown_consumer;
+
+// This consumer only uses the public contract. Even the test host cannot
+// read resources, spawn a process or contact a provider.
+priv layer smithers.markdown.Host.Review: smithers.markdown.Host {
+    fn supports(name: str) -> bool { name == "review" }
+
+    fn invoke_replayable(request: smithers.markdown.Invocation) -> str fails { smithers.markdown.HostError } {
+        if request.flow.sandbox.is_some() {
+            fail smithers.markdown.HostError { code: "sandbox_unavailable", message: "denied \"sandbox\"\n雪" }
+        }
+        assert request.run_id == "review-1" && request.step == "root.flow" && request.attempt == 1
+        assert request.flow.name == "review"
+        assert request.context.caller == .Direct && request.context.base_directory.is_none()
+        assert request.flow.prompt == "Prompt\n"
+        assert request.prompt == "Prompt\n\n\n${request.input.args}"
+        assert std.json.encode(request.flow.models) == r#"["pro","smart","pro"]"#
+        assert std.json.encode(request.flow.flows) == r#"["test","fix"]"#
+        assert request.flow.budget is .Some(b) && b.tokens == .Some(20)
+        assert request.flow.deadline_ms == .Some(5000) && request.tier == .Sealed
+        assert request.allows("fs:read", "src/lib/main.txt")
+        assert !request.allows("fs:read", "src/other.txt")
+        assert !request.allows("fs:write", "src/lib/main.txt")
+        assert !request.allows("net:get", "example.org")
+        request.input.args.clone()
+    }
+}
+
+test "an authored call reaches the host once with the original input, policies and ordered seats" {
+    let flow = smithers.markdown.lower_markdown("---\nname: review\nmodel: [pro, smart, pro]\nflows: [test, fix]\ncapabilities: ['fs:read:src/**', 'net:get:**']\nbudget: {tokens: 20}\ndeadline: 5 seconds\neffects: {tier: sealed}\n---\nPrompt\n")?
+    let input = smithers.markdown.Input { args: "{\"error\":\"雪\"}\n" }
+    let caller = smithers.markdown.Context { ceilings: [["fs:*:src/lib/**"]] }
+    let call = flow.call(input, caller)
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.markdown.Host.Review } {
+        let plan = call.plan("review-1")?
+        assert plan.run_id() == "review-1"
+        assert call.plan("review-1")?.key() == plan.key()
+        flow.models.push("other")
+        assert flow.call(input, caller).plan("review-1")?.key() != plan.key()
+        caller.ceilings.clear()
+        assert plan.execute()? == input.args
+    }
+}
+
+test "unsupported placement returns the host's typed refusal through the engine" {
+    let flow = smithers.markdown.lower_markdown("---\nname: review\nsandbox: {provider: container}\n---\nPrompt")?
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.markdown.Host.Review } {
+        let plan = flow.call(smithers.markdown.Input { args: "" }).plan("sandbox-1")?
+        let refused = try { let _ = plan.execute()?; false } catch {
+            smithers.markdown.HostError { code, message } => code == "sandbox_unavailable" && message == "denied \"sandbox\"\n雪",
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "model-disabled signatures remain callable directly and policy participates in identity" {
+    let flow = smithers.markdown.lower_markdown("---\nname: internal\nmodelInvocable: false\n---\nPrompt")?
+    let args = smithers.markdown.Input { args: "hello" }
+    provide { std.sys.Random.Fixed } {
+        let denied = try {
+            let _ = flow.call(args, smithers.markdown.Context { caller: .Model }).plan("r")?
+            false
+        } catch { flows.Error { code } => code == "model_invocation_denied", _ => ? }
+        assert denied
+        let key = flow.call(args).plan("r")?.key()
+        assert flow.call(args, smithers.markdown.Context { ceilings: [[]] }).plan("r")?.key() != key
+        assert flow.call(smithers.markdown.Input { args: "" }).plan("r")?.key() != key
+        flow.prompt.push("\n")
+        assert flow.call(args).plan("r")?.key() != key
+    }
+}
+
+test "a different tag never reaches the review implementation" {
+    let flow = smithers.markdown.lower_markdown("---\nname: absent\n---\nPrompt")?
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.markdown.Host.Review } {
+        let plan = flow.call(smithers.markdown.Input { args: "" }).plan("missing-1")?
+        let denied = try { let _ = plan.execute()?; false } catch {
+            flows.Error { code } => code == "unknown_action", _ => ?,
+        }
+        assert denied
+    }
+}
+
+priv layer smithers.markdown.Host.Skill: smithers.markdown.Host {
+    fn supports(name: str) -> bool { name == "tools/quote" }
+
+    fn invoke_replayable(request: smithers.markdown.Invocation) -> str fails { smithers.markdown.HostError } {
+        assert request.flow.name == "tools/quote" && request.tier == .Irreversible
+        assert std.json.encode(request.flow.models) == r#"["smart"]"#
+        assert std.json.encode(request.flow.flows) == r#"["Read","Shell"]"#
+        assert request.context.caller == .Model
+        assert request.prompt.contains("- Base directory: /skills/quote")
+        assert !request.allows("fs:read", "anything")
+        request.input.args.clone()
+    }
+}
+
+test "loaded skill uses the catalog tag and returns the exact argument bytes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks, smithers.markdown.Host.Skill } {
+        std.sys.write_text("SKILL.md", "---\nname: quote\ndescription: Quote\nallowed-tools: Read Shell\n---\nRead this.")?
+        let skill = smithers.markdown.load("SKILL.md", "tools/quote")?
+        let context = smithers.markdown.Context {
+            caller: .Model, ceilings: [[]], base_directory: .Some("/skills/quote"),
+        }
+        for value in ["", " \t\n", "東京\0🚀\r\n"] {
+            let call = skill.call(smithers.markdown.Input { args: value.clone() }, context)
+            assert call.plan("quote-1")?.execute()? == value
+        }
+    }
+}

@@ -1,0 +1,108 @@
+namespace smithers.markdown;
+
+/// A host receives the declared model seats, collaborators and execution
+/// limits in flow. The input is decoded from the action's actual argument.
+pub struct Invocation {
+    pub run_id: str,
+    pub step: str,
+    pub attempt: u64,
+    pub flow: Flow,
+    pub input: Input,
+    pub context: Context,
+    pub prompt: str,
+    pub tier: Tier,
+    priv grants: smithers.capability.CapabilitySet,
+}
+
+pub fn Invocation.allows(request: Invocation, action: str, resource: str) -> bool {
+    request.grants.allows(smithers.capability.Capability { action: action.clone(), resource: resource.clone() })
+}
+
+@derive(std.Json, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct HostError { pub code: str, pub message: str }
+
+/// Only replay-safe implementations belong here. Refuse any execution whose
+/// declared limits or placement the host cannot enforce, before doing work.
+pub shareable service Host {
+    fn supports(name: str) -> bool;
+    fn invoke_replayable(request: Invocation) -> str fails { HostError };
+}
+
+pub struct Plan {
+    priv raw: flows.Plan,
+    priv call: Call,
+    priv version: str,
+    priv grants: smithers.capability.CapabilitySet,
+}
+
+pub fn Plan.key(plan: Plan) -> str { plan.raw.key() }
+pub fn Plan.run_id(plan: Plan) -> str { plan.raw.run_id() }
+
+/// Bind the prompt, advisory seat order and policy in the action version.
+/// The engine separately binds the input. No model or resource is opened.
+pub fn Call.plan(call: Call, run_id: str) -> Plan
+    needs { std.sys.Random } fails { flows.Error, std.sys.IoError } {
+    if call.context.caller == .Model && !call.flow.model_invocable {
+        fail flows.Error { code: "model_invocation_denied" }
+    }
+    let grants = permissions(call)?
+    let version = smithers.crypto.digest_sync(std.json.encode(("markdown@1", call.flow.clone(), call.context.clone())))
+    let action = flows.Action.make(call.flow.name, version).call(action_id, flows.Input.literal(call.input))
+    let root = flows.Node.succeed(flow_id, flows.Input.from(action.planned()))
+    let flow = flows.Flow.make(call.flow.name, [move action, move root])?
+    Plan {
+        raw: flow.plan(run_id, call.input)?, call: call.clone(), version: move version, grants: move grants,
+    }
+}
+
+priv fn action_tier(flow: Flow) -> Tier {
+    if flow.effects is .Some(effects) { return effects.tier ?? .Irreversible }
+    .Irreversible
+}
+
+priv layer Bound(move authored: Call, move version_id: str, move grants: smithers.capability.CapabilitySet):
+    flows.Interpreter needs { Host } {
+    fn version(action: str) -> Option<str> {
+        if action == authored.flow.name && Host.supports(action) { .Some(version_id.clone()) } else { .None }
+    }
+
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        let .Ok(input) = try call.decode<Input>() else {
+            return flows.Outcome.fail_with(HostError { code: "invalid_input", message: "Expected Markdown arguments" })
+        }
+        let request = Invocation {
+            run_id: call.run_id.clone(), step: call.step.clone(), attempt: call.attempt,
+            flow: authored.flow.clone(), input: move input, context: authored.context.clone(),
+            prompt: authored.prompt(), tier: action_tier(authored.flow), grants: grants.clone(),
+        }
+        try { flows.Outcome.succeed(Host.invoke_replayable(request)?) } catch {
+            error => flows.Outcome.fail_with(error),
+        }
+    }
+}
+
+// Keep the engine's failure channel separate from a successful string that
+// happens to contain JSON. Only unwrap a single typed action failure.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Reason { @std.Json(rename: "_tag") tag: str, error: HostError }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Cause { reasons: Vec<Reason> }
+
+pub fn Plan.execute(plan: Plan) -> str
+    needs { Host, std.sys.Random, std.tasks.Tasks } fails { flows.Error, std.sys.IoError, HostError } {
+    let run = provide { Bound(plan.call.clone(), plan.version.clone(), plan.grants.clone()) } {
+        plan.raw.execute()?
+    }
+    if run.status() == "completed" { return run.value<str>(flow_id)? }
+    if run.failed_step() is .Some(step) && step == action_id && run.cause_json() is .Some(encoded) {
+        if (try std.json.decode<Cause>(encoded)) is .Ok(cause) &&
+            cause.reasons.len() == 1 && cause.reasons[0].tag == "Fail" {
+            fail cause.reasons[0].error.clone()
+        }
+    }
+    fail flows.Error { code: "markdown_run_failed" }
+}
