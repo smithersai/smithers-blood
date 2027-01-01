@@ -1,0 +1,165 @@
+namespace smithers.registry;
+
+pub service Discovery {
+    fn scan(source: Source) -> SourceScan fails { Error };
+}
+
+pub layer Discovery.Memory(inventory: Tree): Discovery {
+    fn scan(source: Source) -> SourceScan fails { Error } { discover(inventory, source)? }
+}
+
+priv const precedence: [str; 4] = ["flow.ts", "flow.vibe", "flow.mdx", "SKILL.md"]
+
+priv fn rank(name: str, skills: bool) -> Option<u64> {
+    for i in 0..precedence.len() {
+        if name == precedence[i] && (!skills || name == "SKILL.md") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn skipped(part: str, top: bool) -> bool {
+    part.starts_with(".") || part == "node_modules" || (top && (part == "channels" || part == "connections"))
+}
+
+priv fn holds_entry(inventory: Tree, root: str) -> bool {
+    for file in inventory.files {
+        if !contains(root, file.path) || rank(basename(file.path), false).is_none() { continue }
+        let name = under_root(root, parent(file.path))
+        if name == "." { return true }
+        let segments = name.split("/")
+        if segments.len() > maximum_traversal_depth { continue }
+        let visible = for i in 0..segments.len() {
+            if skipped(segments[i], i == 0) { break false }
+        } else { true }
+        if visible { return true }
+    }
+    false
+}
+
+priv fn warning_order(a: Warning, b: Warning) -> Ordering {
+    if a.path != b.path { return compare(a.path, b.path) }
+    if a.code != b.code { return compare(a.code, b.code) }
+    compare(a.message, b.message)
+}
+
+priv fn scan_error(code: Code, path: str, reason: str) -> Error {
+    problem(code, .Discovery, "scan", path, reason)
+}
+
+priv fn candidate_dirs(inventory: Tree, source: Source, mut warnings: Vec<Warning>) -> Vec<str> {
+    let visited: Map<str, bool> = Map.new()
+    let result: Vec<str> = []
+    for file in inventory.files {
+        if !contains(source.root, file.path) { continue }
+        let dir = parent(file.path)
+        let name = under_root(source.root, dir)
+        if name != "." {
+            let pieces = name.split("/")
+            let visible = for i in 0..pieces.len() {
+                if skipped(pieces[i], i == 0 && source.naming == .Path) { break false }
+                if i == maximum_traversal_depth {
+                    let path = source.root.clone()
+                    for j in 0..i + 1 { path = join(path, pieces[j]) }
+                    if visited.get_cloned_str(path).is_none() {
+                        warnings.push(warn("max_depth_exceeded", path,
+                            "Directory \"$path\" exceeds the maximum discovery depth of 32 entry-name segments"))
+                        visited.insert(move path, true)
+                    }
+                    break false
+                }
+            } else { true }
+            if !visible { continue }
+        }
+        if rank(basename(file.path), source.skills).is_none() || visited.get_cloned_str(dir).is_some() { continue }
+        visited.insert(dir.clone(), true)
+        result.push(move dir)
+    }
+    move result
+}
+
+// Modules are declared by a trusted native host. Never infer authority
+// from source text, evaluate imports or fall through to a second entry.
+priv fn module_scan(inventory: Tree, source: Source, file: File) -> SourceScan {
+    let name = if source.naming == .Path { under_root(source.root, parent(file.path)) } else { basename(parent(file.path)) }
+    let scan = SourceScan {}
+    for row in inventory.modules {
+        if row.path != file.path { continue }
+        if row.name == name && body_path(row.body) == file.path && content_digest(row.body) == .Some(digest(file.contents)) {
+            let entry = row.clone()
+            entry.provenance = Provenance { source: source.source.clone(), root: source.root.clone() }
+            entry.lockfiles = .None
+            scan.entries.push(move entry)
+            return move scan
+        }
+        break
+    }
+    warn_named(file.path, name, mut scan.warnings, "unsupported_module_metadata",
+        "A matching measured module declaration is required")
+    move scan
+}
+
+pub fn discover(inventory: Tree, source: Source) -> SourceScan fails { Error } {
+    let root = source.root
+    if !absolute(root) { fail scan_error(.InvalidRoot, root, "source root must be a normalized absolute path") }
+    let result = SourceScan {}
+    if source.retired_root is .Some(retired) && absolute(retired) && holds_entry(inventory, retired) {
+        result.warnings.push(warn("retired_root", retired, "Flows in flows/ are not loaded; move them to .smithers/flows/."))
+    }
+    if !directory(inventory, root) {
+        if locate(inventory, root).is_some() { fail scan_error(.InvalidRoot, root, "source root \"$root\" is not a directory") }
+        if source.optional_root { return move result }
+        fail scan_error(.RootMissing, root, "source root \"$root\" does not exist")
+    }
+    if source.confinement_root is .Some(base) {
+        if !directory(inventory, base) {
+            result.warnings.push(warn("outside_root", root, "Confinement root \"$base\" could not be resolved; refusing path \"$root\""))
+            return move result
+        }
+        if !contains(base, root) {
+            result.warnings.push(warn("outside_root", root, "Path \"$root\" resolves outside confinement root \"$base\""))
+            return move result
+        }
+    }
+    let locks: Option<Lockfiles> = .None
+    if source.lockfile_root is .Some(lock_root) {
+        if !absolute(lock_root) { fail scan_error(.InvalidRoot, lock_root, "invalid lockfile root") }
+        locks = .Some(Lockfiles { root: relative(root, lock_root), digest: measure_lockfiles(inventory, lock_root) })
+    }
+    let candidates = candidate_dirs(inventory, source, mut result.warnings)
+    for dir in candidates {
+        let names: Vec<str> = []
+        for name in precedence {
+            if source.skills && name != "SKILL.md" { continue }
+            if locate(inventory, join(dir, name)).is_some() { names.push(name.clone()) }
+        }
+        if names.is_empty() { continue }
+        let selected = names[0]
+        let path = join(dir, selected)
+        if names.len() > 1 {
+            let all = std.text.join(names, ", ")
+            result.warnings.push(warn("multiple_entry_files", dir, "Multiple entry files found ($all); using $selected"))
+        }
+        if dir == root && source.naming == .Path {
+            result.warnings.push(warn("root_level_entry", path, "Path-named sources cannot contain a root-level entry"))
+            continue
+        }
+        let .Some(index) = locate(inventory, path) else { fail scan_error(.ReadFailed, path, "entry unavailable") }
+        let file = inventory.files[index]
+        if file.contents.len() > entry_size_limit {
+            result.warnings.push(warn("entry_too_large", path,
+                "Entry \"$path\" is at least ${file.contents.len()} bytes, exceeding the 4194304-byte discovery input ceiling"))
+            continue
+        }
+        let batch = if selected == "flow.ts" || selected == "flow.vibe" { module_scan(inventory, source, file) }
+            else { from_markdown(source, file) }
+        for row in batch.entries {
+            let descriptor = row.clone()
+            descriptor.lockfiles = locks.clone()
+            result.entries.push(move descriptor)
+        }
+        for warning in batch.warnings { result.warnings.push(warning.clone()) }
+    }
+    result.entries.sort_by { a, b => compare(a.path, b.path) }
+    result.warnings.sort_by { a, b => warning_order(a, b) }
+    move result
+}

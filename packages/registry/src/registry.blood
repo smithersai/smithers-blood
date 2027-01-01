@@ -1,0 +1,138 @@
+namespace smithers.registry;
+
+pub struct PackConfig {
+    pub installed: Vec<Installed>,
+    pub runtime_version: str,
+    pub lockfile_root: Option<str> = .None,
+}
+
+pub struct Config { pub sources: Vec<Source> = [], pub packs: Option<PackConfig> = .None }
+
+@derive(Copy)
+priv struct Lookup { index: u64, system: bool }
+
+/// A complete, owned metadata generation. All public readers return copies.
+pub struct Registry {
+    priv config: Option<Config> = .None,
+    priv entries: Vec<FlowDescriptor> = [],
+    priv diagnostics: Vec<Warning> = [],
+    priv index: Map<str, Lookup> = Map.new(),
+}
+
+priv fn fold(mut catalog: Registry, batch: SourceScan, system: bool) fails { Error } {
+    for warning in batch.warnings { catalog.diagnostics.push(warning.clone()) }
+    for entry in batch.entries {
+        if catalog.index.get_cloned_str(entry.name) is .Some(previous) {
+            if system {
+                fail problem(.SystemCollision, .Registry, "make", "", "flow \"${entry.name}\" collides with the system namespace")
+            }
+            let original = catalog.entries[previous.index].path
+            let message = if previous.system {
+                "Flow name \"${entry.name}\" belongs to the system namespace; keeping the system flow from \"$original\""
+            } else { "Duplicate flow name \"${entry.name}\"; keeping first entry from \"$original\"" }
+            warn_named(entry.path, entry.name, mut catalog.diagnostics, "duplicate_name", message)
+            continue
+        }
+        catalog.index.insert(entry.name.clone(), Lookup { index: catalog.entries.len(), system })
+        catalog.entries.push(entry.clone())
+    }
+}
+
+pub fn from_descriptors(entries: Vec<FlowDescriptor>, warnings: Vec<Warning> = []) -> Registry fails { Error } {
+    let catalog = Registry {}
+    fold(mut catalog, SourceScan { entries: entries.clone(), warnings: warnings.clone() }, false)?
+    move catalog
+}
+
+priv fn scan_packs(config: PackConfig) -> SourceScan needs { Discovery } fails { Error } {
+    // Validate the entire compatibility list before scanning any pack.
+    for pack in config.installed { check_pack(pack, config.runtime_version)? }
+    let scans: Vec<PackScan> = []
+    for pack in config.installed {
+        let scan = SourceScan { warnings: pack.warnings.clone() }
+        let sources = pack_sources(pack, config.lockfile_root)?
+        for source in sources {
+            let result = try { Discovery.scan(source)? } catch {
+                Error { .. } => fail problem(.InvalidPack, .Registry, "make", source.root,
+                    "pack \"${pack.manifest.name}@${pack.manifest.version}\" declares a source at \"${source.root}\" that could not be scanned"),
+            }
+            for entry in result.entries { scan.entries.push(entry.clone()) }
+            for item in result.warnings { scan.warnings.push(item.clone()) }
+        }
+        scans.push(PackScan { pack: pack.clone(), scan: move scan })
+    }
+    merge_packs(scans)
+}
+
+pub fn make(config: Config) -> Registry needs { Discovery } fails { Error } {
+    let catalog = Registry { config: .Some(config.clone()) }
+    for source in config.sources {
+        let scan = Discovery.scan(source)?
+        fold(mut catalog, scan, source.system)?
+    }
+    if config.packs is .Some(packs) { fold(mut catalog, scan_packs(packs)?, false)? }
+    move catalog
+}
+
+/// Use the same project lockfile root for configured skill libraries and
+/// packs unless a caller explicitly chose an alternate root for the packs.
+pub fn make_project(root: str, skills: Vec<str> = [], packs: Option<PackConfig> = .None)
+    -> Registry needs { Discovery } fails { Error } {
+    let config = Config { sources: project_sources(root, skills)? }
+    if packs is .Some(value) {
+        let selected = value.clone()
+        if selected.lockfile_root.is_none() { selected.lockfile_root = .Some(root.clone()) }
+        config.packs = .Some(move selected)
+    }
+    make(config)?
+}
+
+/// Replace the previous generation only after the entire scan succeeds.
+pub fn Registry.refresh(mut catalog: Registry) needs { Discovery } fails { Error } {
+    if catalog.config is .Some(config) {
+        let next = make(config)?
+        catalog = move next
+    }
+}
+
+pub fn Registry.list(catalog: Registry) -> Vec<FlowDescriptor> { catalog.entries.clone() }
+
+pub fn Registry.warnings(catalog: Registry) -> Vec<Warning> { catalog.diagnostics.clone() }
+
+pub fn Registry.visible(catalog: Registry) -> Vec<FlowDescriptor> {
+    let rows: Vec<FlowDescriptor> = []
+    for entry in catalog.entries { if entry.model_invocable { rows.push(entry.clone()) } }
+    move rows
+}
+
+pub fn Registry.get_option(catalog: Registry, name: str) -> Option<FlowDescriptor> {
+    let .Some(row) = catalog.index.get_cloned_str(name) else { return .None }
+    .Some(catalog.entries[row.index].clone())
+}
+
+priv fn not_found(name: str, method: str) -> Error {
+    problem(.NotFound, .Registry, method, "", "flow \"$name\" was not found")
+}
+
+pub fn Registry.get(catalog: Registry, name: str) -> FlowDescriptor fails { Error } {
+    let .Some(entry) = catalog.get_option(name) else { fail not_found(name, "get") }
+    entry.clone()
+}
+
+// Catalog consumers can list or resolve without acquiring any source or
+// body-reading service. Refresh stays with the owner of the Registry.
+pub service Catalog {
+    fn list() -> Vec<FlowDescriptor>;
+    fn visible() -> Vec<FlowDescriptor>;
+    fn warnings() -> Vec<Warning>;
+    fn get(name: str) -> FlowDescriptor fails { Error };
+    fn get_option(name: str) -> Option<FlowDescriptor>;
+}
+
+pub layer Catalog.Fixed(catalog: Registry): Catalog {
+    fn list() -> Vec<FlowDescriptor> { catalog.list() }
+    fn visible() -> Vec<FlowDescriptor> { catalog.visible() }
+    fn warnings() -> Vec<Warning> { catalog.warnings() }
+    fn get(name: str) -> FlowDescriptor fails { Error } { catalog.get(name)? }
+    fn get_option(name: str) -> Option<FlowDescriptor> { catalog.get_option(name) }
+}

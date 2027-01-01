@@ -1,0 +1,155 @@
+namespace smithers.registry;
+
+priv struct Header { fields: std.json.Value, body: u64, present: bool }
+
+priv fn object_empty() -> std.json.Value { std.json.decode<std.json.Value>("{}") ?? .Null }
+
+priv fn text_field(fields: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = fields.get_view(key) else { return .None }
+    let .Some(text) = value.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn keys(fields: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if fields is .Object { keys: names, .. } {
+        for key in std.buf.view_of(names) { result.push(key.clone()) }
+    }
+    move result
+}
+
+priv fn string_map(value: std.json.Value) -> bool {
+    let .Object { values, .. } = value else { return false }
+    for member in std.buf.view_of(values) { if member.as_str().is_none() { return false } }
+    true
+}
+
+priv fn strings(value: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = value else { return .None }
+    let result: Vec<str> = []
+    for item in std.buf.view_of(items) {
+        let .Some(text) = item.as_str() else { return .None }
+        result.push(text.clone())
+    }
+    .Some(move result)
+}
+
+// Metadata uses YAML failsafe semantics. Scalars including true and numeric
+// ceilings stay strings until the individual field validators interpret them.
+// The document limit counts physical YAML nodes. Also charge every copied
+// subtree when following an alias, including nested or repeated aliases.
+@derive(Copy)
+priv struct Expansion { skills: bool, aliases: u64 = 64, nodes: u64 = 8192, bytes: u64 = 65536 }
+
+priv fn write_yaml(mut out: str, doc: yaml.Doc, node: yaml.NodeId, depth: u64, mut remaining: Expansion) fails { Error } {
+    if depth > 32 || remaining.nodes == 0 { fail invalid("frontmatter depth or expansion") }
+    remaining.nodes -= 1
+    let kind = doc.kind(node)
+    if kind == .Alias {
+        let .Some(target) = doc.resolve_with_budget(node, mut remaining.aliases) else { fail invalid("frontmatter alias") }
+        if target.idx >= node.idx || doc.subtree_end(target) > node.idx { fail invalid("recursive frontmatter") }
+        write_yaml(mut out, doc, target, depth + 1, mut remaining)?
+        return
+    }
+    if kind == .Scalar {
+        let text = doc.as_str(node) ?? ""
+        if text.len() > remaining.bytes { fail invalid("frontmatter expansion limit") }
+        remaining.bytes -= text.len()
+        out.push(std.json.encode(text))
+        return
+    }
+    let object = kind == .Map
+    if !object && kind != .Seq { fail invalid("unsupported YAML node") }
+    out.push(if object { "{" } else { "[" })
+    let child = doc.first_child(node)
+    let index = 0u64
+    while child is .Some(id) {
+        if object && index % 2 == 1 { out.push(":") }
+        else if index > 0 { out.push(",") }
+        if object && index % 2 == 0 {
+            if doc.kind(id) != .Scalar { fail invalid("frontmatter key") }
+            let key = doc.as_str(id) ?? ""
+            if remaining.skills && (key == "__proto__" || key == "constructor" || key == "prototype") {
+                fail invalid("reserved skill key")
+            }
+        }
+        write_yaml(mut out, doc, id, depth + 1, mut remaining)?
+        index += 1
+        child = doc.next_child(node, id)
+    }
+    out.push(if object { "}" } else { "]" })
+}
+
+priv fn parse_yaml(text: str, skills: bool) -> std.json.Value fails { Error } {
+    if !skills && text.trim().is_empty() { return object_empty() }
+    let options = yaml.Options {
+        max_depth: 32, max_nodes: 8192, max_alias_expansions: 64, max_input_bytes: 65536,
+        max_decoded_bytes: 65536, allow_duplicate_keys: false, validate_aliases: true,
+    }
+    let doc = try { yaml.Doc.parse(text, options)? } catch { yaml.Error { .. } => fail invalid("invalid YAML") }
+    let .Some(root) = doc.root_id() else { fail invalid("empty YAML") }
+    if doc.doc_count() != 1 || doc.kind(root) != .Map { fail invalid("frontmatter must be one YAML object") }
+    let json = ""
+    let remaining = Expansion { skills }
+    write_yaml(mut json, doc, root, 0, mut remaining)?
+    try { std.json.decode<std.json.Value>(json)? } catch { std.json.Bad { .. } => fail invalid("invalid frontmatter") }
+}
+
+priv fn fence(text: str, at: u64) -> Option<u64> {
+    if !text[at..].starts_with("---") { return .None }
+    let index = at + 3
+    while index < text.len() && (text.byte(index) == ' ' || text.byte(index) == '\t') { index += 1 }
+    if index == text.len() { return .Some(index) }
+    if text[index..].starts_with("\r\n") { return .Some(index + 2) }
+    if text.byte(index) == '\n' { return .Some(index + 1) }
+    .None
+}
+
+priv fn header(text: str, skills: bool = false) -> Header fails { Error } {
+    let initial = if text.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let start = fence(text, initial)
+    if start is .Some(begin) {
+        let at = begin
+        while at < text.len() && at < metadata_read_limit {
+            if fence(text, at) is .Some(body) && body <= metadata_read_limit {
+                return Header { fields: parse_yaml(text[begin..at], skills)?, body, present: true }
+            }
+            while at < text.len() && at < metadata_read_limit {
+                let byte = text.byte(at)
+                at += 1
+                if byte == '\n' || byte == '\r' { break }
+            }
+        }
+    }
+    Header { fields: object_empty(), body: initial, present: false }
+}
+
+priv fn skill_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn skill_issue(parsed: Header) -> Option<str> {
+    if !parsed.present { return .Some("skill_missing_frontmatter") }
+    let fields = parsed.fields
+    let name = text_field(fields, "name")
+    if fields.get_view("name").is_none() || (name is .Some(n) && n.trim().is_empty()) { return .Some("skill_missing_name") }
+    if !skill_name(name ?? "") { return .Some("skill_invalid_name") }
+    let description = text_field(fields, "description")
+    if fields.get_view("description").is_none() || (description is .Some(d) && d.trim().is_empty()) {
+        return .Some("skill_missing_description")
+    }
+    if description.is_none() || std.text.char_count(description ?? "") > 1024 { return .Some("skill_invalid_description") }
+    if fields.get_view("allowed-tools") is .Some(t) && t.as_str().is_none() { return .Some("skill_invalid_allowed_tools") }
+    if fields.get_view("license") is .Some(license) && license.as_str().is_none() { return .Some("skill_invalid_license") }
+    if fields.get_view("compatibility").is_some() {
+        let value = text_field(fields, "compatibility") ?? ""
+        if value.is_empty() || std.text.char_count(value) > 500 { return .Some("skill_invalid_compatibility") }
+    }
+    if fields.get_view("metadata") is .Some(metadata) && !string_map(metadata) { return .Some("skill_invalid_metadata") }
+    .None
+}

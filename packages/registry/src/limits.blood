@@ -1,0 +1,157 @@
+namespace smithers.registry;
+
+priv fn safe_whole(value: f64) -> Option<u64> {
+    if !std.f64.is_finite(value) || value <= 0.0 || value > 9007199254740991.0 || std.f64.floor(value) != value { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn amount(value: str) -> Option<f64> {
+    let n = try { std.num.parse_f64(value.trim())? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(n) || n <= 0.0 { return .None }
+    .Some(n)
+}
+
+pub fn deadline_millis(value: str) -> Option<u64> {
+    let parts = words(value)
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let text = parts[0]
+    let point = false
+    for i in 0..text.len() {
+        if std.text.is_ascii_digit(text.byte(i)) { continue }
+        if point || text.byte(i) != '.' || i == 0 || i + 1 == text.len() { return .None }
+        point = true
+    }
+    let .Some(n) = amount(text) else { return .None }
+    if parts.len() == 1 { return safe_whole(n) }
+    let measured = match parts[1] {
+        "nano" | "nanos" => n / 1000000.0,
+        "micro" | "micros" => n / 1000.0,
+        "milli" | "millis" => n,
+        "second" | "seconds" => n * 1000.0,
+        "minute" | "minutes" => n * 60000.0,
+        "hour" | "hours" => n * 3600000.0,
+        "day" | "days" => n * 86400000.0,
+        "week" | "weeks" => n * 604800000.0,
+        _ => return .None,
+    }
+    safe_whole(measured)
+}
+
+priv fn ceiling(fields: std.json.Value, key: str, path: str, mut warnings: Vec<Warning>) -> Option<u64> {
+    if fields.get_view(key).is_none() { return .None }
+    if amount(text_field(fields, key) ?? "") is .Some(value) {
+        if safe_whole(value) is .Some(n) { return .Some(n) }
+    }
+    warnings.push(warn("invalid_budget", path, "Frontmatter budget.$key must be a positive safe integer; flow refused"))
+    .None
+}
+
+priv fn projected_budget(fields: std.json.Value, path: str, mut warnings: Vec<Warning>) -> Option<Budget> {
+    let budget = Budget {}
+    if fields.get_view("budget") is .Some(obj) {
+        if !(obj is .Object { .. }) {
+            warnings.push(warn("invalid_budget", path, "Frontmatter budget must be an object of tokens, milliseconds and usd; flow refused"))
+            return .None
+        }
+        let start = warnings.len()
+        budget.tokens = ceiling(obj, "tokens", path, mut warnings)
+        budget.milliseconds = ceiling(obj, "milliseconds", path, mut warnings)
+        if obj.get_view("usd").is_some() {
+            budget.usd = amount(text_field(obj, "usd") ?? "")
+            if budget.usd.is_none() { warnings.push(warn("invalid_budget", path, "Frontmatter budget.usd must be a positive dollar amount; flow refused")) }
+        }
+        if obj.get_view("onExceeded") is .Some(value) {
+            let choice = try std.json.decode<Exceeded>(std.json.encode(value.to_owned()))
+            if choice is .Ok(c) { budget.on_exceeded = .Some(c) }
+            else { warnings.push(warn("invalid_budget", path, "Frontmatter budget.onExceeded must be one of fail, warn, skip-remaining, park; flow refused")) }
+        }
+        for key in keys(obj) {
+            if key != "tokens" && key != "milliseconds" && key != "usd" && key != "onExceeded" {
+                warnings.push(warn("invalid_budget", path, "Frontmatter budget has an unknown key: $key"))
+            }
+        }
+        if warnings.len() != start { return .None }
+        if budget.tokens.is_none() && budget.milliseconds.is_none() && budget.usd.is_none() {
+            warnings.push(warn("invalid_budget", path, "Frontmatter budget must declare at least one ceiling; flow refused"))
+            return .None
+        }
+    }
+    if fields.get_view("deadline").is_some() {
+        budget.deadline = deadline_millis(text_field(fields, "deadline") ?? "")
+        if budget.deadline.is_none() {
+            warnings.push(warn("invalid_deadline", path, "Frontmatter deadline must be a positive duration such as 30 minutes, or whole milliseconds; flow refused"))
+            return .None
+        }
+    } else if fields.get_view("budget").is_none() { return .None }
+    .Some(budget)
+}
+
+priv fn valid_host(host: str) -> bool {
+    if host.len() > 253 || host.is_empty() { return false }
+    let start = if host.starts_with("*.") { 2u64 } else { 0u64 }
+    let rest = host[start..].clone()
+    if rest.is_empty() { return false }
+    for segment in rest.split(".") {
+        if segment.is_empty() || segment.len() > 63 || segment.starts_with("-") || segment.ends_with("-") { return false }
+        for i in 0..segment.len() {
+            if segment.byte(i) != '-' && !std.text.is_ascii_alnum(segment.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+priv fn refuse_sandbox(mut warnings: Vec<Warning>, path: str, reason: str) -> Option<Sandbox> {
+    warnings.push(warn("invalid_sandbox", path, "$reason; the flow is not discovered"))
+    .None
+}
+
+priv fn projected_sandbox(fields: std.json.Value, path: str, mut warnings: Vec<Warning>) -> Option<Sandbox> {
+    let .Some(obj) = fields.get_view("sandbox") else { return .None }
+    if !(obj is .Object { .. }) {
+        return refuse_sandbox(mut warnings, path, "Frontmatter sandbox must be an object with a provider")
+    }
+    for key in keys(obj) {
+        if key != "provider" && key != "network" && key != "cpus" && key != "memoryMib" && key != "timeoutSecs" {
+            return refuse_sandbox(mut warnings, path, "Unknown frontmatter sandbox key: $key")
+        }
+    }
+    let text = if obj.get_view("provider") is .Some(provider) { std.json.encode(provider.to_owned()) } else { "null" }
+    let .Ok(provider) = try std.json.decode<Provider>(text) else {
+        return refuse_sandbox(mut warnings, path,
+            "Unknown sandbox provider $text; expected one of aws, cloudflare, command, container, daytona, directory, just-bash, kubernetes, microsandbox, vercel")
+    }
+    if fields.get_view("placement") is .Some(place) && place.as_str() != .Some("sandbox") {
+        return refuse_sandbox(mut warnings, path, "Frontmatter sandbox conflicts with placement ${std.json.encode(place.to_owned())}")
+    }
+    let result = Sandbox { provider }
+    if obj.get_view("network") is .Some(network) {
+        if network is .Object { .. } && !(keys(network).any { key => key != "allow" }) {
+            let .Some(allow) = network.get_view("allow") else {
+                return refuse_sandbox(mut warnings, path, "Frontmatter sandbox.network.allow must be a list of host names")
+            }
+            let .Some(hosts) = strings(allow) else {
+                return refuse_sandbox(mut warnings, path, "Frontmatter sandbox.network.allow must be a list of host names")
+            }
+            for host in hosts {
+                if !valid_host(host) { return refuse_sandbox(mut warnings, path, "Frontmatter sandbox.network.allow must be a list of host names") }
+            }
+        } else if network.as_str() != .Some("none") && network.as_str() != .Some("open") {
+            return refuse_sandbox(mut warnings, path, "Frontmatter sandbox.network must be none, open or { allow: [hosts] }")
+        }
+        result.network = .Some(network.to_owned())
+    }
+    for key in ["cpus", "memoryMib", "timeoutSecs"] {
+        if obj.get_view(key).is_none() { continue }
+        let n = amount(text_field(obj, key) ?? "") ?? 0.0
+        if key == "cpus" {
+            if n <= 0.0 { return refuse_sandbox(mut warnings, path, "Frontmatter sandbox.cpus must be a positive number") }
+            result.cpus = .Some(n)
+        } else {
+            let .Some(whole) = safe_whole(n) else {
+                return refuse_sandbox(mut warnings, path, "Frontmatter sandbox.$key must be a positive whole number")
+            }
+            if key == "memoryMib" { result.memory_mib = .Some(whole) } else { result.timeout_secs = .Some(whole) }
+        }
+    }
+    .Some(move result)
+}

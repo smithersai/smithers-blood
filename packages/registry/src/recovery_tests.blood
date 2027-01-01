@@ -1,0 +1,140 @@
+namespace smithers.registry;
+
+priv fn project(version: str = "original", lock: str = "one") -> Tree fails { Error } {
+    tree([
+        File { path: "/repo/.smithers/flows/a/flow.mdx", contents: "---\ndescription: $version\n---\n$version" },
+        File { path: "/repo/bun.lock", contents: lock.clone() },
+    ])?
+}
+
+priv fn project_catalog(inventory: Tree) -> Registry fails { Error } {
+    provide { Discovery.Memory(inventory) } { make(Config { sources: project_sources("/repo")? })? }
+}
+
+test "edited live bodies fail verification before refresh and only an approved identity restores old bytes" {
+    let old = project()?
+    let catalog = project_catalog(old)?
+    let entry = catalog.get("a")?
+    let store = snapshots("/repo")?
+    let key = store.pin(old, entry)?
+    assert store.pin(old, entry)? == key && execution_digest(entry)? == .Some(key.clone())
+    let edited = project("edited")?
+    let stale = try catalog.load_body(edited, "a")
+    assert stale is .Err(err) && err.code == .BodyUnavailable && err.message.contains("after discovery")
+    assert (try catalog.load_body(edited, "a", .Some(key.clone()))) is .Err(err) && err.code == .BodyUnavailable
+    assert catalog.load_body(edited, "a", .Some(key.clone()), store)? is .Prompt { text: "original", .. }
+    provide { Discovery.Memory(edited) } { catalog.refresh()? }
+    assert catalog.load_body(edited, "a")? is .Prompt { text: "edited", .. }
+    assert (try catalog.resolve(edited, "a", .Some(key.clone()))) is .Err(err) && err.code == .ExecutionChanged
+    assert catalog.load_body(edited, "a", .Some(key.clone()), store)? is .Prompt { text: "original", .. }
+    assert (try catalog.load_body(edited, "another", .Some(key.clone()), store)) is .Err(err) && err.code == .ExecutionChanged
+    let removed = tree([File { path: "/repo/bun.lock", contents: "one" }])?
+    provide { Discovery.Memory(removed) } { catalog.refresh()? }
+    assert catalog.list().is_empty()
+    assert catalog.load_body(removed, "a", .Some(key.clone()), store)? is .Prompt { text: "original", .. }
+    assert (try catalog.resolve(removed, "a")) is .Err(err) && err.code == .NotFound
+}
+
+test "snapshot JSON readmission binds authority, measured bytes, identity, hierarchy and current lockfiles" {
+    let old = project()?
+    let entry = project_catalog(old)?.get("a")?
+    let original = capture(old, "/repo", entry)?
+    let key = original.execution_digest
+    let encoded = std.json.encode(original)
+    let saved = std.json.decode<Snapshot>(encoded)?
+    let edited = project("other")?
+    let resumed = snapshots("/repo")?
+    resumed.admit(edited, key, saved)?
+    assert resumed.export_snapshot(key) is .Some(row) && std.json.encode(row) == encoded
+    let changed_locks = project("original", "two")?
+    assert (try restore(changed_locks, "/repo", key, saved)) is .Err(err) && err.code == .ExecutionChanged
+    assert (try verify(changed_locks, entry)) is .Err(err) && err.code == .BodyUnavailable
+    assert (try restore(old, "/other", key, saved)) is .Err(_)
+    assert (try restore(old, "/repo", digest("wrong"), saved)) is .Err(_)
+    let bad = saved.clone()
+    bad.descriptor.capabilities.push("extra")
+    assert (try resumed.admit(old, key, bad)) is .Err(_)
+    bad = saved.clone()
+    bad.modules[0].contents = "changed"
+    assert (try resumed.admit(old, key, bad)) is .Err(_)
+    bad = saved.clone()
+    bad.modules.push(File { path: "/repo/unlisted", contents: "extra" })
+    assert (try resumed.admit(old, key, bad)) is .Err(_)
+    bad = saved.clone()
+    bad.entry = "/repo/elsewhere"
+    assert (try resumed.admit(old, key, bad)) is .Err(_)
+    assert resumed.export_snapshot(key) is .Some(retained) && std.json.encode(retained) == encoded
+}
+
+priv fn module_tree(helper: str, modules: Vec<FlowDescriptor> = []) -> Tree fails { Error } {
+    tree([
+        module_fixture(), fixture("/x/a/flow.mdx", "must not win"),
+        File { path: "/x/a/helper.ts", contents: helper.clone() },
+        File { path: "/x/a/unrelated.ts", contents: "hidden" },
+        File { path: "/y/helper.ts", contents: "helper" },
+    ], [], modules)?
+}
+
+test "module precedence never executes or skips an undeclared winner, and guarded reads admit only exact measured paths" {
+    let source = Source { source: "x", root: "/x" }
+    let missing = discover(module_tree("helper")?, source)?
+    assert missing.entries.is_empty()
+    assert missing.warnings.len() == 2 && missing.warnings[1].code == "unsupported_module_metadata"
+    let inventory = module_tree("helper", [measured_module()])?
+    let scan = discover(inventory, source)?
+    assert scan.entries.len() == 1
+    let catalog = from_descriptors(scan.entries)?
+    let verified = catalog.resolve(inventory, "a")?
+    assert verified.execution_digest() == "0d2f6795e085f76c70ffef512c649c0e9cd13679cd7ef307a3263041c224cadc"
+    assert verified.body()? is .Module { path: "/x/a/flow.ts" }
+    assert (try catalog.run_prompt(inventory, "a")) is .Err(err) && err.code == .NotPromptFlow
+    provide { LoadGuard.Measured(verified) } {
+        assert LoadGuard.read("/x/a/flow.ts")? == module_fixture().contents
+        assert LoadGuard.read("/x/a/helper.ts")? == "helper"
+        for path in ["/x/a/./helper.ts", "helper.ts", "/x/a/unrelated.ts", "/y/helper.ts", "/x/a/flow.mdx"] {
+            assert (try LoadGuard.read(path)) is .Err(err) && err.path == path && err.root == "/x"
+        }
+    }
+    let changed_helper = module_tree("different", [measured_module()])?
+    assert (try catalog.resolve(changed_helper, "a")) is .Err(err) && err.code == .BodyUnavailable
+    let saved = capture(inventory, "/x", measured_module())?
+    let restored = restore(changed_helper, "/x", saved.execution_digest, saved)?
+    provide { LoadGuard.Measured(restored) } { assert LoadGuard.read("/x/a/helper.ts")? == "helper" }
+}
+
+test "a module cannot expand the measured set through missing, computed, duplicate, or escaping helpers" {
+    let inventory = module_tree("helper")?
+    let helper = ModuleImport { path: "helper.ts", content_digest: .Some(digest("helper")) }
+    let computed = helper.clone()
+    computed.computed = .Some(true)
+    let variants: Vec<Vec<ModuleImport>> = [
+        [ModuleImport { path: "helper.ts" }], [move computed],
+        [helper.clone(), helper.clone()],
+        [ModuleImport { path: "../../y/helper.ts", content_digest: .Some(digest("helper")) }],
+        [ModuleImport { path: "../../x/a/helper.ts", content_digest: .Some(digest("helper")) }],
+        [ModuleImport { path: "/x/a/helper.ts", content_digest: .Some(digest("helper")) }],
+    ]
+    for imports in variants {
+        let row = module_entry(.Some(imports.clone()))
+        assert (try verify(inventory, row)) is .Err(err) && err.code == .BodyUnavailable
+    }
+}
+
+test "a stored snapshot requires independent trusted addresses for the bytes and the approved execution" {
+    let inventory = project()?
+    let descriptor = project_catalog(inventory)?.get("a")?
+    let saved = capture(inventory, "/repo", descriptor)?
+    let wire = std.json.encode(saved)
+    let storage = digest(wire)
+    let expected = saved.execution_digest
+    let store = snapshots("/repo")?
+    let forgery = saved.clone()
+    forgery.descriptor.activity = .Some(.Writes)
+    assert execution_digest(forgery.descriptor)? == .Some(expected.clone())
+    assert (try store.admit_bytes(inventory, expected, storage, std.json.encode(forgery))) is .Err(_)
+    assert (try store.admit_bytes(inventory, digest("wrong"), storage, wire)) is .Err(_)
+    assert (try store.admit_bytes(inventory, expected, digest("{}"), "{}")) is .Err(_)
+    assert store.export_snapshot(expected).is_none()
+    store.admit_bytes(inventory, expected, storage, wire)?
+    assert store.export_snapshot(expected) is .Some(copy) && std.json.encode(copy) == wire
+}

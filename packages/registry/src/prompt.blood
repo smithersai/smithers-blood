@@ -1,0 +1,126 @@
+namespace smithers.registry;
+
+@derive(Eq, std.Json)
+@std.Json(tag: "_tag", rename_all_fields: "camelCase")
+pub enum FlowBody {
+    Prompt { text: str, base_directory: str, @std.Json(omit_empty) inputs: Option<Vec<PromptInput>> = .None },
+    Module { path: str },
+}
+
+pub fn Verified.body(source: Verified) -> FlowBody fails { Error } {
+    match source.descriptor.body {
+        .Module { path, .. } => .Module { path: path.clone() },
+        .Markdown { base_directory, .. } => {
+            let text = source.files[0].contents
+            let parsed = header(text)?
+            let declared = declared(parsed.fields)
+            if !declared.malformed.is_empty() { fail invalid("invalid prompt inputs") }
+            .Prompt {
+                text: text[parsed.body..].clone(), base_directory: base_directory.clone(),
+                inputs: if declared.inputs.is_empty() { .None } else { .Some(declared.inputs.clone()) },
+            }
+        },
+    }
+}
+
+pub fn Registry.load_body(catalog: Registry, inventory: Tree, name: str, expected: Option<str> = .None,
+    store: Snapshots = Snapshots { root: "" }) -> FlowBody fails { Error } {
+    let source = catalog.resolve(inventory, name, expected, store)?
+    source.body()?
+}
+
+priv fn input_problem(message: str) -> Error { problem(.InvalidInput, .Registry, "runPrompt", "", message) }
+
+priv fn invalid_inputs(inputs: Vec<PromptInput>) -> Error {
+    let names: Vec<str> = []
+    for input in inputs { names.push(input.name.clone()) }
+    let example = "{${std.json.encode(names[0])}:\"text\"}"
+    input_problem("This flow's inputs are ${std.text.join(names, ", ")}. Give them as text by name, such as $example")
+}
+
+priv fn bind_inputs(inputs: Vec<PromptInput>, args: str) -> Map<str, str> fails { Error } {
+    let values: Map<str, str> = Map.new()
+    for input in inputs { values.insert(input.name.clone(), input.fallback.clone()) }
+    if args.trim().is_empty() { return move values }
+    if !args.trim().starts_with("{") {
+        values.insert(inputs[0].name.clone(), args.clone())
+        return move values
+    }
+    let document = try { std.json.decode_value_bytes(std.bytes.of_str(args), 8)? }
+        catch { std.json.Bad { .. } => fail invalid_inputs(inputs) }
+    if !string_map(document) { fail invalid_inputs(inputs) }
+    for key in keys(document) {
+        if values.get_cloned_str(key).is_none() { fail invalid_inputs(inputs) }
+        let value = text_field(document, key) ?? ""
+        if !value.trim().is_empty() { values.insert(key.clone(), move value) }
+    }
+    move values
+}
+
+priv fn fill(text: str, inputs: Vec<PromptInput>, args: str) -> str fails { Error } {
+    let values = bind_inputs(inputs, args)?
+    let out = ""
+    let at = 0u64
+    let start = 0u64
+    while at < text.len() {
+        if text.byte(at) != '[' || !text[at..].starts_with("[args.") { at += 1; continue }
+        let name = at + 6
+        let end = name
+        while end < text.len() && text.byte(end) != ']' {
+            let ch = std.text.decode_char(text, end)
+            if std.text.is_whitespace(ch.c) || ch.c == 0xfeff { break }
+            end += ch.len
+        }
+        if end == text.len() || text.byte(end) != ']' { at = end; continue }
+        let key = text[name..end].clone()
+        let .Some(replacement) = values.get_cloned_str(key) else {
+            fail input_problem("This flow's instructions say [args.$key], an input it does not declare")
+        }
+        if out.len() + at - start + replacement.len() > entry_size_limit {
+            fail input_problem("The expanded prompt exceeds the registry limit")
+        }
+        out.push(text[start..at])
+        out.push(replacement)
+        at = end + 1
+        start = at
+    }
+    if out.len() + text.len() - start > entry_size_limit { fail input_problem("The expanded prompt exceeds the registry limit") }
+    out.push(text[start..])
+    move out
+}
+
+pub fn render_prompt(body: FlowBody, args: str = "") -> str fails { Error } {
+    let .Prompt { text, base_directory, inputs } = body else {
+        fail problem(.NotPromptFlow, .Registry, "runPrompt", "", "module-backed flow cannot be rendered as a markdown prompt")
+    }
+    if args.len() > entry_size_limit || text.len() > entry_size_limit { fail input_problem("The prompt exceeds the registry limit") }
+    let result = if inputs is .Some(fields) && !fields.is_empty() { fill(text, fields, args)? } else { text.clone() }
+    result.push("\n\nSupporting skill resources are available relative to this skill directory but are not loaded into context unless needed:\n")
+    result.push("<skill_resources>\n- Base directory: $base_directory\n")
+    result.push("- Resolve relative resource paths from this directory and read only the files you need.\n</skill_resources>")
+    if inputs.is_none() && !args.is_empty() { result.push("\n\n"); result.push(args) }
+    move result
+}
+
+pub fn Registry.run_prompt(catalog: Registry, inventory: Tree, name: str, args: str = "") -> str fails { Error } {
+    if catalog.index.get_cloned_str(name).is_none() { fail not_found(name, "runPrompt") }
+    let body = catalog.load_body(inventory, name)?
+    if body is .Module { .. } {
+        fail problem(.NotPromptFlow, .Registry, "runPrompt", "", "flow \"$name\" is module-backed and cannot be rendered as a markdown prompt")
+    }
+    render_prompt(body, args)?
+}
+
+pub service Bodies {
+    fn load(name: str, expected: Option<str>) -> FlowBody fails { Error };
+    fn prompt(name: str, args: str) -> str fails { Error };
+}
+
+pub layer Bodies.Memory(catalog: Registry, inventory: Tree, store: Snapshots): Bodies {
+    fn load(name: str, expected: Option<str>) -> FlowBody fails { Error } {
+        catalog.load_body(inventory, name, expected, store)?
+    }
+    fn prompt(name: str, args: str) -> str fails { Error } {
+        catalog.run_prompt(inventory, name, args)?
+    }
+}

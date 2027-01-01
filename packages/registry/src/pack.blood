@@ -1,0 +1,178 @@
+namespace smithers.registry;
+
+@derive(Eq, std.Json)
+pub struct Requires { pub smithers: str }
+
+@derive(Eq, std.Json)
+pub struct Manifest {
+    pub name: str, pub version: str, pub flows: Vec<str>,
+    @std.Json(omit_empty) pub skills: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub r#requires: Option<Requires> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Pack {
+    pub manifest: Manifest, pub dir: str, pub warnings: Vec<Warning> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct Installed {
+    pub manifest: Manifest, pub dir: str, pub origin: Origin, pub warnings: Vec<Warning> = [],
+}
+
+pub fn Pack.installed(pack: Pack, origin: Origin) -> Installed {
+    Installed { manifest: pack.manifest.clone(), dir: pack.dir.clone(), origin, warnings: pack.warnings.clone() }
+}
+
+priv fn invalid_manifest(path: str, message: str) -> Error {
+    problem(.InvalidPack, .Pack, "read", path, "the pack manifest at \"$path\" $message")
+}
+
+priv fn warn(code: str, path: str, message: str) -> Warning {
+    Warning { code: code.clone(), path: path.clone(), message: message.clone() }
+}
+
+pub fn decode_manifest(dir: str, text: str) -> Pack fails { Error } {
+    let path = join(dir, "pack.json")
+    if text.len() > 1048576 { fail invalid_manifest(path, "exceeds the manifest limit") }
+    let value = try { std.json.decode_value_bytes(std.bytes.of_str(text), 48)? }
+        catch { std.json.Bad { .. } => fail invalid_manifest(path, "is not valid JSON") }
+    let .Object { keys, .. } = value else { fail invalid_manifest(path, "is not a valid manifest") }
+    for field in ["flows", "skills"] {
+        if value.get_view(field) is .Some(.List { items }) {
+            for item in std.buf.view_of(items) {
+                if item.as_str() is .Some(entry) && !is_pack_relative_path(entry) {
+                    fail invalid_manifest(path, "contains unsafe $field entry ${std.json.encode(entry)}")
+                }
+            }
+        }
+    }
+    let manifest = try { std.json.decode<Manifest>(text)? }
+        catch { std.json.Bad { .. } => fail invalid_manifest(path, "is not a valid manifest") }
+    if manifest.name.is_empty() || manifest.version.is_empty() ||
+        value.get_view("skills") is .Some(.Null) || value.get_view("requires") is .Some(.Null) {
+        fail invalid_manifest(path, "is not a valid manifest")
+    }
+    let warnings: Vec<Warning> = []
+    let seen: Map<str, bool> = Map.new()
+    for key in std.buf.view_of(keys) {
+        if seen.get_cloned_str(key).is_some() { fail invalid_manifest(path, "contains duplicate keys") }
+        seen.insert(key.clone(), true)
+        if key != "name" && key != "version" && key != "flows" && key != "skills" && key != "requires" {
+            warnings.push(warn("unknown_pack_key", path, "Unknown pack manifest key: $key"))
+        }
+    }
+    Pack { manifest: move manifest, dir: dir.clone(), warnings: move warnings }
+}
+
+pub fn read_pack(inventory: Tree, dir: str) -> Pack fails { Error } {
+    let path = join(dir, "pack.json")
+    let .Some(index) = locate(inventory, path) else { fail invalid_manifest(path, "could not be read") }
+    decode_manifest(dir, inventory.files[index].contents)?
+}
+
+@derive(std.Json)
+priv struct DigestInput {
+    name: str, version: str, flows: Vec<str>, skills: Vec<str>, r#requires: Option<Requires>, files: Vec<File>,
+}
+
+pub fn pack_digest(manifest: Manifest, files: Vec<File>) -> str fails { Error } {
+    let measured: Vec<File> = []
+    for file in files {
+        if !is_pack_relative_path(file.path) {
+            fail problem(.InvalidPack, .Pack, "digest", file.path, "unsafe file path")
+        }
+        measured.push(File { path: file.path.clone(), contents: digest(file.contents) })
+    }
+    measured.sort_by { a, b =>
+        if a.path != b.path { compare(a.path, b.path) } else { std.text.cmp(a.contents, b.contents) }
+    }
+    fingerprint(DigestInput {
+        name: manifest.name.clone(), version: manifest.version.clone(), flows: manifest.flows.clone(),
+        skills: manifest.skills.clone() ?? [], r#requires: manifest.r#requires.clone(), files: move measured,
+    })?
+}
+
+pub fn check_pack(pack: Installed, version: str) fails { Error } {
+    let .Some(rule) = pack.manifest.r#requires else { return }
+    let path = join(pack.dir, "pack.json")
+    let prefix = "pack \"${pack.manifest.name}@${pack.manifest.version}\" requires smithers"
+    match check_compatible(rule.smithers, version) {
+        .Compatible => (),
+        .RangeUnreadable => fail problem(.UnreadablePackRange, .Pack, "checkCompatible", path,
+            "$prefix range ${std.json.encode(rule.smithers)}, which could not be parsed"),
+        .Incompatible => fail problem(.IncompatiblePack, .Pack, "checkCompatible", path,
+            "$prefix ${rule.smithers}, and this runtime is $version"),
+    }
+}
+
+pub fn pack_sources(pack: Installed, lockfile_root: Option<str> = .None) -> Vec<Source> fails { Error } {
+    let path = join(pack.dir, "pack.json")
+    if !absolute(pack.dir) || pack.manifest.name.is_empty() || pack.manifest.version.is_empty() {
+        fail problem(.InvalidPack, .Pack, "sources", path, "invalid pack installation")
+    }
+    let result: Vec<Source> = []
+    let paths = pack.manifest.flows.clone()
+    if pack.manifest.skills is .Some(skills) { for entry in skills { paths.push(entry.clone()) } }
+    for entry in paths {
+        if !is_pack_relative_path(entry) {
+            let who = "${pack.manifest.name}@${pack.manifest.version}"
+            fail problem(.InvalidPack, .Pack, "sources", path,
+                "pack \"$who\" at \"$path\" declares unsafe source entry ${std.json.encode(entry)}")
+        }
+        result.push(Source {
+            source: "pack:${pack.manifest.name}", root: join(pack.dir, entry), naming: .Path,
+            confinement_root: .Some(pack.dir.clone()), undeclared_capabilities: .None, lockfile_root: lockfile_root.clone(),
+        })
+    }
+    move result
+}
+
+pub fn attribute(descriptor: FlowDescriptor, pack: Installed) -> FlowDescriptor {
+    let entry = descriptor.clone()
+    entry.provenance.pack = .Some(PackRef {
+        name: pack.manifest.name.clone(), version: pack.manifest.version.clone(), origin: pack.origin,
+    })
+    move entry
+}
+
+pub struct PackScan { pub pack: Installed, pub scan: SourceScan }
+
+priv fn label(pack: Installed) -> str {
+    let origin = if pack.origin == .Local { "local" } else { "installed" }
+    "${pack.manifest.name}@${pack.manifest.version} ($origin)"
+}
+
+@derive(Copy)
+priv struct Retained { owner: u64, index: u64 }
+
+pub fn merge_packs(scans: Vec<PackScan>) -> SourceScan {
+    let result = SourceScan {}
+    let kept: Map<str, Retained> = Map.new()
+    let origins: Vec<Origin> = [.Local, .Installed]
+    for origin in origins {
+        for index in 0..scans.len() {
+            let current = scans[index]
+            if current.pack.origin != origin { continue }
+            for warning in current.scan.warnings { result.warnings.push(warning.clone()) }
+            for item in current.scan.entries {
+                if kept.get_cloned_str(item.name) is .Some(previous) {
+                    let duplicate = previous.owner == index
+                    let message = if duplicate {
+                        "Duplicate flow name \"${item.name}\" in ${label(current.pack)}; keeping first entry from \"${result.entries[previous.index].path}\""
+                    } else {
+                        "Flow \"${item.name}\" from ${label(scans[previous.owner].pack)} shadows the one from ${label(current.pack)}; the shadowed definition is not loaded"
+                    }
+                    result.warnings.push(Warning {
+                        code: if duplicate { "duplicate_name" } else { "shadowed" }, path: item.path.clone(),
+                        name: .Some(item.name.clone()), message: move message,
+                    })
+                    continue
+                }
+                kept.insert(item.name.clone(), Retained { owner: index, index: result.entries.len() })
+                result.entries.push(attribute(item, current.pack))
+            }
+        }
+    }
+    move result
+}

@@ -1,0 +1,211 @@
+namespace smithers.registry;
+
+// Only the host's measured entry and declared local helpers can be read.
+// The bounded inventory is inert. No dynamic loader or body evaluator runs.
+pub const closure_file_limit: u64 = 512
+pub const closure_byte_limit: u64 = 16 * 1024 * 1024
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Snapshot {
+    pub execution_digest: str,
+    pub entry: str,
+    pub descriptor: FlowDescriptor,
+    pub modules: Vec<File>,
+    pub lockfile_digest: str,
+}
+
+pub struct Snapshots {
+    priv root: str,
+    priv records: Map<str, Snapshot> = Map.new(),
+}
+
+pub fn snapshots(root: str) -> Snapshots fails { Error } {
+    if !absolute(root) { fail invalid("snapshot root must be a normalized absolute path") }
+    Snapshots { root: root.clone() }
+}
+
+pub struct Verified {
+    priv descriptor: FlowDescriptor,
+    priv files: Vec<File>,
+    priv identity: str,
+}
+
+pub fn Verified.descriptor(source: Verified) -> FlowDescriptor { source.descriptor.clone() }
+pub fn Verified.execution_digest(source: Verified) -> str { source.identity.clone() }
+
+priv fn body_error(entry: FlowDescriptor, reason: str) -> Error {
+    let path = body_path(entry.body)
+    let when = if reason == "changed" { " after discovery" } else { "" }
+    problem(.BodyUnavailable, .Registry, "loadBody", path,
+        "body for flow \"${entry.name}\" $reason at \"$path\"$when; refresh the registry before loading it")
+}
+
+priv fn changed(name: str) -> Error {
+    problem(.ExecutionChanged, .Registry, "loadBody", "",
+        "flow \"$name\" changed after planning; create and approve a new plan before running it")
+}
+
+priv fn resolved(base: str, suffix: str, boundary: str = "/") -> Option<str> {
+    if !absolute(base) || suffix.starts_with("/") || suffix.contains("\\") || suffix.contains("\0") || drive(suffix) { return .None }
+    if suffix.is_empty() { return .Some(base.clone()) }
+    let path = base.clone()
+    for part in suffix.split("/") {
+        if part.is_empty() { return .None }
+        if part == "." { continue }
+        if part == ".." {
+            if path == boundary || path == "/" { return .None }
+            path = parent(path)
+        } else { path = join(path, part) }
+    }
+    if !absolute(path) { return .None }
+    .Some(move path)
+}
+
+priv fn valid_locks(inventory: Tree, entry: FlowDescriptor) -> bool {
+    let .Some(locks) = entry.lockfiles else { return true }
+    let .Some(root) = resolved(entry.provenance.root, locks.root) else { return false }
+    address(locks.digest) && measure_lockfiles(inventory, root) == locks.digest
+}
+
+priv fn require_file(inventory: Tree, entry: FlowDescriptor, path: str, hash: str,
+    mut seen: Map<str, bool>, mut available: u64) -> File fails { Error } {
+    if !absolute(path) || !contains(entry.provenance.root, path) || !address(hash) ||
+        seen.get_cloned_str(path).is_some() { fail body_error(entry, "is unmeasured") }
+    let .Some(index) = locate(inventory, path) else {
+        fail problem(.BodyUnavailable, .Registry, "loadBody", path, "body for flow \"${entry.name}\" is unavailable at \"$path\"")
+    }
+    let file = inventory.files[index]
+    if file.contents.len() > available || digest(file.contents) != hash { fail body_error(entry, "changed") }
+    available -= file.contents.len()
+    seen.insert(path.clone(), true)
+    file.clone()
+}
+
+priv fn verify_files(inventory: Tree, entry: FlowDescriptor) -> Verified fails { Error } {
+    let .Some(hash) = content_digest(entry.body) else { fail body_error(entry, "is unmeasured") }
+    let path = body_path(entry.body)
+    if !absolute(entry.provenance.root) || path != entry.path || !address(hash) { fail body_error(entry, "is unmeasured") }
+    let seen: Map<str, bool> = Map.new()
+    let available = closure_byte_limit
+    let primary = require_file(inventory, entry, path, hash, mut seen, mut available)?
+    if primary.contents.len() > entry_size_limit { fail body_error(entry, "changed") }
+    let files: Vec<File> = [move primary]
+    match entry.body {
+        .Markdown { base_directory, .. } => {
+            if base_directory != parent(path) { fail body_error(entry, "is unmeasured") }
+        },
+        .Module { prompt, imports, .. } => {
+            if prompt == .Some(false) { fail body_error(entry, "is unmeasured") }
+            if imports is .Some(declared) {
+                if declared.len() >= closure_file_limit { fail body_error(entry, "is unmeasured") }
+                for item in declared {
+                    let .Some(helper) = resolved(parent(path), item.path, entry.provenance.root) else { fail body_error(entry, "is unmeasured") }
+                    let .Some(bound) = item.content_digest else { fail body_error(entry, "is unmeasured") }
+                    if item.computed.is_some() { fail body_error(entry, "is unmeasured") }
+                    files.push(require_file(inventory, entry, helper, bound, mut seen, mut available)?)
+                }
+            }
+        },
+    }
+    let .Some(identity) = execution_digest(entry)? else { fail body_error(entry, "is unmeasured") }
+    Verified { descriptor: entry.clone(), files: move files, identity: identity.clone() }
+}
+
+pub fn verify(inventory: Tree, entry: FlowDescriptor) -> Verified fails { Error } {
+    if !valid_locks(inventory, entry) { fail body_error(entry, "changed") }
+    verify_files(inventory, entry)?
+}
+
+pub fn capture(inventory: Tree, root: str, entry: FlowDescriptor) -> Snapshot fails { Error } {
+    if !absolute(root) || !contains(root, entry.provenance.root) { fail changed(entry.name) }
+    let source = verify(inventory, entry)?
+    let locks = measure_lockfiles(inventory, root)
+    if entry.lockfiles is .Some(declared) && declared.digest != locks { fail changed(entry.name) }
+    Snapshot {
+        execution_digest: source.identity.clone(), entry: entry.path.clone(), descriptor: entry.clone(),
+        modules: source.files.clone(), lockfile_digest: move locks,
+    }
+}
+
+/// Verify the caller's expected identity, exact measured set and current
+/// lockfiles on every restore, including when importing a persisted value.
+pub fn restore(inventory: Tree, root: str, expected: str, saved: Snapshot) -> Verified fails { Error } {
+    let entry = saved.descriptor
+    if !absolute(root) || !contains(root, entry.provenance.root) || !address(expected) ||
+        saved.execution_digest != expected || saved.entry != entry.path ||
+        saved.modules.is_empty() || saved.modules.len() > closure_file_limit ||
+        saved.lockfile_digest != measure_lockfiles(inventory, root) || !valid_locks(inventory, entry) {
+        fail changed(entry.name)
+    }
+    if entry.lockfiles is .Some(declared) && declared.digest != saved.lockfile_digest { fail changed(entry.name) }
+    let captured = try { tree(saved.modules.clone())? } catch { Error { .. } => fail changed(entry.name) }
+    let source = try { verify_files(captured, entry)? } catch { Error { .. } => fail changed(entry.name) }
+    if source.identity != expected || source.files.len() != saved.modules.len() { fail changed(entry.name) }
+    move source
+}
+
+pub fn Snapshots.pin(mut store: Snapshots, inventory: Tree, entry: FlowDescriptor) -> str fails { Error } {
+    let saved = capture(inventory, store.root, entry)?
+    let key = saved.execution_digest.clone()
+    if store.records.get_cloned_str(key) is .Some(previous) {
+        let _ = restore(inventory, store.root, key, previous)?
+    } else { store.records.insert(key.clone(), move saved) }
+    move key
+}
+
+pub fn Snapshots.admit(mut store: Snapshots, inventory: Tree, expected: str, saved: Snapshot) fails { Error } {
+    let _ = restore(inventory, store.root, expected, saved)?
+    if store.records.get_cloned_str(expected).is_none() { store.records.insert(expected.clone(), saved.clone()) }
+}
+
+/// For persisted bytes use an independent storage address recorded by the
+/// trusted owner. This binds even the UI fields and absolute paths which
+/// intentionally do not affect portable execution identity.
+pub fn Snapshots.admit_bytes(mut store: Snapshots, inventory: Tree, expected: str,
+    storage_digest: str, encoded: str) fails { Error } {
+    if encoded.len() > 128 * 1024 * 1024 || !address(storage_digest) || digest(encoded) != storage_digest {
+        fail invalid("snapshot storage address or length mismatch")
+    }
+    let saved = try { std.json.decode<Snapshot>(encoded)? }
+        catch { std.json.Bad { .. } => fail invalid("invalid stored snapshot") }
+    store.admit(inventory, expected, saved)?
+}
+
+pub fn Snapshots.export_snapshot(store: Snapshots, expected: str) -> Option<Snapshot> {
+    store.records.get_cloned_str(expected)
+}
+
+pub fn Registry.resolve(catalog: Registry, inventory: Tree, name: str, expected: Option<str> = .None,
+    store: Snapshots = Snapshots { root: "" }) -> Verified fails { Error } {
+    let live = catalog.get_option(name)
+    if expected is .Some(key) {
+        if !address(key) { fail changed(name) }
+        if live is .Some(entry) && execution_digest(entry)? == expected {
+            let attempt = try verify(inventory, entry)
+            if attempt is .Ok(source) { return source.clone() }
+            if store.root.is_empty() && attempt is .Err(failure) { fail failure.clone() }
+        }
+        let .Some(saved) = store.records.get_cloned_str(key) else { fail changed(name) }
+        if saved.descriptor.name != name { fail changed(name) }
+        return restore(inventory, store.root, key, saved)?
+    }
+    let .Some(entry) = live else { fail not_found(name, "loadBody") }
+    verify(inventory, entry)?
+}
+
+@derive(Eq)
+pub struct UnmeasuredLoadError { pub path: str, pub root: str }
+
+pub service LoadGuard {
+    fn read(path: str) -> str fails { UnmeasuredLoadError };
+}
+
+/// Scoped, read-only capability over an immutable measured set. Even a
+/// path outside the source root must be resolved by a different service.
+pub layer LoadGuard.Measured(source: Verified): LoadGuard {
+    fn read(path: str) -> str fails { UnmeasuredLoadError } {
+        for file in source.files { if path == file.path { return file.contents.clone() } }
+        fail UnmeasuredLoadError { path: path.clone(), root: source.descriptor.provenance.root.clone() }
+    }
+}

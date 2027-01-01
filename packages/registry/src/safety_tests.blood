@@ -1,0 +1,144 @@
+namespace smithers.registry;
+
+test "failed refresh keeps all readers on the last good generation and cannot shadow protected names" {
+    let clean = tree([fixture("/user/a/flow.mdx", "first"), fixture("/system/b/flow.mdx", "second")])?
+    let user = Source { source: "user", root: "/user" }
+    let system = Source { source: "system", root: "/system", system: true }
+    let catalog = provide { Discovery.Memory(clean) } { make(Config { sources: [user.clone(), system.clone()] })? }
+    let old = std.json.encode(catalog.list())
+    let warnings = catalog.warnings()
+    let copy = catalog.list()
+    copy[0].capabilities.push("extra")
+    assert std.json.encode(catalog.list()) == old
+    let collision = tree([fixture("/user/b/flow.mdx", "changed"), fixture("/system/b/flow.mdx", "second")])?
+    provide { Discovery.Memory(collision) } {
+        assert (try catalog.refresh()) is .Err(err) && err.code == .SystemCollision
+        let protected = make(Config { sources: [system.clone(), user.clone()] })?
+        assert protected.get("b")?.provenance.source == "system"
+        assert protected.warnings().any { row => row.code == "duplicate_name" }
+    }
+    assert std.json.encode(catalog.list()) == old && catalog.warnings() == warnings
+    let incomplete = tree([fixture("/user/a/flow.mdx", "changed")])?
+    provide { Discovery.Memory(incomplete) } {
+        assert (try catalog.refresh()) is .Err(err) && err.code == .RootMissing
+    }
+    assert std.json.encode(catalog.list()) == old && catalog.warnings() == warnings
+    assert catalog.get("a")?.description == "first"
+}
+
+test "project boundaries reject escapes and cycles, warn on retired flows and keep strict skill capabilities empty" {
+    for root in ["", "../other", "lib/..", "/repo/lib", "\\bad", "C:drive", "sub\nname", "a\\..\\b"] {
+        assert (try project_sources("/repo", [root.clone()])) is .Err(err) && err.code == .InvalidInput
+    }
+    for path in ["", "/", "/repo/./x", "/repo/../x", "/repo//x", "/repo\\x", "/repo/\0x", "x"] {
+        assert (try tree([File { path: path.clone(), contents: "" }])) is .Err(_)
+    }
+    assert (try tree([fixture("/repo/x", "a"), fixture("/repo/x", "b")])) is .Err(_)
+    assert (try tree([fixture("/repo/x", "a"), fixture("/repo/x/y", "b")])) is .Err(_)
+    let sources = project_sources("/repo", ["skills\\tasks"])?
+    let inventory = tree([
+        fixture("/repo/flows/old/flow.mdx", "retired"),
+        fixture("/repo/skills/tasks/bin/SKILL.md", "declared by skill", "name: bin\n"),
+        fixture("/repo/skills/tasks/bin/flow.ts", "must not win"),
+        fixture("/repo-elsewhere/x/flow.mdx", "outside"),
+    ])?
+    let catalog = provide { Discovery.Memory(inventory) } { make(Config { sources: sources.clone() })? }
+    assert catalog.list().len() == 1 && catalog.get("bin")?.capabilities.is_empty()
+    assert catalog.warnings().any { item => item.code == "retired_root" }
+    let outside = discover(inventory, Source { source: "x", root: "/repo-elsewhere", confinement_root: .Some("/repo") })?
+    assert outside.entries.is_empty() && outside.warnings[0].code == "outside_root"
+    let deep = "/root"
+    for _ in 0..32 { deep.push("/x") }
+    let depth = discover(tree([fixture("$deep/flow.mdx", "yes"), fixture("$deep/y/flow.mdx", "no")])?,
+        Source { source: "x", root: "/root" })?
+    assert depth.entries.len() == 1 && depth.entries[0].description == "yes"
+    assert depth.warnings.any { item => item.code == "max_depth_exceeded" }
+}
+
+test "all declared pack ranges are checked before the first scan and no unsafe installation becomes a source" {
+    let broken = decode_manifest("/missing", r#"{"name":"missing","version":"1","flows":["f"]}"#)?.installed(.Installed)
+    let wrong = decode_manifest("/x", r#"{"name":"kit","version":"1","flows":[],"requires":{"smithers":"^2"}}"#)?.installed(.Local)
+    let invalid = wrong.clone()
+    invalid.manifest.r#requires = .Some(Requires { smithers: "^" })
+    let nothing = tree([])?
+    provide { Discovery.Memory(nothing) } {
+        let packs = PackConfig { installed: [broken.clone(), wrong.clone()], runtime_version: "1.0.0" }
+        assert (try make(Config { packs: .Some(packs.clone()) })) is .Err(err) && err.code == .IncompatiblePack
+        packs.installed[1] = move invalid
+        assert (try make(Config { packs: .Some(packs.clone()) })) is .Err(err) && err.code == .UnreadablePackRange
+        packs.installed = [broken.clone()]
+        assert (try make(Config { packs: .Some(packs.clone()) })) is .Err(err) && err.code == .InvalidPack &&
+            err.path == .Some("/missing/f")
+    }
+    check_pack(wrong, "2.1")?
+    for bad in ["../etc", ".", "C:\\temp", "/absolute", "./x", "a/..", "a//b", "a/"] {
+        let pack = broken.clone()
+        pack.manifest.flows = [bad.clone()]
+        assert (try decode_manifest("/x", std.json.encode(pack.manifest))) is .Err(err) && err.code == .InvalidPack
+        assert (try pack_sources(pack)) is .Err(err) && err.code == .InvalidPack
+    }
+    for manifest in [r#"{"name":"x","version":"1","flows":null}"#, r#"{"name":"x","name":"y","version":"1","flows":[]}"#,
+        r#"{"name":"","version":"1","flows":[]}"#, r#"{"name":"x","version":"1","flows":[],"skills":null}"#] {
+        assert (try decode_manifest("/x", manifest)) is .Err(err) && err.code == .InvalidPack
+    }
+}
+
+test "effect authority never narrows on malformed settings, and invalid limits suppress admission" {
+    let source = Source { source: "x", root: "/x" }
+    let scan = from_markdown(source, fixture("/x/a/flow.mdx", "a", "capabilities: [Read]\neffects: {writes: wrong, tier: sealed}\n"))
+    assert scan.entries.len() == 1 && scan.entries[0].effects == wildcard()
+    for declaration in [
+        "budget: soon", "budget:", "budget: []", "budget: {}", "budget:\n  tokens: soon",
+        "budget:\n  milliseconds: -1", "budget:\n  usd: free", "budget:\n  token: 500",
+        "budget:\n  onExceeded: park", "budget:\n  tokens: 500\n  milliseconds: soon", "budget:\n  tokens: 500\n  token: 1",
+    ] {
+        let bad = from_markdown(source, fixture("/x/a/flow.mdx", "a", "$declaration\n"))
+        assert bad.entries.is_empty() && (bad.warnings.any { w => w.code == "invalid_budget" })
+    }
+    for deadline in ["soon", "0", "-5 minutes", "1.5", "[]", "{}", ""] {
+        for budget in ["", "budget:\n  tokens: 500\n"] {
+            let bad = from_markdown(source, fixture("/x/a/flow.mdx", "a", "${budget}deadline: $deadline\n"))
+            assert bad.entries.is_empty() && (bad.warnings.any { w => w.code == "invalid_deadline" })
+        }
+    }
+    for host in ["*", "*..com", "example.com:123", "-bad.test", "bad-.test", "x/y", "x..y"] {
+        let decl = "sandbox: {provider: container, network: {allow: [\"$host\"]}}\n"
+        let bad = from_markdown(source, fixture("/x/a/flow.mdx", "a", decl))
+        assert bad.entries.is_empty() && (bad.warnings.any { w => w.code == "invalid_sandbox" })
+    }
+}
+
+test "the project layer binds every pack and library to the project lockfile digest" {
+    let inventory = tree([
+        fixture("/repo/.smithers/flows/a/flow.mdx", "project"),
+        fixture("/repo/skills/b/SKILL.md", "skill", "name: b\n"),
+        fixture("/repo/pack/f/c/flow.mdx", "pack"),
+        File { path: "/repo/pnpm-lock.yaml", contents: "pinned" },
+    ])?
+    let pack = decode_manifest("/repo/pack", r#"{"name":"x","version":"1","flows":["f"]}"#)?
+    let config = PackConfig { installed: [pack.installed(.Local)], runtime_version: "1" }
+    let catalog = provide { Discovery.Memory(inventory) } { make_project("/repo", ["skills"], .Some(move config))? }
+    assert catalog.list().len() == 3
+    assert catalog.get("a")?.capabilities == ["*"]
+    assert catalog.get("b")?.capabilities.is_empty() && catalog.get("c")?.capabilities.is_empty()
+    let expected = measure_lockfiles(inventory, "/repo")
+    let store = snapshots("/repo")?
+    for row in catalog.list() {
+        assert row.lockfiles is .Some(lock) && lock.digest == expected
+        assert execution_digest(row)? == .Some(store.pin(inventory, row)?)
+    }
+}
+
+test "metadata parsing bounds aliases and reports no private text, even when hidden in nested extensions" {
+    let skill = Source { root: "/x", source: "skills", skills: true, naming: .Frontmatter }
+    let metadata = "name: a\ncustom: &word PRIVATE_TOKEN\nvalues:\n"
+    for _ in 0..90 { metadata.push("  - *word\n") }
+    let inflated = from_markdown(skill, fixture("/x/a/SKILL.md", "test", metadata))
+    assert inflated.entries.is_empty() && !std.json.encode(inflated.warnings).contains("PRIVATE_TOKEN")
+    let text = "\u{feff}--- \t\r\nname: a\r\ndescription: hi\r\n---\t\r\nBody\n"
+    let file = File { path: "/x/a/SKILL.md", contents: move text }
+    let scan = from_markdown(skill, file)
+    assert scan.entries.len() == 1
+    let verified = verify(tree([file.clone()])?, scan.entries[0])?
+    assert verified.body()? is .Prompt { text: "Body\n", .. }
+}

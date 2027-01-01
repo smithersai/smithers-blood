@@ -1,0 +1,155 @@
+namespace smithers.registry;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Naming { Path, Frontmatter }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Undeclared { All, None }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Source {
+    pub source: str, pub root: str, pub naming: Naming = .Path, pub system: bool = false,
+    pub skills: bool = false, pub optional_root: bool = false,
+    @std.Json(omit_empty) pub confinement_root: Option<str> = .None,
+    @std.Json(omit_empty) pub lockfile_root: Option<str> = .None,
+    @std.Json(omit_empty) pub retired_root: Option<str> = .None,
+    pub undeclared_capabilities: Undeclared = .All,
+}
+
+@derive(Eq, std.Json)
+pub struct File { pub path: str, pub contents: str }
+
+pub const project_flows_directory: str = ".smithers/flows"
+pub const retired_project_flows_directory: str = "flows"
+pub const entry_size_limit: u64 = 4194304
+pub const maximum_traversal_depth: u64 = 32
+pub const metadata_read_limit: u64 = 65536
+
+pub fn is_pack_relative_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") || path.contains("\\") || path.starts_with("/") || drive(path) { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn absolute(path: str) -> bool {
+    path == "/" || (path.len() <= 4096 && path.starts_with("/") && is_pack_relative_path(path[1..]))
+}
+
+priv fn contains(root: str, path: str) -> bool {
+    path == root || (if root == "/" { path.starts_with("/") } else { path.starts_with("$root/") })
+}
+
+priv fn join(root: str, path: str) -> str {
+    if root == "/" { "/$path" } else { "$root/$path" }
+}
+
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn relative(root: str, destination: str) -> str {
+    if root == destination { return "" }
+    let at = root.clone()
+    let path = ""
+    while !contains(at, destination) && at != "/" {
+        if !path.is_empty() { path.push("/") }
+        path.push("..")
+        at = parent(at)
+    }
+    if at != destination {
+        if !path.is_empty() { path.push("/") }
+        path.push(under_root(at, destination))
+    }
+    move path
+}
+
+pub fn project_source(root: str) -> Source {
+    Source {
+        source: "project", root: join(root, project_flows_directory), optional_root: true,
+        confinement_root: .Some(root.clone()), lockfile_root: .Some(root.clone()),
+        retired_root: .Some(join(root, retired_project_flows_directory)),
+    }
+}
+
+pub fn project_sources(root: str, skills: Vec<str> = []) -> Vec<Source> fails { Error } {
+    if !absolute(root) { fail invalid("project root must be a normalized absolute path") }
+    let sources: Vec<Source> = [project_source(root)]
+    for library in skills {
+        let path = library.trim().replace("\\", "/")
+        if path.is_empty() || path.starts_with("/") || drive(path) { fail invalid("invalid project skill root") }
+        for point in library.chars() { if point < 32 || point == 127 { fail invalid("invalid project skill root") } }
+        let location = root.clone()
+        for part in path.split("/") {
+            if part == ".." { fail invalid("invalid project skill root") }
+            if part != "." && !part.is_empty() { location = join(location, part) }
+        }
+        sources.push(Source {
+            source: "project-skills", root: move location, naming: .Frontmatter, skills: true,
+            undeclared_capabilities: .None, confinement_root: .Some(root.clone()), lockfile_root: .Some(root.clone()),
+        })
+    }
+    move sources
+}
+
+// An inventory consists only of regular files and directories. Hosts must
+// ensure path resolution was confined before supplying real-world data.
+pub struct Tree {
+    priv files: Vec<File>,
+    priv index: Map<str, u64>,
+    priv directories: Map<str, bool>,
+    priv modules: Vec<FlowDescriptor>,
+}
+
+pub fn tree(move files: Vec<File>, directories: Vec<str> = [], modules: Vec<FlowDescriptor> = []) -> Tree fails { Error } {
+    if files.len() + directories.len() > 32768 || modules.len() > 4096 { fail invalid("inventory limit") }
+    let index: Map<str, u64> = Map.new()
+    let dirs: Map<str, bool> = Map.new()
+    dirs.insert("/", true)
+    let budget = 64u64 * 1024 * 1024
+    for i in 0..files.len() {
+        let path = files[i].path
+        if !absolute(path) || path == "/" || index.get_cloned_str(path).is_some() { fail invalid("invalid or duplicate file") }
+        if files[i].contents.len() > budget { fail invalid("inventory byte limit") }
+        budget -= files[i].contents.len()
+        index.insert(path.clone(), i)
+    }
+    let remaining = 65536u64
+    for i in 0..files.len() + directories.len() {
+        let path = if i < files.len() { parent(files[i].path) } else { directories[i - files.len()].clone() }
+        if !absolute(path) { fail invalid("invalid directory") }
+        while dirs.get_cloned_str(path).is_none() {
+            if index.get_cloned_str(path).is_some() || remaining == 0 { fail invalid("directory collision or limit") }
+            dirs.insert(path.clone(), true)
+            path = parent(path)
+            remaining -= 1
+        }
+    }
+    let seen: Map<str, bool> = Map.new()
+    for entry in modules {
+        if !(entry.body is .Module { .. }) || !absolute(entry.path) || seen.get_cloned_str(entry.path).is_some() {
+            fail invalid("invalid or duplicate module declaration")
+        }
+        seen.insert(entry.path.clone(), true)
+    }
+    Tree { files: move files, index: move index, directories: move dirs, modules: modules.clone() }
+}
+
+priv fn locate(inventory: Tree, path: str) -> Option<u64> { inventory.index.get_cloned_str(path) }
+
+priv fn directory(inventory: Tree, path: str) -> bool { inventory.directories.get_cloned_str(path).is_some() }
+
+pub fn measure_lockfiles(inventory: Tree, root: str) -> str {
+    let measured: Vec<(str, str)> = []
+    for name in ["pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"] {
+        if locate(inventory, join(root, name)) is .Some(i) {
+            measured.push((name.clone(), digest(inventory.files[i].contents)))
+        }
+    }
+    digest(std.json.encode(measured))
+}

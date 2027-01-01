@@ -1,0 +1,177 @@
+namespace smithers.registry;
+
+priv fn normalized(text: str) -> str {
+    let out = ""
+    for point in text.chars() {
+        std.text.push_scalar(mut out, if point >= 'A' && point <= 'Z' { point + 32 } else { point })
+    }
+    move out
+}
+
+priv fn scheme(path: str) -> bool {
+    if path.is_empty() || !std.text.is_ascii_alpha(path.byte(0)) { return false }
+    for i in 1..path.len() {
+        let b = path.byte(i)
+        if b == ':' { return true }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    false
+}
+
+priv fn dynamic_segment(part: str) -> bool {
+    if part.contains("\u{24}") { return true }
+    let percent = 0u64
+    for i in 0..part.len() {
+        if part.byte(i) != '%' { continue }
+        if percent > 0 && i > percent { return true }
+        percent = i + 1
+    }
+    false
+}
+
+priv fn relative_write(resource: str) -> bool {
+    let path = resource.trim().replace("\\", "/")
+    if path.is_empty() || path.starts_with("/") || scheme(path) { return false }
+    let depth = 0u64
+    let first = true
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if (first && segment.starts_with("~")) || dynamic_segment(segment) { return false }
+        first = false
+        if segment == ".." {
+            if depth == 0 { return false }
+            depth -= 1
+        } else { depth += 1 }
+    }
+    true
+}
+
+pub fn infer_effect_tier(capabilities: Vec<str>) -> Tier {
+    let tier = Tier.Sealed
+    for capability in capabilities {
+        let value = normalized(capability)
+        if value == "read" || value == "grep" || value == "glob" || value == "ls" { continue }
+        let safe = for action in ["fs:read", "net:get", "model:call", "jj:status", "jj:diff"] {
+            if value == action || value.starts_with("$action:") { break true }
+        } else { false }
+        if safe { continue }
+        if value.starts_with("fs:write:") && relative_write(value[9..]) { tier = .Compensable; continue }
+        return .Irreversible
+    }
+    tier
+}
+
+priv fn wildcard() -> Effects {
+    Effects { reads: ["**"], writes: ["**"], mode: .Expected, on_conflict: .Serialize, tier: .Irreversible }
+}
+
+priv fn member(data: std.json.Value, key: str, path: str, mut warnings: Vec<Warning>, mut conservative: bool) -> Vec<str> {
+    let .Some(value) = data.get_view(key) else { return [] }
+    if strings(value) is .Some(rows) { return rows.clone() }
+    conservative = true
+    warnings.push(warn("invalid_effect_declaration", path, "Frontmatter effects.$key must be a string array; using the conservative wildcard"))
+    []
+}
+
+priv fn tier_name(tier: Tier) -> str {
+    match tier { .Sealed => "sealed", .Compensable => "compensable", .Irreversible => "irreversible" }
+}
+
+priv fn project_effects(fields: std.json.Value, capabilities: Vec<str>, path: str, mut warnings: Vec<Warning>) -> Effects {
+    let data = if fields.get_view("effects") is .Some(obj) { obj.to_owned() } else { object_empty() }
+    if !(data is .Object { .. }) {
+        warnings.push(warn("invalid_effect_declaration", path, "Frontmatter effects must be an object; using conservative effects"))
+        return wildcard()
+    }
+    let conservative = capabilities.contains("*")
+    let reads = member(data, "reads", path, mut warnings, mut conservative)
+    let writes = member(data, "writes", path, mut warnings, mut conservative)
+    let tier = infer_effect_tier(capabilities)
+    if data.get_view("tier").is_some() {
+        let declared = text_field(data, "tier") ?? ""
+        if declared == "irreversible" { tier = .Irreversible }
+        else if declared == "sealed" || declared == "compensable" {
+            if declared == "compensable" && tier == .Sealed { tier = .Compensable }
+            if tier_name(tier) != declared {
+                warnings.push(warn("invalid_effect_tier", path,
+                    "Effect tier $declared under-classifies declared authority; using ${tier_name(tier)}"))
+            }
+        } else {
+            tier = .Irreversible
+            warnings.push(warn("invalid_effect_tier", path, "Ignoring invalid effects.tier; using irreversible"))
+        }
+    }
+    let mode = Mode.Hermetic
+    if data.get_view("mode").is_some() {
+        let value = text_field(data, "mode") ?? ""
+        if value == "expected" { mode = .Expected }
+        else if value != "hermetic" {
+            conservative = true
+            warnings.push(warn("invalid_effect_declaration", path, "Frontmatter effects.mode must be hermetic or expected; using expected"))
+        }
+    }
+    let on_conflict = Conflict.Serialize
+    if data.get_view("onConflict").is_some() {
+        let value = text_field(data, "onConflict") ?? ""
+        if value == "lane" { on_conflict = .Lane }
+        else if value == "fail" { on_conflict = .Fail }
+        else if value != "serialize" {
+            conservative = true
+            warnings.push(warn("invalid_effect_declaration", path, "Frontmatter effects.onConflict must be serialize, lane, or fail; using serialize"))
+        }
+    }
+    if conservative {
+        let projected = wildcard()
+        projected.on_conflict = on_conflict
+        return move projected
+    }
+    Effects { reads: move reads, writes: move writes, mode, on_conflict, tier }
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for word in text.split_whitespace() { result.push(word.clone()) }
+    move result
+}
+
+priv fn delegated(fields: std.json.Value, path: str, mut warnings: Vec<Warning>) -> Vec<str> {
+    let key = if fields.get_view("flows").is_some() { "flows" } else { "allowed-tools" }
+    let .Some(value) = fields.get_view(key) else { return [] }
+    if value.as_str() is .Some(text) { return words(text) }
+    if strings(value) is .Some(names) { return names.clone() }
+    warnings.push(warn("invalid_allowed_tools", path, "Ignoring malformed flows; expected a string array or Agent Skills allowed-tools string"))
+    []
+}
+
+priv fn authority(fields: std.json.Value, has_flows: bool, undeclared: Undeclared,
+    path: str, mut warnings: Vec<Warning>) -> Option<Vec<str>> {
+    let .Some(value) = fields.get_view("capabilities") else {
+        if undeclared == .None {
+            warnings.push(warn("unprojectable_authority", path,
+                "Markdown authority is not declared; the flow receives no capability. Declare `capabilities` to grant some"))
+            return .Some([])
+        }
+        let message = if has_flows { "Delegated flow authority cannot be projected statically; the flow receives every capability" }
+            else { "Markdown authority is not declared; the flow receives every capability" }
+        warnings.push(warn("unprojectable_authority", path, message))
+        return .Some(["*"])
+    }
+    let declared = if value.as_str() is .Some(text) {
+        warnings.push(warn("invalid_capabilities", path, "Frontmatter capabilities should be a string array; accepting the space-separated string"))
+        words(text)
+    } else if strings(value) is .Some(list) { list.clone() }
+    else {
+        warnings.push(warn("invalid_capabilities", path,
+            "Frontmatter capabilities must be a string array, got ${std.json.encode(value.to_owned())}; the flow is not discovered"))
+        return .None
+    }
+    if !has_flows { return .Some(move declared) }
+    let narrowed: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for name in declared {
+        if seen.get_cloned_str(name).is_some() { continue }
+        seen.insert(name.clone(), true)
+        narrowed.push(name.clone())
+    }
+    .Some(move narrowed)
+}

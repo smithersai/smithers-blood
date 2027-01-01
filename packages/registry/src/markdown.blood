@@ -1,0 +1,194 @@
+namespace smithers.registry;
+
+@derive(Eq, std.Json)
+pub struct PromptInput { pub name: str, @std.Json(rename: "default") pub fallback: str }
+
+pub fn is_input_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 || name == "args" || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let byte = name.byte(i)
+        if !std.text.is_ascii_lower(byte) && !std.text.is_ascii_digit(byte) && byte != '-' && byte != '_' { return false }
+    }
+    true
+}
+
+priv struct Declared { inputs: Vec<PromptInput> = [], malformed: Vec<str> = [] }
+
+priv fn declared(fields: std.json.Value) -> Declared {
+    let result = Declared {}
+    let .Some(metadata) = fields.get_view("metadata") else { return move result }
+    let prefix = "smithers.input."
+    for key in keys(metadata) {
+        if !key.starts_with(prefix) { continue }
+        let name = key[prefix.len()..].clone()
+        if is_input_name(name) && text_field(metadata, key) is .Some(value) {
+            result.inputs.push(PromptInput { name: move name, fallback: value.clone() })
+        } else { result.malformed.push(key.clone()) }
+    }
+    move result
+}
+
+pub fn inputs_of(entry: FlowDescriptor) -> Vec<PromptInput> { declared(entry.frontmatter).inputs.clone() }
+
+priv fn warn_named(path: str, name: str, mut rows: Vec<Warning>, code: str, reason: str) {
+    rows.push(Warning { path: path.clone(), name: .Some(name.clone()), code: code.clone(), message: reason.clone() })
+}
+
+priv fn flow_name(source: Source, path: str, fields: std.json.Value, mut warnings: Vec<Warning>) -> str {
+    let dir = parent(path)
+    let fallback = basename(dir)
+    if source.naming == .Path {
+        if fields.get_view("name").is_some() {
+            warnings.push(warn("name_field_ignored", path, "Ignoring frontmatter name because this source uses path-derived names"))
+        }
+        return if dir == source.root { move fallback } else { under_root(source.root, dir) }
+    }
+    if fields.get_view("name").is_none() {
+        warn_named(path, fallback, mut warnings, "missing_name", "Frontmatter name is missing; using the directory name instead")
+        return move fallback
+    }
+    let raw = text_field(fields, "name") ?? ""
+    let name = raw.trim()
+    if name.is_empty() {
+        warn_named(path, fallback, mut warnings, "invalid_name", "Ignoring an invalid frontmatter name; using the directory name instead")
+        return move fallback
+    }
+    if !skill_name(name) {
+        warn_named(path, fallback, mut warnings, "invalid_name",
+            "Frontmatter name must be 1-64 lowercase ASCII letters, numbers, or single hyphens with no edge hyphens; using the directory name instead")
+        return move fallback
+    }
+    if name != fallback {
+        warn_named(path, name, mut warnings, "directory_name_mismatch", "Frontmatter name \"$name\" does not match skill directory \"$fallback\"")
+    }
+    name.clone()
+}
+
+priv fn known(key: str) -> bool {
+    match key {
+        "name" | "description" | "license" | "compatibility" | "allowed-tools" | "flows" |
+        "model" | "effort" | "capabilities" | "effects" | "placement" | "sandbox" | "budget" |
+        "deadline" | "metadata" | "disable-model-invocation" | "input" | "schema" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_fields(fields: std.json.Value, path: str, mut warnings: Vec<Warning>) {
+    if fields.get_view("license") is .Some(license) && license.as_str().is_none() {
+        warnings.push(warn("invalid_license", path, "Frontmatter license must be a string when provided"))
+    }
+    if fields.get_view("compatibility") is .Some(c) && (c.as_str().is_none() || std.text.char_count(c.as_str() ?? "") > 500) {
+        warnings.push(warn("invalid_compatibility", path, "Frontmatter compatibility must be a string of at most 500 characters"))
+    }
+    if fields.get_view("metadata") is .Some(metadata) && !string_map(metadata) {
+        warnings.push(warn("invalid_metadata", path, "Frontmatter metadata must be a string-to-string mapping"))
+    }
+}
+
+priv fn invocation(fields: std.json.Value, path: str, mut warnings: Vec<Warning>) -> bool {
+    let key = "disable-model-invocation"
+    if fields.get_view(key).is_none() { return true }
+    let value = text_field(fields, key) ?? ""
+    if value == "false" { return true }
+    if value != "true" {
+        warnings.push(warn("invalid_model_invocation", path, "Disabling model invocation; disable-model-invocation must be a boolean"))
+    }
+    false
+}
+
+priv fn project_header(source: Source, file: File, parsed: Header, mut scan: SourceScan) {
+    let path = file.path
+    let fields = parsed.fields
+    if source.skills {
+        if skill_issue(parsed) is .Some(code) {
+            scan.warnings.push(warn("frontmatter_parse_error", path, "SKILL.md frontmatter is invalid ($code)"))
+            return
+        }
+        if text_field(fields, "name") != .Some(basename(parent(path))) {
+            scan.warnings.push(warn("frontmatter_parse_error", path, "SKILL.md name must equal its directory name"))
+            return
+        }
+    }
+    let name = flow_name(source, path, fields, mut scan.warnings)
+    let description = text_field(fields, "description") ?? ""
+    if description.trim().is_empty() {
+        warn_named(path, name, mut scan.warnings, "missing_description", "Markdown flows require a non-empty frontmatter description")
+        return
+    }
+    if std.text.char_count(description) > 1024 {
+        let end = 0u64
+        for _ in 0..1024 { end += std.text.decode_char(description, end).len }
+        description = description[..end].clone()
+        warn_named(path, name, mut scan.warnings, "invalid_description",
+            "Frontmatter description exceeds the 1024-character Agent Skills limit; it was truncated")
+    }
+    validate_fields(fields, path, mut scan.warnings)
+    let inputs = declared(fields)
+    if !inputs.malformed.is_empty() {
+        let bad = std.text.join(inputs.malformed, ", ")
+        warn_named(path, name, mut scan.warnings, "invalid_metadata",
+            "Frontmatter metadata cannot declare $bad; an input is smithers.input.<name>, with a lowercase name other than args and its default as text; the flow is not discovered")
+        return
+    }
+    let flows = delegated(fields, path, mut scan.warnings)
+    let .Some(capabilities) = authority(fields, !flows.is_empty(), source.undeclared_capabilities, path, mut scan.warnings) else { return }
+    let enabled = invocation(fields, path, mut scan.warnings)
+    let effects = project_effects(fields, capabilities, path, mut scan.warnings)
+    let placement = Location.None {}
+    if fields.get_view("placement") is .Some(place) {
+        if (try std.json.decode<Placement>(std.json.encode(place.to_owned()))) is .Ok(choice) {
+            placement = .Some { value: choice }
+        } else { scan.warnings.push(warn("invalid_placement", path, "Ignoring invalid placement; expected client, local, sandbox, or remote")) }
+    }
+    let sandbox = projected_sandbox(fields, path, mut scan.warnings)
+    if fields.get_view("sandbox").is_some() {
+        if sandbox.is_none() { return }
+        placement = .Some { value: .Sandbox }
+    }
+    let budget = projected_budget(fields, path, mut scan.warnings)
+    if budget.is_none() && (fields.get_view("budget").is_some() || fields.get_view("deadline").is_some()) { return }
+    let model = Model.None {}
+    if fields.get_view("model") is .Some(choice) {
+        if choice is .List { .. } {
+            let names = strings(choice) ?? []
+            if names.is_empty() || (names.any { seat => seat.trim().is_empty() }) {
+                warn_named(path, name, mut scan.warnings, "invalid_model", "model must be a non-empty list of non-empty seat names")
+                return
+            }
+            model = .Some { value: choice.to_owned() }
+        } else if choice.as_str() is .Some(seat) && !seat.trim().is_empty() {
+            model = .Some { value: choice.to_owned() }
+        } else {
+            warn_named(path, name, mut scan.warnings, "invalid_model", "Ignoring model; expected a non-empty seat name or a list of them")
+        }
+    }
+    for key in ["input", "schema"] {
+        if fields.get_view(key).is_some() {
+            scan.warnings.push(warn("unsupported_input_schema", path, "Ignoring unsupported markdown flow $key frontmatter"))
+        }
+    }
+    for key in keys(fields) {
+        if !known(key) { scan.warnings.push(warn("unknown_frontmatter_key", path, "Unknown frontmatter key: $key")) }
+    }
+    scan.entries.push(FlowDescriptor {
+        name: move name, description: move description,
+        body: .Markdown { path: path.clone(), base_directory: parent(path), content_digest: .Some(digest(file.contents)) },
+        input: .MarkdownArgs, output: .MarkdownOutput, model: move model, flows: move flows, capabilities: capabilities.clone(),
+        effects: move effects, placement: move placement, sandbox: move sandbox, model_invocable: enabled, budget: move budget,
+        path: path.clone(), frontmatter: fields.clone(), provenance: Provenance { source: source.source.clone(), root: source.root.clone() },
+    })
+}
+
+pub fn from_markdown(source: Source, file: File) -> SourceScan {
+    let scan = SourceScan {}
+    if file.contents.len() > entry_size_limit {
+        scan.warnings.push(warn("entry_too_large", file.path, "Entry \"${file.path}\" is at least ${file.contents.len()} bytes, exceeding the 4194304-byte discovery input ceiling"))
+    } else if (try header(file.contents, source.skills)) is .Ok(parsed) {
+        project_header(source, file, parsed, mut scan)
+    } else {
+        let message = if source.skills { "SKILL.md frontmatter is invalid (skill_invalid_frontmatter)" }
+            else { "Could not parse frontmatter" }
+        scan.warnings.push(warn("frontmatter_parse_error", file.path, message))
+    }
+    move scan
+}
