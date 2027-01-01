@@ -1,0 +1,155 @@
+namespace ci.execution.runner;
+
+/// One non-promoting measurement. The host must keep the run number
+/// stable when retrying a request after a lost response.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Audit { pub lineage: str, pub oid: str, pub cold: bool, pub run: u64 }
+
+pub struct AuditResult {
+    pub key: str, pub proof: ci.chain.proof.Proof, pub denials: Vec<ci.chain.proof.Denial>,
+    pub complete: bool, pub replayed: bool,
+}
+
+// Matches api/LocalRuntime.audit. This domain cannot consume a verifier
+// request or another line, revision, temperature or scheduling sequence.
+priv fn audit_key(call: Audit, seq: u64) -> str fails { ci.chain.EncodingError } {
+    if call.lineage.is_empty() || call.oid.is_empty() || call.run > 9007199254740991 || seq > 9007199254740991 {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let key = std.json.Writer.new()
+    key.begin_array()
+    key.str("local-audit")
+    key.str(call.lineage)
+    key.str(call.oid)
+    key.bool(call.cold)
+    key.u64(call.run)
+    key.u64(seq)
+    key.end_array()
+    ci.chain.digest(key.finish())
+}
+
+priv fn demand_of(state: ci.chain.core.State, call: Audit, entry: ci.chain.core.SpineEntry)
+    -> ci.chain.core.Requested fails { ci.chain.EncodingError } {
+    let units: Vec<str> = []
+    for unit in entry.units { units.push(unit.id.clone()) }
+    let subject = ci.chain.proof.subject_digest(ci.chain.heads.subject_at(state, entry))?
+    let demand = ci.chain.core.Demand.Measure { subject: move subject, units: move units, fresh: call.cold }
+    if !ci.chain.core.valid_demand(demand) { fail ci.chain.EncodingError.Invalid }
+    ci.chain.core.Requested { key: audit_key(call, state.seq)?, demand: move demand }
+}
+
+pub fn audit_request(state: ci.chain.core.State, call: Audit)
+    -> ci.chain.core.Requested fails { ci.execution.line.LineError } {
+    let lineage = state.lineage
+    let index = ci.chain.commit.spine_index(state, call.oid)
+    if lineage != call.lineage || index < 0 { fail ci.execution.line.port(lineage, "off_line") }
+    if state.incident.is_some() || state.head_lock.is_some() || state.verifying.is_some() {
+        fail ci.execution.line.port(lineage, "audit:busy")
+    }
+    let entry = state.spine[index.to_u64()]
+    if entry.units.is_empty() { fail ci.execution.line.port(lineage, "no_checks") }
+    for item in entry.obligations {
+        if ci.chain.obligations.is_required(item) && item.blocker.value.is_some() {
+            fail ci.execution.line.port(lineage, "blocked_check")
+        }
+    }
+    if entry.subject.oid != call.oid || entry.subject.tree != entry.tree {
+        fail ci.execution.line.port(lineage, "runner:lost")
+    }
+    try { demand_of(state, call, entry)? } catch { _ => fail ci.execution.line.port(lineage, "audit:invalid") }
+}
+
+// Only the checkout binder and record projector see this private copy.
+// Never commit it or feed it to the verification reducer.
+priv fn audit_view(state: ci.chain.core.State, call: Audit, request: ci.chain.core.Requested)
+    -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    let .Measure { subject, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    let view = state.clone()
+    view.verifying = .Some(ci.chain.core.Verifying {
+        oid: call.oid.clone(), subject: subject.clone(), key: request.key.clone(),
+    })
+    move view
+}
+
+priv layer AuditSink(move directory: str, move call: Audit): LookupSink
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn record(batch: Batch) fails { ci.execution.line.LineError } {
+        record_batch(directory, batch, .Some(call.clone()))?
+    }
+}
+
+priv fn accepted_proof(state: ci.chain.core.State, options: Options, request: ci.chain.core.Requested,
+    reply: ci.chain.core.Answer) -> ci.chain.proof.Proof fails { ci.chain.EncodingError } {
+    let .Measure { subject, fresh, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    let expected = ci.chain.evidence.Expected {
+        key: request.key.clone(), subject: subject.clone(), capability: .Measure,
+    }
+    let .Accepted { body } = ci.chain.evidence.admit(state, expected, reply)? else { fail ci.chain.EncodingError.Invalid }
+    let proof = ci.chain.proof.decode_proof(body)?
+    if reply.issuer != options.issuer || proof.issuer != reply.issuer || proof.fresh != fresh ||
+        proof.issued_seq != state.seq || ci.chain.proof.subject_digest(proof.subject)? != subject ||
+        !ci.chain.evidence.authorized(state, proof.issuer, .Proof) {
+        fail ci.chain.EncodingError.Invalid
+    }
+    move proof
+}
+
+// A cache-wide invalidation can occur without changing a commit or its
+// scheduling sequence. Retain the fence used at execution across restarts.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SavedAudit { catastrophic: u64, platform: str, reply: ci.chain.core.Answer }
+
+priv fn result_of(state: ci.chain.core.State, call: Audit, options: Options, request: ci.chain.core.Requested,
+    raw: str, replayed: bool) -> AuditResult fails { ci.chain.EncodingError } {
+    let saved = ci.chain.decode_wire<SavedAudit>(raw)?
+    if saved.catastrophic != state.cache.catastrophic || saved.platform != options.platform {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let proof = accepted_proof(state, options, request, saved.reply)?
+    let .Some(current) = ci.chain.heads.current_for(state, call.oid) else { fail ci.chain.EncodingError.Invalid }
+    let denials = ci.chain.proof.denials(proof, current)?
+    let complete = denials.is_empty()
+    AuditResult { key: request.key.clone(), proof: move proof, denials: move denials, complete, replayed }
+}
+
+/// Measure without publishing an anchor or teaching the classifier.
+/// Durable claims, lookup records and triage are shared with the verifier.
+/// A lost response is never permission to repeat an unknown side effect.
+pub fn audit(db: smithers.sqlite.Connection, directory: str, repo: ci.adapters.git.Repository, options: Options,
+    call: Audit) -> AuditResult
+    needs { std.sys.Fs, std.sys.Process, Engine, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.line.LineError } {
+    let lineage = call.lineage
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let request = audit_request(state, call)?
+    if !ci.chain.evidence.authorized(state, options.issuer, .Measure) ||
+        !ci.chain.evidence.authorized(state, options.issuer, .Proof) {
+        fail ci.execution.line.port(lineage, "runner:lost")
+    }
+    let status = ci.execution.line.claim(db, lineage, request.key)?
+    let raw = match status {
+        .Unknown => fail ci.execution.line.port(lineage, "runner:unknown"),
+        .Settled { result } => result.clone(),
+        .New => {
+            let view = try { audit_view(state, call, request)? }
+                catch { _ => fail ci.execution.line.port(lineage, "audit:invalid") }
+            let reply = provide { AuditSink(directory.clone(), call.clone()) } {
+                run_detached(repo, options, view, request, call.oid)?
+            }
+            let _ = try { accepted_proof(state, options, request, reply)? }
+                catch { _ => fail ci.execution.line.port(lineage, "no_proof") }
+            let saved = SavedAudit {
+                catastrophic: state.cache.catastrophic, platform: options.platform.clone(), reply: move reply,
+            }
+            ci.execution.line.settle(db, lineage, request.key, std.json.encode(saved))?
+        },
+    }
+    let current = ci.execution.line.load_line(db, directory, lineage)?
+    if audit_request(current, call)? != request || current.cache.catastrophic != state.cache.catastrophic {
+        fail ci.execution.line.port(lineage, "runner:stale_read")
+    }
+    try { result_of(current, call, options, request, raw, status is .Settled { .. })? }
+        catch { _ => fail ci.execution.line.port(lineage, "no_proof") }
+}

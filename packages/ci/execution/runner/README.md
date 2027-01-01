@@ -35,3 +35,23 @@ This package ships no execution provider, bundle compiler, environment forwardin
 The verifier subsequently reloads the line and commits any promotion and acknowledgement. A rejected or interrupted sink cannot settle the answer. A failed write may leave an unreferenced blob. A crash after recording may leave the batch durable with the measurement still claimed. Reconcile the original engine result and all lookup records by key before resuming an unknown claim. Never resubmit a build solely because its response was lost.
 
 Run `blood test --guard --engine native packages/ci/execution/runner/src/*tests.blood` from the workspace root. The tests use temporary Git repositories and SQLite journals, a read-only fixture bundle and synthetic evidence. They cover promotion, an anchored failure, graph changes during a request, cold re-verification, checkout substitution, rejected discovery, missing sink confirmation, projection rollback and evidence recovery after reopening. They never evaluate repository commands.
+
+## Audit one revision
+
+Use `audit` for a speculative check. The host provides the same trusted `Engine` as the verifier and passes the stored run number for the logical operation. The audit installs its own journal sink.
+
+```blood
+let call = ci.execution.runner.Audit {
+    lineage: lineage.clone(), oid: oid.clone(), cold: true, run: 7,
+}
+let request = ci.execution.runner.audit_request(state, call)?
+let result = ci.execution.runner.audit(db, directory, repo, options, call)?
+```
+
+The preview returns the key and exact ordered units for an engine permit. The worker loads the authoritative line again. A missing revision, an active verifier, a lock, an incident, a blocked requirement or an empty plan stops dispatch. The runner reconstructs historical graphs at the named revision. The key matches Smithers `api/LocalRuntime.audit` at `ab9230be` and includes the lineage, revision, cold flag, run and line sequence.
+
+The temporary checkout binding never enters the line. The journal records the attempt and cache lookups. An audit cannot change either head, create a verified anchor, start a repair or teach the classifier. A complete result describes the requested check only. Inspect `result.denials` on failure. Even a failed test can have a valid measurement envelope.
+
+Retry with the same operation identity after a lost response. A settled answer is checked against the current issuer, subject, platform, quarantine counter and proof authority before use. A revoked proof can no longer pass. A claimed key with no durable answer returns `runner:unknown` and requires reconciliation. Never allocate a new run number just to retry. The host must serialize line updates for a logical request because a later sequence has a new key.
+
+The [audit tests](src/audit_tests.blood) use isolated Git histories, native SQLite and a synthetic engine. They include a newer graph on the branch, both check outcomes, cold execution, restart, invalidation and refusal before execution.

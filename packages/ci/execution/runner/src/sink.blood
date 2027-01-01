@@ -1,9 +1,13 @@
 namespace ci.execution.runner;
 
-priv fn require_pending(db: smithers.sqlite.Connection, directory: str, batch: Batch) -> ci.chain.core.State
+priv fn require_pending(db: smithers.sqlite.Connection, directory: str, batch: Batch, call: Option<Audit>) -> ci.chain.core.State
     needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { ci.execution.line.LineError } {
     let state = ci.execution.line.load_line(db, directory, batch.lineage)?
-    if state.cache.catastrophic != batch.catastrophic || ci.execution.verify.pending_request(db, state)? != batch.request {
+    let expected = match call {
+        .None => ci.execution.verify.pending_request(db, state)?,
+        .Some(audit_call) => audit_request(state, audit_call)?,
+    }
+    if state.cache.catastrophic != batch.catastrophic || expected != batch.request {
         fail ci.execution.line.port(batch.lineage, "runner:stale_read")
     }
     move state
@@ -12,9 +16,17 @@ priv fn require_pending(db: smithers.sqlite.Connection, directory: str, batch: B
 // A single transition publishes the records, any triage requests and
 // the address of the original engine evidence. A partial batch or a
 // duplicate cannot silently count as a newly recorded measurement.
-priv fn ingest(state: ci.chain.core.State, batch: Batch, digest: str)
+priv fn ingest(state: ci.chain.core.State, batch: Batch, digest: str, call: Option<Audit> = .None)
     -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
-    let expected = ci.adapters.build.pending_records(state, batch.request.demand, batch.evidence, batch.generation)?
+    // The temporary verifier is only for reconstructing the observed
+    // records. Apply lookups to the original state without scheduling work.
+    let expected = match call {
+        .None => ci.adapters.build.pending_records(state, batch.request.demand, batch.evidence, batch.generation)?,
+        .Some(audit_call) => {
+            let view = audit_view(state, audit_call, batch.request)?
+            ci.adapters.build.pending_records(view, batch.request.demand, batch.evidence, batch.generation)?
+        },
+    }
     if batch.records.len() != expected.len() { fail ci.chain.EncodingError.Invalid }
     let transition = ci.chain.core.Transition {
         state: state.clone(), requests: [], facts: ["measurement:$digest"],
@@ -32,7 +44,7 @@ priv fn ingest(state: ci.chain.core.State, batch: Batch, digest: str)
     move transition
 }
 
-priv fn persist(directory: str, batch: Batch)
+priv fn persist(directory: str, batch: Batch, call: Option<Audit>)
     needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { ci.execution.line.LineError, ci.journal.Error, smithers.sqlite.Error, std.sys.IoError } {
     if !ci.adapters.build.valid_evidence(batch.evidence) || batch.records.len() != batch.evidence.lookups.len() {
@@ -41,13 +53,25 @@ priv fn persist(directory: str, batch: Batch)
     let db = smithers.sqlite.open(ci.journal.ready_database(directory)?, .Writer)?
     defer smithers.sqlite.close(move db)?
     ci.journal.initialize(db, directory)?
-    let state = require_pending(db, directory, batch)?
+    let state = require_pending(db, directory, batch, call)?
     let bytes = std.json.encode(batch)
     let digest = ci.journal.put_blob(db, directory, std.bytes.of_str(bytes))?
-    let step = try { ingest(state, batch, digest)? }
+    let step = try { ingest(state, batch, digest, call)? }
         catch { _ => fail ci.execution.line.port(batch.lineage, "runner:lookup_refused") }
     ci.execution.line.commit_step(db, directory, state, step)?
-    let _ = require_pending(db, directory, batch)?
+    let _ = require_pending(db, directory, batch, call)?
+}
+
+priv fn record_batch(directory: str, batch: Batch, call: Option<Audit>)
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { ci.execution.line.LineError } {
+    try { persist(directory, batch, call)? } catch {
+        std.sys.IoError { .. } => fail ci.execution.line.port(batch.lineage, "runner:record_io"),
+        smithers.sqlite.Error { .. } => fail ci.execution.line.port(batch.lineage, "runner:record_database"),
+        ci.execution.line.LineError { reason, lineage, detail } => fail ci.execution.line.LineError {
+            reason, lineage: lineage.clone(), detail: detail.clone(),
+        },
+        error => fail ci.execution.line.from_journal(batch.lineage, error),
+    }
 }
 
 /// Borrow no transaction across the engine call. A second connection
@@ -55,13 +79,6 @@ priv fn persist(directory: str, batch: Batch)
 pub layer LookupSink.Journal(move directory: str): LookupSink
     needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
     fn record(batch: Batch) fails { ci.execution.line.LineError } {
-        try { persist(directory, batch)? } catch {
-            std.sys.IoError { .. } => fail ci.execution.line.port(batch.lineage, "runner:record_io"),
-            smithers.sqlite.Error { .. } => fail ci.execution.line.port(batch.lineage, "runner:record_database"),
-            ci.execution.line.LineError { reason, lineage, detail } => fail ci.execution.line.LineError {
-                reason, lineage: lineage.clone(), detail: detail.clone(),
-            },
-            error => fail ci.execution.line.from_journal(batch.lineage, error),
-        }
+        record_batch(directory, batch, .None)?
     }
 }

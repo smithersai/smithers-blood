@@ -1,0 +1,138 @@
+namespace ci.execution.runner;
+
+test "local audit keys match the TypeScript runtime for cold and reusable runs" {
+    let call = Audit { lineage: "line-雪", oid: std.text.repeat("a", 40), cold: false, run: 42 }
+    let ordinary = audit_key(call, 7)?
+    assert ordinary == "da6a7169b5963b0e2c45c295e7386ab9f64e226d1aa669b1b88ae9a2472a0519"
+    call.cold = true
+    let key = audit_key(call, 7)?
+    assert key == "1ef9eee4747329346083572a8f802e54e514c5558fb4985faa881a6b98b92af9"
+    assert audit_key(call, 8)? != key
+    call.run += 1
+    assert audit_key(call, 7)? != key
+    call.run = 9007199254740992
+    assert (try audit_key(call, 7)) is .Err(.Invalid)
+}
+
+test "a green red or cold speculative audit is durable without promoting training or starting repair" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        for mode in [Scenario.Green, Scenario.Red, Scenario.Cold] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "audit", |dir| {
+                let (source, root, candidate, tip) = revisions(dir)?
+                let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+                let repo = snapshot.repo
+                defer ci.adapters.git.cleanup(repo)?
+                let _ = bundle(dir)?
+                let state = plan(plan(initial()?, repo, root)?, repo, candidate)?
+                let before = if mode == .Cold { plan(state, repo, tip)? } else { state.clone() }
+                let call = Audit { lineage: before.lineage.clone(), oid: candidate.clone(), cold: mode == .Cold, run: 7 }
+                let request = audit_request(before, call)?
+                if mode != .Cold { assert request.key != ci.chain.heads.schedule(before)?.requests[0].key }
+                let journal = "$dir/journal"
+                let file = ci.journal.ready_database(journal)?
+                let first = provide { Fixture(mode) } {
+                    let db = smithers.sqlite.open(file, .Writer)?
+                    defer smithers.sqlite.close(move db)?
+                    seed(db, journal, before, [])?
+                    audit(db, journal, repo, options(), call)?
+                }
+                assert first.key == request.key && first.proof.subject.oid == candidate && first.proof.fresh == call.cold
+                assert !first.replayed && first.complete == (mode != .Red) && first.complete == first.denials.is_empty()
+                if mode == .Red { assert first.proof.rows[0].status == .Failed }
+                let db = smithers.sqlite.open(file, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let replay = provide { Fixture(.Never) } { audit(db, journal, repo, options(), call)? }
+                assert replay.replayed && replay.key == first.key && replay.complete == first.complete
+                assert replay.proof == first.proof
+                let latest = ci.execution.line.load_line(db, journal, before.lineage)?
+                assert latest.unsafe_head == before.unsafe_head && latest.safe_head == before.safe_head
+                assert latest.proofs.is_empty() && latest.anchors.is_empty() && latest.incident.is_none()
+                assert latest.verifying.is_none() && latest.cache.ledger.len() == 1
+                assert std.json.encode(latest.classifier) == std.json.encode(before.classifier)
+                let batch = recorded(db, journal)?
+                assert batch.request == request && batch.records.len() == 1 && batch.records[0].oid == candidate
+                assert ci.journal.strict_outbox(db, before.lineage)?.is_empty()
+                let token = ci.chain.digest(first.key)
+                assert !std.sys.Fs.exists("$dir/measure-$token")?
+            })?
+        }
+    }
+}
+
+test "a speculative audit refuses ambiguous work and never reissues an unknown claim" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, Fixture(.Never) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "unknown", |dir| {
+            let (source, root, candidate, _) = revisions(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let state = plan(initial()?, repo, root)?
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state, [])?
+            let call = Audit { lineage: state.lineage.clone(), oid: candidate.clone(), run: 1, cold: false }
+            assert (try audit(db, journal, repo, options(), call)) is .Err(e) && e.detail == "off_line"
+            call.oid = root.clone()
+            let scheduled = ci.chain.heads.schedule(state)?
+            assert (try audit_request(scheduled.state, call)) is .Err(e) && e.detail == "audit:busy"
+            let invalid = state.clone()
+            invalid.spine[0].units.clear()
+            assert (try audit_request(invalid, call)) is .Err(e) && e.detail == "no_checks"
+            let invalid = state.clone()
+            invalid.spine[0].obligations[0].blocker.value = .Some("missing")
+            assert (try audit_request(invalid, call)) is .Err(e) && e.detail == "blocked_check"
+            let request = audit_request(state, call)?
+            let wrong = Options { issuer: "unknown", platform: "linux-x64" }
+            assert (try audit(db, journal, repo, wrong, call)) is .Err(e) && e.detail == "runner:lost"
+            assert ci.execution.line.claim(db, state.lineage, request.key)? == .New
+            assert (try audit(db, journal, repo, options(), call)) is .Err(e) && e.detail == "runner:unknown"
+            let _ = ci.execution.line.settle(db, state.lineage, request.key, "{}")?
+            assert (try audit(db, journal, repo, options(), call)) is .Err(e) && e.detail == "no_proof"
+            let after = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert std.json.encode(after) == std.json.encode(state)
+        })?
+    }
+}
+
+test "a speculative retry rechecks the accepted proof and cannot cross a cache invalidation or platform change" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "revoked", |dir| {
+            let (source, root, _, _) = revisions(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let _ = bundle(dir)?
+            let before = plan(initial()?, repo, root)?
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, before, [])?
+            let call = Audit { lineage: before.lineage.clone(), oid: root.clone(), cold: false, run: 1 }
+            let first = provide { Fixture(.Green) } { audit(db, journal, repo, options(), call)? }
+            assert first.complete && !first.replayed
+            provide { Fixture(.Never) } {
+                let wrong = options()
+                wrong.platform = "another-platform"
+                assert (try audit(db, journal, repo, wrong, call)) is .Err(e) && e.detail == "no_proof"
+                let observed = ci.execution.line.load_line(db, journal, call.lineage)?
+                let revoked = observed.clone()
+                revoked.revoked.push(first.proof.id.clone())
+                ci.execution.line.commit_step(db, journal, observed, ci.chain.core.Transition {
+                    state: revoked.clone(), requests: [], facts: ["test:revoked"],
+                })?
+                let retry = audit(db, journal, repo, options(), call)?
+                assert retry.replayed && !retry.complete && retry.proof.id == first.proof.id
+                assert (retry.denials.any { d => d.condition == .NoRevokedEvidence })
+                let invalidated = revoked.clone()
+                invalidated.cache.catastrophic += 1
+                ci.execution.line.commit_step(db, journal, revoked, ci.chain.core.Transition {
+                    state: invalidated.clone(), requests: [], facts: ["test:invalidation"],
+                })?
+                assert (try audit(db, journal, repo, options(), call)) is .Err(e) && e.detail == "no_proof"
+                let latest = ci.execution.line.load_line(db, journal, call.lineage)?
+                assert latest.cache.ledger.len() == 1 && latest.verifying.is_none() && latest.safe_head.is_none()
+            }
+        })?
+    }
+}
