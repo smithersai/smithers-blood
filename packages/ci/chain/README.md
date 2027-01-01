@@ -40,3 +40,11 @@ Create the [v4 state](src/model_state.blood) from a trusted `core.LineInit`. The
 [derive](src/derive_v4.blood) asks for a tree inspection, then a graph analysis. Keep the frame and original state together. [admit](src/evidence_v4.blood) checks the reply's issuer, expected capability, key, subject and payload address. `resume` refuses a stale frame before applying its contents. Persist a completed state with the matching decision and verdict, or leave the previous state intact on refusal.
 
 [Derivation](src/derive_v4_tests.blood) and [evidence](src/evidence_v4_tests.blood) cases exercise both phases, held commits and changed replies. The [execution package](../execution) drives this loop for a local host.
+
+## Reduce verification and cache events
+
+Drive [reduce](src/derive_v4_reduce.blood) from trusted typed events or [reduce_wire](src/derive_v4_reduce_wire.blood) from a bounded wire value. Persist the transition's state, requests and facts together. A measurement must match the outstanding key, subject **and** commit. An otherwise valid proof for a different commit cannot consume the pending request. During replacement the reducer excludes revoked anchors from the retained prefix.
+
+[Reconciliation cases](src/derive_v4_reconcile_tests.blood) exercise fencing, probes, repair and cold recovery. [Cache cases](src/derive_v4_triage_tests.blood) cover suppression, independent validation and revocation. [Reduction cases](src/derive_v4_reduce_tests.blood) include late training, mismatched commits and malformed event data.
+
+[State encoding](src/model_state_checkpoint.blood) permits up to 8 MiB and 750,000 values for a trusted typed checkpoint. The existing per-record limits still apply to external observations and command inputs. The [pending-window test](src/model_state_checkpoint_tests.blood) compares its digest with the reference after crossing 100,000 values.

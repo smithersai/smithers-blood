@@ -1,0 +1,163 @@
+namespace ci.chain.reconcile;
+
+pub const max_indeterminate: u64 = 3;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Drained { pub state: ci.chain.core.State, pub commits: Vec<ci.chain.classifier.Commit> }
+
+pub fn drain(state: ci.chain.core.State) -> Drained {
+    let next = state.clone()
+    if state.incident.is_some() || state.held.is_empty() { return Drained { state: move next, commits: [] } }
+    next.held.clear()
+    Drained { state: move next, commits: state.held.clone() }
+}
+
+pub fn close(state: ci.chain.core.State, incident: ci.chain.core.Incident, outcome: ci.chain.core.IncidentOutcome)
+    -> ci.chain.core.State {
+    let next = state.clone()
+    next.incident = .None
+    next.closed.push(ci.chain.core.Closed {
+        id: incident.id.clone(), trigger: incident.trigger, outcome, blamed: incident.blamed.clone(),
+    })
+    move next
+}
+
+priv fn halt(state: ci.chain.core.State, incident: ci.chain.core.Incident, why: str) -> ci.chain.core.Transition {
+    let conflict = incident.clone()
+    conflict.phase = .Conflict
+    conflict.outcome = .Some(.Conflict)
+    conflict.awaiting = .None
+    let next = state.clone()
+    next.incident = .Some(move conflict)
+    ci.chain.core.Transition { state: move next, requests: [], facts: ["conflict:$why"] }
+}
+
+priv fn bracket_of(incident: ci.chain.core.Incident) -> str fails { ci.chain.EncodingError } {
+    ci.chain.canonical_digest(("bracket", incident.id.clone(), incident.lo, incident.hi))?
+}
+
+priv fn probe(state: ci.chain.core.State, incident: ci.chain.core.Incident, index: u64, role: ci.chain.core.ProbeRole, oid: str)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let bracket = bracket_of(incident)?
+    let suspect: Option<str> = .None
+    if incident.candidate is .Some(at) {
+        if at >= incident.spine.len() { fail ci.chain.EncodingError.Invalid }
+        suspect = .Some(incident.spine[at].clone())
+    }
+    let base: Option<str> = if role == .SuspectOnly { .Some(incident.spine[0].clone()) } else { .None }
+    let predicate = ci.chain.canonical_digest(("predicate", role, move suspect, move base))?
+    let attempt = incident.probes.len()
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: oid.clone(), subject: bracket.clone(), input: predicate.clone(), phase: "probe", attempt: "$attempt",
+    })?
+    let pending = incident.clone()
+    pending.awaiting = .Some(ci.chain.core.Awaiting {
+        key: key.clone(), index, oid: oid.clone(), role, predicate: predicate.clone(),
+    })
+    let next = state.clone()
+    next.incident = .Some(move pending)
+    let request = ci.chain.core.Requested {
+        key: move key, demand: .Probe { bracket: move bracket, oid: oid.clone(), predicate: move predicate },
+    }
+    ci.chain.core.Transition { state: move next, requests: [move request], facts: [] }
+}
+
+/// Capture one immutable interval on the accepted first-parent spine.
+/// Guards and cache incidents may test the same oid without an older base.
+pub fn open(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, lo: Option<str>, hi: str, fingerprint: Option<str>)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let name = ci.chain.core.wire_label(trigger)?
+    if state.incident.is_some() { return ci.chain.core.fact(state, "incident_open:$name") }
+    let top = ci.chain.commit.spine_index(state, hi)
+    let bottom = if lo is .Some(oid) { ci.chain.commit.spine_index(state, oid) } else { -1 }
+    let same_oid = trigger == .Guard || trigger == .CacheCatastrophic
+    if top < 0 || bottom > top || (!same_oid && bottom < 0) {
+        return ci.chain.core.fact(state, "reconcile_refused:$name:no_anchor")
+    }
+    let start = if bottom < 0 { top.to_u64() } else { bottom.to_u64() }
+    let end = top.to_u64() + 1
+    let spine: Vec<str> = []
+    for i in start..end { spine.push(state.spine[i].oid.clone()) }
+    let body = std.json.Writer.new()
+    body.begin_array()
+    body.str("incident")
+    body.str(state.lineage)
+    body.str(name)
+    body.begin_array()
+    for oid in spine { body.str(oid) }
+    body.end_array()
+    body.u64(state.epoch)
+    body.u64(state.closed.len())
+    body.end_array()
+    let id = ci.chain.digest(body.finish())
+    let lock_first = trigger == .Sync || trigger == .Queue
+    let incident = ci.chain.core.Incident {
+        id: id.clone(), trigger, phase: if lock_first { .AwaitingLock } else { .Probing }, lo: 0,
+        hi: spine.len() - 1, spine: move spine, fingerprint: fingerprint.clone(), candidate: .None,
+        probes: [], awaiting: .None, captured: hi.clone(), holding: false, blamed: [], blocked: [],
+        outcome: .None, intent: .None,
+    }
+    let opened = state.clone()
+    opened.verifying = .None
+    let step = if same_oid { probe(opened, incident, incident.hi, .Cold, hi)? }
+        else if lock_first { request_lock(opened, incident, [])? }
+        else { advance(opened, incident)? }
+    ci.chain.core.prepend(move step, ["incident:$name:$id"])
+}
+
+priv fn decisive(probe: ci.chain.core.Probe) -> bool { probe.outcome == .Pass || probe.outcome == .Fail }
+
+/// Only decisive observations move the bracket. A retry is a different
+/// request, so a delayed reply to its predecessor cannot move the search.
+pub fn observe_probe(state: ci.chain.core.State, reply: ci.chain.core.Answer)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let .Some(incident) = state.incident else { return ci.chain.core.fact(state, "stale_reply:unknown_key") }
+    let .Some(waiting) = incident.awaiting else { return ci.chain.core.fact(state, "stale_reply:unknown_key") }
+    let expected = ci.chain.evidence.Expected {
+        key: waiting.key.clone(), subject: bracket_of(incident)?, capability: .Probe,
+    }
+    let admission = ci.chain.evidence.admit(state, expected, reply)?
+    if admission is .Rejected { reason } { return ci.chain.core.fact(state, "stale_reply:$reason") }
+    let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
+    let result = try { std.json.decode<ci.chain.core.ProbeReply>(body)? }
+        catch { std.json.Bad { .. } => return ci.chain.core.fact(state, "invalid_reply:probe") }
+    if result.fingerprint.value is .Some(id) && id.is_empty() { return ci.chain.core.fact(state, "invalid_reply:probe") }
+    let next = incident.clone()
+    next.awaiting = .None
+    next.probes.push(ci.chain.core.Probe {
+        index: waiting.index, role: waiting.role, oid: waiting.oid.clone(),
+        outcome: result.outcome, fingerprint: result.fingerprint.value.clone(),
+    })
+    if result.outcome == .Infra || result.outcome == .Flaky {
+        let misses = 0u64
+        for item in next.probes {
+            if item.index == waiting.index && item.role == waiting.role && !decisive(item) { misses += 1 }
+        }
+        if misses >= max_indeterminate { return halt(state, next, "indeterminate") }
+        return probe(state, next, waiting.index, waiting.role, waiting.oid)?
+    }
+    if result.outcome == .Fail && next.fingerprint.is_none() { next.fingerprint = result.fingerprint.value.clone() }
+    if waiting.role == .Cold {
+        if result.outcome == .Pass {
+            if state.epoch >= 9007199254740991 || state.generation >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+            let repaired = close(state, next, .RepairedSameOid)
+            repaired.epoch += 1
+            repaired.generation += 1
+            repaired.open_traps.clear()
+            let tip = next.captured
+            return ci.chain.core.Transition { state: move repaired, requests: [], facts: ["repaired_same_oid:$tip"] }
+        }
+        if next.hi == 0 {
+            next.phase = .Blocked
+            next.outcome = .None
+            let blocked = state.clone()
+            blocked.incident = .Some(move next)
+            return ci.chain.core.Transition { state: move blocked, requests: [], facts: ["reconcile_blocked:no_anchor"] }
+        }
+    }
+    if waiting.role == .Midpoint {
+        if result.outcome == .Pass { next.lo = waiting.index } else { next.hi = waiting.index }
+    }
+    advance(state, next)?
+}

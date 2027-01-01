@@ -1,0 +1,162 @@
+namespace ci.chain.derive;
+
+priv fn measured(state: ci.chain.core.State, verifying: ci.chain.core.Verifying, reply: ci.chain.core.Answer)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let expected = ci.chain.evidence.Expected {
+        key: verifying.key.clone(), subject: verifying.subject.clone(), capability: .Measure,
+    }
+    let admission = ci.chain.evidence.admit(state, expected, reply)?
+    if admission is .Rejected { reason } { return ci.chain.core.fact(state, "stale_reply:$reason") }
+    let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
+    let proof = try { ci.chain.proof.decode_proof(body)? } catch {
+        ci.chain.EncodingError.Invalid => return ci.chain.core.fact(state, "invalid_reply:measure"),
+        ci.chain.EncodingError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+    }
+    // An authenticated envelope can contain a different, independently
+    // valid proof. Never clear the scheduled verifier or promote that oid.
+    let oid = proof.subject.oid
+    if oid != verifying.oid { return ci.chain.core.fact(state, "invalid_reply:measure") }
+    let cleared = state.clone()
+    cleared.verifying = .None
+    let promoted = ci.chain.heads.promote(cleared, proof)?
+    if promoted.refused.is_empty() {
+        if ci.chain.proof.subject_digest(proof.subject)? != verifying.subject {
+            return ci.chain.core.fact(state, "invalid_reply:measure")
+        }
+        let next = ci.chain.heads.schedule(promoted.state)?
+        return ci.chain.core.Transition {
+            state: move next.state, requests: move next.requests, facts: ["promoted:$oid"],
+        }
+    }
+    let facts: Vec<str> = []
+    for reason in promoted.refused { facts.push("denied:$reason") }
+    let first_failure: Option<u64> = .None
+    for i in 0..proof.rows.len() {
+        if proof.rows[i].status != .Failed { continue }
+        if first_failure is .Some(at) && ci.chain.compare_text(proof.rows[i].unit, proof.rows[at].unit) != .Less { continue }
+        first_failure = .Some(i)
+    }
+    if first_failure is .Some(index) && ci.chain.heads.current_for(cleared, oid) is .Some(current) {
+        let denials = ci.chain.proof.denials(proof, current)?
+        let untrusted = denials.any { item =>
+            item.condition == .IssuerAuthenticated || item.condition == .SubjectMatches || item.condition == .ContentAddressed
+        }
+        if !untrusted && ci.chain.proof.subject_digest(proof.subject)? == verifying.subject {
+            let row = proof.rows[index]
+            let fingerprint = if row.failure.value is .Some(id) { id.clone() }
+                else { ci.chain.canonical_digest(("red", row.unit.clone()))? }
+            let base: Option<str> = if cleared.safe_head is .Some(safe) { .Some(safe.oid.clone()) } else { .None }
+            let step = ci.chain.reconcile.open(cleared, .Failure, base, oid, .Some(move fingerprint))?
+            return ci.chain.core.prepend(move step, move facts)
+        }
+    }
+    ci.chain.core.Transition { state: move cleared, requests: [], facts: move facts }
+}
+
+priv fn observed(state: ci.chain.core.State, reply: ci.chain.core.Answer)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if state.verifying is .Some(verifying) && reply.key == verifying.key { return measured(state, verifying, reply)? }
+    if state.incident is .Some(open) && open.awaiting is .Some(waiting) && waiting.key == reply.key {
+        return ci.chain.reconcile.observe_probe(state, reply)?
+    }
+    if ci.chain.reconcile.replace_key(state)? is .Some(key) && reply.key == key {
+        return ci.chain.reconcile.observe_replace(state, reply)?
+    }
+    ci.chain.core.fact(state, "stale_reply:unknown_key")
+}
+
+priv fn verified(state: ci.chain.core.State, record: ci.chain.classifier.VerificationRecord)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let index = ci.chain.commit.spine_index(state, record.oid)
+    if index < 0 { return ci.chain.core.fact(state, "stale_record") }
+    let classifier = ci.chain.classifier.learn(state.classifier, record, state.spine[index.to_u64()].order)?
+    if classifier.labels.len() == state.classifier.labels.len() { return ci.chain.core.fact(state, "unlabeled") }
+    let id = record.decision_id
+    let next = state.clone()
+    next.classifier = move classifier
+    ci.chain.core.Transition { state: move next, requests: [], facts: ["learned:$id"] }
+}
+
+priv fn invalidated(state: ci.chain.core.State, evidence: ci.chain.core.Evidence)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let roots: Vec<str> = []
+    if evidence.proof.value is .Some(id) { roots.push(id.clone()) }
+    let revoked = ci.chain.heads.revoke(state, roots, evidence.keys)
+    let next = move revoked.state
+    let facts: Vec<str> = []
+    let trap: Option<str> = .None
+    if evidence.assumption.value is .Some(id) {
+        if (state.assumptions.any { item => item.id == id }) {
+            let ids = Set.new<str>()
+            let _ = ids.insert(id.clone())
+            let status: ci.chain.graph.Violation = if evidence.kind == .Static { .ViolatedStatic } else { .ViolatedRuntime }
+            next.assumptions = ci.chain.graph.widen(state.assumptions, ids, status)
+            facts.push("widened:$id")
+            if evidence.kind == .Trap { trap = .Some(id.clone()) }
+        } else { facts.push("unknown_assumption:$id") }
+    }
+    let oids = ci.chain.heads.revoked_oids(next, revoked.revoked)
+    next.classifier = ci.chain.classifier.revoke_labels(state.classifier, oids)?
+    let old = Set.new<str>()
+    for id in state.revoked { let _ = old.insert(id.clone()) }
+    for id in revoked.revoked {
+        if !old.contains_str(id) { facts.push("revoked:$id") }
+    }
+    if trap is .Some(id) && state.unsafe_head is .Some(tip) {
+        if !next.open_traps.contains(id) { next.open_traps.push(id.clone()) }
+        let base: Option<str> = if next.safe_head is .Some(safe) { .Some(safe.oid.clone()) } else { .None }
+        let step = ci.chain.reconcile.open(next, .Guard, base, tip, .None)?
+        return ci.chain.core.prepend(move step, move facts)
+    }
+    ci.chain.core.Transition { state: move next, requests: [], facts: move facts }
+}
+
+priv fn diverged(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, base: str, tip: str)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if trigger != .Audit { return ci.chain.reconcile.open(state, trigger, .Some(base.clone()), tip, .None)? }
+    let lo = ci.chain.commit.spine_index(state, base)
+    let hi = ci.chain.commit.spine_index(state, tip)
+    let affected = Set.new<str>()
+    for i in 0..state.spine.len() {
+        if i.to_i64() > lo && i.to_i64() <= hi { let _ = affected.insert(state.spine[i].oid.clone()) }
+    }
+    let roots: Vec<str> = []
+    let facts: Vec<str> = []
+    for proof in state.proofs {
+        if !affected.contains_str(proof.oid) { continue }
+        let id = proof.id
+        roots.push(id.clone())
+        facts.push("revoked:$id")
+    }
+    let revoked = ci.chain.heads.revoke(state, roots, [])
+    let step = ci.chain.reconcile.open(revoked.state, .Audit, .Some(base.clone()), tip, .None)?
+    ci.chain.core.prepend(move step, move facts)
+}
+
+/// Apply a typed event from the authenticated host. All requested effects
+/// are returned as data. The reducer never executes a request itself.
+pub fn reduce(state: ci.chain.core.State, event: ci.chain.core.CoreEvent)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if !valid_event(event) { return ci.chain.core.fact(state, "invalid_event") }
+    match event {
+        .Observed { reply } => observed(state, reply)?,
+        .Verified { record } => verified(state, record)?,
+        .CacheLookupRecorded { lookup } => ci.chain.cache_triage.record_lookup(state, lookup)?,
+        .CacheFixEvaluated { case_id, reply } => ci.chain.cache_triage.fix_evaluated(state, case_id, reply)?,
+        .CacheRecurrenceJudged { fingerprint, reply } => ci.chain.cache_triage.recurrence_judged(state, fingerprint, reply)?,
+        .CacheSilenceRevoked { silence_id, reason } => ci.chain.cache_triage.silence_revoked(state, silence_id, reason)?,
+        .Invalidated { evidence } => invalidated(state, evidence)?,
+        .Diverged { base, proposed, trigger, .. } => diverged(state, trigger, base, proposed)?,
+        .Lease { op, lock } => ci.chain.reconcile.lease(state, op, lock)?,
+        .Replaced { .. } => ci.chain.reconcile.replaced(state, event)?,
+        .Generation { trained } => {
+            let .Some(classifier) = ci.chain.classifier.install(state.classifier, trained)? else {
+                return ci.chain.core.fact(state, "generation_rejected")
+            }
+            let version = trained.generation.version
+            let next = state.clone()
+            next.classifier = classifier.clone()
+            ci.chain.core.Transition { state: move next, requests: [], facts: ["generation:$version"] }
+        },
+    }
+}

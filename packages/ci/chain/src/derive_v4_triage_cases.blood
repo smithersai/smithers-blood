@@ -1,0 +1,102 @@
+namespace ci.chain.cache_triage;
+
+priv fn non_catastrophic(state: ci.chain.core.State, signal: ci.chain.cache.Signal)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let scope = scope_of(state, signal.target)?
+    let next = state.clone()
+    next.cache.passive = increment(next.cache.passive)?
+    if matching_rule(state, signal, scope) is .Some(silence) {
+        next.cache.suppressed_investigations = increment(next.cache.suppressed_investigations)?
+        let id = silence.id
+        return ci.chain.core.Transition { state: move next, requests: [], facts: ["suppressed:$id"] }
+    }
+    let fingerprint = pattern_id(signal.source, signal.kind, signal.target, signal.cause_fingerprint)?
+    let accepted = ci.chain.commit.spine_index(state, signal.oid)
+    let index = state.cache.recurrences.len()
+    for i in 0..index {
+        let item = state.cache.recurrences[i]
+        if item.fingerprint == fingerprint && item.scope_digest == scope.digest { index = i; break }
+    }
+    let prior = if index < state.cache.recurrences.len() { state.cache.recurrences[index].clone() }
+        else { ci.chain.core.Recurrence {
+            fingerprint: fingerprint.clone(), source: signal.source, kind: signal.kind, target: signal.target.clone(),
+            cause_fingerprint: signal.cause_fingerprint.clone(), obligation_scope: scope.obligation.clone(),
+            scope_digest: scope.digest.clone(), commits: [], judging: false, verdict: .None,
+        } }
+    if accepted < 0 || prior.commits.contains(signal.oid) {
+        return ci.chain.core.Transition { state: move next, requests: [], facts: ["recurrence_unchanged"] }
+    }
+    prior.commits.push(signal.oid.clone())
+    let count = prior.commits.len()
+    let judge = count >= 2 && !prior.judging
+    prior.judging = prior.judging || judge
+    if index < next.cache.recurrences.len() { next.cache.recurrences[index] = prior.clone() }
+    else { next.cache.recurrences.push(prior.clone()) }
+    if judge {
+        let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+            oid: signal.oid.clone(), subject: scope.digest.clone(), input: fingerprint.clone(),
+            phase: "recurrence", attempt: "$count",
+        })?
+        let request = ci.chain.core.Requested { key: move key, demand: .JudgeBenignRecurrence {
+            fingerprint: fingerprint.clone(), commits: move prior.commits, scope_digest: move scope.digest,
+        } }
+        return ci.chain.core.Transition { state: move next, requests: [move request], facts: ["recurrence:$fingerprint"] }
+    }
+    let id = case_id_of(state, fingerprint, scope.digest)?
+    if count > 1 || (state.cache.cases.any { item => item.id == id }) {
+        return ci.chain.core.Transition { state: move next, requests: [], facts: ["recurrence_counted"] }
+    }
+    next.cache.cases.push(ci.chain.core.CacheImprovementCase {
+        id: id.clone(), fingerprint: move fingerprint, source: signal.source, kind: signal.kind, target: signal.target.clone(),
+        cause_fingerprint: signal.cause_fingerprint.clone(), scope_digest: scope.digest.clone(),
+        opened_at_order: state.spine[accepted.to_u64()].order, opened_at_oid: signal.oid.clone(),
+        status: .Open, fix: .None, validation: .None,
+    })
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: signal.oid.clone(), subject: scope.digest.clone(), input: id.clone(), phase: "fix", attempt: "0",
+    })?
+    let request = ci.chain.core.Requested { key: move key, demand: .ProposeCacheFix {
+        case_id: id.clone(), signal: ci.chain.canonical_digest(signal)?, scope_digest: move scope.digest,
+    } }
+    ci.chain.core.Transition { state: move next, requests: [move request], facts: ["case:$id"] }
+}
+
+pub fn fix_evaluated(state: ci.chain.core.State, case_id: str, reply: ci.chain.core.Answer)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let index = state.cache.cases.len()
+    for i in 0..index {
+        let item = state.cache.cases[i]
+        if item.id == case_id && item.status == .Open { index = i; break }
+    }
+    if index == state.cache.cases.len() { return ci.chain.core.fact(state, "stale_case") }
+    let found = state.cache.cases[index]
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: found.opened_at_oid.clone(), subject: found.scope_digest.clone(), input: case_id.clone(), phase: "fix", attempt: "0",
+    })?
+    let expected = ci.chain.evidence.Expected {
+        key: move key, subject: found.scope_digest.clone(), capability: .ProposeCacheFix,
+    }
+    let admission = ci.chain.evidence.admit(state, expected, reply)?
+    if admission is .Rejected { reason } { return ci.chain.core.fact(state, "stale_reply:$reason") }
+    let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
+    let result = try { std.json.decode<ci.chain.core.FixReply>(body)? }
+        catch { std.json.Bad { .. } => return ci.chain.core.fact(state, "invalid_reply:fix") }
+    if (try reply.payload.get("validation")) is .Err(_) || (result.fix.value is .Some(fix) && fix.is_empty()) ||
+        (result.validation is .Some(item) && (item.reuse_gain_ppm < -9007199254740991 || item.reuse_gain_ppm > 9007199254740991)) {
+        return ci.chain.core.fact(state, "invalid_reply:fix")
+    }
+    let valid = result.verdict == .Proposed && result.fix.value.is_some() &&
+        (result.validation is .Some(v) && v.structural && v.perturbed && v.cold_parity && v.reuse_gain_ppm > 0)
+    let status: ci.chain.core.CaseStatus = match result.verdict {
+        .Proposed => if valid { .Accepted } else { .Rejected },
+        .NoFix => .NoFix,
+        .Unavailable => .Unavailable,
+    }
+    let next = state.clone()
+    if valid { next.toolset = ci.chain.canonical_digest(("toolset", state.toolset.clone(), result.fix.value.clone()))? }
+    next.cache.cases[index].status = status
+    next.cache.cases[index].fix = move result.fix.value
+    next.cache.cases[index].validation = move result.validation
+    let label = ci.chain.core.wire_label(status)?
+    ci.chain.core.Transition { state: move next, requests: [], facts: ["case_$label:$case_id"] }
+}

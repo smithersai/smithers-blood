@@ -1,0 +1,68 @@
+namespace ci.chain.reconcile;
+
+// Revocation remains binding across a replacement. An earlier saved
+// anchor on the retained spine is usable only if its proof still stands.
+priv fn retained_head(state: ci.chain.core.State, end: u64) -> Option<ci.chain.core.Anchor> {
+    let kept = Set.new<str>()
+    let revoked = Set.new<str>()
+    for i in 0..end { let _ = kept.insert(state.spine[i].oid.clone()) }
+    for id in state.revoked { let _ = revoked.insert(id.clone()) }
+    if state.safe_head is .Some(safe) && kept.contains_str(safe.oid) && !revoked.contains_str(safe.proof) {
+        return state.safe_head.clone()
+    }
+    let at = state.anchors.len()
+    while at > 0 {
+        at -= 1
+        let anchor = state.anchors[at]
+        if kept.contains_str(anchor.oid) && !revoked.contains_str(anchor.proof) { return .Some(anchor.clone()) }
+    }
+    .None
+}
+
+/// Accept one authenticated receipt under the held fence, then queue
+/// survivors in front of arrivals already on hold. The host owns replay.
+pub fn replaced(state: ci.chain.core.State, event: ci.chain.core.CoreEvent)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let .Replaced { fence, intent, receipt, survivors, dropped } = event else { fail ci.chain.EncodingError.Invalid }
+    let .Some(incident) = state.incident else { return ci.chain.core.fact(state, "stale_replace:not_locked") }
+    let .Some(lock) = state.head_lock else { return ci.chain.core.fact(state, "stale_replace:not_locked") }
+    if incident.phase != .Locked { return ci.chain.core.fact(state, "stale_replace:not_locked") }
+    if fence != lock.fence { return ci.chain.core.fact(state, "stale_replace:fence") }
+    if !(incident.intent is .Some(id) && id == intent) { return ci.chain.core.fact(state, "stale_replace:intent") }
+    if state.replaced.contains(intent) { return ci.chain.core.fact(state, "stale_replace:already_replaced") }
+    let removed = dropped.clone()
+    let blamed = incident.blamed.clone()
+    removed.sort_by { a, b => ci.chain.compare_text(a, b) }
+    blamed.sort_by { a, b => ci.chain.compare_text(a, b) }
+    if removed != blamed { return ci.chain.core.fact(state, "stale_replace:dropped") }
+    if incident.spine.is_empty() { fail ci.chain.EncodingError.Invalid }
+    let index = if incident.blamed.is_empty() { ci.chain.commit.spine_index(state, incident.spine[0]) }
+        else { ci.chain.commit.spine_index(state, incident.blamed[0]) - 1 }
+    if index < 0 { return ci.chain.core.fact(state, "stale_replace:no_anchor") }
+    let end = index.to_u64() + 1
+    if survivors.len() + dropped.len() != state.spine.len() - end {
+        return ci.chain.core.fact(state, "stale_replace:survivors")
+    }
+    if state.epoch >= 9007199254740991 || state.generation >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    let base = state.spine[end - 1]
+    let next = state.clone()
+    next.spine.truncate(end)
+    next.cursor = .Some(base.oid.clone())
+    next.order = .Some(base.order)
+    next.unsafe_head = .Some(base.oid.clone())
+    next.safe_head = retained_head(state, end)
+    next.obligations = base.obligations.clone()
+    next.epoch += 1
+    next.generation += 1
+    next.replaced.push(intent.clone())
+    next.held = survivors.clone()
+    next.held.append_cloned(state.held)
+    next.chain = ci.chain.canonical_digest((state.chain.clone(), "replaced", intent.clone(), receipt.clone()))?
+    let releasing = incident.clone()
+    releasing.phase = .Releasing
+    releasing.outcome = .Some(if incident.blamed.is_empty() { .Rebased } else { .Dropped })
+    next.incident = .Some(move releasing)
+    let facts: Vec<str> = ["replaced:$intent"]
+    for oid in removed { facts.push("dropped:$oid") }
+    ci.chain.core.Transition { state: move next, requests: [lock_request(state, incident, lock, true)?], facts: move facts }
+}

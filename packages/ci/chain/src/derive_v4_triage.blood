@@ -1,0 +1,145 @@
+namespace ci.chain.cache_triage;
+
+// The v4 ledger is a line reducer. Reuse the cache signal union and rule
+// types while retaining v4 lineage, attempts and request identities.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Scope { pub obligation: str, pub digest: str }
+
+pub fn trust_scope_of(state: ci.chain.core.State) -> str fails { ci.chain.EncodingError } {
+    ci.chain.canonical_digest(("trust", state.lineage.clone(), state.trust.clone()))?
+}
+
+pub fn scope_of(state: ci.chain.core.State, target: str) -> Scope fails { ci.chain.EncodingError } {
+    let obligation = ci.chain.graph.obligation_scope(state.graph, target)?
+    let digest = ci.chain.graph.scope_digest_of(
+        obligation, state.toolset, ci.chain.classifier.feature_set_digest()?, trust_scope_of(state)?,
+    )?
+    Scope { obligation: move obligation, digest: move digest }
+}
+
+priv fn pattern_id<K: std.Json>(source: ci.chain.cache.Source, kind: K, target: str, cause: str)
+    -> str fails { ci.chain.EncodingError } {
+    let parts: Vec<str> = [
+        "cache", ci.chain.core.wire_label(source)?, ci.chain.core.wire_label(kind)?, target.clone(), cause.clone(),
+    ]
+    ci.chain.canonical_digest(parts)?
+}
+
+pub fn fingerprint_of(signal: ci.chain.cache.CacheSignalEvent) -> str fails { ci.chain.EncodingError } {
+    match signal {
+        .Catastrophic(item) => pattern_id(item.source, item.kind, item.target, item.cause_fingerprint)?,
+        .Efficiency(item) => pattern_id(item.source, item.kind, item.target, item.cause_fingerprint)?,
+    }
+}
+
+pub fn case_id_of(state: ci.chain.core.State, fingerprint: str, scope: str) -> str fails { ci.chain.EncodingError } {
+    ci.chain.canonical_digest(("case", state.lineage.clone(), fingerprint.clone(), scope.clone()))?
+}
+
+priv fn matching_rule(state: ci.chain.core.State, signal: ci.chain.cache.Signal, scope: Scope)
+    -> Option<ci.chain.cache.CacheSilenceRule> {
+    for rule in state.cache.silences {
+        if rule.source == signal.source && rule.kind == signal.kind &&
+            ci.chain.classifier.matches_glob(rule.target_pattern, signal.target) &&
+            rule.cause_fingerprint == signal.cause_fingerprint && rule.obligation_scope == scope.obligation &&
+            rule.scope_digest == scope.digest { return .Some(rule.clone()) }
+    }
+    .None
+}
+
+pub fn silence_for(state: ci.chain.core.State, signal: ci.chain.cache.Signal)
+    -> Option<ci.chain.cache.CacheSilenceRule> fails { ci.chain.EncodingError } {
+    matching_rule(state, signal, scope_of(state, signal.target)?)
+}
+
+priv fn increment(value: u64) -> u64 fails { ci.chain.EncodingError } {
+    if value >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    value + 1
+}
+
+// Catastrophic signals bypass every silence. Revoke cached dependencies
+// and their labels before asking for cold truth at the current tip.
+priv fn catastrophic(state: ci.chain.core.State, signal: ci.chain.cache.Incident)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let keys = ci.chain.sorted_unique(signal.quarantined_keys)
+    let count = increment(state.cache.catastrophic)?
+    let revoked = ci.chain.heads.revoke(state, [], keys)
+    let next = move revoked.state
+    next.cache.catastrophic = count
+    let quarantined = state.cache.quarantined.clone()
+    quarantined.append_cloned(keys)
+    next.cache.quarantined = ci.chain.sorted_unique(quarantined)
+    let oids = ci.chain.heads.revoked_oids(next, revoked.revoked)
+    let _ = oids.insert(signal.oid.clone())
+    next.classifier = ci.chain.classifier.revoke_labels(state.classifier, oids)?
+    let trust = trust_scope_of(state)?
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: signal.oid.clone(), subject: trust.clone(), input: ci.chain.canonical_digest(keys)?,
+        phase: "quarantine", attempt: "$count",
+    })?
+    let base: Option<str> = if next.safe_head is .Some(safe) { .Some(safe.oid.clone()) } else { .None }
+    let step = if next.unsafe_head is .Some(tip) {
+        ci.chain.reconcile.open(next, .CacheCatastrophic, base, tip, .None)?
+    } else { ci.chain.core.fact(next, "reconcile_refused:cache_catastrophic:no_tip") }
+    let requests: Vec<ci.chain.core.Requested> = [ci.chain.core.Requested {
+        key: move key, demand: .QuarantineCache { keys: move keys, trust_scope: move trust },
+    }]
+    requests.append_cloned(step.requests)
+    step.requests = move requests
+    let source = ci.chain.core.wire_label(signal.source)?
+    let kind = ci.chain.core.wire_label(signal.kind)?
+    let facts: Vec<str> = ["catastrophic:$source:$kind"]
+    for id in revoked.revoked { facts.push("revoked:$id") }
+    ci.chain.core.prepend(move step, move facts)
+}
+
+pub fn triage(state: ci.chain.core.State, signal: ci.chain.cache.CacheSignalEvent)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    match signal {
+        .Catastrophic(item) => catastrophic(state, item)?,
+        .Efficiency(item) => non_catastrophic(state, item)?,
+    }
+}
+
+pub fn valid_lookup(record: ci.chain.core.CacheLookupRecord) -> bool {
+    !record.lineage.is_empty() && record.epoch <= 9007199254740991 && !record.oid.is_empty() &&
+        !record.decision_id.is_empty() && !record.obligation.is_empty() && !record.target.is_empty() &&
+        !record.key_class.is_empty() && !record.input_fingerprint.is_empty() && !record.witness_digest.is_empty() &&
+        !record.attempt.is_empty() && !(record.not_reused_reason is .Some(reason) && reason.is_empty())
+}
+
+pub fn record_lookup(state: ci.chain.core.State, record: ci.chain.core.CacheLookupRecord)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if !valid_lookup(record) { return ci.chain.core.fact(state, "invalid_event") }
+    let signal: Option<ci.chain.cache.CacheSignalEvent> = .None
+    if record.signal is .Some(value) {
+        let text = try { ci.chain.evidence.payload_text(value)? } catch {
+            ci.chain.EncodingError.Invalid => return ci.chain.core.fact(state, "invalid_event"),
+            ci.chain.EncodingError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+        }
+        let item = try { ci.chain.cache.decode_signal(text)? } catch {
+            ci.chain.cache.Invalid.Wire => return ci.chain.core.fact(state, "invalid_event"),
+            _ => fail ci.chain.EncodingError.Invalid,
+        }
+        signal = .Some(move item)
+    }
+    if record.lineage != state.lineage { return ci.chain.core.fact(state, "foreign_lineage") }
+    let id = ci.chain.canonical_digest(record)?
+    if (state.cache.ledger.any { entry => entry.id == id }) { return ci.chain.core.fact(state, "duplicate_lookup") }
+    let recorded = state.clone()
+    recorded.cache.ledger.push(ci.chain.core.Lookup { id: move id, record: record.clone() })
+    if signal is .Some(item) { return triage(recorded, item)? }
+    let label = ci.chain.core.wire_label(record.actual_outcome)?
+    ci.chain.core.Transition { state: move recorded, requests: [], facts: ["lookup:$label"] }
+}
+
+pub fn ledger_summary(state: ci.chain.core.State, oid: Option<str>) -> Map<str, u64> fails { ci.chain.EncodingError } {
+    let counts = Map.new<str, u64>()
+    for entry in state.cache.ledger {
+        if oid is .Some(filter) && entry.record.oid != filter { continue }
+        let name = ci.chain.core.wire_label(entry.record.actual_outcome)?
+        if !(counts.modify(name) { mut count => count += 1 }) { counts.insert(move name, 1) }
+    }
+    move counts
+}

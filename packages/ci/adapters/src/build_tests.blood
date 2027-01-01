@@ -1,0 +1,133 @@
+namespace ci.adapters.build;
+
+priv fn line_state() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    let state = ci.chain.core.initial_state(ci.chain.core.LineInit {
+        tenant: "tenant", repo: "repo", line: "main",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Proof, .Measure] }],
+    })?
+    state.epoch = 2
+    state.seq = 9
+    let subject = ci.chain.proof.Subject {
+        lineage: state.lineage.clone(), epoch: 0, oid: "c1", tree: "t1", parents: [],
+        obligations: "o", graph: "g", plan: "plan", inputs: "inputs", tools: "tools", platform: "platform",
+        env: "env", rules: state.rules.clone(), trust: state.trust.clone(),
+    }
+    let obligation = ci.chain.graph.Obligation {
+        id: "required", origin: ci.chain.graph.Origin {
+            source: "ci.yml", job: "test", event: "push", matrix_typed: "m", step: "run", machine: "linux",
+            required_by: ["main"],
+        },
+        condition: .Yes, condition_proof: ci.chain.graph.Nullable { value: .None }, units: ["u"],
+        equivalence: ci.chain.graph.Nullable { value: .None }, blocker: ci.chain.graph.Nullable { value: .None },
+    }
+    state.spine.push(ci.chain.core.SpineEntry {
+        oid: "c1", tree: "t1", parents: [], order: 0, seq: 1, subject: move subject,
+        obligations: [move obligation], units: [ci.chain.proof.PlannedUnit { id: "u", inputs: "in", outputs: "out" }],
+        decision: "d",
+    })
+    move state
+}
+
+priv fn hex_id(character: str) -> str { std.text.repeat(character, 64) }
+
+priv fn example_run() -> ExecutionEvidence {
+    ExecutionEvidence {
+        version: 1, session: "s", request: hex_id("4"), verb: "test", patterns: ["//:u"], cold: true,
+        ok: true, receipt: hex_id("5"),
+        targets: [TargetExecutionEvidence {
+            label: "//:u", rule: "shell", run_status: .Ran, status: .PassedFresh, fresh: true,
+            key: hex_id("a"), planned_key: hex_id("a"), inputs: hex_id("b"),
+            outputs: ci.chain.graph.Nullable { value: .Some(hex_id("c")) },
+            witness: ci.chain.graph.Nullable { value: .Some(hex_id("d")) }, dependencies: [], duration_ms: 3.5,
+        }],
+        lookups: [CacheLookupEmission {
+            sequence: 0, session: "s", label: "//:u", rule: "shell", source: .StrictBazel, key_class: .Planned,
+            key: hex_id("a"), planned_key: hex_id("a"), input_fingerprint: hex_id("b"), expected_reuse: false,
+            outcome: .Bypassed, cause: Cause { kind: .ColdBypass, fingerprint: hex_id("f") }, publication: .NotApplicable,
+            witness_digest: ci.chain.graph.Nullable { value: .None },
+        }],
+    }
+}
+
+priv fn mixed_run() -> ExecutionEvidence {
+    let run = example_run()
+    run.ok = false
+    run.cold = false
+    let entries: Vec<(RunStatus, str, CauseKind)> = [
+        (.Failed, "//:zzz", .FirstRun), (.Hit, "//pkg:local:zz", .ExpectedHit), (.Cancelled, "//:cancel", .Quarantined),
+        (.Skipped, "skipped", .NotCacheable), (.Failed, "//:aaa", .InputsChanged),
+    ]
+    for i in 0..entries.len() {
+        let (status, label, kind) = entries[i]
+        let item = run.targets[0].clone()
+        item.run_status = status
+        item.status = status_of(status)
+        item.label = label.clone()
+        item.fresh = false
+        item.key = hex_id("$i")
+        item.planned_key = item.key.clone()
+        item.outputs.value = if status == .Hit { .Some(hex_id("f")) } else { .None }
+        item.witness.value = .None
+        let row = run.lookups[0].clone()
+        row.sequence = i + 1
+        row.label = label.clone()
+        row.key = item.key.clone()
+        row.planned_key = item.planned_key.clone()
+        row.outcome = outcome_of(kind)
+        row.cause.kind = kind
+        if kind == .InputsChanged { row.not_reused_reason = .Some("reason") }
+        run.targets.push(move item)
+        run.lookups.push(move row)
+    }
+    move run
+}
+
+// Bytes from Build.ts proofOf/lookupRecords and Evidence.ts answer, including
+// a frozen epoch-0 plan measured at epoch 2.
+test "measurement joins the live epoch and the planned binding produces a complete proof" {
+    let state = line_state()?
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    let subject = ci.chain.proof.subject_digest(current.subject)?
+    let demand = ci.chain.core.Demand.Measure { subject: subject.clone(), fresh: true, units: ["u"] }
+    let run = decode_evidence(std.json.encode(example_run()))?
+    let result = measurement(state, "key", demand, "host", run)?
+    assert result.answer.value == "197011ed7075f9b696db856d154d3fa50e5607b3475d29b0e2351ee8f728b74d"
+    assert result.answer.subject == subject
+    assert ci.chain.canonical_digest(result.records)? == "a4be1ee694f659c51a02d9b3af9916eb8102ff3bff956437cd863ac9634c9ca3"
+    let proof = ci.chain.proof.decode_proof(std.json.encode(result.answer.payload))?
+    assert proof.id == "639e0801ed256dfb44146e65a8fb4c6511e3dcb95d09f9cd9350ea16d0e41ccc"
+    assert ci.chain.proof.complete(proof, current)?
+    let stale = ci.chain.core.Demand.Measure { subject: "stale", fresh: true, units: ["u"] }
+    assert try { let _ = measurement(state, "key", stale, "host", run)?; false } catch { Error.Lost => true, _ => ? }
+    let pass = probe_reply("key", "bracket", "host", .Some(move run))?
+    assert pass.value == "96f763c88236fc9907ce0611ba647e7323ad1807945da5406a77b713e89b53cf"
+}
+
+test "mixed outcomes preserve missing evidence, unplanned rows and failure fingerprints" {
+    let state = line_state()?
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    let subject = ci.chain.proof.subject_digest(current.subject)?
+    let demand = ci.chain.core.Demand.Measure { subject: move subject, fresh: true, units: ["u"] }
+    let run = decode_evidence(std.json.encode(mixed_run()))?
+    let result = measurement(state, "key", demand, "host", run)?
+    assert result.answer.value == "e0914755d6089ff891bc4d886d0c918989012419870d544d74c7e72d79baf8c7"
+    assert ci.chain.canonical_digest(result.records)? == "f7185f77862ca72c2aebd74da5c2dd9b29b7539e7efba0ff9e5f402a5b6aaa6c"
+    let proof = ci.chain.proof.decode_proof(std.json.encode(result.answer.payload))?
+    assert proof.id == "116367857001749816882e4a8d98c90ff4b599359dd4ffae99930385d12b09ec"
+    assert proof.rows[1].tries == [.Fail] && proof.rows[2].unit == "zz" && proof.rows[2].source_proof.value.is_none()
+    assert proof.rows[3].tries.is_empty() && proof.rows[3].status == .Cancelled
+    assert !ci.chain.proof.complete(proof, current)?
+    let failed = probe_reply("key", "bracket", "host", .Some(move run))?
+    assert failed.value == "31a9ea4392b7915ae81e880ac20d413277de58ec286f8a6d4acb9ef517dcd1e8"
+    let infra = probe_reply("key", "bracket", "host", .None)?
+    assert infra.value == "ffeada8b442fbe8aa97a9bc231ad5dbe0bf62267f13b879d70a2e6e3c48b984e"
+}
+
+test "a synthesized request requires explicit private discovery with no repository declarations" {
+    for flag in [Option<bool>.None, .Some(false), .Some(true)] {
+        assert (try synthesized_request("/bundle", ["//:u"], true, flag, ["PACKAGE.ts"])) is .Err(.RepoDeclarations)
+    }
+    assert (try synthesized_request("/bundle", [], false, .None, [])) is .Err(.RepoDeclarations)
+    let request = synthesized_request("/bundle", ["//:u"], false, .Some(true), [])?
+    assert request.ignore_repo_declarations && !request.cache && request.workspace_file == "/bundle"
+}

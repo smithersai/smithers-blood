@@ -1,0 +1,84 @@
+namespace ci.chain.derive;
+
+priv const max_count: u64 = 9007199254740991
+
+priv fn valid_answer(reply: ci.chain.core.Answer) -> bool {
+    !reply.key.is_empty() && !reply.subject.is_empty() && !reply.value.is_empty() && !reply.issuer.is_empty()
+}
+
+priv fn valid_training(trained: ci.chain.classifier.TrainedGeneration) -> bool {
+    let g = trained.generation
+    if g.version > max_count || g.labels.is_empty() || g.weights.is_empty() || g.features.is_empty() ||
+        g.training_cut.is_empty() || g.calibration.is_empty() || g.plugin_set.is_empty() { return false }
+    if trained.trained_at_order > max_count || trained.positives > max_count || trained.negatives > max_count ||
+        !std.f64.is_finite(trained.bias) { return false }
+    for value in trained.weights { if !std.f64.is_finite(value) { return false } }
+    for value in trained.missing_weights { if !std.f64.is_finite(value) { return false } }
+    for value in trained.baseline { if !std.f64.is_finite(value) { return false } }
+    true
+}
+
+priv fn valid_event(event: ci.chain.core.CoreEvent) -> bool {
+    match event {
+        .Observed { reply } => valid_answer(reply),
+        .Verified { record } => !record.decision_id.is_empty() && !record.oid.is_empty() &&
+            (record.outcomes.all { row => !row.unit.is_empty() }),
+        .CacheLookupRecorded { lookup } => ci.chain.cache_triage.valid_lookup(lookup),
+        .CacheFixEvaluated { case_id, reply } => !case_id.is_empty() && valid_answer(reply),
+        .CacheRecurrenceJudged { fingerprint, reply } => !fingerprint.is_empty() && valid_answer(reply),
+        .CacheSilenceRevoked { silence_id, reason } => !silence_id.is_empty() && !reason.is_empty(),
+        .Invalidated { evidence } => !evidence.oid.is_empty() &&
+            !(evidence.assumption.value is .Some(name) && name.is_empty()) &&
+            !(evidence.proof.value is .Some(id) && id.is_empty()) && (evidence.keys.all { key => !key.is_empty() }),
+        .Diverged { base, proposed, predicate, .. } => !base.is_empty() && !proposed.is_empty() && !predicate.is_empty(),
+        .Lease { lock, .. } => !lock.id.is_empty() && !lock.owner.is_empty() && lock.fence <= max_count &&
+            !lock.expected.is_empty() && lock.epoch <= max_count && lock.generation <= max_count &&
+            !lock.lease.is_empty() && !lock.incident.is_empty() && !(lock.base_proof is .Some(id) && id.is_empty()),
+        .Replaced { fence, intent, receipt, survivors, dropped } => fence <= max_count && !intent.is_empty() &&
+            !receipt.is_empty() && (survivors.all { item => ci.chain.commit.valid_commit(item) }) &&
+            (dropped.all { oid => !oid.is_empty() }),
+        .Generation { trained } => valid_training(trained),
+    }
+}
+
+// Fields shared with the trusted State projection use Option for both
+// nullable and absent values. Check their original presence on input.
+priv fn required_fields(raw: std.json.Value, event: ci.chain.core.CoreEvent) -> bool fails { std.NotFound } {
+    match event {
+        .CacheLookupRecorded { .. } => {
+            let lookup = raw.get("lookup")?
+            let _ = lookup.get("notReusedReason")?
+            !((try lookup.get("signal")) is .Ok(.Null))
+        },
+        .Lease { .. } => {
+            let _ = raw.get("lock")?.get("baseProof")?
+            true
+        },
+        .Replaced { .. } => {
+            let .List { items } = raw.get("survivors")? else { return false }
+            for item in std.buf.view_of(items) {
+                if (try ci.chain.commit.decode_commit(std.json.encode(item))) is .Err(_) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// The host authenticates the event source. Reject ambiguous JSON before
+/// canonical ordering, then preserve integer-valued decimal spellings.
+pub fn reduce_wire(state: ci.chain.core.State, text: str) -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let raw = try { ci.chain.decode_wire<std.json.Value>(text)? } catch {
+        ci.chain.EncodingError.Invalid => return ci.chain.core.fact(state, "invalid_event"),
+        ci.chain.EncodingError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+    }
+    let body = try { ci.chain.canonical_json(raw)? } catch {
+        ci.chain.EncodingError.Invalid => return ci.chain.core.fact(state, "invalid_event"),
+        ci.chain.EncodingError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+    }
+    let event = try { std.json.decode<ci.chain.core.CoreEvent>(body)? }
+        catch { std.json.Bad { .. } => return ci.chain.core.fact(state, "invalid_event") }
+    let present = try { required_fields(raw, event)? } catch { std.NotFound { .. } => false }
+    if !present { return ci.chain.core.fact(state, "invalid_event") }
+    reduce(state, event)?
+}

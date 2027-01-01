@@ -1,0 +1,114 @@
+namespace ci.chain.heads;
+
+// Reuse the accepted three-entry line from heads_v4_tests. Each golden is
+// the complete transition produced by TypeScript reduce over this trace.
+priv fn incident_line() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    let line = accepted_line()?
+    line.issuers.push(ci.chain.proof.Issuer {
+        id: "host", capabilities: [.Probe, .Replace, .ProposeCacheFix, .JudgeBenignRecurrence],
+    })
+    move line
+}
+
+priv fn observed_probe(step: ci.chain.core.Transition, outcome: ci.chain.core.ProbeOutcome)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError, std.json.Bad } {
+    let request = step.requests[0]
+    let .Probe { bracket, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    let report = ci.chain.core.ProbeReply {
+        outcome, fingerprint: ci.chain.graph.Nullable { value: if outcome == .Fail { .Some("red") } else { .None } },
+    }
+    let payload = std.json.decode<std.json.Value>(std.json.encode(report))?
+    ci.chain.reconcile.observe_probe(step.state, ci.chain.evidence.answer(request.key, bracket, "host", payload)?)?
+}
+
+priv fn fence_for(step: ci.chain.core.Transition) -> ci.chain.core.Lock fails { ci.chain.EncodingError } {
+    let .Some(incident) = step.state.incident else { fail ci.chain.EncodingError.Invalid }
+    let .Some(tip) = step.state.unsafe_head else { fail ci.chain.EncodingError.Invalid }
+    ci.chain.core.Lock {
+        id: "lock", owner: "host", fence: step.state.last_fence + 1, expected: tip.clone(), epoch: step.state.epoch,
+        base_proof: .None, generation: step.state.generation, lease: "lease", incident: incident.id.clone(),
+    }
+}
+
+test "a reproducible failure needs control and isolation before a fenced replacement" {
+    let opened = ci.chain.reconcile.open(incident_line()?, .Failure, .Some("c0"), "c2", .None)?
+    assert ci.chain.canonical_digest(opened)? == "72115b9ba220971d61614499daf455601a94759993469b4468a7812d31deed48"
+    let reproduce = observed_probe(opened, .Pass)?
+    assert ci.chain.canonical_digest(reproduce)? == "faf0bf73a599e73520912f2b76de46d43416d3edd63361d9e0ad573370441a22"
+    let control = observed_probe(reproduce, .Fail)?
+    assert ci.chain.canonical_digest(control)? == "9ff13dff22f706fc8e6f0bf9e10da47128d15335cf527ea44977f5d94cb65122"
+    let alone = observed_probe(control, .Pass)?
+    assert ci.chain.canonical_digest(alone)? == "9e88a6ad04d3795fc43005e519de97c2badce9bbd2ae6900c0042fb24c43c91c"
+    let intent = observed_probe(alone, .Fail)?
+    assert ci.chain.canonical_digest(intent)? == "ba611889d49d1e684e83ad01f13c785b31e6d1488d265d78a3ab2994a45612c3"
+    assert intent.facts == ["blame:c2"]
+    let lock = fence_for(intent)?
+    lock.generation += 1
+    assert ci.chain.reconcile.lease(intent.state, .Acquired, lock)?.facts == ["stale_lease:generation"]
+    lock.generation -= 1
+    let locked = ci.chain.reconcile.lease(intent.state, .Acquired, lock)?
+    assert ci.chain.canonical_digest(locked)? == "d1e3e253dc0a3ccc5576694e0d2f98feab4ce1576c627d923686d97ba98e82a7"
+    let .Replace { intent: id } = locked.requests[0].demand else { fail ci.chain.EncodingError.Invalid }
+    let receipt = ci.chain.core.CoreEvent.Replaced {
+        fence: lock.fence, intent: id.clone(), receipt: "receipt", survivors: [], dropped: ["c2"],
+    }
+    let replaced = ci.chain.reconcile.replaced(locked.state, receipt)?
+    assert ci.chain.canonical_digest(replaced)? == "e9a9f581f33a76427ef680c47f1643011203feefc34c92d4b7c9cf0b43e3d241"
+    assert ci.chain.reconcile.replaced(replaced.state, receipt)?.facts == ["stale_replace:not_locked"]
+    let released = ci.chain.reconcile.lease(replaced.state, .Released, lock)?
+    assert ci.chain.canonical_digest(released)? == "e68f4e9840aca4e41fd4fa0e309fb49e865de8cc7e7b19e646809bac001bc295"
+    assert released.state.cursor == .Some("c1") && released.state.epoch == 1
+    assert released.state.closed[0].outcome == .Dropped && released.state.closed[0].blamed == ["c2"]
+    let lost = ci.chain.reconcile.lease(locked.state, .Lost, lock)?
+    assert ci.chain.canonical_digest(lost)? == "a4e50156f6f7e779042e7a7825fbee8901caa6d5c9a1591b4f0bf61e410f6330"
+    assert ci.chain.reconcile.lease(lost.state, .Acquired, lock)?.facts == ["stale_lease:fence"]
+    let payload = std.json.decode<std.json.Value>(r#"{"conflict":["c1"]}"#)?
+    let reply = ci.chain.evidence.answer(locked.requests[0].key, lock.incident, "host", payload)?
+    let conflict = ci.chain.reconcile.observe_replace(locked.state, reply)?
+    assert ci.chain.canonical_digest(conflict)? == "e75ce542603c93710442c6384aaf5cbf5f37a729d67542499314e1db76f308a3"
+    assert conflict.state.cursor == .Some("c2") && conflict.facts == ["blocked:c1"]
+}
+
+test "cold success resets the epoch while indeterminate observations never assign blame" {
+    let line = incident_line()?
+    let cold = ci.chain.reconcile.open(line, .Guard, .Some("c0"), "c2", .None)?
+    assert ci.chain.canonical_digest(cold)? == "a6d5c2211b0da223f046346162e217811c17aa5cf98aaa3ef4a1e8d67921a226"
+    let repaired = observed_probe(cold, .Pass)?
+    assert ci.chain.canonical_digest(repaired)? == "571bd97e43d6ce2ece3fe98184ec426e61684608da1d4a5db38dfe3385239a35"
+    assert repaired.state.epoch == 1 && repaired.state.cursor == line.cursor
+    let opened = ci.chain.reconcile.open(line, .Failure, .Some("c0"), "c2", .None)?
+    let flake = observed_probe(observed_probe(observed_probe(opened, .Pass)?, .Pass)?, .Pass)?
+    assert ci.chain.canonical_digest(flake)? == "4e92b707d2331bb1fa157462f9598388479a8eeb7d5bdb54e9364ffc83a6849d"
+    let retry = observed_probe(opened, .Infra)?
+    assert retry.requests[0].key != opened.requests[0].key
+    let halted = observed_probe(observed_probe(retry, .Flaky)?, .Infra)?
+    assert ci.chain.canonical_digest(halted)? == "29e163e0eb50a4d661372fdbaf34727e4413a3aaf847fcb50d0fa6b2e4679124"
+    assert halted.state.incident is .Some(incident) && incident.blamed.is_empty() && incident.phase == .Conflict
+    let single = ci.chain.reconcile.open(line, .CacheCatastrophic, .None, "c2", .None)?
+    assert observed_probe(single, .Fail)?.facts == ["reconcile_blocked:no_anchor"]
+}
+
+test "replacement cannot restore a revoked anchor, and survivors wait for release" {
+    let line = incident_line()?
+    line.anchors = [
+        ci.chain.core.Anchor { oid: "c0", tree: "t0", proof: "p0", epoch: 0, seq: 1 },
+        ci.chain.core.Anchor { oid: "c1", tree: "t1", proof: "p1", epoch: 0, seq: 2 },
+    ]
+    line.safe_head = .Some(ci.chain.core.Anchor { oid: "c2", tree: "t2", proof: "p2", epoch: 0, seq: 3 })
+    line.revoked = ["p1"]
+    let asked = ci.chain.reconcile.open(line, .Sync, .Some("c1"), "c2", .None)?
+    let lock = fence_for(asked)?
+    let locked = ci.chain.reconcile.lease(asked.state, .Acquired, lock)?
+    let .Replace { intent } = locked.requests[0].demand else { fail ci.chain.EncodingError.Invalid }
+    let survivor = ci.chain.classifier.Commit { oid: "c3", tree: "t3", parents: ["c1"], order: 3, diff: .None }
+    let receipt = ci.chain.core.CoreEvent.Replaced {
+        fence: lock.fence, intent: intent.clone(), receipt: "ok", survivors: [move survivor], dropped: [],
+    }
+    let replaced = ci.chain.reconcile.replaced(locked.state, receipt)?
+    assert replaced.state.safe_head is .Some(safe) && safe.oid == "c0"
+    assert ci.chain.reconcile.drain(replaced.state).commits.is_empty()
+    let released = ci.chain.reconcile.lease(replaced.state, .Released, lock)?
+    let drained = ci.chain.reconcile.drain(released.state)
+    assert drained.commits.len() == 1 && drained.commits[0].oid == "c3"
+    assert ci.chain.reconcile.drain(drained.state).commits.is_empty()
+}

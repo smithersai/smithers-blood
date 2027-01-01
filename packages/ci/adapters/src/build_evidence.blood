@@ -1,0 +1,150 @@
+namespace ci.adapters.build;
+
+// Wire types from @smthrs/targets/ExecutionEvidence. Nullable is required
+// even for a null digest. Omitted diagnostics are distinct from explicit null.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunStatus { Hit, Ran, Failed, Skipped, Cancelled }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum KeyClass { Planned, ResolvedAtRun }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Hit, Miss, Bypassed, Fenced }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CauseKind { ExpectedHit, FirstRun, InputsChanged, NotReused, ColdBypass, NotCacheable, Quarantined }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Publication { Stored, NotStored, NotApplicable }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Cause { pub kind: CauseKind, pub fingerprint: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct CacheLookupEmission {
+    pub sequence: u64, pub session: str, pub label: str, pub rule: str, pub source: ci.chain.cache.Source,
+    pub key_class: KeyClass, pub key: str, pub planned_key: str, pub input_fingerprint: str,
+    pub expected_reuse: bool, pub outcome: Outcome, pub cause: Cause,
+    @std.Json(omit_empty) pub not_reused_reason: Option<str> = .None,
+    pub publication: Publication,
+    @std.Json(omit_empty) pub not_stored_reason: Option<str> = .None,
+    @std.Json(omit_empty) pub not_stored_fingerprint: Option<str> = .None,
+    pub witness_digest: ci.chain.graph.Nullable,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct TargetExecutionEvidence {
+    pub label: str, pub rule: str, pub run_status: RunStatus, pub status: ci.chain.classifier.ResultStatus,
+    pub fresh: bool, pub key: str, pub planned_key: str, pub inputs: str,
+    pub outputs: ci.chain.graph.Nullable, pub witness: ci.chain.graph.Nullable,
+    pub dependencies: Vec<str>, pub duration_ms: f64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ExecutionEvidence {
+    pub version: u64, pub session: str, pub request: str, pub verb: str, pub patterns: Vec<str>,
+    pub cold: bool, pub ok: bool, pub receipt: str,
+    pub targets: Vec<TargetExecutionEvidence>, pub lookups: Vec<CacheLookupEmission>,
+}
+
+@derive(Copy, Eq)
+pub enum Error { Evidence, RepoDeclarations, Lost, Demand }
+
+priv fn digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for byte in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(byte) && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    true
+}
+
+priv fn optional_digest(value: Option<str>) -> bool {
+    if value is .Some(id) { digest(id) } else { true }
+}
+
+priv fn status_of(status: RunStatus) -> ci.chain.classifier.ResultStatus {
+    match status {
+        .Hit => .Reused, .Ran => .PassedFresh, .Failed => .Failed, .Skipped => .Skipped, .Cancelled => .Cancelled,
+    }
+}
+
+priv fn valid_target(row: TargetExecutionEvidence) -> bool {
+    !row.label.is_empty() && !row.rule.is_empty() && !row.dependencies.contains("") &&
+        digest(row.key) && digest(row.planned_key) && digest(row.inputs) && optional_digest(row.outputs.value) &&
+        optional_digest(row.witness.value) && std.f64.is_finite(row.duration_ms) && row.duration_ms >= 0.0 &&
+        status_of(row.run_status) == row.status && row.fresh == (row.status == .PassedFresh) &&
+        (row.status != .Reused || row.outputs.value.is_some()) && (row.outputs.value.is_some() || row.witness.value.is_none())
+}
+
+priv fn outcome_of(cause: CauseKind) -> Outcome {
+    match cause {
+        .ExpectedHit => .Hit,
+        .FirstRun | .InputsChanged | .NotReused => .Miss,
+        .ColdBypass | .NotCacheable => .Bypassed,
+        .Quarantined => .Fenced,
+    }
+}
+
+priv fn valid_lookup(row: CacheLookupEmission) -> bool {
+    let explained = row.cause.kind == .InputsChanged || row.cause.kind == .NotReused
+    let unstored = row.publication == .NotStored
+    !row.label.is_empty() && !row.rule.is_empty() && digest(row.key) && digest(row.planned_key) &&
+        digest(row.input_fingerprint) && digest(row.cause.fingerprint) && optional_digest(row.witness_digest.value) &&
+        optional_digest(row.not_stored_fingerprint) && outcome_of(row.cause.kind) == row.outcome &&
+        (row.key_class == .Planned) == (row.key == row.planned_key) &&
+        explained == row.not_reused_reason.is_some() && row.not_reused_reason != .Some("") &&
+        (row.outcome != .Hit || row.publication == .NotApplicable) &&
+        unstored == row.not_stored_reason.is_some() && row.not_stored_reason != .Some("") &&
+        unstored == row.not_stored_fingerprint.is_some()
+}
+
+pub fn valid_evidence(evidence: ExecutionEvidence) -> bool {
+    if evidence.version != 1 || evidence.session.is_empty() || !digest(evidence.request) ||
+        evidence.verb.is_empty() || evidence.patterns.contains("") || !digest(evidence.receipt) { return false }
+    let rows = Map.new<str, u64>()
+    for i in 0..evidence.targets.len() {
+        let row = evidence.targets[i]
+        if !valid_target(row) || rows.contains_str(row.label) { return false }
+        let _ = rows.insert(row.label.clone(), i)
+    }
+    let looked = Set.new<str>()
+    for i in 0..evidence.lookups.len() {
+        let lookup = evidence.lookups[i]
+        if !valid_lookup(lookup) || lookup.session != evidence.session || lookup.sequence != i ||
+            !looked.insert(lookup.label.clone()) { return false }
+        let .Ok(index) = try rows.get_str(lookup.label) else { return false }
+        let row = evidence.targets[index]
+        if lookup.key != row.key || lookup.planned_key != row.planned_key || lookup.rule != row.rule ||
+            (lookup.outcome == .Hit) != (row.status == .Reused) ||
+            (evidence.cold && (lookup.outcome == .Hit || lookup.outcome == .Miss)) { return false }
+    }
+    for row in evidence.targets {
+        if row.status == .Reused && !looked.contains_str(row.label) { return false }
+    }
+    true
+}
+
+/// Strict wire ingress for an authenticated build engine. Consistency is
+/// necessary but is not an authentication check on the submitting host.
+pub fn decode_evidence(json: str) -> ExecutionEvidence fails { Error, ci.chain.EncodingError } {
+    let evidence = ci.chain.decode_wire<ExecutionEvidence>(json)?
+    if !valid_evidence(evidence) { fail Error.Evidence }
+    let doc = try { std.json.Doc.parse(json)? } catch { _ => fail Error.Evidence }
+    let .Some(lookups) = doc.root().get("lookups") else { fail Error.Evidence }
+    let entries = lookups.elems()
+    while entries.next(lookups) is .Some(lookup) {
+        for key in ["notReusedReason", "notStoredReason", "notStoredFingerprint"] {
+            if lookup.get(key) is .Some(value) && value.is_null() { fail Error.Evidence }
+        }
+    }
+    move evidence
+}

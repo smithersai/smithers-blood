@@ -1,0 +1,84 @@
+namespace ci.adapters.recorder;
+
+priv const header: str = "100 +++ smthrs-observe 1 +++\n"
+priv const terminal: str = "\n100 +++ complete +++"
+priv const clean: str = r#"100 execve("/work/bin/test", ["test"], 0x0) = ?
+100 openat(AT_FDCWD</work>, "/work/src/a.ts", O_RDONLY|O_CLOEXEC) = 3</work/src/a.ts>
+101 newfstatat(AT_FDCWD</work>, "/work/src", {st_mode=S_IFDIR|0755, ...}, 0) = 0
+101 getdents64(4</work/src>, 0x1, 4096) = 24"#
+
+test "complete observer records require both an armed VM and a declared access closure" {
+    let trace = "$header$clean$terminal"
+    let full = parse_recording(trace, true)
+    assert full.sensor == .Observe && full.why.is_none() && full.terminal && !full.malformed
+    assert full.children == [Child { pid: 101, closed: true }]
+    assert full.accesses == [
+        Access { op: .Exec, path: "/work/bin/test" }, Access { op: .Read, path: "/work/src/a.ts" },
+        Access { op: .Stat, path: "/work/src" }, Access { op: .List, path: "/work/src" },
+    ]
+    assert admit(full, ["/work"]) == Admission { reuse: true, prune: true, reasons: [] }
+    assert admit(parse_recording(trace), ["/work"]).reasons == ["vm_guard_disabled"]
+    let partial = parse_recording("$header$clean", true)
+    assert admit(partial, ["/work"]).reasons == ["missing_terminal_marker", "incomplete_child:101"]
+    let spliced = parse_recording("$trace\n100 close(3) = 0", true)
+    assert admit(spliced, ["/work"]).reasons == ["malformed_transcript"]
+    assert parse_recording("").why == .Some("no sensor record")
+}
+
+test "degraded sensors, child exits, unknown markers and outside reads preserve every reason in order" {
+    let trace = r#"200 execve("/work/t", ["t"], 0x0) = 0
+203 openat(AT_FDCWD, "/work/b", O_RDONLY) = 3
+201 openat(AT_FDCWD, "/work/a", O_RDONLY) = 3
+201 +++ exited with 0 +++
+202 openat(AT_FDCWD, "/work/c", O_RDONLY) = 3
+202 +++ killed by SIGKILL +++"#
+    let degraded = parse_recording(trace, true)
+    assert degraded.children == [
+        Child { pid: 201, closed: true }, Child { pid: 202, closed: true }, Child { pid: 203, closed: false },
+    ]
+    assert admit(degraded, ["/work"]).reasons == [
+        "degraded:strace:the trace has no smthrs-observe header", "missing_terminal_marker", "incomplete_child:203",
+    ]
+    let body = r#"100 +++ rights: /bin/tool +++
+100 +++ signal stops: 3 +++
+100 +++ unrecorded: missing process +++
+100 open("src/a", O_RDONLY) = 3
+100 open("../outside", O_RDONLY) = 4
+100 getdents64(5</other>, 0x1, 4096) = 0
+100 open("/workspace/s", O_RDONLY) = -1 ENOENT (No such file or directory)
+100 mkdir("/outside", 0777) = 0"#
+    let unsafe = parse_recording("$header$body$terminal")
+    assert admit(unsafe, ["/work"], "/work").reasons == [
+        "unrecorded:rights /bin/tool", "unrecorded:missing process", "vm_guard_disabled",
+        "undeclared_read:../outside", "undeclared_list:/other", "undeclared_missing:/workspace/s", "undeclared_write:/outside",
+    ]
+    assert parse_recording("100 +++ mystery +++").malformed
+    assert parse_recording("garbage").malformed
+    let quoted = parse_recording(r#"100 openat(AT_FDCWD, "/work/o\x41\101\n\"", O_WRONLY|O_CREAT, 0666) = 5"#)
+    assert quoted.accesses == [Access { op: .Write, path: "/work/oAA\n\"" }]
+}
+
+// Aggregate of the exact parseRecording/admit pair over all 105 generated
+// traces from Recorder.ts. Its working directory was outside /work.
+test "generated syscall formats and escape cases agree with the reference recorder" {
+    let calls = ["open", "openat", "openat2", "creat", "execve", "execveat", "readlink", "readlinkat", "chdir",
+        "stat", "lstat", "newfstatat", "fstatat64", "statx", "access", "faccessat", "faccessat2", "getdents",
+        "getdents64", "renameat2", "close"]
+    let arguments = [r#""/work/../outside", O_RDONLY"#, r#""/work/file", O_RDWR"#,
+        r#""a\x41\101\n\t雪", O_RDONLY"#, "5</work/src>, 0x1", "not_a_path"]
+    let rows: Vec<(Recording, Admission)> = []
+    for i in 0..calls.len() {
+        for j in 0..arguments.len() {
+            let pid = 101 + i
+            let name = calls[i]
+            let args = arguments[j]
+            let result = if j == 2 { "-1 ENOENT (not found)" } else { "0" }
+            let line = "$header$pid $name($args)  = $result$terminal"
+            let observed = parse_recording(line, true)
+            let admitted = admit(observed, ["/work"], "/outside")
+            rows.push((move observed, move admitted))
+        }
+    }
+    assert rows.len() == 105
+    assert ci.chain.canonical_digest(rows)? == "4f594b101adac4a137210a9f41757e42367c9c6f5413581ed99a866c8b5a8a82"
+}

@@ -1,0 +1,138 @@
+namespace ci.adapters.recorder;
+
+// Pure trace interpretation. The trusted host supplies both the recorder's
+// transcript and the separate fact that the VM guard actually ran.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Sensor { @std.Json(rename: "smthrs-observe") Observe, Strace, None }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Op { Read, Write, Stat, List, Missing, Exec }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Access { pub op: Op, pub path: str }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Child { pub pid: u64, pub closed: bool }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Recording {
+    pub sensor: Sensor, pub why: Option<str>, pub vm: bool, pub terminal: bool, pub malformed: bool,
+    pub unrecorded: Vec<str>, pub children: Vec<Child>, pub accesses: Vec<Access>,
+}
+
+@derive(Eq, std.Json)
+pub struct Admission { pub reuse: bool, pub prune: bool, pub reasons: Vec<str> }
+
+priv fn killed(marker: str) -> bool {
+    let lead = "killed by SIG"
+    if !marker.starts_with(lead) || marker.len() <= lead.len() { return false }
+    let c = marker.byte(lead.len())
+    (c >= 'A' && c <= 'Z') || std.text.is_ascii_digit(c)
+}
+
+priv fn line_parts(line: str) -> Option<(u64, str)> {
+    if line.contains("\r") || line.contains("\u{2028}") || line.contains("\u{2029}") { return .None }
+    let .Ok(split) = try std.text.find(line, " ") else { return .None }
+    if !decimal(line[..split]) { return .None }
+    let pid = try { std.num.parse_u64(line[..split])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if pid > 9007199254740991 { return .None }
+    .Some((pid, line[split+1..].clone()))
+}
+
+pub fn parse_recording(text: str, vm: bool = false) -> Recording {
+    let recording = Recording {
+        sensor: .None, why: .Some("no sensor record"), vm, terminal: false, malformed: false,
+        unrecorded: [], children: [], accesses: [],
+    }
+    let root: Option<u64> = .None
+    let exited = Set.new<u64>()
+    let seen = Set.new<u64>()
+    let pids: Vec<u64> = []
+    let first = true
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        if recording.terminal { recording.malformed = true; continue }
+        let initial = first
+        first = false
+        let .Some((pid, body)) = line_parts(line) else { recording.malformed = true; continue }
+        if body.len() >= 8 && body.starts_with("+++ ") && body.ends_with(" +++") {
+            let marker = body[4..body.len()-4]
+            if initial && marker == "smthrs-observe 1" {
+                recording.sensor = .Observe
+                recording.why = .None
+                root = .Some(pid)
+            } else if marker == "complete" && root == .Some(pid) {
+                recording.terminal = true
+            } else if marker.starts_with("unrecorded: ") {
+                recording.unrecorded.push(marker[12..].clone())
+            } else if marker.starts_with("rights: ") {
+                let detail = marker[8..]
+                recording.unrecorded.push("rights $detail")
+            } else if (marker.starts_with("exited with ") && decimal(marker[12..])) || killed(marker) {
+                let _ = exited.insert(pid)
+            } else if !(marker.starts_with("signal stops: ") && decimal(marker[14..])) {
+                recording.malformed = true
+            }
+            continue
+        }
+        let .Some(call) = parse_call(body) else { recording.malformed = true; continue }
+        if initial {
+            recording.sensor = .Strace
+            recording.why = .Some("the trace has no smthrs-observe header")
+            root = .Some(pid)
+        }
+        if root != .Some(pid) && seen.insert(pid) { pids.push(pid) }
+        if access_of(call.name, call.args, call.result) is .Some(access) { recording.accesses.push(access.clone()) }
+    }
+    pids.sort()
+    for pid in pids {
+        let closed = if recording.sensor == .Observe { recording.terminal } else { exited.contains(pid) }
+        recording.children.push(Child { pid, closed })
+    }
+    move recording
+}
+
+priv fn inside(path: str, closure: Vec<str>, cwd: str) -> bool {
+    if !path.starts_with("/") && !cwd.starts_with("/") { return false }
+    let file = if path.starts_with("/") { std.path.normalize_in(.Posix, path) }
+        else { std.path.normalize_in(.Posix, "$cwd/$path") }
+    for prefix in closure {
+        if file == prefix || file.starts_with("$prefix/") { return true }
+    }
+    false
+}
+
+/// Resolve relative paths against an explicit host-supplied POSIX cwd.
+/// Without a cwd an unresolved relative path never grants reuse.
+pub fn admit(recording: Recording, closure: Vec<str>, cwd: str = "") -> Admission {
+    let reasons: Vec<str> = []
+    if recording.sensor != .Observe {
+        let sensor = if recording.sensor == .Strace { "strace" } else { "none" }
+        let why = recording.why ?? "unstated"
+        reasons.push("degraded:$sensor:$why")
+    }
+    if recording.malformed { reasons.push("malformed_transcript") }
+    if !recording.terminal { reasons.push("missing_terminal_marker") }
+    for reason in recording.unrecorded { reasons.push("unrecorded:$reason") }
+    for child in recording.children {
+        if !child.closed { let pid = child.pid; reasons.push("incomplete_child:$pid") }
+    }
+    if !recording.vm { reasons.push("vm_guard_disabled") }
+    for access in recording.accesses {
+        if inside(access.path, closure, cwd) { continue }
+        let op = match access.op {
+            .Read => "read", .Write => "write", .Stat => "stat", .List => "list", .Missing => "missing", .Exec => "exec",
+        }
+        let path = access.path
+        reasons.push("undeclared_$op:$path")
+    }
+    let allowed = reasons.is_empty()
+    Admission { reuse: allowed, prune: allowed, reasons: move reasons }
+}

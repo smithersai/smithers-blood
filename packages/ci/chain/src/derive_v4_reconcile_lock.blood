@@ -1,0 +1,127 @@
+namespace ci.chain.reconcile;
+
+priv fn request_lock(state: ci.chain.core.State, incident: ci.chain.core.Incident, move facts: Vec<str>)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if state.last_fence >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    let fence = state.last_fence + 1
+    let .Some(tip) = state.unsafe_head else { fail ci.chain.EncodingError.Invalid }
+    let body = std.json.Writer.new()
+    body.begin_array()
+    body.str("intent")
+    body.str(state.lineage)
+    body.str(incident.id)
+    body.str(tip)
+    body.u64(fence)
+    body.u64(state.generation)
+    body.u64(state.epoch)
+    body.begin_array()
+    for oid in incident.blamed { body.str(oid) }
+    body.end_array()
+    body.end_array()
+    let intent = ci.chain.digest(body.finish())
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: tip.clone(), subject: incident.id.clone(), input: intent.clone(), phase: "acquire", attempt: "$fence",
+    })?
+    let waiting = incident.clone()
+    waiting.phase = .AwaitingLock
+    waiting.intent = .Some(intent.clone())
+    waiting.awaiting = .None
+    let next = state.clone()
+    next.incident = .Some(move waiting)
+    let request = ci.chain.core.Requested { key: move key, demand: .Acquire { intent: move intent } }
+    ci.chain.core.Transition { state: move next, requests: [move request], facts: move facts }
+}
+
+priv fn lock_request(state: ci.chain.core.State, incident: ci.chain.core.Incident, lock: ci.chain.core.Lock, release: bool)
+    -> ci.chain.core.Requested fails { ci.chain.EncodingError } {
+    let .Some(intent) = incident.intent else { fail ci.chain.EncodingError.Invalid }
+    let fence = lock.fence
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: lock.expected.clone(), subject: incident.id.clone(), input: intent.clone(),
+        phase: if release { "release" } else { "replace" }, attempt: "$fence",
+    })?
+    let demand: ci.chain.core.Demand = if release { .Release { intent: intent.clone() } }
+        else { .Replace { intent: intent.clone() } }
+    ci.chain.core.Requested { key: move key, demand: move demand }
+}
+
+pub fn replace_key(state: ci.chain.core.State) -> Option<str> fails { ci.chain.EncodingError } {
+    if state.incident is .Some(incident) && incident.phase == .Locked && state.head_lock is .Some(lock) {
+        let request = lock_request(state, incident, lock, false)?
+        return .Some(move request.key)
+    }
+    .None
+}
+
+priv fn acquisition_refusal(state: ci.chain.core.State, lock: ci.chain.core.Lock) -> Option<str> {
+    let .Some(incident) = state.incident else { return .Some("no_intent") }
+    if incident.phase != .AwaitingLock { return .Some("no_intent") }
+    if state.head_lock.is_some() { return .Some("already_locked") }
+    if lock.incident != incident.id { return .Some("wrong_incident") }
+    let .Some(tip) = state.unsafe_head else { return .Some("expected_oid") }
+    if lock.expected != tip { return .Some("expected_oid") }
+    if state.last_fence >= 9007199254740991 || lock.fence != state.last_fence + 1 { return .Some("fence") }
+    if lock.generation != state.generation { return .Some("generation") }
+    if lock.epoch != state.epoch { return .Some("epoch") }
+    .None
+}
+
+/// A lease is a host-authenticated fact. Check the expected tip, incident,
+/// fence, generation and epoch before emitting any replacement request.
+pub fn lease(state: ci.chain.core.State, op: ci.chain.core.LeaseOp, lock: ci.chain.core.Lock)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let fence = lock.fence
+    if op == .Acquired {
+        if acquisition_refusal(state, lock) is .Some(why) { return ci.chain.core.fact(state, "stale_lease:$why") }
+        let .Some(incident) = state.incident else { fail ci.chain.EncodingError.Invalid }
+        let request = lock_request(state, incident, lock, false)?
+        let locked = incident.clone()
+        locked.phase = .Locked
+        let next = state.clone()
+        next.head_lock = .Some(lock.clone())
+        next.last_fence = fence
+        next.incident = .Some(move locked)
+        return ci.chain.core.Transition { state: move next, requests: [move request], facts: ["locked:$fence"] }
+    }
+    if !(state.head_lock is .Some(held) && held.fence == fence && held.id == lock.id) {
+        let name = ci.chain.core.wire_label(op)?
+        return ci.chain.core.fact(state, "stale_lease:$name")
+    }
+    let unlocked = state.clone()
+    unlocked.head_lock = .None
+    if state.incident is .Some(incident) {
+        if op == .Lost && incident.phase == .Locked { return request_lock(unlocked, incident, ["lease_lost"])? }
+        if incident.phase == .Releasing {
+            let .Some(outcome) = incident.outcome else { fail ci.chain.EncodingError.Invalid }
+            return ci.chain.core.Transition {
+                state: close(unlocked, incident, outcome), requests: [], facts: ["released:$fence", "drain"],
+            }
+        }
+    }
+    ci.chain.core.Transition { state: move unlocked, requests: [], facts: ["released:$fence"] }
+}
+
+pub fn observe_replace(state: ci.chain.core.State, reply: ci.chain.core.Answer)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let .Some(key) = replace_key(state)? else { return ci.chain.core.fact(state, "stale_reply:unknown_key") }
+    let .Some(incident) = state.incident else { fail ci.chain.EncodingError.Invalid }
+    let .Some(lock) = state.head_lock else { fail ci.chain.EncodingError.Invalid }
+    let expected = ci.chain.evidence.Expected { key: move key, subject: incident.id.clone(), capability: .Replace }
+    let admission = ci.chain.evidence.admit(state, expected, reply)?
+    if admission is .Rejected { reason } { return ci.chain.core.fact(state, "stale_reply:$reason") }
+    let .Accepted { body } = admission else { fail ci.chain.EncodingError.Invalid }
+    let conflict = try { std.json.decode<ci.chain.core.ReplaceConflict>(body)? }
+        catch { std.json.Bad { .. } => return ci.chain.core.fact(state, "invalid_reply:replace") }
+    let facts: Vec<str> = []
+    for oid in conflict.conflict {
+        if oid.is_empty() { return ci.chain.core.fact(state, "invalid_reply:replace") }
+        facts.push("blocked:$oid")
+    }
+    let blocked = incident.clone()
+    blocked.phase = .Blocked
+    blocked.outcome = .Some(.TextualConflict)
+    blocked.blocked = move conflict.conflict
+    let next = state.clone()
+    next.incident = .Some(move blocked)
+    ci.chain.core.Transition { state: move next, requests: [lock_request(state, incident, lock, true)?], facts: move facts }
+}

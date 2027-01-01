@@ -12,8 +12,8 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped in-memory grants, request handling, tagged events | Durable grants, asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
 | [ci.execution](packages/ci/execution) | Drive the two-phase derivation loop on an isolated commit | Remote scheduling and authenticated measurement |
-| [ci.adapters](packages/ci/adapters) | Isolated Git snapshots, first-parent history, patch and blob reads, private materialization, language units and workflow inspection | Remote transport, rebase and provider writes |
-| [ci.chain](packages/ci/chain) | Obligations, dependency closure, v4 ranking and learning, resumable analysis, proof-gated heads and rollback | Authenticated recorder, remote refs and reorg execution |
+| [ci.adapters](packages/ci/adapters) | Isolated Git snapshots, first-parent history, patch and blob reads, private materialization, language units, workflow inspection, build replies and trace admission | Live measurement, remote transport, rebase and provider writes |
+| [ci.chain](packages/ci/chain) | Obligations, dependency closure, v4 ranking and learning, resumable analysis, proof-gated heads, rollback, cache triage and repair transitions | Authenticated runner, remote refs and reorg execution |
 | [ci.journal](packages/ci/journal) | State blobs, line and step commits, effects, projections, outbox and recovery | Hosted persistence and multi-tenant access |
 | [ci.local](packages/ci/local) | Transactional SQLite line snapshots, event retention, idempotent writes, event replay, local CLI and revision views | Authenticated execution and hosted synchronization |
 | [ci.api](packages/ci/api) | MCP stdio, framing and routing, exported schemas, tool grants, resource templates, input, output and semantic validation | Hosted HTTP transport, authentication and webhooks |

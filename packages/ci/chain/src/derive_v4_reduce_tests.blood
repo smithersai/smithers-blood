@@ -1,0 +1,117 @@
+namespace ci.chain.heads;
+
+priv fn measure(scheduled: Scheduled, proof: ci.chain.proof.Proof)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError, std.json.Bad } {
+    let .Some(waiting) = scheduled.state.verifying else { fail ci.chain.EncodingError.Invalid }
+    let payload = std.json.decode<std.json.Value>(std.json.encode(proof))?
+    let reply = ci.chain.evidence.answer(waiting.key, waiting.subject, "host", payload)?
+    let event = ci.chain.core.CoreEvent.Observed { reply: move reply }
+    ci.chain.derive.reduce_wire(scheduled.state, std.json.encode(event))?
+}
+
+test "a valid proof for another oid cannot consume the outstanding measurement" {
+    let line = incident_line()?
+    let pending = schedule(line)?
+    let mismatch = measure(pending, attested(line, 1, .None)?)?
+    // The reference previously accepted c1 inside the c2 envelope. A
+    // measurement is authoritative only for the originally requested tip.
+    assert mismatch.facts == ["invalid_reply:measure"]
+    assert ci.chain.core.state_digest(mismatch.state)? == ci.chain.core.state_digest(pending.state)?
+    let green = measure(pending, attested(line, 2, .None)?)?
+    assert green.facts == ["promoted:c2"] && green.state.verifying.is_none()
+    assert ci.chain.canonical_digest(green)? == "2234b31e6f424909a0836a5be61433cc4662f75b27314e9db147ea6468d9dc70"
+}
+
+test "only an attested failure can open reconciliation" {
+    let line = incident_line()?
+    let anchored = promote(line, attested(line, 0, .None)?)?
+    let pending = schedule(anchored.state)?
+    let failed = attested(line, 2, .None)?
+    failed.rows[0].status = .Failed
+    failed.rows[0].tries = [.Fail]
+    failed.rows[0].failure.value = .Some("boom")
+    failed.coverage = ci.chain.proof.coverage_of(failed.rows)?
+    failed.id = ci.chain.proof.proof_id(failed)?
+    let red = measure(pending, failed)?
+    assert ci.chain.canonical_digest(red)? == "1027e7e1da07cba2087b5a8e45f9beec00dc774eae3d663ed2bd710eeae41b1c"
+    assert red.state.incident is .Some(item) && item.trigger == .Failure && item.fingerprint == .Some("boom")
+    failed.issuer = "other"
+    failed.id = ci.chain.proof.proof_id(failed)?
+    let untrusted = measure(pending, failed)?
+    assert ci.chain.canonical_digest(untrusted)? == "f626d6e5f45f536ed12ca1e889168fadc47487fdf62f21f93c25c9b47f911a74"
+    assert untrusted.state.incident.is_none() && untrusted.requests.is_empty()
+}
+
+test "a known trap opens cold reconciliation while static evidence only widens edges" {
+    let line = incident_line()?
+    line.assumptions = [ci.chain.graph.Assumption {
+        id: "a", scope: "s", site: "u", omits: ["x"], guard: "g", coverage: "v", status: .Armed,
+    }]
+    let violation = r#"{"tag":"Invalidated","evidence":{"kind":"trap","oid":"c2","assumption":"a","proof":null,"keys":[]}}"#
+    let trap = ci.chain.derive.reduce_wire(line, violation)?
+    assert ci.chain.canonical_digest(trap)? == "b20718d1bbd3a9a4d47731b442ee1b3325c0d791a1de87da0ffc89a4a6f27e10"
+    assert trap.state.open_traps == ["a"] && trap.state.assumptions[0].status == .ViolatedRuntime
+    let changed = ci.chain.derive.reduce_wire(line, r#"{"tag":"Invalidated","evidence":{"kind":"static","oid":"c2","assumption":"a","proof":null,"keys":[]}}"#)?
+    assert ci.chain.canonical_digest(changed)? == "0c23d627dd36dad2f1a58425f9e6c38bd9479aff7e4a421d780ed1318093cd23"
+    assert changed.state.assumptions[0].status == .ViolatedStatic && changed.state.incident.is_none()
+}
+
+test "an audit invalidates only the inspected suffix and proof dependencies cascade" {
+    let line = incident_line()?
+    let a = attested(line, 0, .None)?
+    let b = attested(line, 1, .Some(a.id.clone()))?
+    let c = attested(line, 2, .Some(b.id.clone()))?
+    let first = promote(line, a)?
+    let second = promote(first.state, b)?
+    let third = promote(second.state, c)?
+    let audit = ci.chain.derive.reduce_wire(third.state,
+        r#"{"tag":"Diverged","base":"c0","proposed":"c2","predicate":"p","trigger":"audit"}"#)?
+    assert ci.chain.canonical_digest(audit)? == "7ab98064d5d6dc5bb9dec36e93c81d6fa2986116a1b7b3bb59e5995f35c02b2b"
+    let evidence = ci.chain.core.Evidence {
+        kind: .Proof, oid: "c1", assumption: ci.chain.graph.Nullable { value: .None },
+        proof: ci.chain.graph.Nullable { value: .Some(b.id.clone()) }, keys: [],
+    }
+    let invalidated = ci.chain.derive.reduce(third.state, .Invalidated { evidence: move evidence })?
+    assert ci.chain.canonical_digest(invalidated)? == "8e2f57a0a3d9dfcd0ac777587c584c900af92f08328cc84f2a84cbf3f44c8283"
+    assert invalidated.state.safe_head == first.state.safe_head
+}
+
+test "late training consumes its pending vector once, and a full generation can replace it" {
+    let line = incident_line()?
+    let trained = ci.chain.classifier.TrainedGeneration {
+        generation: line.classifier.generation.clone(), weights: line.classifier.base.weights.clone(),
+        missing_weights: line.classifier.base.missing_weights.clone(), bias: line.classifier.base.bias,
+        baseline: Vec.filled(10, 0.0), trained_at_order: 2, positives: 4, negatives: 6,
+    }
+    trained.generation.version = 2
+    let installed = ci.chain.derive.reduce(line, .Generation { trained: trained.clone() })?
+    assert ci.chain.canonical_digest(installed)? == "994a466ec1cb061134df04bf8636f8177f71c5ec56379d6a6ae71d17856a5081"
+    trained.baseline.clear()
+    assert ci.chain.derive.reduce(line, .Generation { trained: move trained })?.facts == ["generation_rejected"]
+    let verified = r#"{"tag":"Verified","record":{"decisionId":"d","oid":"c2","outcomes":[{"unit":"u","status":"passed_fresh","tries":["pass"]}]}}"#
+    line.classifier.pending.push(ci.chain.classifier.Pending {
+        decision_id: "d", oid: "c2", unit: "u", values: Vec.filled(line.classifier.base.weights.len(), .Some(0.0)),
+    })
+    let learned = ci.chain.derive.reduce_wire(line, verified)?
+    assert ci.chain.canonical_digest(learned)? == "81f13d21ca862c50bafb3c25cf0cc891d4622f29074b057c5d221a1c6b79ad23"
+    let duplicate = ci.chain.derive.reduce_wire(learned.state, verified)?
+    assert ci.chain.canonical_digest(duplicate)? == "492afc861acb1ffe82e09f2324ea37130ae0ce269de8898ea5fa1028a830bdfa"
+    assert duplicate.facts == ["unlabeled"] && duplicate.state.classifier.negatives == 1
+}
+
+test "ambiguous events and malformed required fields leave the line unchanged" {
+    let line = incident_line()?
+    for invalid in [
+        r#"{"tag":"verified","record":{"decisionId":"d","oid":"c2","outcomes":[]}}"#,
+        r#"{"tag":"Verified","record":{"decisionId":"d","oid":"c2","outcomes":[],"other":true}}"#,
+        r#"{"tag":"Observed","reply":{"key":"k","subject":"s","value":"d","issuer":"i","payload":{"x":1,"\u0078":1}}}"#,
+        r#"{"tag":"Lease","op":"lost","lock":{"id":"x","owner":"h","fence":2,"expected":"c","epoch":0,"generation":3,"lease":"l","incident":"i"}}"#,
+        r#"{"tag":"Replaced","fence":1,"intent":"i","receipt":"r","survivors":[{"oid":"o","tree":"t","parents":[],"order":1}],"dropped":[]}"#,
+        r#"{"tag":"Diverged","base":"c0","proposed":"c2","predicate":"","trigger":"guard"}"#,
+        r#"{"tag":"Invalidated","evidence":{"kind":"proof","oid":"c","keys":[]}}"#,
+    ] {
+        let step = ci.chain.derive.reduce_wire(line, invalid)?
+        assert step.facts == ["invalid_event"] && step.requests.is_empty()
+        assert step.state.cursor == line.cursor && step.state.incident.is_none()
+    }
+}
