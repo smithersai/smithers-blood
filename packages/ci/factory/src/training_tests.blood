@@ -9,6 +9,8 @@ priv fn ready(count: u64, spread: bool = false) -> EligibilityInput {
     EligibilityInput {
         preferences: Preferences {}, stage: .Unsafe, frontier, psi: 0.1, model_valid: true,
         model_stale: false, active_incident: false, kill_switch: false, stratum_certified: true,
+        calibration: [CalibrationSample { risk_ppm: 700000.0, failed: true },
+            CalibrationSample { risk_ppm: 20000.0, failed: false }],
     }
 }
 
@@ -113,4 +115,90 @@ test "factory split keeps runs and completion timestamps disjoint with JS text o
     assert tied.train.len() == 3 && tied.train[0].id == "x" && tied.train[1].id == "😀" && tied.train[2].id == "Ａ"
     assert tied.calibrate.is_empty() && tied.validate.is_empty() && tied.test_runs.is_empty()
     assert chronological_split([]).train.is_empty()
+}
+
+test "repeated rows cannot manufacture distinct support" {
+    let input = ready(268)
+    for i in 0..268 { input.frontier[i].change = "single" }
+    let point = fit_operating_point(input.frontier, 9900, .Unsafe)
+    assert point.full && point.total == 1 && point.caught == 1
+    let verdict = eligibility(input)
+    assert !verdict.omit && verdict.support == 1 && verdict.message.ends_with("(support: 1/268)")
+}
+
+test "a supported frontier cannot enable omissions without calibration" {
+    let input = ready(268)
+    input.calibration.clear()
+    let verdict = eligibility(input)
+    assert !verdict.omit && verdict.reason == .CalibrationLearning
+    assert verdict.message == "Prioritizing all checks · no skill over the base rate (Brier skill: none)"
+}
+
+test "consolidation keeps insertion order and the first copy with the lowest peak" {
+    let a = FailingChange { change: "a", failed_unit_risk_ppm: [100, 3000] }
+    let zero = FailingChange { change: "b", failed_unit_risk_ppm: [0] }
+    let empty = FailingChange { change: "b", failed_unit_risk_ppm: [] }
+    let rows: Vec<FailingChange> = [
+        FailingChange { change: "a", failed_unit_risk_ppm: [9000] }, zero.clone(), a.clone(),
+        FailingChange { change: "a", failed_unit_risk_ppm: [3000, 0] }, empty.clone(), zero,
+    ]
+    assert distinct_changes(rows) == [a, empty] && distinct_changes([]).is_empty()
+    let input = ready(267)
+    let duplicate = input.frontier[0].clone()
+    input.frontier.push(move duplicate)
+    let verdict = eligibility(input)
+    assert verdict.support == 267 && !verdict.omit
+    input.stage = .Release
+    assert eligibility(input).support == 267
+    let eligible = ready(268)
+    eligible.frontier.push(FailingChange { change: "change-267", failed_unit_risk_ppm: [3000] })
+    assert eligibility(eligible).threshold_ppm == 3000
+    eligible.frontier.push(FailingChange { change: "change-267", failed_unit_risk_ppm: [] })
+    assert !eligibility(eligible).omit
+}
+
+test "generated frontiers match the exact rows retained by TypeScript distinctChanges" {
+    // See test/policy_reference.ts. Includes risks of zero, empty risk
+    // lists, equal peaks, distinct Unicode spellings and arbitrary map keys.
+    let identifiers = ["A", "a", "雪🩸", "e\u{301}", "é", "🛠️", "__proto__", "constructor"]
+    let rows = std.json.Writer.new()
+    rows.begin_array()
+    for seed in 0..64 {
+        let frontier: Vec<FailingChange> = []
+        for i in 0..seed {
+            let change = identifiers[(i * 5 + seed) % identifiers.len()]
+            let peak = (i * 97 + seed * 3) % 5
+            let risks: Vec<u64> = if (seed + i) % 17 == 0 { [] } else { [peak, i % (peak + 1)] }
+            frontier.push(FailingChange { change: change.clone(), failed_unit_risk_ppm: move risks })
+        }
+        rows.value(distinct_changes(frontier))
+    }
+    rows.end_array()
+    assert ci.chain.digest(rows.finish()) == "11827011a76ccf443be05cc9485bfd3d5e8c9e2f8aae3eeb801dc27655a83bd0"
+}
+
+test "duplicate observations cannot increase support or make omissions easier" (seed: u64, mut tape: std.Tape) {
+    let input = ready(25 + tape.pick(100), true)
+    let before = fit_operating_point(input.frontier, 9000, .Unsafe)
+    for _ in 0..tape.pick(32) + 1 {
+        let i = tape.pick(before.total)
+        let risks: Vec<u64> = []
+        for _ in 0..tape.pick(5) { risks.push(tape.pick(1000001)) }
+        input.frontier.push(FailingChange { change: "change-$i", failed_unit_risk_ppm: move risks })
+    }
+    let after = fit_operating_point(input.frontier, 9000, .Unsafe)
+    let distinct = distinct_changes(input.frontier)
+    assert after.total == before.total && after.threshold_ppm <= before.threshold_ppm
+    assert distinct_changes(distinct) == distinct && fit_operating_point(distinct, 9000, .Unsafe) == after
+}
+
+test "an invalid duplicate cannot hide behind a lower peak in any fitting path" {
+    let input = ready(268)
+    input.frontier.push(FailingChange { change: "change-1", failed_unit_risk_ppm: [1000001] })
+    for i in 0..2 {
+        assert (try calibrate(CalibrationRequest { input: input.clone(), scores: [] })) is .Err(.InvalidEvidence)
+        assert fit_operating_point(input.frontier, 9900, .Unsafe).full
+        assert !eligibility(input).omit && distinct_changes(input.frontier).is_empty()
+        if i == 0 { input.frontier.reverse() }
+    }
 }

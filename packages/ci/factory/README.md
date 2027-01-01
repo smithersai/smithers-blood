@@ -24,9 +24,21 @@ JSON
 
 Both checks run, in order `core`, `cli`. Look for `calibration_learning` and `supportRequired: 268` in the verdict. The default 99% target needs at least 268 distinct failing changes. A history of 268 changes with every failure caught just clears the one-sided 95% Wilson lower bound. A history with misses can require more evidence.
 
-Each item in `frontier` has the shape `{"change":"commit-id","failedUnitRiskPpm":[1200,4800]}`. Supply the upper risk scores that were available **before** the outcomes. Each failing change contributes one observation, even when many units failed. An empty list of risks contributes a miss at every positive threshold. Scores use integer parts per million. Unit and change IDs are unique, case-sensitive strings. The CLI rejects ambiguous keys, invalid UTF-8 and inputs over 8 MiB with exit 2.
+### What counts as support
 
-The fitter picks the largest positive threshold meeting the target. It keeps the first ranked unit and every unit at or above that threshold. Ties preserve input order. A release, 100% target, kill switch, stale or invalid model, open incident, drift outside 0–0.25, uncertified change type or insufficient evidence runs everything. The host must supply those facts from trusted records. A selected run alone cannot satisfy [verification](../chain/README.md).
+Each item in `frontier` looks like `{"change":"commit-id","failedUnitRiskPpm":[1200,4800]}`. Supply the upper risks that were available **before** the outcomes. A failing change counts once, regardless of how often it appears. For each change, compare each row’s highest failed-unit risk and keep the row with the lowest peak. An empty row wins even over a row containing zero and contributes a miss at every positive threshold. Equal peaks keep the first row. The CLI validates every row before this reduction. Direct Blood callers receive zero support and a full run when any row is malformed. IDs are case-sensitive. Each scored unit must appear once.
+
+For example, the two rows `[1200,4800]` and `[2400]` for one change give one observation at 2400 ppm. Repeating that change 268 times still gives one observation. At 99% confidence the verdict reports `support: 1`, `supportRequired: 268` and runs every check.
+
+### When checks may be omitted
+
+Use a separate, earlier calibration split to measure prediction quality. Supply `input.calibration` as an array of predicted failure risks and fresh, attributable outcomes. For example, two samples might be `[{"riskPpm":700000,"failed":true},{"riskPpm":20000,"failed":false}]`. Unit risks and calibration risks use integer parts per million.
+
+The verdict’s `brierSkill` is one minus the model’s mean squared error divided by that of a predictor using the observed failure rate on those same samples. Missing samples, invalid risks or outcomes that never vary give `null`. The model must beat the base rate strictly, even with sufficient Wilson support. The comparison uses exact integers. A small positive improvement may round to zero in the displayed score, so use `omit` for the decision. Without calibration, the default is full work.
+
+The fitter picks the largest positive threshold meeting the target. When omissions are eligible, the early set includes the first ranked unit and every unit at or above that threshold. Rank ties preserve input order. A release, 100% target, kill switch, stale or invalid model, open incident, drift outside 0–0.25, uncertified change type or insufficient evidence runs everything. The host supplies those facts from trusted records. A selected run alone cannot satisfy [verification](../chain/README.md).
+
+The CLI rejects invalid change identities, out-of-range frontier risks, duplicate score IDs, ambiguous JSON keys, invalid UTF-8 and inputs over 8 MiB with exit 2.
 
 ## Compose a line in Blood
 
@@ -34,7 +46,7 @@ The fitter picks the largest positive threshold meeting the target. It keeps the
 - [Preferences](src/preferences.blood) defines Blood defaults and validates revisioned updates. `FactoryLine.configure` updates settings and cadence together. Public settings expose only whether a private hint exists.
 - [Training](src/training.blood) splits completed runs chronologically without splitting timestamps. [Eligibility](src/eligibility.blood) explains the first veto and [calibration](src/calibration.blood) validates replay inputs.
 - [Scheduling](src/schedule.blood) plans review and batching. [Budgets](src/budget.blood) track reservations by UTC day. Hosts own actual review, execution, cost measurement and atomic persistence.
-- [Audit clock](src/audit_clock.blood) binds a cold audit to a proof, deadline and cadence generation. [Settlement](src/settlement.blood) decides when to hold and how to reconcile a lost acknowledgement. A host owns verifier identity, remote reads and conditional ref writes.
+- [Audit clock](src/audit_clock.blood) binds a cold audit to a proof, deadline and cadence generation. A failed audit can anchor repair only at an independent, untainted entry strictly before the first occurrence of the audited subject. If history omits the subject, the anchor is `null` and the line remains blocked. [Settlement](src/settlement.blood) decides when to hold and how to reconcile a lost acknowledgement. A host owns verifier identity, remote reads and conditional ref writes.
 
 ## Verify
 
@@ -44,7 +56,15 @@ blood test --guard --engine native --all-reaching packages/ci/factory/src/
 python3 test/factory_e2e.py dist/smithers-ci
 ```
 
-The installed test uses an independent exhaustive threshold search. If you also have the Smithers factory sources, compare both implementations with `bun --no-install --no-env-file packages/ci/factory/test/compare.ts dist/smithers-ci /path/to/smithers/packages/ci/src`. The comparison imports the reference functions only during this test.
+The installed test uses an exhaustive threshold search and rational mean squared errors. To compare the installed CLI directly against an existing Smithers checkout, run the following commands from the workspace root.
+
+```sh
+reference=/path/to/smithers/packages/ci/src
+bun --no-install --no-env-file packages/ci/factory/test/compare.ts dist/smithers-ci "$reference"
+bun --no-install --no-env-file packages/ci/factory/test/policy_reference.ts "$reference"
+```
+
+The first harness compares complete verdicts and selected unit order. The second prints the reference digests used in the [audit](src/audit_clock_tests.blood), [settlement](src/settlement_tests.blood) and [training](src/training_tests.blood) tests. These cover 28 clock transitions, all 8,192 combinations of settlement holds and 64 generated frontiers. Only the test harnesses import TypeScript.
 
 ## Show the state of a line
 
