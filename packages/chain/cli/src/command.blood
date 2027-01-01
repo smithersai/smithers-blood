@@ -1,0 +1,158 @@
+namespace smithers.chain.cli;
+
+priv const usage: str = "Usage: codemode chain --report FILE --journal PATH [--runtime DIR | --replay-only] < queries.json\nSupply 1 to 64 typed queries as JSON. Example: [{\"_tag\":\"Summary\"}]\nUse one private journal per report and query list. Replay requires a complete journal and never starts Code Mode.\n"
+
+@derive(Copy, Eq)
+priv enum Invalid { Usage, Queries, Incomplete, Conflict }
+
+priv struct Options {
+    report: str = "", journal: str = "", runtime: str = "", replay: bool = false,
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Invalid } {
+    let opts = Options {}
+    let i = 2u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "--replay-only" && !opts.replay {
+            opts.replay = true
+            continue
+        }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { fail Invalid.Usage }
+        match key {
+            "--report" if opts.report.is_empty() => opts.report = args[i].clone(),
+            "--journal" if opts.journal.is_empty() => opts.journal = args[i].clone(),
+            "--runtime" if opts.runtime.is_empty() => opts.runtime = args[i].clone(),
+            _ => fail Invalid.Usage,
+        }
+        i += 1
+    }
+    if opts.report.is_empty() || opts.journal.is_empty() || opts.report == opts.journal ||
+        (opts.replay && !opts.runtime.is_empty()) { fail Invalid.Usage }
+    move opts
+}
+
+priv fn parse_queries(text: str) -> Vec<smithers.chain.ci.Query> fails { Invalid } {
+    if text.len() > codemode.max_program_bytes { fail Invalid.Queries }
+    let .Ok(doc) = try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })
+        else { fail Invalid.Queries }
+    if !smithers.canonical.unique_members(doc.root(), 128) { fail Invalid.Queries }
+    let .Ok(queries) = try doc.decode<Vec<smithers.chain.ci.Query>>() else { fail Invalid.Queries }
+    if queries.is_empty() || queries.len() > smithers.chain.default_max_calls_per_link { fail Invalid.Queries }
+    for query in queries {
+        match query {
+            .Explain { file } if file.is_empty() || file.contains("\0") => fail Invalid.Queries,
+            .Test { target } if target.is_empty() || target.contains("\0") => fail Invalid.Queries,
+            _ => { let _ = try { query.request()? } catch { _ => fail Invalid.Queries } },
+        }
+    }
+    move queries
+}
+
+priv fn conflict() -> smithers.chain.Error {
+    smithers.chain.Error { code: .Interrupted, message: "A terminal journal is required" }
+}
+
+// Replay has neither a writable store nor a runtime directory. A call
+// requiring dispatch or a missing terminal append cannot complete here.
+priv layer Frozen(move records: Vec<str>): smithers.chain.EventStore {
+    fn read() -> Vec<str> { records.clone() }
+    fn append(_record: str, _expected_position: u64) fails { smithers.chain.Error } { fail conflict() }
+}
+
+priv layer Offline: codemode.Runtime {
+    fn execute(_request: codemode.Request) -> str fails { codemode.Error } { fail codemode.Error.ProviderUnavailable }
+}
+
+priv fn execute(report: str, queries: Vec<smithers.chain.ci.Query>) -> smithers.chain.RunResult
+    needs { codemode.Runtime, smithers.chain.EventStore } fails { Invalid, smithers.chain.Error } {
+    let .Some(reader) = smithers.capability.claim_pattern(smithers.chain.ci.capability(report)) else { fail Invalid.Queries }
+    let .Some(author) = smithers.capability.claim_pattern(smithers.chain.author_capability) else { fail Invalid.Queries }
+    let rules: Vec<smithers.chain.Rule> = [
+        smithers.chain.Rule { pattern: move reader, effect: .Allow },
+        smithers.chain.Rule { pattern: move author, effect: .Allow },
+    ]
+    provide { smithers.chain.Journal.Stored, smithers.chain.Authorize.Rules(move rules) } {
+        smithers.chain.ci.run(report, queries, smithers.chain.Options { goal: "inspect saved report" })?
+    }
+}
+
+priv fn session(options: Options, report: str, queries: Vec<smithers.chain.ci.Query>) -> smithers.chain.RunResult
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, Invalid, smithers.chain.Error } {
+    if options.replay {
+        let log = smithers.chain.sqlite.read(options.journal)?
+        return provide { Frozen(move log), Offline } { execute(report, queries)? }
+    }
+    let dir = if options.runtime.is_empty() {
+        let root = std.path.parent(std.sys.Process.self_path()?) ?? "."
+        std.path.join(root, "codemode")
+    } else { options.runtime.clone() }
+    let path = options.journal
+    let exists = try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        _ => ?,
+    }
+    if !exists {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+        smithers.chain.sqlite.initialize(path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    }
+    // Only a path this command just created may be initialized. Never
+    // insert tables into an unrelated database or rebuild missing state.
+    provide { smithers.chain.sqlite.Store(path.clone()), codemode.Runtime.Anomaly(move dir) } { execute(report, queries)? }
+}
+
+priv fn check(result: smithers.chain.RunResult, expected: Vec<str>) fails { Invalid } {
+    let .Done { value } = result else { fail Invalid.Incomplete }
+    let .List { items } = value else { fail Invalid.Conflict }
+    if items.len() != expected.len() { fail Invalid.Conflict }
+    for i in 0..items.len() {
+        let .Ok(actual) = try smithers.chain.canonical(items[i]) else { fail Invalid.Conflict }
+        if actual != expected[i] { fail Invalid.Conflict }
+    }
+}
+
+priv fn run(options: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { Invalid, std.sys.IoError, std.Malformed, codemode.Error, smithers.chain.Error } {
+    let input = std.sys.Stdio.read_all_bytes(codemode.max_program_bytes + 1)?.into_str()?
+    let queries = parse_queries(input)?
+    let report = std.sys.Fs.read_regular_bounded_nofollow(options.report, codemode.max_report_bytes)?.into_str()?
+    let expected = smithers.chain.ci.projection(codemode.project_plan(report)?, queries)?
+    let result = session(options, report, queries)?
+    check(result, expected)?
+    let output = "${std.json.encode(result)}\n"
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output))?
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, smithers.sqlite.Native, std.mem.Arena } {
+    if args.len() < 2 || args[0] != "codemode" || args[1] != "chain" { std.sys.Stdio.eprintln(usage); return 2 }
+    if args.len() == 3 && (args[2] == "--help" || args[2] == "-h") {
+        return try { std.sys.Stdio.write_out(usage)?; 0 } catch { std.sys.IoError { .. } => 2 }
+    }
+    let .Ok(options) = try parse(args) else { std.sys.Stdio.eprintln(usage); return 2 }
+    let (code, message) = try { run(options)?; return 0 } catch {
+        Invalid.Usage => (2u8, usage),
+        Invalid.Conflict | smithers.chain.Error { code: .ReplayDivergence, .. } =>
+            (3u8, "The journal does not match the report and ordered queries."),
+        Invalid.Incomplete | smithers.chain.Error { code: .Interrupted, .. } =>
+            (4u8, "The journal is incomplete. Resume with the original report and queries."),
+        smithers.chain.Error { code: .HandlerUnavailable, .. } if options.replay =>
+            (4u8, "Replay needs a previously settled answer. No provider was started."),
+        smithers.chain.Error { code: .HandlerUnavailable, .. } =>
+            (2u8, "No verified provider response. Check the installed Anomaly runtime and retry with the same inputs."),
+        smithers.chain.Error { .. } => (3u8, "Cannot read or commit the chain journal."),
+        Invalid.Queries | codemode.Error.InvalidProgram | codemode.Error.InvalidResponse =>
+            (2u8, "Supply up to 64 supported queries for this report within 64 KiB."),
+        codemode.Error.InvalidReport => (2u8, "Expected a valid OpenCode report."),
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            (2u8, "Check the private journal path, UTF-8 input and report size (up to 16 MiB)."),
+        codemode.Error.ProviderTimeout | codemode.Error.ProviderUnavailable | codemode.Error.Usage =>
+            (2u8, "Unable to prepare Code Mode."),
+    }
+    std.sys.Stdio.eprintln(message)
+    code
+}

@@ -63,6 +63,10 @@ The program limit is 64 KiB. The default runtime allows two seconds of guest exe
 
 Success writes the Code Mode JSON result and exits 0. Guest failures write the diagnostic JSON and exit 1. Bad input, a missing dependency, failed transport or invalid response exits 2. Check the installed versions and repeat the locked install in a fresh directory if the provider cannot start. For upgrades, switch the trusted directory only after the smoke test passes. Remove the temporary provider directory when finished. No database migration is involved.
 
+## Resume a list of queries
+
+Both installed commands support [typed chains](../chain/cli/README.md). Supply a saved report, a private journal path and a JSON query list. The normal command resumes with the next unsettled read. Use `--replay-only` to require a complete journal and prevent provider dispatch.
+
 ## Inspect an OpenCode Blood run
 
 Use a saved [OpenCode ai report](../../docs/opencode.md#check-the-pure-ai-package). The tools for Blood operate on individual test names. The Bun tools above operate on files. The host selects the tools from the validated report.

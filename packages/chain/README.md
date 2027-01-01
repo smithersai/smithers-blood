@@ -10,6 +10,7 @@ from that record on the next run.
 | --- | --- | --- |
 | `chain` | `smithers.chain` | None. All six services are explicit. |
 | `chain.sqlite` | `smithers.chain.sqlite` | Filesystem and the existing `database` package's SQLite FFI |
+| [`chain.cli`](cli/README.md) | `smithers.chain.cli` | Installed commands for typed queries and provider-free replay through private SQLite |
 | `chain.codemode` | `smithers.chain.ci` | Environment and process grants for the existing Code Mode transport |
 
 The optional packages are separate workspace members. Adding `Dep { name: "chain" }`
