@@ -98,6 +98,8 @@ bun --no-install --no-env-file test/opencode_report.mjs opencode-report.json
 
 Open `run.html` locally. Choose **Simulate cutoff** and use the slider or **More** and **Fewer** controls. Files at exactly the threshold run. Files with identical scores move together. Edited and mandatory tests stay selected. Open **Changes** to inspect additions and removals. **Reset** restores the original view. Simulation never rewrites the exported run or invokes the test runner.
 
+A [standalone Blood inspection](../examples/opencode/inspection) exports the committed workflow inventory, including the reason for each exclusion. It reads Git objects and omits command bodies.
+
 The **Factory** drawer is independent. It accepts a matching `status`, `revision` and the full `checks` array across every page. Filter by blocked checks to find a hosted workflow using the runner's temporary directory, or search any path, job, unit or check ID. Required workflow checks and Bun test files have different identities. A selected-file pass cannot satisfy the factory.
 
 For a disposable local CLI demonstration, set `BLOODY_CI` to the absolute path of the executable and run `examples/opencode/demo.sh`. It creates a temporary Git repository, inspects the first commit, advances the line, replays events and removes its own fixture. The tour requires exit 3 and an explicit no-execution message from `check --unsafe`. A successful inspection cannot pass a test gate. The packaged tour can also query the saved report with Anomaly Code Mode when Bun is available.
