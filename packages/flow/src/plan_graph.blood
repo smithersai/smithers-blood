@@ -1,0 +1,75 @@
+namespace smithers.flow;
+
+/// The application owns this registry. Keep it stable over each verification
+/// and run. Only handlers explicitly registered here can be reached.
+pub shareable service SchemaHandlers {
+    fn declaration(name: str) -> Option<smithers.plan.Action>;
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError };
+}
+
+priv fn declared_action(contract: smithers.plan.Action) -> smithers.workflow.ActionDeclaration
+    fails { smithers.plan.Error } {
+    smithers.workflow.ActionDeclaration { version: contract.implementation_version.clone(), replayable: true,
+        contract_digest: .Some(contract.contract_digest()?) }
+}
+
+/// Match the imported ActionContract and check the data on both sides
+/// of the handler. Contract mismatch is a preflight error. Invalid handler
+/// output is an engine error and cannot become a declared action failure.
+pub layer SchemaActions: smithers.workflow.Actions needs { SchemaHandlers } {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        let .Some(contract) = SchemaHandlers.declaration(action) else { return .None }
+        if contract.name != action { return .None }
+        try declared_action(contract)
+    }
+
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        let .Some(contract) = SchemaHandlers.declaration(call.action) else { fail smithers.workflow.WorkflowError.UnknownAction }
+        if contract.name != call.action { fail smithers.workflow.WorkflowError.ActionContractMismatch }
+        try { contract.payload.check(call.input)? } catch { _ => fail smithers.workflow.WorkflowError.InvalidDefinition }
+        let result = SchemaHandlers.invoke(call)?
+        try {
+            match result {
+                .Succeeded { value } => contract.success.check(value)?,
+                .Failed { error } => contract.error.check(error)?,
+            }
+        } catch { _ => fail smithers.workflow.WorkflowError.InvalidResult }
+        move result
+    }
+}
+
+priv fn authored_input(call: smithers.plan.Call) -> Input fails { smithers.workflow.WorkflowError } {
+    let input = Input.json(std.json.encode(call.value))?
+    for binding in call.bindings {
+        let source = Planned { from: binding.from.clone(), path: binding.path.clone() }
+        if binding.at.is_empty() {
+            if call.bindings.len() != 1 { fail smithers.workflow.WorkflowError.InvalidDefinition }
+            return Input.from(source)
+        }
+        input.bind(binding.at, source)
+    }
+    move input
+}
+
+/// Lower a checked authoring graph to the existing executable Flow. The
+/// stored-plan path can independently compile the same graph.drafts() wire.
+pub fn from_graph(graph: smithers.plan.Graph) -> Flow fails { smithers.workflow.WorkflowError, smithers.plan.Error } {
+    let body: Vec<Node> = []
+    for call in graph.calls() {
+        let input = authored_input(call)?
+        let node = match call.target {
+            .Succeed => Node.succeed(call.id, input),
+            .Fail => Node.fail_with(call.id, input),
+            .Action { action } => {
+                let member = Action { name: action.name.clone(), declaration: declared_action(action)? }
+                member.call(call.id, input)
+            },
+        }
+        // Ref and Pending edges must have the same order as the compiled
+        // material even when a join waits for more values than it returns.
+        node.steps[0].node.depends_on = call.depends_on.clone()
+        node.priority(call.priority)
+        body.push(move node)
+    }
+    Flow.make(graph.flow(), body)?
+}

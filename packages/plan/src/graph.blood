@@ -1,0 +1,271 @@
+namespace smithers.plan;
+
+@derive(std.Json)
+@std.Json(tag: "_tag")
+priv enum InputRef {
+    Literal { value: std.json.Value },
+    Ref { from: str, path: Vec<str> },
+    Pending { from: str },
+}
+
+@derive(std.Json)
+priv struct Material {
+    pub version: str = "flows/key-material/v2",
+    pub kind: str = "sealed",
+    pub body: std.json.Value,
+    pub inputs: Vec<InputRef>,
+    pub layers: Vec<str> = [],
+    pub capabilities: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Effects {
+    pub reads: Vec<str> = [],
+    pub writes: Vec<str> = [],
+    pub boundary_mode: str = "expected",
+}
+
+@derive(std.Json)
+priv struct Draft {
+    pub id: str,
+    pub material: Material,
+    pub effects: Effects = Effects {},
+    @std.Json(omit_empty: true) pub priority: Option<i64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CompileRequest {
+    pub plan_id: str,
+    pub flow: str,
+    pub nodes: Vec<Draft>,
+}
+
+pub struct Binding { pub at: Vec<str>, pub from: str, pub path: Vec<str> }
+
+pub enum Target { Succeed, Fail, Action { action: Action } }
+
+pub struct Call {
+    pub id: str,
+    pub target: Target,
+    pub priority: i64,
+    pub value: std.json.Value,
+    pub bindings: Vec<Binding>,
+    pub depends_on: Vec<str>,
+}
+
+/// The graph owns both representations. Neither accepts externally
+/// populated nodes, effect claims or unvalidated schema documents.
+pub struct Graph { priv encoded: str, priv name: str, priv calls: Vec<Call> }
+
+pub fn Graph.drafts(graph: Graph) -> str { graph.encoded.clone() }
+pub fn Graph.flow(graph: Graph) -> str { graph.name.clone() }
+pub fn Graph.calls(graph: Graph) -> Vec<Call> { graph.calls.clone() }
+
+priv struct Source { id: str, schema: Schema }
+
+priv fn lookup(sources: Map<str, Source>, symbol: str) -> Source fails { Error } {
+    let .Some(found) = sources.get_cloned_str(symbol) else { fail Error.UnresolvedReference }
+    found.clone()
+}
+
+priv struct Layout {
+    locations: Map<str, Binding> = Map.new(),
+    schemas: Map<str, std.json.Value> = Map.new(),
+    ordered: Vec<Binding> = [],
+    path: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Occurrence {
+    @std.Json(rename: "_tag") pub tag: str = "PlannedInput",
+    pub input: u64,
+    pub path: Vec<str>,
+}
+
+priv fn json_of<T: std.Json>(item: T) -> std.json.Value fails { Error } {
+    try { std.json.Value.parse(std.json.encode(item))? } catch { _ => fail Error.InvalidJson }
+}
+
+// Graph.payloadInputs visits array items in order and object members in
+// UTF-16 order. A separately recorded slot is required for every occurrence.
+priv fn walk(value: std.json.Value, mut layout: Layout) -> std.json.Value fails { Error } {
+    if !layout.locations.is_empty() && layout.locations.get_cloned_str(std.json.encode(layout.path)) is .Some(binding) {
+        if !value.is_null() { fail Error.InvalidBinding }
+        let index = layout.ordered.len()
+        layout.ordered.push(binding.clone())
+        return json_of(Occurrence { input: index, path: binding.path.clone() })?
+    }
+    match value {
+        .List { items } => {
+            let result = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                layout.path.push("$i")
+                std.buf.push(mut result, walk(items[i], mut layout)?)
+                let _ = layout.path.pop() ?? ""
+            }
+            .List { items: move result }
+        },
+        .Object { keys, values } => {
+            if value.get_view("_tag") is .Some(tag) && tag.as_str() == .Some("PlannedInput") {
+                fail Error.InvalidBinding
+            }
+            let indices: Vec<u64> = []
+            for i in 0..keys.len() { indices.push(i) }
+            indices.sort_by { a, b =>
+                std.slice.cmp<u16>(std.utf16.utf8_to_utf16(keys[a]), std.utf16.utf8_to_utf16(keys[b]))
+            }
+            let result = std.json.object()
+            for i in indices {
+                layout.path.push(keys[i].clone())
+                result.push(keys[i], walk(values[i], mut layout)?)
+                let _ = layout.path.pop() ?? ""
+            }
+            result.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn resolve(payload: Payload, sources: Map<str, Source>) -> Layout fails { Error } {
+    let layout = Layout {}
+    for slot in payload.slots {
+        let source = lookup(sources, slot.source.symbol)?
+        let key = std.json.encode(slot.at)
+        layout.locations.insert(key.clone(), Binding { at: slot.at.clone(), from: source.id.clone(), path: slot.source.path.clone() })
+        layout.schemas.insert(key.clone(), projected(source.schema, slot.source.path)?)
+    }
+    move layout
+}
+
+priv fn flow_identity(flow: Flow) -> std.json.Value fails { Error } {
+    let declaration = std.json.object()
+    declaration.push("payload", flow.payload.document())
+    declaration.push("success", flow.success.document())
+    declaration.push("error", flow.error.document())
+    declaration.push("capabilities", .List { items: std.buf.new<std.json.Value>() })
+    declaration.push("body", if flow.captured is .Some(identity) { identity.value.clone() } else { json_of(static_identity())? })
+    declaration.finish()
+}
+
+priv fn description(op: Operation) -> std.json.Value fails { Error } {
+    let body = std.json.object()
+    match op {
+        .Succeed => body.push("_tag", .Str { value: "Succeed" }),
+        .Fail => body.push("_tag", .Str { value: "Fail" }),
+        .ActionCall { action } => {
+            body.push("_tag", .Str { value: "ActionCall" })
+            body.push("action", .Str { value: action.name.clone() })
+            body.push("tier", .Str { value: "sealed" })
+            body.push("declaration", action.declaration()?)
+        },
+        .FlowCall { flow, source: _ } => {
+            body.push("_tag", .Str { value: "FlowCall" })
+            body.push("flow", .Str { value: flow.name.clone() })
+            body.push("mode", .Str { value: "inline" })
+            body.push("declaration", flow_identity(flow)?)
+        },
+        .All { members, sources: _ } => {
+            body.push("_tag", .Str { value: "All" })
+            body.push("members", json_of(members)?)
+        },
+        .AndThen { .. } => {
+            body.push("_tag", .Str { value: "AndThen" })
+            body.push("continuation", json_of(static_identity())?)
+            body.push("static", .Bool { value: true })
+        },
+    }
+    body.finish()
+}
+
+priv fn row_inputs(row: Entry, sources: Map<str, Source>, literal: std.json.Value, slots: Vec<Binding>)
+    -> Vec<InputRef> fails { Error } {
+    let inputs: Vec<InputRef> = []
+    if !(row.operation is .AndThen { .. }) && !(row.operation is .All { .. }) {
+        inputs.push(.Literal { value: literal.clone() })
+        for slot in slots { inputs.push(.Ref { from: slot.from.clone(), path: slot.path.clone() }) }
+    }
+    for pending in row.precedence { inputs.push(.Pending { from: lookup(sources, pending)?.id.clone() }) }
+    match row.operation {
+        .AndThen { first, next } => {
+            inputs.push(.Ref { from: lookup(sources, first)?.id.clone(), path: [] })
+            inputs.push(.Ref { from: lookup(sources, next)?.id.clone(), path: [] })
+        },
+        .FlowCall { flow: _, source } => inputs.push(.Ref { from: lookup(sources, source)?.id.clone(), path: [] }),
+        .All { members: _, sources: children } => {
+            for child in children { inputs.push(.Ref { from: lookup(sources, child)?.id.clone(), path: [] }) }
+        },
+        _ => {},
+    }
+    move inputs
+}
+
+priv fn dependencies(inputs: Vec<InputRef>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for input in inputs {
+        match input {
+            .Ref { from, path: _ } | .Pending { from } => if !ids.contains(from) { ids.push(from.clone()) },
+            .Literal { .. } => {},
+        }
+    }
+    move ids
+}
+
+pub fn build(plan_id: str, flow: str, root: Node) -> Graph fails { Error } {
+    if !identifier(plan_id) || !identifier(flow) { fail Error.InvalidDeclaration }
+    let ids = Set.new<str>()
+    let sources: Map<str, Source> = Map.new()
+    let contracts: Map<str, str> = Map.new()
+    let nodes: Vec<Draft> = []
+    let calls: Vec<Call> = []
+    for row in root.entries {
+        let id = "root${row.suffix}"
+        if !identifier(id) { fail Error.ResourceLimit }
+        if !ids.insert(id.clone()) || sources.get_cloned_str(row.symbol).is_some() { fail Error.DuplicateNode }
+        let layout = resolve(row.payload, sources)?
+        let literal = walk(row.payload.value, mut layout)?
+        if layout.ordered.len() != row.payload.slots.len() { fail Error.InvalidBinding }
+        let expected = match row.operation {
+            .ActionCall { action } => action.payload.clone(),
+            .FlowCall { flow: callee, source: _ } => callee.payload.clone(),
+            _ => row.schema.clone(),
+        }
+        validate(expected.shape, row.payload.value, layout.schemas, mut layout.path)?
+        let inputs = row_inputs(row, sources, literal, layout.ordered)?
+        let deps = dependencies(inputs)
+        let target: Target = match row.operation {
+            .Fail => .Fail,
+            .ActionCall { action } => {
+                let digest = action.contract_digest()?
+                if contracts.get_cloned_str(action.name) is .Some(prior) && prior != digest { fail Error.InvalidDeclaration }
+                contracts.insert(action.name.clone(), move digest)
+                .Action { action: action.clone() }
+            },
+            _ => .Succeed,
+        }
+        let priority = row.priority ?? 0
+        let call = Call { id: id.clone(), target: move target, priority, value: row.payload.value.clone(),
+            bindings: layout.ordered.clone(), depends_on: move deps }
+        if row.operation is .All { members, sources: children } {
+            // All binds each member in declaration order. Only application
+            // payloads are traversed in UTF-16 order.
+            call.bindings = []
+            for index in 0..members.len() {
+                let source = lookup(sources, children[index])?
+                call.bindings.push(Binding { at: [members[index].clone()], from: source.id.clone(), path: [] })
+            }
+        }
+        if row.operation is .FlowCall { flow: _, source } {
+            call.value = .Null
+            call.bindings = [Binding { at: [], from: lookup(sources, source)?.id.clone(), path: [] }]
+        }
+        calls.push(move call)
+        nodes.push(Draft { id: id.clone(), priority: row.priority, material: Material { inputs: move inputs, body: description(row.operation)? } })
+        sources.insert(row.symbol.clone(), Source { id: id.clone(), schema: row.schema.clone() })
+    }
+    let request = CompileRequest { plan_id: plan_id.clone(), flow: flow.clone(), nodes: move nodes }
+    let encoded = std.json.encode(request)
+    if encoded.len() > smithers.canonical.max_input_bytes { fail Error.ResourceLimit }
+    Graph { encoded: move encoded, name: flow.clone(), calls: move calls }
+}

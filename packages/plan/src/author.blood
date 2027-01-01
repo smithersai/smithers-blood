@@ -1,0 +1,252 @@
+namespace smithers.plan;
+
+pub struct Planned { priv symbol: str, priv path: Vec<str> = [] }
+
+pub fn Planned.get(value: Planned, key: str) -> Planned {
+    let copy = value.clone()
+    copy.path.push(key.clone())
+    move copy
+}
+
+priv struct Slot { at: Vec<str>, source: Planned }
+
+pub struct Payload {
+    priv value: std.json.Value,
+    priv slots: Vec<Slot> = [],
+}
+
+pub fn Payload.json(text: str) -> Payload fails { Error } { Payload { value: strict_json(text)? } }
+
+pub fn Payload.literal<T: std.Json>(value: T) -> Payload fails { Error } {
+    Payload.json(std.json.encode(value))?
+}
+
+pub fn Payload.from(source: Planned) -> Payload {
+    Payload { value: .Null, slots: [Slot { at: [], source: source.clone() }] }
+}
+
+/// Bind an existing JSON null. The graph builder checks both ends against
+/// their declarations. Repeated reads of the same source are distinct slots.
+pub fn Payload.bind(mut payload: Payload, at: Vec<str>, source: Planned) fails { Error } {
+    if at.len() > 64 || payload.slots.len() >= 256 { fail Error.ResourceLimit }
+    for slot in payload.slots { if slot.at == at { fail Error.InvalidBinding } }
+    payload.slots.push(Slot { at: at.clone(), source: source.clone() })
+}
+
+pub struct Action {
+    pub name: str,
+    pub payload: Schema,
+    pub success: Schema,
+    pub error: Schema,
+    pub implementation_version: str,
+}
+
+pub struct Flow {
+    pub name: str,
+    pub captured: Option<CapturedBody> = .None,
+    pub payload: Schema,
+    pub success: Schema,
+    pub error: Schema,
+}
+
+priv fn identifier(value: str) -> bool {
+    !value.is_empty() && value.len() <= 3072 && !value.contains("\0") && std.utf16.utf8_to_utf16(value).len() <= 1024
+}
+
+pub fn Action.declaration(action: Action) -> std.json.Value fails { Error } {
+    if !identifier(action.name) || action.name.starts_with("system/") || !identifier(action.implementation_version) {
+        fail Error.InvalidDeclaration
+    }
+    let body = std.json.object()
+    body.push("payload", action.payload.document())
+    body.push("success", action.success.document())
+    body.push("error", action.error.document())
+    body.push("implementationVersion", .Str { value: action.implementation_version.clone() })
+    body.finish()
+}
+
+pub fn Action.contract_digest(action: Action) -> str fails { Error } {
+    let wire = canonical(action.declaration()?)?
+    let digest = std.enc.hex_str(std.crypto.sha256(wire))
+    "key1_$digest"
+}
+
+@derive(std.Json)
+priv struct StaticIdentity {
+    @std.Json(rename: "_tag") pub tag: str = "FunctionIdentity",
+    pub algorithm: str = "static-node/v1",
+    pub digest: str,
+}
+
+priv fn static_identity() -> StaticIdentity {
+    StaticIdentity { digest: std.enc.hex_str(std.crypto.sha256("static-node")) }
+}
+
+priv enum Operation {
+    Succeed,
+    Fail,
+    ActionCall { action: Action },
+    FlowCall { flow: Flow, source: str },
+    All { members: Vec<str>, sources: Vec<str> },
+    AndThen { first: str, next: str },
+}
+
+priv struct Entry {
+    symbol: str,
+    suffix: str = "",
+    operation: Operation,
+    payload: Payload,
+    schema: Schema,
+    precedence: Vec<str> = [],
+    priority: Option<i64> = .None,
+}
+
+pub struct Node { priv entries: Vec<Entry> }
+
+priv fn terminal(node: Node) -> Entry { node.entries[node.entries.len() - 1].clone() }
+
+pub fn Node.planned(node: Node) -> Planned {
+    Planned { symbol: node.entries[node.entries.len() - 1].symbol.clone() }
+}
+
+pub fn Node.priority(mut node: Node, priority: i64) fails { Error } {
+    if priority < -9007199254740991 || priority > 9007199254740991 { fail Error.InvalidDeclaration }
+    for entry in mut node.entries {
+        if entry.suffix.is_empty() || entry.priority.is_none() { entry.priority = .Some(priority) }
+    }
+}
+
+pub fn Node.succeed(id: str, value: Payload, schema: Schema) -> Node fails { Error } {
+    if !identifier(id) { fail Error.InvalidDeclaration }
+    Node { entries: [Entry { symbol: id.clone(), operation: .Succeed, payload: value.clone(), schema: schema.clone() }] }
+}
+
+pub fn Node.fail_with(id: str, value: Payload, schema: Schema) -> Node fails { Error } {
+    if !identifier(id) { fail Error.InvalidDeclaration }
+    Node { entries: [Entry { symbol: id.clone(), operation: .Fail, payload: value.clone(), schema: schema.clone() }] }
+}
+
+pub fn Action.call(action: Action, id: str, payload: Payload) -> Node fails { Error } {
+    let _ = action.declaration()?
+    if !identifier(id) { fail Error.InvalidDeclaration }
+    Node { entries: [Entry { symbol: id.clone(), operation: .ActionCall { action: action.clone() },
+        payload: payload.clone(), schema: action.success.clone() }] }
+}
+
+// Structural addresses match Graph.build. Author symbols only resolve
+// during construction and never become part of a key.
+priv fn splice(mut entries: Vec<Entry>, node: Node, prefix: str, barrier: Option<str> = .None) fails { Error } {
+    if entries.len() + node.entries.len() >= smithers.scheduling.maximum_plan_nodes { fail Error.ResourceLimit }
+    for row in node.entries {
+        let copy = row.clone()
+        copy.suffix = "$prefix${row.suffix}"
+        if copy.suffix.len() > 3072 { fail Error.ResourceLimit }
+        if barrier is .Some(first) { copy.precedence.push(first.clone()) }
+        entries.push(move copy)
+    }
+}
+
+pub fn Node.and_then(first: Node, id: str, next: Node) -> Node fails { Error } {
+    if !identifier(id) { fail Error.InvalidDeclaration }
+    let left = terminal(first)
+    let right = terminal(next)
+    let entries: Vec<Entry> = []
+    splice(mut entries, first, ".andThen")?
+    splice(mut entries, next, ".then", .Some(left.symbol.clone()))?
+    entries.push(Entry { symbol: id.clone(), operation: .AndThen { first: left.symbol.clone(), next: right.symbol.clone() },
+        payload: Payload.from(next.planned()), schema: right.schema.clone() })
+    Node { entries: move entries }
+}
+
+pub struct Member { pub name: str, pub node: Node }
+
+priv fn member_rank(name: str) -> u64 {
+    let last = 4294967295u64
+    let .Ok(index) = try index_of(name) else { return last }
+    std.num.min(index, last)
+}
+
+pub fn Node.all(id: str, members: Vec<Member>) -> Node fails { Error } {
+    if !identifier(id) || members.is_empty() { fail Error.InvalidDeclaration }
+    if members.len() > 256 { fail Error.ResourceLimit }
+    let entries: Vec<Entry> = []
+    let properties = std.json.object()
+    let literal = std.json.object()
+    let names: Vec<str> = []
+    let sources: Vec<str> = []
+    let slots: Vec<Slot> = []
+    let ordered = members.clone()
+    ordered.sort_by { left, right => member_rank(left.name).cmp(member_rank(right.name)) }
+    for member in ordered {
+        if !identifier(member.name) || names.contains(member.name) { fail Error.InvalidDeclaration }
+        let row = terminal(member.node)
+        splice(mut entries, member.node, ".all.${member.name}")?
+        properties.push(member.name, row.schema.shape)
+        literal.push(member.name, .Null)
+        names.push(member.name.clone())
+        sources.push(row.symbol.clone())
+        slots.push(Slot { at: [member.name.clone()], source: member.node.planned() })
+    }
+    let fields = std.json.encode(properties.finish())
+    let required = std.json.encode(names)
+    let shape = Schema.make("{\"type\":\"object\",\"properties\":$fields,\"required\":$required,\"additionalProperties\":false}")?
+    entries.push(Entry { symbol: id.clone(), operation: .All { members: move names, sources: move sources },
+        payload: Payload { value: literal.finish(), slots: move slots }, schema: move shape })
+    Node { entries: move entries }
+}
+
+/// Inline the authored body. Each possible action failure must satisfy the
+/// enclosing error contract, even on a path this particular run may skip.
+pub fn Flow.call(flow: Flow, id: str, payload: Payload, body: Node) -> Node fails { Error } {
+    if !identifier(id) || !identifier(flow.name) { fail Error.InvalidDeclaration }
+    let output = terminal(body)
+    if !(output.operation is .Fail) && canonical(output.schema.shape)? != canonical(flow.success.shape)? {
+        fail Error.IncompatibleSchema
+    }
+    for row in body.entries {
+        let error: Option<Schema> = match row.operation {
+            .ActionCall { action } => .Some(action.error.clone()),
+            .FlowCall { flow: nested, source: _ } => .Some(nested.error.clone()),
+            .Fail => .Some(row.schema.clone()),
+            _ => .None,
+        }
+        if error is .Some(shape) && canonical(shape.shape)? != canonical(flow.error.shape)? {
+            fail Error.IncompatibleSchema
+        }
+    }
+    let entries: Vec<Entry> = []
+    splice(mut entries, body, ".flow")?
+    entries.push(Entry { symbol: id.clone(), operation: .FlowCall { flow: flow.clone(), source: output.symbol.clone() },
+        payload: payload.clone(), schema: flow.success.clone() })
+    Node { entries: move entries }
+}
+
+/// Project an inline argument without inspecting the runtime value. A
+/// reference to the whole argument extends its source path. References
+/// inside a literal move with their corresponding subtree.
+pub fn Payload.get(payload: Payload, key: str) -> Payload fails { Error } {
+    for slot in payload.slots {
+        if slot.at.is_empty() { return Payload.from(slot.source.get(key)) }
+    }
+    let value = if payload.value is .List { items } {
+        let i = index_of(key)?
+        if i >= items.len() { fail Error.InvalidBinding }
+        items[i].clone()
+    } else {
+        let .Some(field) = payload.value.get_view(key) else { fail Error.InvalidBinding }
+        field.to_owned()
+    }
+    let result = Payload { value: move value }
+    for slot in payload.slots {
+        if slot.at[0] == key { result.bind(slot.at.slice(1, slot.at.len()), slot.source)? }
+    }
+    move result
+}
+
+/// The authoring callback runs exactly once and receives only the inert
+/// argument. It has no access to registered handlers or runtime results.
+pub fn Flow.bind_call(flow: Flow, id: str, payload: Payload, body: |Payload| -> Node from {} fails E)
+    -> Node fails { Error, E } {
+    let inner = body(payload)?
+    flow.call(id, payload, inner)?
+}

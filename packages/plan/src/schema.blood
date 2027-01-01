@@ -1,0 +1,183 @@
+namespace smithers.plan;
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidSchema, InvalidJson, InvalidDeclaration, InvalidPayload, InvalidBinding,
+    UnresolvedReference, DuplicateNode, IncompatibleSchema, ResourceLimit,
+}
+
+priv fn strict_json(source: str) -> std.json.Value fails { Error } {
+    if source.len() > smithers.canonical.max_input_bytes { fail Error.ResourceLimit }
+    let doc = try { std.json.Doc.parse_with(source, std.json.ParseOptions { surrogates: .Reject })? } catch {
+        std.json.Bad { .. } => fail Error.InvalidJson,
+    }
+    if !smithers.canonical.unique_members(doc.root(), 64) { fail Error.InvalidJson }
+    try { smithers.canonical.parse(source)? } catch { _ => fail Error.InvalidJson }
+}
+
+priv fn canonical(value: std.json.Value) -> str fails { Error } {
+    try { smithers.canonical.encode(value)? } catch { _ => fail Error.InvalidJson }
+}
+
+priv fn field(node: std.json.Value, name: str) -> std.json.Value fails { Error } {
+    let .Some(item) = node.get_view(name) else { fail Error.InvalidSchema }
+    item.to_owned()
+}
+
+priv fn kind(node: std.json.Value) -> str fails { Error } {
+    let .Some(value) = node.get_view("type") else { fail Error.InvalidSchema }
+    let .Some(name) = value.as_str() else { fail Error.InvalidSchema }
+    name.clone()
+}
+
+// Only accept schemas for which this package can enforce the complete
+// contract. A keyword that would change admission cannot be dropped.
+priv fn check_shape(node: std.json.Value) fails { Error } {
+    let .Object { keys, values: _ } = node else { fail Error.InvalidSchema }
+    match kind(node)? {
+        "string" => {
+            if keys.len() == 1 { return }
+            let .List { items } = field(node, "enum")? else { fail Error.InvalidSchema }
+            if keys.len() != 2 || items.len() == 0 { fail Error.InvalidSchema }
+            let seen = Set.new<str>()
+            for i in 0..items.len() {
+                let .Some(item) = items[i].as_str() else { fail Error.InvalidSchema }
+                if !seen.insert(item.clone()) { fail Error.InvalidSchema }
+            }
+        },
+        "null" | "boolean" | "integer" | "number" => {
+            if keys.len() != 1 { fail Error.InvalidSchema }
+        },
+        "array" => {
+            if keys.len() != 2 { fail Error.InvalidSchema }
+            check_shape(field(node, "items")?)?
+        },
+        "object" => {
+            if keys.len() != 4 || field(node, "additionalProperties")?.as_bool() != .Some(false) {
+                fail Error.InvalidSchema
+            }
+            let properties = field(node, "properties")?
+            let .Object { keys: names, values } = properties else { fail Error.InvalidSchema }
+            let required = field(node, "required")?
+            let .List { items } = required else { fail Error.InvalidSchema }
+            if items.len() != names.len() { fail Error.InvalidSchema }
+            let seen = Set.new<str>()
+            for i in 0..items.len() {
+                let .Some(name) = items[i].as_str() else { fail Error.InvalidSchema }
+                if properties.get_view(name).is_none() || !seen.insert(name.clone()) { fail Error.InvalidSchema }
+            }
+            for i in 0..values.len() { check_shape(values[i])? }
+        },
+        _ => fail Error.InvalidSchema,
+    }
+}
+
+/// A strictly checked, closed subset of Node.schemaIdentity documents.
+pub struct Schema { priv shape: std.json.Value }
+
+pub fn Schema.make(source: str) -> Schema fails { Error } {
+    let shape = strict_json(source)?
+    check_shape(shape)?
+    Schema { shape: move shape }
+}
+
+pub fn Schema.from_document(source: str) -> Schema fails { Error } {
+    let doc = strict_json(source)?
+    let .Object { keys, values: _ } = doc else { fail Error.InvalidSchema }
+    if keys.len() != 3 || field(doc, "dialect")?.as_str() != .Some("draft-2020-12") { fail Error.InvalidSchema }
+    let defs = field(doc, "definitions")?
+    if !(defs is .Object { keys: names, values: _ } && names.len() == 0) { fail Error.InvalidSchema }
+    let shape = field(doc, "schema")?
+    check_shape(shape)?
+    Schema { shape: move shape }
+}
+
+pub fn Schema.document(schema: Schema) -> std.json.Value {
+    let doc = std.json.object()
+    doc.push("dialect", .Str { value: "draft-2020-12" })
+    doc.push("schema", schema.shape)
+    doc.push("definitions", std.json.object().finish())
+    doc.finish()
+}
+
+priv fn index_of(key: str) -> u64 fails { Error } {
+    if key.is_empty() || key.len() > 16 { fail Error.InvalidBinding }
+    let index = try { std.num.parse_u64(key)? } catch { _ => fail Error.InvalidBinding }
+    if "$index" != key || index > smithers.scheduling.max_safe { fail Error.InvalidBinding }
+    index
+}
+
+priv fn projected(schema: Schema, path: Vec<str>) -> std.json.Value fails { Error } {
+    let shape = schema.shape.clone()
+    for key in path {
+        match kind(shape)? {
+            "array" => { let _ = index_of(key)?; shape = field(shape, "items")? },
+            "object" => {
+                let properties = field(shape, "properties")?
+                let .Some(value) = properties.get_view(key) else { fail Error.InvalidBinding }
+                shape = value.to_owned()
+            },
+            _ => fail Error.InvalidBinding,
+        }
+    }
+    move shape
+}
+
+priv fn scalar_valid(name: str, value: std.json.Value) -> bool {
+    match name {
+        "null" => value.is_null(),
+        "boolean" => value.as_bool().is_some(),
+        "integer" => {
+            let .Some(n) = value.as_f64() else { return false }
+            n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n
+        },
+        "number" => value.as_f64() is .Some(n) && std.f64.is_finite(n),
+        _ => false,
+    }
+}
+
+priv fn validate(shape: std.json.Value, input: std.json.Value, holes: Map<str, std.json.Value>,
+    mut path: Vec<str>) fails { Error } {
+    if !holes.is_empty() && holes.get_cloned_str(std.json.encode(path)) is .Some(source) {
+        if !input.is_null() { fail Error.InvalidBinding }
+        if canonical(shape)? != canonical(source)? { fail Error.IncompatibleSchema }
+        return
+    }
+    let name = kind(shape)?
+    match name {
+        "array" => {
+            let .List { items } = input else { fail Error.InvalidPayload }
+            let item = field(shape, "items")?
+            for i in 0..items.len() {
+                path.push("$i")
+                validate(item, items[i], holes, mut path)?
+                let _ = path.pop() ?? ""
+            }
+        },
+        "object" => {
+            let .Object { keys, values } = input else { fail Error.InvalidPayload }
+            let properties = field(shape, "properties")?
+            if properties.len() != keys.len() { fail Error.InvalidPayload }
+            for i in 0..keys.len() {
+                let .Some(child) = properties.get_view(keys[i]) else { fail Error.InvalidPayload }
+                path.push(keys[i].clone())
+                validate(child, values[i], holes, mut path)?
+                let _ = path.pop() ?? ""
+            }
+        },
+        "string" => {
+            let .Some(text) = input.as_str() else { fail Error.InvalidPayload }
+            if shape.get_view("enum") is .Some(.List { items }) {
+                for i in 0..items.len() { if items[i].as_str() == .Some(text.clone()) { return } }
+                fail Error.InvalidPayload
+            }
+        },
+        _ => if !scalar_valid(name, input) { fail Error.InvalidPayload },
+    }
+}
+
+pub fn Schema.check(schema: Schema, source: str) fails { Error } {
+    let value = strict_json(source)?
+    let path: Vec<str> = []
+    validate(schema.shape, value, Map.new(), mut path)?
+}
