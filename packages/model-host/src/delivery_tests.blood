@@ -1,0 +1,170 @@
+namespace smithers.model_host;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Envelope { turn_id: str, generation: u64, expected: Cursor, frames: Vec<Frame> }
+
+@derive(Copy, Eq)
+priv enum Behavior { Good, Duplicate, Retry, Offline, Reject, DenyStart, WrongFrame, WrongCursor, BadHash, StopSecond }
+
+priv layer Callback(path: str, behavior: Behavior): Journal needs { std.sys.Fs } {
+    fn provider_started(grant: Grant) fails { CallbackError } {
+        trace(path, "start")
+        if behavior == .DenyStart { fail CallbackError.Refused }
+    }
+    fn commit(body: str, attempt: u64) -> Receipt fails { CallbackError } {
+        let item = try { std.json.decode<Envelope>(body)? } catch { _ => fail CallbackError.Malformed }
+        if item.frames.len() != 1 { fail CallbackError.Malformed }
+        let grant = Grant { turn_id: item.turn_id.clone(), generation: item.generation, expected: item.expected.clone() }
+        let bytes = try { commit_body(grant, item.frames[0])? } catch { _ => fail CallbackError.Malformed }
+        if bytes != body { fail CallbackError.Malformed }
+        trace(path, "batch${item.expected.batch}/$attempt")
+        if behavior == .Offline || (behavior == .Retry && attempt == 0) { fail CallbackError.Unreachable }
+        if behavior == .Reject || (behavior == .StopSecond && item.expected.batch == 1) { fail CallbackError.Refused }
+        let reply = try { receipt_for(grant, item.frames[0])? } catch { _ => fail CallbackError.Malformed }
+        if behavior == .Duplicate || behavior == .Retry { reply.status = .Duplicate }
+        if behavior == .WrongCursor { reply.cursor.position += 1 }
+        if behavior == .WrongFrame { reply.batch.frames = [.Done { run_id: "r", reason: .Cancelled }] }
+        if behavior == .BadHash { reply.batch.hash = .Some(item.expected.hash.clone()) }
+        move reply
+    }
+}
+
+test "a failed callback preserves the accepted prefix and reopens only the missing suffix" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-publish", |dir| {
+            let path = "$dir/session"
+            let log = "$dir/log"
+            let turn = fixture_turn()
+            let grant = fixture_grant()
+            provide { Trace(log, false), Watch(log, 9), Callback(log, .StopSecond) } {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                let failed = try { let _ = produce(db, turn, grant)?; false } catch { Error.Refused => true, _ => ? }
+                assert failed
+                assert inspect(db, turn, .Some(grant.clone()))?.sealed.is_some()
+            }
+            let first = "start open0 pull0 frame pull1 frame pull2 pull3 close batch0/0 batch1/0 "
+            assert std.sys.Fs.read_text(log)? == first
+            let db = connect(path)?
+            defer smithers.sqlite.close(move db)?
+            provide { Trace(log, false), Watch(log, 9), Callback(log, .Duplicate) } {
+                let resumed = produce(db, turn, grant)?
+                assert resumed.replayed && resumed.cursor is .Some(c) && c.batch == 3 && c.position == 3
+                assert produce(db, turn, grant)?.cursor == resumed.cursor
+                let other = grant.clone()
+                other.generation += 1
+                let stale = try { let _ = produce(db, turn, other)?; false } catch { Error.Conflict => true, _ => ? }
+                assert stale
+                let bypass = try { let _ = run_model_turn(db, turn)?; false } catch { Error.Conflict => true, _ => ? }
+                assert bypass
+                // Recompute the stored checksum after introducing a plausible
+                // but wrong cursor. Length or checksum checks alone cannot help.
+                let row = read_entry(db, turn.execution_id, 1)?
+                assert row.is_some()
+                if row is .Some(saved) {
+                    let ack = restore<Acknowledged>(saved)?
+                    ack.cursor.hash = std.text.repeat("0", 64)
+                    let _ = save(db, turn.execution_id, 1, ack, .Some(saved.stamp.clone()))?
+                }
+                let corrupt = try { let _ = produce(db, turn, grant)?; false } catch { Error.Corrupt => true, _ => ? }
+                assert corrupt
+            }
+            assert std.sys.Fs.read_text(log)? == "${first}batch1/0 batch2/0 "
+        })?
+    }
+}
+
+test "unreachable sends the same batch twice at most and malformed receipts never advance the cursor" {
+    provide { std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-receipts", |dir| {
+            let log = "$dir/log"
+            let frame = Frame.Delta { run_id: "r", kind: .Reasoning, text: "reply" }
+            let grant = fixture_grant()
+            provide { Callback(log, .Retry) } {
+                assert commit(grant, frame)? == receipt_for(grant, frame)?.cursor
+            }
+            provide { Callback(log, .Offline) } {
+                assert (try commit(grant, frame)) is .Err(.Unreachable)
+            }
+            provide { Callback(log, .Reject) } {
+                assert (try commit(grant, frame)) is .Err(.Refused)
+            }
+            let invalid: Vec<Behavior> = [.WrongFrame, .WrongCursor, .BadHash]
+            for mode in invalid {
+                provide { Callback(log, mode) } {
+                    assert (try commit(grant, frame)) is .Err(.ReceiptMismatch)
+                }
+            }
+            assert std.sys.Fs.read_text(log)? == "batch0/0 batch0/1 batch0/0 batch0/1 batch0/0 batch0/0 batch0/0 batch0/0 "
+        })?
+    }
+}
+
+test "a missing provider-start receipt leaves a durable refusal and spends no provider work" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-deny", |dir| {
+            let path = "$dir/session"
+            let log = "$dir/log"
+            let turn = fixture_turn()
+            let modes: Vec<Behavior> = [.DenyStart, .Good]
+            for index in 0..2 {
+                let db = connect(path, index == 0)?
+                defer smithers.sqlite.close(move db)?
+                provide { Trace(log, false), Callback(log, modes[index]) } {
+                    let denied = try { let _ = produce(db, turn, fixture_grant())?; false }
+                        catch { Error.Refused => true, _ => ? }
+                    assert denied
+                }
+            }
+            assert std.sys.Fs.read_text(log)? == "start "
+        })?
+    }
+}
+
+test "identity and position bounds reject invalid cursors before any callback" {
+    let frame = Frame.Done { run_id: "r", reason: .Stop }
+    let good = fixture_grant()
+    good.expected.leg_id = std.text.repeat("🦊", 80)
+    assert receipt_for(good, frame)?.cursor.position == 1
+    for i in 0..9 {
+        let grant = good.clone()
+        if i == 0 { grant.expected.version = 2 }
+        if i == 1 { grant.expected.hash = std.text.repeat("A", 64) }
+        if i == 2 { grant.expected.hash = std.text.repeat("a", 63) }
+        if i == 3 { grant.expected.leg_id.push("a") }
+        if i == 4 { grant.expected.run_id = "another" }
+        if i == 5 { grant.expected.batch = max_safe }
+        if i == 6 { grant.expected.position = max_safe }
+        if i == 7 { grant.turn_id = "" }
+        if i == 8 { grant.generation = max_safe + 1 }
+        assert (try receipt_for(grant, frame)) is .Err(.Invalid)
+    }
+}
+
+test "a lost local checkpoint after journal acceptance replays only the identical first batch" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-lost-ack", |dir| {
+            let path = "$dir/session"
+            let turn = fixture_turn()
+            let log = "$dir/log"
+            let grant = fixture_grant()
+            provide { Trace(log, false), Callback(log, .Good) } {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, "CREATE TEMP TRIGGER deny_ack BEFORE INSERT ON model_host_v1
+                    WHEN NEW.slot=1 BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+                let failed = try { let _ = produce(db, turn, grant)?; false }
+                    catch { smithers.sqlite.Error { .. } => true, _ => ? }
+                assert failed && read_entry(db, turn.execution_id, 1)?.is_none()
+            }
+            provide { Trace(log, false), Callback(log, .Duplicate) } {
+                let db = connect(path)?
+                defer smithers.sqlite.close(move db)?
+                let result = produce(db, turn, grant)?
+                assert result.replayed && result.cursor is .Some(c) && c.batch == 3
+            }
+            assert std.sys.Fs.read_text(log)? == "start open0 pull0 pull1 pull2 pull3 close batch0/0 batch0/0 batch1/0 batch2/0 "
+        })?
+    }
+}

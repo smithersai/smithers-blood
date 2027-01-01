@@ -1,0 +1,109 @@
+namespace smithers.model_host;
+
+test "interleaved argument streams survive arbitrary UTF-8 boundaries and keep end order" (seed: u64, mut tape: std.Tape) {
+    let first = "{\"term\":\"🦊\",\"n\":${tape.pick(10000)}}"
+    let second = "{\"name\":\"雪\",\"ok\":true}"
+    let state = Reducer {}
+    let i = first.floor_char_boundary(tape.pick(first.len() + 1))
+    let j = second.floor_char_boundary(tape.pick(second.len() + 1))
+    let events: Vec<smithers.model.ModelEvent> = [
+        .ToolCallStart { id: "one", name: "read" },
+        .ToolCallDelta { id: "one", arguments: first[..i].clone() },
+        .ToolCallStart { id: "two", name: "list" },
+        .ToolCallDelta { id: "two", arguments: second[..j].clone() },
+        .ToolCallDelta { id: "one", arguments: first[i..].clone() },
+        .ToolCallDelta { id: "two", arguments: second[j..].clone() },
+        .ToolCallEnd { id: "two" }, .ToolCallEnd { id: "one" }, .Settle { stop_reason: .ToolCalls },
+    ]
+    for event in events { assert accept(mut state, "r", true, event)?.is_none() }
+    assert state.pending.is_empty() && state.output
+    assert state.held.len() == 2 && state.held[0].arguments == second && state.held[1].arguments == first
+    assert state.held[0].name == "list" && state.held[1].name == "read"
+    let result = Outcome {}
+    finish(mut result, "r", state, .None)?
+    assert result.frames.is_empty() && result.held is .Some(held) && held.calls == state.held
+}
+
+test "rounding preserves zeros and fractional ties and refuses unsafe usage totals" {
+    assert measured(.None, .Some(0.49999999999999994))? == .Some(0)
+    assert measured(.None, .Some(0.5))? == .Some(1)
+    assert measured(.Some(7), .Some(-42.0))? == .Some(7)
+    assert merge(.None, smithers.model.Usage { output_tokens: .Some(-1.0), total_tokens: .Some(7.0) })?.is_none()
+    assert (try measured(.None, .Some(9007199254740992.0))) is .Err(.InvalidProviderOutput)
+    assert (try add(.Some(max_safe), .Some(1))) is .Err(.InvalidProviderOutput)
+    assert add(.None, .Some(max_safe))? == .Some(max_safe)
+}
+
+test "an unavailable source may fall back only before output, including empty deltas and discarded starts" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-fallback", |dir| {
+            let db = connect("$dir/session", true)?
+            defer smithers.sqlite.close(move db)?
+            let routes = fixture_turn("empty")
+            routes.sources = []
+            provide { Fixture(Example { events: sample_events() }) } {
+                let none = run_model_turn(db, routes)?
+                assert none.outcome.attempts == 0 && none.outcome.failure == .Some(.NoRoute)
+                assert run_model_turn(db, routes)?.replayed
+            }
+            let invisible: Vec<smithers.model.ModelEvent> = [
+                .TextDelta { id: "x", text: "" }, .TextStart { id: "x" }, .ThinkingStart { id: "x" },
+                .ToolCallStart { id: "t", name: "read" }, .ToolResult { id: "t", output: "unused" },
+            ]
+            for i in 0..invisible.len() {
+                let example = Example {
+                    events: [invisible[i].clone(), .Retry { attempt: 2, code: "transport" }], fault: .Some(.Transport),
+                }
+                provide { Fixture(move example) } {
+                    let run = run_model_turn(db, fixture_turn("test-$i"))?
+                    assert run.outcome.attempts == 1 && run.outcome.failure == .Some(.Transport)
+                    assert run.outcome.frames.is_empty()
+                }
+            }
+            let denied: Vec<Fault> = [.InvalidRequest, .ContextOverflow, .NoRoute, .OutOfCredit, .ContentPolicy,
+                .InvalidProviderOutput, .Unknown]
+            for i in 0..denied.len() {
+                provide { Fixture(Example { events: [], fault: .Some(denied[i]) }) } {
+                    let run = run_model_turn(db, fixture_turn("denied-$i"))?
+                    assert run.outcome.attempts == 1 && run.outcome.failure == .Some(denied[i])
+                }
+            }
+        })?
+    }
+}
+
+priv layer RefusePreparation(code: Fault): Provider {
+    fn prepare(source: u64, request: smithers.model.ModelRequest) -> Prepared fails { Fault } {
+        if source == 0 { fail code }
+        fixture_material()
+    }
+    fn open(call: Invocation, request: smithers.model.ModelRequest, prepared: Prepared) fails { Fault } {
+        if call.source != 1 { fail Fault.InvalidRequest }
+    }
+    fn next(call: Invocation, offset: u64) -> Pull {
+        if offset == 0 { return .Event(.Settle { stop_reason: .Stop }) }
+        .End
+    }
+    fn close(call: Invocation) {}
+}
+
+test "preparation failures use the same fallback policy without opening a refused source" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-prepare", |dir| {
+            let db = connect("$dir/session", true)?
+            defer smithers.sqlite.close(move db)?
+            let turn = fixture_turn()
+            provide { RefusePreparation(.ProviderInternal) } {
+                let run = run_model_turn(db, turn)?
+                assert run.outcome.attempts == 2 && run.outcome.frames[0] is .Done { reason: .Stop, .. }
+                assert run_model_turn(db, turn)?.replayed
+            }
+            provide { RefusePreparation(.ContextOverflow) } {
+                let changed = try { let _ = run_model_turn(db, turn)?; false } catch { Error.Conflict => true, _ => ? }
+                assert changed
+                let refused = run_model_turn(db, fixture_turn("denied"))?
+                assert refused.outcome.attempts == 1 && refused.outcome.failure == .Some(.ContextOverflow)
+            }
+        })?
+    }
+}

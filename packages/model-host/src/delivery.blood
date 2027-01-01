@@ -1,0 +1,69 @@
+namespace smithers.model_host;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Acknowledged { seal: str, count: u64, cursor: Cursor }
+
+priv fn publish(db: smithers.sqlite.Connection, execution: str, seal: str, grant: Grant, outcome: Outcome)
+    -> Cursor needs { Journal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let next = grant.clone()
+    let stamp: Option<str> = .None
+    let offset = 0u64
+    if outcome.frames.len() > max_safe - next.expected.batch ||
+        outcome.frames.len() > max_safe - next.expected.position { fail Error.Limit }
+    if read_entry(db, execution, 1)? is .Some(row) {
+        let ack = restore<Acknowledged>(row)?
+        if ack.seal != seal || ack.count == 0 || ack.count > outcome.frames.len() { fail Error.Corrupt }
+        for i in 0..ack.count {
+            let receipt = receipt_for(next, outcome.frames[i])?
+            next.expected = receipt.cursor.clone()
+        }
+        if next.expected != ack.cursor { fail Error.Corrupt }
+        offset = ack.count
+        stamp = .Some(row.stamp.clone())
+    }
+    for index in offset..outcome.frames.len() {
+        next.expected = commit(next, outcome.frames[index])?
+        // A crash in this gap re-sends exactly this batch, so a matching
+        // duplicate is as strong a receipt as a first acceptance.
+        let ack = Acknowledged { seal: seal.clone(), count: index + 1, cursor: next.expected.clone() }
+        stamp = .Some(save(db, execution, 1, ack, stamp)?)
+    }
+    next.expected.clone()
+}
+
+priv fn execute(db: smithers.sqlite.Connection, turn: Turn, grant: Option<Grant>)
+    -> Run needs { Provider, Observer, Journal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    let session = restore_session(db, turn, grant)?
+    let replayed = session.snapshot.sealed.is_some()
+    drive(db, turn, grant, mut session)?
+    let .Some(outcome) = session.snapshot.sealed else { fail Error.Corrupt }
+    let .Some(seal) = session.stamp else { fail Error.Corrupt }
+    let cursor: Option<Cursor> = if grant is .Some(g) {
+        if outcome.cancelled { .Some(g.expected.clone()) }
+        else { .Some(publish(db, turn.execution_id, seal, g, outcome)?) }
+    } else { .None }
+    Run { outcome: outcome.clone(), replayed, cursor: move cursor }
+}
+
+priv layer NoJournal: Journal {
+    fn provider_started(grant: Grant) fails { CallbackError } { fail CallbackError.Refused }
+    fn commit(body: str, attempt: u64) -> Receipt fails { CallbackError } { fail CallbackError.Refused }
+}
+
+/// Local-only turn. A second invocation verifies the prepared keys, returns
+/// the recorded result and does not open any provider.
+pub fn run_model_turn(db: smithers.sqlite.Connection, turn: Turn)
+    -> Run needs { Provider, Observer, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    provide { NoJournal } { execute(db, turn, .None)? }
+}
+
+/// Acknowledge provider start before open, drain and durably seal the turn,
+/// then publish a verified one-frame prefix at a time.
+pub fn produce(db: smithers.sqlite.Connection, turn: Turn, grant: Grant)
+    -> Run needs { Provider, Observer, Journal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    execute(db, turn, .Some(grant.clone()))?
+}

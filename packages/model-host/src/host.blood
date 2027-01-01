@@ -1,0 +1,134 @@
+namespace smithers.model_host;
+
+pub const max_tool_legs: u64 = 8
+pub const max_tool_result_bytes: u64 = 16384
+pub const max_tool_result_lines: u64 = 1000
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BoundedToolResult {
+    pub model_output: str, pub truncated: bool, pub total_bytes: u64, pub total_lines: u64,
+}
+
+/// Keep the head, including a leading BOM. A partial UTF-8 scalar at the
+/// boundary never becomes a replacement character.
+pub fn bound_tool_result(text: str, max_bytes: u64 = max_tool_result_bytes,
+    max_lines: u64 = max_tool_result_lines) -> BoundedToolResult {
+    let lines = 1u64
+    let end = if max_lines == 0 { 0u64 } else { text.len() }
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            if lines == max_lines { end = i }
+            lines += 1
+        }
+    }
+    let truncated = text.len() > max_bytes || lines > max_lines
+    let output = if !truncated { text.clone() } else {
+        let marker = "\n\n[Tool result truncated: ${text.len()} bytes, $lines lines total.]"
+        if max_bytes <= marker.len() { marker[..marker.floor_char_boundary(max_bytes)].clone() }
+        else {
+            let limit = text.floor_char_boundary(std.num.min(end, max_bytes - marker.len()))
+            let prefix = text[..limit].clone()
+            prefix.push(marker)
+            move prefix
+        }
+    }
+    BoundedToolResult { model_output: move output, truncated, total_bytes: text.len(), total_lines: lines }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Need {
+    pub execution_id: str,
+    pub link: u64,
+    pub ordinal: u64,
+    pub call: Call,
+}
+
+pub struct Reply { pub need: Need, pub output: str }
+
+priv struct Leg { root: str, link: u64, ordinal: u64, turn: Turn }
+
+/// Only a recorded held response can create a continuation. To recover it
+/// after restart, replay the same turn and caller-owned replies in order.
+pub struct Pending { priv leg: Leg, priv held: Held }
+
+pub fn Pending.needs_results(pending: Pending) -> Vec<Need> {
+    let result: Vec<Need> = []
+    for i in 0..pending.held.calls.len() {
+        result.push(Need {
+            execution_id: pending.leg.turn.execution_id.clone(), link: pending.leg.link,
+            ordinal: pending.leg.ordinal + i, call: pending.held.calls[i].clone(),
+        })
+    }
+    move result
+}
+
+pub struct HostRun { pub outcome: Outcome, pub replayed: bool, pub pending: Option<Pending> }
+
+priv fn run_leg(db: smithers.sqlite.Connection, leg: Leg) -> HostRun
+    needs { Provider, Observer, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    let run = run_model_turn(db, leg.turn)?
+    let outcome = run.outcome.clone()
+    let pending: Option<Pending> = .None
+    if run.outcome.held is .Some(held) {
+        if leg.link + 1 == max_tool_legs {
+            // No command is requested when no following leg could consume
+            // its result. Report the accumulated usage in one terminal.
+            outcome.held = .None
+            outcome.frames.push(.Done { run_id: leg.turn.run_id.clone(), reason: .ToolLimit, usage: held.usage })
+        } else {
+            pending = .Some(Pending { leg: leg.clone(), held: held.clone() })
+        }
+    }
+    HostRun { outcome: move outcome, replayed: run.replayed, pending: move pending }
+}
+
+/// Offline host loop. A leg requesting tools pauses instead of executing
+/// them. The caller decides which previously reviewed results to supply.
+pub fn run_host_turn(db: smithers.sqlite.Connection, turn: Turn) -> HostRun
+    needs { Provider, Observer, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    let first = turn.clone()
+    first.hold_tools = true
+    run_leg(db, Leg { root: turn.execution_id.clone(), link: 0, ordinal: 0, turn: move first })?
+}
+
+priv fn next_leg(pending: Pending, replies: Vec<Reply>) -> Leg fails { Error } {
+    let needed = pending.needs_results()
+    if replies.len() != needed.len() { fail Error.Invalid }
+    let next = pending.leg.clone()
+    let remaining = smithers.model.max_model_request_bytes
+    for i in 0..needed.len() {
+        if replies[i].need != needed[i] { fail Error.Conflict }
+        let call = needed[i].call
+        let bounded = bound_tool_result(replies[i].output)
+        if bounded.model_output.len() > remaining { fail Error.Limit }
+        remaining -= bounded.model_output.len()
+        // HostTools appends each call immediately followed by its result.
+        next.turn.request.messages.push(.Assistant {
+            stop_reason: .ToolCalls,
+            content: [.ToolCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }],
+        })
+        next.turn.request.messages.push(.Tool {
+            content: [.ToolResult {
+                tool_call_id: call.id.clone(), content: bounded.model_output.clone(), added_tool_names: [],
+            }],
+        })
+    }
+    next.turn.previous_usage = pending.held.usage
+    next.link += 1
+    next.ordinal += needed.len()
+    // Use a stable slot rather than a hash of the supplied replies. A
+    // conflicting retry then hits the same request binding and is refused.
+    let material = std.json.encode((next.root.clone(), next.link))
+    next.turn.execution_id = smithers.crypto.digest_sync("model-host/leg/v1:$material")
+    move next
+}
+
+pub fn resume_host_turn(db: smithers.sqlite.Connection, pending: Pending, replies: Vec<Reply>) -> HostRun
+    needs { Provider, Observer, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    run_leg(db, next_leg(pending, replies)?)?
+}

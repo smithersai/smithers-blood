@@ -1,0 +1,178 @@
+namespace smithers.model_host;
+
+priv fn fixture_turn(execution_id: str = "x") -> Turn {
+    let request = provider_request("fixture", "respond", [
+        .User("request"), .Assistant("previous"),
+        .Call { id: "a", name: "read", arguments: "{}" }, .Call { id: "b", name: "read", arguments: "{}" },
+        .Output { id: "a", output: "done" }, .Output { id: "b", output: "done" },
+    ], [], .Some(32.0))
+    Turn {
+        execution_id: execution_id.clone(), run_id: "r", request: move request,
+        sources: [Source { model_id: "fixture" }, Source { model_id: "other", output_token_limit_supported: false }],
+    }
+}
+
+priv fn fixture_material() -> Prepared {
+    Prepared {
+        route_id: "fixture", protocol_id: "fixture", method: "POST", url: "offline:fixture",
+        body: [123, 125], body_text: "{}",
+    }
+}
+
+priv fn fixture_grant() -> Grant {
+    Grant {
+        turn_id: "turn", generation: 1,
+        expected: Cursor { run_id: "r", leg_id: "leg", batch: 0, position: 0, hash: std.text.repeat("0", 64) },
+    }
+}
+
+priv fn sample_text() -> smithers.model.ModelEvent { .TextDelta { id: "x", text: "hello 🦊\n" } }
+
+priv fn sample_events() -> Vec<smithers.model.ModelEvent> {
+    [sample_text(), .ThinkingDelta { id: "x", text: "hello 🦊\n" }, .TextDelta { id: "x", text: "" }, .Settle { stop_reason: .Stop }]
+}
+
+priv struct Example {
+    events: Vec<smithers.model.ModelEvent>,
+    fault: Option<Fault> = .None,
+    hold: bool = false,
+}
+
+priv layer Fixture(move row: Example): Provider {
+    fn prepare(source: u64, request: smithers.model.ModelRequest) -> Prepared { fixture_material() }
+    fn open(call: Invocation, request: smithers.model.ModelRequest, prepared: Prepared) fails { Fault } {
+        if call.action != "model-host/turn/${call.source}/outcome" { fail Fault.InvalidRequest }
+        if call.source == 0 {
+            if request.model_id != "fixture" || request.params.max_tokens != .Some(32.0) { fail Fault.InvalidRequest }
+        } else if request.model_id != "other" || request.params.max_tokens.is_some() { fail Fault.InvalidRequest }
+    }
+    fn next(call: Invocation, offset: u64) -> Pull {
+        if call.source == 0 {
+            if offset < row.events.len() { return .Event(row.events[offset].clone()) }
+            if row.fault is .Some(fault) { return .Failed(fault) }
+        } else {
+            if offset == 0 { return .Event(sample_text()) }
+            if offset == 1 { return .Event(.Settle { stop_reason: .Stop }) }
+        }
+        .End
+    }
+    fn close(call: Invocation) {}
+}
+
+test "DurableModelCall binds the same grouped request and public prepared bytes as Smithers" {
+    let turn = fixture_turn()
+    let key = action_key(turn.request, fixture_material())?
+    assert key == "e8db04b346a77bd403ed8f62c81bb5c7958a29ad63aa66eba8068606f98ba339"
+    turn.request.cache_key = .Some("other-prefix")
+    assert action_key(turn.request, fixture_material())? != key
+}
+
+test "callback bodies and final cursor match DurableChatProducer and AgentTurnJournal bytes" {
+    let grant = fixture_grant()
+    let turn = fixture_turn()
+    let outcome = provide { Fixture(Example { events: sample_events() }), Observer.Silent } {
+        let step = dispatch(turn, 0)?
+        consume(turn, step, .None)
+    }
+    assert outcome.result.frames.len() == 3
+    let bodies = ""
+    for frame in outcome.result.frames {
+        if !bodies.is_empty() { bodies.push("\n") }
+        bodies.push(commit_body(grant, frame)?)
+        let receipt = receipt_for(grant, frame)?
+        grant.expected = receipt.cursor.clone()
+    }
+    assert smithers.crypto.digest_sync(bodies) == "52160112e3b266ff8ace10646aea2fcadd9381f55a654694735503f95871896e"
+    assert grant.expected.hash == "efcc0c4e3e67371e058621cd72aef64c1ea7448639a8b853d54111bd9da6daec"
+}
+
+priv fn cases() -> Vec<Example> {
+    let usage = smithers.model.ModelEvent.Usage {
+        counters: smithers.model.Usage { input_tokens: .Some(2.5), output_tokens: .Some(4.0), reasoning_tokens: .Some(8.0) },
+    }
+    let retry = smithers.model.ModelEvent.Retry { attempt: 1, code: "transport" }
+    let open = smithers.model.ModelEvent.ToolCallStart { id: "t", name: "read" }
+    let first = smithers.model.ModelEvent.ToolCallDelta { id: "t", arguments: "{\"n\":" }
+    let second = smithers.model.ModelEvent.ToolCallDelta { id: "t", arguments: "2}" }
+    let close = smithers.model.ModelEvent.ToolCallEnd { id: "t" }
+    let stop = smithers.model.ModelEvent.Settle { stop_reason: .Stop }
+    let tools: Vec<smithers.model.ModelEvent> = [
+        usage.clone(), open.clone(), first.clone(), second.clone(), close.clone(), .Settle { stop_reason: .ToolCalls },
+    ]
+    let examples: Vec<Example> = [
+        Example { events: sample_events() },
+        Example { events: [usage.clone(), stop.clone(), .Usage {
+            counters: smithers.model.Usage { input_tokens: .Some(-5.0), output_tokens: .Some(0.0), cached_input_tokens: .Some(0.6) },
+        }] },
+        Example { events: tools.clone() },
+        Example { events: move tools, hold: true },
+        Example { events: [
+            usage.clone(), open.clone(), first.clone(), second.clone(), .ToolCallEnd { id: "t", arguments: .Some("{}") },
+            .Settle { stop_reason: .ToolCalls },
+        ] },
+        Example { events: [
+            usage.clone(), open.clone(), first.clone(), second.clone(), close.clone(), retry.clone(), sample_text(), stop.clone(),
+        ], hold: true },
+        Example { events: [sample_text(), usage.clone(), retry.clone(), sample_text(), stop.clone()] },
+        Example { events: [sample_text()] },
+        Example { events: [stop.clone(), stop.clone()] },
+        Example { events: [first.clone()] },
+        Example { events: [close.clone()] },
+        Example { events: [stop.clone(), retry.clone()] },
+        Example { events: [], fault: .Some(.InvalidProviderOutput) },
+        Example { events: [.TextStart { id: "x" }], fault: .Some(.Transport) },
+        Example { events: [sample_text()], fault: .Some(.Transport) },
+    ]
+    let reasons: Vec<smithers.model.StopReason> = [.Stop, .Length, .ToolCalls, .Aborted, .Error, .ContentFilter, .Unknown]
+    for reason in reasons {
+        examples.push(Example { events: [usage.clone(), .Settle { stop_reason: reason }], hold: true })
+    }
+    let faults: Vec<Fault> = [.Authentication, .QuotaExceeded, .RateLimited, .Transport, .ProviderInternal, .CallTimeout]
+    for fault in faults { examples.push(Example { events: [usage.clone()], fault: .Some(fault) }) }
+    move examples
+}
+
+@derive(std.Json)
+priv struct Observation {
+    attempts: Vec<str>, frames: Vec<Frame>,
+    @std.Json(omit_empty) held: Option<Held>,
+    @std.Json(omit_empty) failure: Option<Fault>,
+}
+
+test "28 actual runModelTurn outcomes match across held tools, retries, refusal, fallback and EOF" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "model-host-reference", |dir| {
+            let db = connect("$dir/turns.db", true)?
+            defer smithers.sqlite.close(move db)?
+            let rows: Vec<Observation> = []
+            for row in cases() {
+                let turn = fixture_turn("x${rows.len()}")
+                if row.hold {
+                    turn.hold_tools = true
+                    turn.previous_usage = .Some(Usage { input_tokens: .Some(4), cached_input_tokens: .Some(2) })
+                }
+                let result = provide { Fixture(row.clone()) } { run_model_turn(db, turn)? }
+                assert !result.replayed && !result.outcome.cancelled
+                let attempts: Vec<str> = ["fixture/32"]
+                if result.outcome.attempts == 2 { attempts.push("other/-") }
+                let again = provide { Fixture(Example { events: [] }) } { run_model_turn(db, turn)? }
+                assert again.replayed && again.outcome == result.outcome
+                rows.push(Observation {
+                    attempts: move attempts, frames: result.outcome.frames.clone(),
+                    held: result.outcome.held.clone(), failure: result.outcome.failure,
+                })
+            }
+            assert rows.len() == 28
+            assert smithers.crypto.digest_sync(canonical(rows)?) == "e36e096d878307e837a61fa38316581a91a40f8a20c26f6a80aabb6964c378d6"
+        })?
+    }
+}
+
+test "model action identity follows JavaScript array-index ordering inside nested tool schemas" {
+    let turn = fixture_turn()
+    let schema = r#"{"10":10,"2":2,"01":{"1":1,"0":0},"__proto__":true,"🦊":42,"4294967295":9,"4294967294":8}"#
+    turn.request.tools = [smithers.model.ToolDefinition {
+        name: "shape", description: "map", parameters: std.json.decode<std.json.Value>(schema)?,
+    }]
+    assert action_key(turn.request, fixture_material())? == "efd72753aaa3b47b1683ce0db3d53f8006e56aeaffb48bf3cd008b02522f88f8"
+}

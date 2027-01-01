@@ -1,0 +1,175 @@
+namespace smithers.model_host;
+
+// The execution identity is stable across process restarts and Flow
+// retries. Each source has a separately bound prepared-request key.
+@derive(std.Json)
+priv struct Binding { version: u64, turn: Turn, grant: Option<Grant> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Snapshot {
+    binding: str,
+    keys: Vec<str> = [],
+    // Only failures on a source which produced no output can reach here.
+    fallbacks: Vec<Fault> = [],
+    carried: Option<Usage> = .None,
+    pending: bool = false,
+    refused: Option<CallbackError> = .None,
+    sealed: Option<Outcome> = .None,
+}
+
+priv struct Session { snapshot: Snapshot, stamp: Option<str> }
+
+pub struct Progress {
+    pub pending: Option<str>,
+    pub fallbacks: Vec<Fault>,
+    pub sealed: Option<Outcome>,
+}
+
+pub struct Run { pub outcome: Outcome, pub replayed: bool, pub cursor: Option<Cursor> }
+
+priv fn binding(turn: Turn, grant: Option<Grant>) -> str fails { Error } {
+    if !identity(turn.run_id) || !identity(turn.execution_id) || turn.sources.len() > 16 ||
+        turn.request.model_id.is_empty() || (!turn.hold_tools && turn.previous_usage.is_some()) { fail Error.Invalid }
+    if turn.previous_usage is .Some(prior) && (try total(.None, .Some(prior))) is .Err(_) { fail Error.Invalid }
+    if grant is .Some(g) { validate(g, turn.run_id)? }
+    for source in turn.sources {
+        if !identity(source.model_id) { fail Error.Invalid }
+    }
+    let text = std.json.encode(turn.request)
+    if (try smithers.model.decode_model_request(std.bytes.of_str(text))) is .Err(_) { fail Error.Invalid }
+    let input = Binding { version: 1, turn: turn.clone(), grant: grant.clone() }
+    smithers.crypto.digest_sync(canonical(input)?)
+}
+
+priv fn callback_error(error: CallbackError) -> Error {
+    match error {
+        .Refused => .Refused,
+        .Malformed => .ReceiptMismatch,
+        .Unreachable => .Unreachable,
+    }
+}
+
+priv fn check_seal(turn: Turn, outcome: Outcome, count: u64) fails { Error } {
+    if outcome.attempts != count || outcome.frames.len() > max_events + 1 ||
+        (outcome.cancelled && outcome.failure.is_some()) { fail Error.Corrupt }
+    let terminal = false
+    for frame in outcome.frames {
+        if terminal || frame_run(frame) != turn.run_id { fail Error.Corrupt }
+        if frame is .Done { .. } { terminal = true }
+        if turn.hold_tools && frame is .ToolCall { .. } { fail Error.Corrupt }
+    }
+    if outcome.cancelled || outcome.failure.is_some() {
+        if terminal || outcome.held.is_some() { fail Error.Corrupt }
+    } else if outcome.held is .Some(held) {
+        if !turn.hold_tools || terminal || held.calls.is_empty() { fail Error.Corrupt }
+    } else if !terminal { fail Error.Corrupt }
+}
+
+priv fn restore_session(db: smithers.sqlite.Connection, turn: Turn, grant: Option<Grant>) -> Session needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let expected = binding(turn, grant)?
+    let .Some(row) = read_entry(db, turn.execution_id, 0)? else {
+        if read_entry(db, turn.execution_id, 1)?.is_some() { fail Error.Corrupt }
+        return Session { snapshot: Snapshot { binding: move expected }, stamp: .None }
+    }
+    let snapshot = restore<Snapshot>(row)?
+    if snapshot.binding != expected { fail Error.Conflict }
+    let count = snapshot.keys.len()
+    if count > turn.sources.len() || (snapshot.keys.any { key => !is_hash(key) }) ||
+        (snapshot.fallbacks.any { fault => !unavailable(fault) }) { fail Error.Corrupt }
+    let prior = snapshot.fallbacks.len()
+    if snapshot.refused is .Some(failure) {
+        if snapshot.pending || prior != 0 || count != 1 || snapshot.sealed.is_some() || grant.is_none() { fail Error.Corrupt }
+        fail callback_error(failure)
+    }
+    if snapshot.sealed is .Some(result) {
+        if snapshot.pending { fail Error.Corrupt }
+        if turn.sources.is_empty() {
+            if count != 0 || prior != 0 || result.failure != .Some(.NoRoute) { fail Error.Corrupt }
+        } else if count != prior + 1 { fail Error.Corrupt }
+        check_seal(turn, result, count)?
+    } else if prior >= turn.sources.len() || count != prior + (if snapshot.pending { 1u64 } else { 0u64 }) {
+        fail Error.Corrupt
+    }
+    Session { snapshot: move snapshot, stamp: .Some(row.stamp.clone()) }
+}
+
+/// Read the durable state without acquiring a provider or touching callbacks.
+pub fn inspect(db: smithers.sqlite.Connection, turn: Turn, grant: Option<Grant> = .None) -> Progress needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let session = restore_session(db, turn, grant)?
+    Progress {
+        pending: if session.snapshot.pending { session.stamp.clone() } else { .None },
+        fallbacks: session.snapshot.fallbacks.clone(),
+        sealed: session.snapshot.sealed.clone(),
+    }
+}
+
+priv fn persist(db: smithers.sqlite.Connection, execution: str, mut session: Session) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stamp = save(db, execution, 0, session.snapshot, session.stamp)?
+    session.stamp = .Some(move stamp)
+}
+
+/// Fence an abandoned or cancelled in-flight call. A late completion
+/// cannot replace the tombstone. A new invocation needs a new execution ID.
+pub fn interrupt(db: smithers.sqlite.Connection, turn: Turn, fence: str,
+    grant: Option<Grant> = .None) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let session = restore_session(db, turn, grant)?
+    if !session.snapshot.pending || session.stamp != .Some(fence.clone()) { fail Error.Conflict }
+    session.snapshot.pending = false
+    session.snapshot.sealed = .Some(Outcome { attempts: session.snapshot.keys.len(), cancelled: true })
+    persist(db, turn.execution_id, mut session)?
+}
+
+priv fn claim(db: smithers.sqlite.Connection, execution: str, mut session: Session, key: str) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if session.snapshot.pending || session.snapshot.sealed.is_some() { fail Error.Conflict }
+    session.snapshot.pending = true
+    session.snapshot.keys.push(key.clone())
+    persist(db, execution, mut session)?
+}
+
+priv fn record(db: smithers.sqlite.Connection, turn: Turn, mut session: Session, attempt: Attempt) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if !session.snapshot.pending || session.snapshot.keys.len() != attempt.result.attempts { fail Error.Conflict }
+    session.snapshot.pending = false
+    if attempt.result.failure is .Some(fault) && unavailable(fault) && !attempt.visible &&
+        attempt.result.attempts < turn.sources.len() {
+        session.snapshot.fallbacks.push(fault)
+        session.snapshot.carried = attempt.usage
+    } else {
+        check_seal(turn, attempt.result, attempt.result.attempts)?
+        session.snapshot.sealed = .Some(attempt.result.clone())
+    }
+    persist(db, turn.execution_id, mut session)?
+}
+
+priv fn drive(db: smithers.sqlite.Connection, turn: Turn, grant: Option<Grant>, mut session: Session)
+    needs { Provider, Observer, Journal, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    if session.snapshot.pending { fail Error.Interrupted }
+    // Verify the public prepared bytes on replay. Do not open a provider,
+    // replay progress effects or repeat the start callback for saved work.
+    for index in 0..session.snapshot.keys.len() {
+        let step = dispatch(turn, index)?
+        if session.snapshot.keys[index] != step.call.key { fail Error.Conflict }
+    }
+    if session.snapshot.sealed.is_some() { return }
+    if turn.sources.is_empty() {
+        session.snapshot.sealed = .Some(Outcome { failure: .Some(.NoRoute) })
+        persist(db, turn.execution_id, mut session)?
+        return
+    }
+    while session.snapshot.sealed.is_none() {
+        let index = session.snapshot.keys.len()
+        let step = dispatch(turn, index)?
+        claim(db, turn.execution_id, mut session, step.call.key)?
+        if index == 0 && grant is .Some(g) {
+            if (try Journal.provider_started(g)) is .Err(issue) {
+                session.snapshot.pending = false
+                session.snapshot.refused = .Some(issue)
+                persist(db, turn.execution_id, mut session)?
+                fail callback_error(issue)
+            }
+        }
+        let attempt = consume(turn, step, session.snapshot.carried)
+        record(db, turn, mut session, attempt)?
+    }
+}

@@ -1,0 +1,121 @@
+namespace smithers.model_host;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Turn {
+    pub execution_id: str,
+    pub run_id: str,
+    pub request: smithers.model.ModelRequest,
+    pub sources: Vec<Source>,
+    pub hold_tools: bool = false,
+    @std.Json(omit_empty) pub previous_usage: Option<Usage> = .None,
+}
+
+@derive(Eq)
+pub struct Invocation {
+    pub execution_id: str,
+    pub source: u64,
+    pub action: str,
+    pub key: str,
+}
+
+pub enum Pull { Event(smithers.model.ModelEvent), End, Failed(Fault), Cancelled }
+
+/// prepare must be deterministic and side effect free. open is called only
+/// by the current owner. Every successful open is paired with one close.
+pub service Provider {
+    fn prepare(source: u64, request: smithers.model.ModelRequest) -> Prepared fails { Fault };
+    fn open(call: Invocation, request: smithers.model.ModelRequest, prepared: Prepared) fails { Fault };
+    fn next(call: Invocation, offset: u64) -> Pull;
+    fn close(call: Invocation);
+}
+
+/// Cooperative cancellation and passive, nonterminal progress only. Keep
+/// these observers nonblocking. Durable publication has its own service.
+pub service Observer {
+    fn cancelled(call: Invocation, offset: u64) -> bool;
+    fn progress(call: Invocation, frame: Frame);
+}
+
+pub layer Observer.Silent: Observer {
+    fn cancelled(call: Invocation, offset: u64) -> bool { false }
+    fn progress(call: Invocation, frame: Frame) {}
+}
+
+priv enum Preparation { Ready(Prepared), Failed(Fault) }
+priv struct Dispatch { call: Invocation, request: smithers.model.ModelRequest, preparation: Preparation }
+
+priv fn dispatch(turn: Turn, index: u64) -> Dispatch needs { Provider } fails { Error } {
+    if index >= turn.sources.len() { fail Error.Invalid }
+    let request = for_source(turn.request, turn.sources[index])
+    let preparation: Preparation = match try Provider.prepare(index, request) {
+        .Ok(prepared) => .Ready(prepared.clone()),
+        .Err(fault) => .Failed(fault),
+    }
+    let key = match preparation {
+        .Ready(prepared) => {
+            if prepared.body.len() > 1024 * 1024 || prepared.body_text.len() > 1024 * 1024 { fail Error.Limit }
+            action_key(request, prepared)?
+        },
+        // There are no public route bytes for a failed preparation. Keep
+        // a separate domain for this deterministic refusal on replay.
+        .Failed(fault) => smithers.crypto.digest_sync("model-host/unprepared/v1:$index:${std.json.encode(fault)}"),
+    }
+    let call = Invocation {
+        execution_id: turn.execution_id.clone(), source: index, action: "model-host/turn/$index/outcome", key: move key,
+    }
+    Dispatch { call: move call, request: move request, preparation: move preparation }
+}
+
+priv const max_events: u64 = 16384
+priv const max_event_bytes: u64 = 4 * 1024 * 1024
+priv const max_frame_bytes: u64 = 6 * 1024 * 1024
+
+priv fn drain(mut result: Outcome, mut state: Reducer, turn: Turn, step: Dispatch)
+    needs { Provider, Observer } fails { Fault } {
+    if Observer.cancelled(step.call, 0) { result.cancelled = true; return }
+    match step.preparation {
+        .Failed(fault) => fail fault,
+        .Ready(prepared) => Provider.open(step.call, step.request, prepared)?,
+    }
+    defer Provider.close(step.call)
+    let budget = max_event_bytes
+    let remaining = max_frame_bytes
+    let offset = 0u64
+    loop {
+        if Observer.cancelled(step.call, offset) { result.cancelled = true; return }
+        let pull = Provider.next(step.call, offset)
+        if Observer.cancelled(step.call, offset) { result.cancelled = true; return }
+        match pull {
+            .Failed(fault) => fail fault,
+            .Cancelled => { result.cancelled = true; return },
+            .End => {
+                finish(mut result, turn.run_id, state, turn.previous_usage)?
+                return
+            },
+            .Event(event) => {
+                let size = std.json.encode(event).len()
+                if offset >= max_events || size > budget { fail Fault.InvalidProviderOutput }
+                budget -= size
+                let frame = accept(mut state, turn.run_id, turn.hold_tools, event)?
+                if frame is .Some(value) {
+                    let cost = std.json.encode(value).len()
+                    if cost > remaining { fail Fault.InvalidProviderOutput }
+                    remaining -= cost
+                    Observer.progress(step.call, value)
+                    result.frames.push(value.clone())
+                }
+                offset += 1
+            },
+        }
+    }
+}
+
+priv struct Attempt { result: Outcome, usage: Option<Usage>, visible: bool }
+
+priv fn consume(turn: Turn, step: Dispatch, usage: Option<Usage>) -> Attempt needs { Provider, Observer } {
+    let result = Outcome { attempts: step.call.source + 1 }
+    let state = Reducer { usage }
+    if (try drain(mut result, mut state, turn, step)) is .Err(fault) { result.failure = .Some(fault) }
+    Attempt { result: move result, usage: state.usage, visible: state.output }
+}

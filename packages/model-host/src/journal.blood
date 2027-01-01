@@ -1,0 +1,141 @@
+namespace smithers.model_host;
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Cursor {
+    pub version: u64 = 1, pub run_id: str, pub leg_id: str,
+    pub batch: u64, pub position: u64, pub hash: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Grant { pub turn_id: str, pub generation: u64, pub expected: Cursor }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Batch {
+    pub version: u64 = 1, pub run_id: str, pub leg_id: str, pub batch: u64,
+    @std.Json(rename: "from") pub start: u64,
+    pub previous_hash: str, pub frames: Vec<Frame>,
+    @std.Json(omit_empty) pub hash: Option<str> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status { Committed, Duplicate }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Receipt { pub status: Status, pub batch: Batch, pub cursor: Cursor }
+
+@derive(Copy, Eq, std.Json)
+pub enum CallbackError { Unreachable, Refused, Malformed }
+
+/// No endpoint URL or authorization material belongs in the grant. A host
+/// must authenticate the grant and impose deadlines outside this package.
+pub service Journal {
+    fn provider_started(grant: Grant) fails { CallbackError };
+    fn commit(body: str, attempt: u64) -> Receipt fails { CallbackError };
+}
+
+priv fn identity(text: str) -> bool {
+    if text.is_empty() || text.len() > 640 || text.contains("\0") { return false }
+    let units = 0u64
+    for point in text.chars() { units += if point > 65535 { 2 } else { 1 } }
+    units <= 160
+}
+
+priv fn is_hash(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for c in text.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn validate(grant: Grant, run_id: str) fails { Error } {
+    let c = grant.expected
+    if c.version != 1 || !identity(c.run_id) || !identity(c.leg_id) || c.run_id != run_id ||
+        !identity(grant.turn_id) || grant.generation > max_safe ||
+        c.batch >= max_safe || c.position >= max_safe || !is_hash(c.hash) { fail Error.Invalid }
+}
+
+priv fn frame_run(frame: Frame) -> str {
+    match frame {
+        .Delta { run_id, .. } => run_id.clone(),
+        .Done { run_id, .. } => run_id.clone(),
+        .ToolCall { run_id, .. } => run_id.clone(),
+    }
+}
+
+// Preserve JSON.stringify insertion order for callbacks, separately from
+// the sorted object keys used by AgentTurnJournal's canonical hash.
+priv fn write_frame(mut out: std.json.Writer, frame: Frame) {
+    out.begin_object()
+    out.field_str("runId", frame_run(frame))
+    match frame {
+        .Delta { kind, text, .. } => {
+            out.field_str("type", "delta")
+            out.field("kind", kind)
+            out.field_str("text", text)
+        },
+        .ToolCall { call_id, name, arguments, .. } => {
+            out.field_str("type", "tool_call")
+            out.field_str("call_id", call_id)
+            out.field_str("name", name)
+            out.field_str("arguments", arguments)
+        },
+        .Done { reason, error, usage, .. } => {
+            out.field_str("type", "done")
+            out.field("reason", reason)
+            if error is .Some(message) { out.field_str("error", message) }
+            if usage is .Some(counts) { out.field("usage", counts) }
+        },
+    }
+    out.end_object()
+}
+
+pub fn commit_body(grant: Grant, frame: Frame) -> str fails { Error } {
+    validate(grant, frame_run(frame))?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("turnId", grant.turn_id)
+    out.field_u64("generation", grant.generation)
+    out.field("expected", grant.expected)
+    out.key("frames")
+    out.begin_array()
+    write_frame(mut out, frame)
+    out.end_array()
+    out.end_object()
+    out.finish()
+}
+
+pub fn receipt_for(grant: Grant, frame: Frame, status: Status = .Committed) -> Receipt fails { Error } {
+    validate(grant, frame_run(frame))?
+    let c = grant.expected
+    let batch = Batch {
+        run_id: c.run_id.clone(), leg_id: c.leg_id.clone(), batch: c.batch + 1,
+        start: c.position + 1, previous_hash: c.hash.clone(), frames: [frame.clone()],
+    }
+    let hash = smithers.crypto.digest_sync("smithers-agent-turn/batch/v1:${canonical(batch)?}")
+    batch.hash = .Some(hash.clone())
+    let cursor = Cursor {
+        run_id: c.run_id.clone(), leg_id: c.leg_id.clone(), batch: batch.batch, position: batch.start, hash: move hash,
+    }
+    Receipt { status, batch: move batch, cursor: move cursor }
+}
+
+pub fn commit(grant: Grant, frame: Frame) -> Cursor needs { Journal } fails { Error } {
+    let expected = receipt_for(grant, frame)?
+    let body = commit_body(grant, frame)?
+    for attempt in 0..2u64 {
+        let reply = try { Journal.commit(body, attempt)? } catch {
+            CallbackError.Unreachable => continue,
+            CallbackError.Refused => fail Error.Refused,
+            CallbackError.Malformed => fail Error.ReceiptMismatch,
+        }
+        if reply.batch != expected.batch || reply.cursor != expected.cursor { fail Error.ReceiptMismatch }
+        return reply.cursor.clone()
+    }
+    fail Error.Unreachable
+}

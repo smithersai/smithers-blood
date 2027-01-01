@@ -1,0 +1,211 @@
+namespace smithers.model_host;
+
+priv fn trace(path: str, event: str) needs { std.sys.Fs } {
+    let prior = std.sys.Fs.read_text(path) ?? ""
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str("$prior$event "))
+}
+
+priv layer Trace(path: str, changed: bool): Provider needs { std.sys.Fs } {
+    fn prepare(source: u64, request: smithers.model.ModelRequest) -> Prepared {
+        let result = fixture_material()
+        if changed { result.body_text = "different" }
+        move result
+    }
+    fn open(call: Invocation, request: smithers.model.ModelRequest, prepared: Prepared) fails { Fault } {
+        trace(path, "open${call.source}")
+    }
+    fn next(call: Invocation, offset: u64) -> Pull {
+        trace(path, "pull$offset")
+        if offset == 0 { return .Event(sample_text()) }
+        if offset == 1 { return .Event(.ThinkingDelta { id: "x", text: "wait" }) }
+        if offset == 2 { return .Event(.Settle { stop_reason: .Stop }) }
+        .End
+    }
+    fn close(call: Invocation) { trace(path, "close") }
+}
+
+priv layer Watch(path: str, stop: u64): Observer needs { std.sys.Fs } {
+    fn cancelled(call: Invocation, offset: u64) -> bool { offset >= stop }
+    fn progress(call: Invocation, frame: Frame) { trace(path, "frame") }
+}
+
+test "cancellation closes the live stream once without a synthetic done or a second provider open" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-cancel", |dir| {
+            let log = "$dir/log"
+            let turn = fixture_turn()
+            let path = "$dir/session"
+            let first = provide { Trace(log, false), Watch(log, 1) } {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                run_model_turn(db, turn)?
+            }
+            assert first.outcome.cancelled && !first.replayed && first.outcome.frames.len() == 1
+            assert first.outcome.frames[0] is .Delta { .. } && first.outcome.failure.is_none()
+            let db = connect(path)?
+            defer smithers.sqlite.close(move db)?
+            provide { Trace(log, false), Observer.Silent } {
+                let again = run_model_turn(db, turn)?
+                assert again.replayed && first.outcome == again.outcome
+            }
+            provide { Trace(log, false), Watch(log, 0) } {
+                let early = run_model_turn(db, fixture_turn("before-open"))?
+                assert early.outcome.cancelled && early.outcome.frames.is_empty()
+            }
+            assert std.sys.Fs.read_text(log)? == "open0 pull0 frame close "
+        })?
+    }
+}
+
+test "a crash after claim fences reissue, stale interrupts and late provider results" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena,
+        Observer.Silent, Fixture(Example { events: sample_events() }) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-fence", |dir| {
+            let path = "$dir/session"
+            let turn = fixture_turn()
+            let step = dispatch(turn, 0)?
+            let owner = {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                let owner = restore_session(db, turn, .None)?
+                let race = restore_session(db, turn, .None)?
+                claim(db, turn.execution_id, mut owner, step.call.key)?
+                let blocked = try { claim(db, turn.execution_id, mut race, step.call.key)?; false }
+                    catch { Error.Conflict => true, _ => ? }
+                assert blocked
+                move owner
+            }
+            let db = connect(path)?
+            defer smithers.sqlite.close(move db)?
+            let interrupted = try { let _ = run_model_turn(db, turn)?; false }
+                catch { Error.Interrupted => true, _ => ? }
+            assert interrupted
+            let fence = inspect(db, turn)?.pending ?? ""
+            assert !fence.is_empty()
+            let stale = try { interrupt(db, turn, "stale")?; false } catch { Error.Conflict => true, _ => ? }
+            assert stale
+            interrupt(db, turn, fence)?
+            let late = consume(turn, step, .None)
+            let fenced = try { record(db, turn, mut owner, late)?; false } catch { Error.Conflict => true, _ => ? }
+            assert fenced
+            let saved = run_model_turn(db, turn)?
+            assert saved.replayed && saved.outcome.cancelled && saved.outcome.frames.is_empty()
+            let repeat = try { interrupt(db, turn, fence)?; false } catch { Error.Conflict => true, _ => ? }
+            assert repeat
+        })?
+    }
+}
+
+test "between attempts restart remembers unavailable sources, carried usage and the next action" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-between", |dir| {
+            let path = "$dir/session"
+            let log = "$dir/log"
+            let turn = fixture_turn()
+            let outage = Example {
+                events: [.Usage { counters: smithers.model.Usage { output_tokens: .Some(12.0) } }],
+                fault: .Some(.RateLimited),
+            }
+            provide { Fixture(move outage) } {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                let session = restore_session(db, turn, .None)?
+                let step = dispatch(turn, 0)?
+                claim(db, turn.execution_id, mut session, step.call.key)?
+                let attempt = consume(turn, step, .None)
+                record(db, turn, mut session, attempt)?
+            }
+            let db = connect(path)?
+            defer smithers.sqlite.close(move db)?
+            let progress = inspect(db, turn)?
+            assert progress.fallbacks == [.RateLimited] && progress.pending.is_none() && progress.sealed.is_none()
+            provide { Trace(log, true) } {
+                let different = try { let _ = run_model_turn(db, turn)?; false } catch { Error.Conflict => true, _ => ? }
+                assert different && !std.sys.Fs.exists(log)?
+            }
+            provide { Trace(log, false) } {
+                let result = run_model_turn(db, turn)?
+                assert !result.replayed && result.outcome.attempts == 2
+                assert result.outcome.frames[2] is .Done { usage: .Some(counts), .. } && counts.output_tokens == .Some(12)
+                assert run_model_turn(db, turn)?.replayed
+                assert std.sys.Fs.read_text(log)? == "open1 pull0 pull1 pull2 pull3 close "
+            }
+        })?
+    }
+}
+
+test "the durable projection excludes prompts and prepared material and rejects substitution" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena,
+        Observer.Silent, Fixture(Example { events: sample_events() }) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-substitution", |dir| {
+            let path = "$dir/session"
+            let db = connect(path, true)?
+            defer smithers.sqlite.close(move db)?
+            let turn = fixture_turn()
+            let _ = run_model_turn(db, turn)?
+            let entry = read_entry(db, turn.execution_id, 0)?
+            assert entry is .Some(row) && !row.payload.contains("respond") && !row.payload.contains("request") &&
+                !row.payload.contains("offline:") && !row.payload.contains("previous")
+            for field in 0..7 {
+                let changed = fixture_turn()
+                if field == 0 { changed.run_id = "different" }
+                if field == 1 { changed.request.cache_key = .Some("prefix") }
+                if field == 2 { changed.request.params.temperature = .Some(0.2) }
+                if field == 3 { changed.request.system = [.Text { text: "replace" }] }
+                if field == 4 { changed.sources[1].output_token_limit_supported = true }
+                if field == 5 { changed.hold_tools = true }
+                if field == 6 { changed.sources[0].model_id = "other" }
+                let conflict = try { let _ = run_model_turn(db, changed)?; false } catch { Error.Conflict => true, _ => ? }
+                assert conflict
+            }
+            smithers.sqlite.execute(db, "UPDATE model_host_v1 SET payload=replace(payload,'hello','changed')")?
+            let corrupt = try { let _ = run_model_turn(db, turn)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert corrupt
+        })?
+    }
+}
+
+test "a failed result transaction leaves the original claim visible and refuses redispatch" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-rollback", |dir| {
+            let path = "$dir/session"
+            let turn = fixture_turn()
+            let log = "$dir/log"
+            provide { Trace(log, false) } {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, "CREATE TEMP TRIGGER deny_result BEFORE UPDATE ON model_host_v1
+                    BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+                let failed = try { let _ = run_model_turn(db, turn)?; false }
+                    catch { smithers.sqlite.Error { .. } => true, _ => ? }
+                assert failed && inspect(db, turn)?.pending.is_some()
+            }
+            provide { Trace(log, false) } {
+                let db = connect(path)?
+                defer smithers.sqlite.close(move db)?
+                let stopped = try { let _ = run_model_turn(db, turn)?; false }
+                    catch { Error.Interrupted => true, _ => ? }
+                assert stopped
+            }
+            assert std.sys.Fs.read_text(log)? == "open0 pull0 pull1 pull2 pull3 close "
+        })?
+    }
+}
+
+test "a reopened host never recreates a lost or substituted turn table" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-schema", |dir| {
+            let path = "$dir/session"
+            let db = connect(path, true)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "DROP TABLE model_host_v1")?
+            let missing = try { let other = connect(path)?; smithers.sqlite.close(move other)?; false }
+                catch { Error.Corrupt => true, _ => ? }
+            assert missing
+            smithers.sqlite.execute(db, "CREATE TABLE model_host_v1(execution TEXT, slot INTEGER, payload TEXT, stamp TEXT) STRICT")?
+            let broken = try { let other = connect(path)?; smithers.sqlite.close(move other)?; false }
+                catch { Error.Corrupt => true, _ => ? }
+            assert broken
+        })?
+    }
+}

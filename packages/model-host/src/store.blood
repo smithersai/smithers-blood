@@ -1,0 +1,116 @@
+namespace smithers.model_host;
+
+// Each key has a sealed turn record and, when published, a smaller callback
+// checkpoint. Never keep a transaction open across any injected effect.
+priv const ddl: str = "CREATE TABLE model_host_v1 (
+    execution TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot IN (0,1)),
+    payload TEXT NOT NULL, stamp TEXT NOT NULL,
+    PRIMARY KEY(execution,slot)) STRICT"
+
+priv const max_snapshot: u64 = 8 * 1024 * 1024
+
+priv fn ensure_schema(db: smithers.sqlite.Connection, create: bool) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let exists = {
+        let stmt = smithers.sqlite.prepare(db, "SELECT sql FROM sqlite_schema WHERE tbl_name='model_host_v1' AND sql IS NOT NULL")?
+        defer smithers.sqlite.finalize(move stmt)?
+        let found = smithers.sqlite.next(stmt)?
+        if found && (smithers.sqlite.text(stmt, 0, 4096)? != .Some(ddl.clone()) || smithers.sqlite.next(stmt)?) {
+            fail Error.Corrupt
+        }
+        found
+    }
+    if !exists {
+        if !create { fail Error.Corrupt }
+        smithers.sqlite.execute(db, ddl)?
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+/// Explicit first use of a caller-owned connection. Reopening with
+/// connect(path) alone never reconstructs a missing table.
+pub fn initialize(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    ensure_schema(db, true)?
+}
+
+/// Supply a path inside a trusted private directory. Creation is exclusive.
+/// The returned connection remains owned by the caller.
+pub fn connect(path: str, create: bool = false) -> smithers.sqlite.Connection
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    if create {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+    }
+    let db = smithers.sqlite.open(path, .Writer)?
+    errdefer { let _ = try smithers.sqlite.close(move db) }
+    ensure_schema(db, create)?
+    if create { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))? }
+    move db
+}
+
+priv struct Entry { payload: str, stamp: str }
+
+priv fn checksum(execution: str, slot: u64, payload: str) -> str {
+    smithers.crypto.digest_sync("model-host/v1:$slot:${execution.len()}:$execution:$payload")
+}
+
+priv fn read_entry(db: smithers.sqlite.Connection, execution: str, slot: u64) -> Option<Entry> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT payload,stamp FROM model_host_v1 WHERE execution=? AND slot=?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(execution.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(slot))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(payload) = smithers.sqlite.text(stmt, 0, max_snapshot)? else { fail Error.Corrupt }
+    let .Some(stamp) = smithers.sqlite.text(stmt, 1, 64)? else { fail Error.Corrupt }
+    if checksum(execution, slot, payload) != stamp || smithers.sqlite.next(stmt)? { fail Error.Corrupt }
+    .Some(Entry { payload: payload.clone(), stamp: stamp.clone() })
+}
+
+priv fn restore<T: std.Json>(entry: Entry) -> T fails { Error } {
+    let data = try { std.json.decode_bytes<T>(std.bytes.of_str(entry.payload))? }
+        catch { std.json.Bad { .. } => fail Error.Corrupt }
+    if std.json.encode(data) != entry.payload { fail Error.Corrupt }
+    move data
+}
+
+priv fn changed(db: smithers.sqlite.Connection) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT changes()")?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.natural(stmt, 0)? != .Some(1) { fail Error.Conflict }
+}
+
+// Both paths are conditional. A stale update cannot re-create a deleted
+// record and a racing first writer cannot replace someone else's claim.
+priv fn save<T: std.Json>(db: smithers.sqlite.Connection, execution: str, slot: u64, data: T,
+    expected: Option<str>) -> str needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let payload = std.json.encode(data)
+    if payload.len() > max_snapshot { fail Error.Limit }
+    let stamp = checksum(execution, slot, payload)
+    let sql = if expected.is_some() {
+        "UPDATE model_host_v1 SET payload=?3,stamp=?4 WHERE execution=?1 AND slot=?2 AND stamp=?5"
+    } else {
+        "INSERT INTO model_host_v1(execution,slot,payload,stamp) VALUES(?,?,?,?) ON CONFLICT DO NOTHING"
+    }
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    {
+        let stmt = smithers.sqlite.prepare(db, sql)?
+        defer smithers.sqlite.finalize(move stmt)?
+        smithers.sqlite.bind_text(stmt, 1, .Some(execution.clone()))?
+        smithers.sqlite.bind_natural(stmt, 2, .Some(slot))?
+        smithers.sqlite.bind_text(stmt, 3, .Some(move payload))?
+        smithers.sqlite.bind_text(stmt, 4, .Some(stamp.clone()))?
+        if expected.is_some() { smithers.sqlite.bind_text(stmt, 5, expected)? }
+        if smithers.sqlite.next(stmt)? { fail Error.Corrupt }
+    }
+    changed(db)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move stamp
+}

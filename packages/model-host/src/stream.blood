@@ -1,0 +1,196 @@
+namespace smithers.model_host;
+
+// The reducer deals only in provider-neutral events. Provider text is never
+// parsed for retry decisions and held calls never execute in this package.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Fault {
+    InvalidRequest, ContextOverflow, NoRoute, Authentication, RateLimited, QuotaExceeded, OutOfCredit,
+    ContentPolicy, ProviderInternal, Transport, CallTimeout, InvalidProviderOutput, Unknown,
+}
+
+pub fn unavailable(fault: Fault) -> bool {
+    match fault {
+        .Authentication | .RateLimited | .QuotaExceeded | .Transport | .CallTimeout | .ProviderInternal => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Usage {
+    @std.Json(omit_empty) pub input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty) pub output_tokens: Option<u64> = .None,
+    @std.Json(omit_empty) pub cached_input_tokens: Option<u64> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Call { pub id: str, pub name: str, pub arguments: str }
+
+@derive(Eq, std.Json)
+pub struct Held {
+    pub calls: Vec<Call>,
+    @std.Json(omit_empty) pub usage: Option<Usage>,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Text, Reasoning }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Reason { Stop, ToolCall, ToolLimit, Cancelled }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Frame {
+    Delta { @std.Json(rename: "runId") run_id: str, kind: Kind, text: str },
+    ToolCall { @std.Json(rename: "runId") run_id: str, call_id: str, name: str, arguments: str },
+    Done {
+        @std.Json(rename: "runId") run_id: str, reason: Reason,
+        @std.Json(omit_empty) error: Option<str> = .None,
+        @std.Json(omit_empty) usage: Option<Usage> = .None,
+    },
+}
+
+priv const max_safe: u64 = 9007199254740991
+
+priv fn measured(previous: Option<u64>, value: Option<f64>) -> Option<u64> fails { Fault } {
+    let .Some(n) = value else { return previous }
+    if !std.f64.is_finite(n) || n < 0.0 { return previous }
+    if n > max_safe.to_f64() { fail Fault.InvalidProviderOutput }
+    let floor = std.f64.floor(n)
+    if n - floor >= 0.5 { .Some(floor.to_u64() + 1) } else { .Some(floor.to_u64()) }
+}
+
+priv fn merge(prior: Option<Usage>, counters: smithers.model.Usage) -> Option<Usage> fails { Fault } {
+    let current = prior ?? Usage {}
+    let result = Usage {
+        input_tokens: measured(current.input_tokens, counters.input_tokens)?,
+        output_tokens: measured(current.output_tokens, counters.output_tokens)?,
+        cached_input_tokens: measured(current.cached_input_tokens, counters.cached_input_tokens)?,
+    }
+    if (result == Usage {}) { .None } else { .Some(result) }
+}
+
+priv fn add(left: Option<u64>, right: Option<u64>) -> Option<u64> fails { Fault } {
+    if left.is_none() && right.is_none() { return .None }
+    let a = left ?? 0
+    let b = right ?? 0
+    if a > max_safe || b > max_safe - a { fail Fault.InvalidProviderOutput }
+    .Some(a + b)
+}
+
+priv fn total(previous: Option<Usage>, leg: Option<Usage>) -> Option<Usage> fails { Fault } {
+    if previous.is_none() && leg.is_none() { return .None }
+    let a = previous ?? Usage {}
+    let b = leg ?? Usage {}
+    .Some(Usage {
+        input_tokens: add(a.input_tokens, b.input_tokens)?,
+        output_tokens: add(a.output_tokens, b.output_tokens)?,
+        cached_input_tokens: add(a.cached_input_tokens, b.cached_input_tokens)?,
+    })
+}
+
+priv fn done(run_id: str, stop: smithers.model.StopReason, usage: Option<Usage>) -> Frame {
+    let reason: Reason = match stop {
+        .ToolCalls => .ToolCall,
+        .Aborted => .Cancelled,
+        _ => .Stop,
+    }
+    let error: Option<str> = match stop {
+        .Length => .Some("model stopped: length"),
+        .ContentFilter => .Some("model stopped: content-filter"),
+        .Error => .Some("model stopped: error"),
+        .Unknown => .Some("model stopped: unknown"),
+        _ => .None,
+    }
+    .Done { run_id: run_id.clone(), reason, error: move error, usage }
+}
+
+priv struct OpenCall { id: str, name: str, arguments: std.bytes.Bytes }
+
+priv struct Reducer {
+    usage: Option<Usage> = .None,
+    settlement: Option<smithers.model.StopReason> = .None,
+    pending: Vec<OpenCall> = [],
+    held: Vec<Call> = [],
+    // Even a start marker makes fallback unsafe. Retry does not retract
+    // output the host already observed on this source.
+    output: bool = false,
+}
+
+priv fn index_of(state: Reducer, id: str) -> Option<u64> {
+    for i in 0..state.pending.len() {
+        if state.pending[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove(mut state: Reducer, at: u64) -> OpenCall fails { Fault } {
+    try { state.pending.remove(at)? } catch { std.NotFound { .. } => fail Fault.InvalidProviderOutput }
+}
+
+priv fn accept(mut state: Reducer, run_id: str, hold: bool, event: smithers.model.ModelEvent)
+    -> Option<Frame> fails { Fault } {
+    if !(event is .Usage { .. }) && !(event is .Retry { .. }) { state.output = true }
+    match event {
+        .TextDelta { text, .. } => {
+            if !text.is_empty() { return .Some(.Delta { run_id: run_id.clone(), kind: .Text, text: text.clone() }) }
+        },
+        .ThinkingDelta { text, .. } => {
+            if !text.is_empty() { return .Some(.Delta { run_id: run_id.clone(), kind: .Reasoning, text: text.clone() }) }
+        },
+        .ToolCallStart { id, name } => {
+            if index_of(state, id) is .Some(index) { let _ = remove(mut state, index)? }
+            if state.pending.len() >= 1024 { fail Fault.InvalidProviderOutput }
+            state.pending.push(OpenCall { id: id.clone(), name: name.clone(), arguments: std.bytes.Bytes.new() })
+        },
+        .ToolCallDelta { id, arguments } => {
+            let .Some(index) = index_of(state, id) else { fail Fault.InvalidProviderOutput }
+            state.pending[index].arguments.push_str(arguments)
+        },
+        .ToolCallEnd { id, arguments } => {
+            let .Some(index) = index_of(state, id) else { fail Fault.InvalidProviderOutput }
+            let call = remove(mut state, index)?
+            let text = arguments.clone() ?? std.text.from_utf8_lossy(call.arguments.view_of())
+            if hold { state.held.push(Call { id: id.clone(), name: call.name.clone(), arguments: move text }) }
+            else {
+                return .Some(.ToolCall {
+                    run_id: run_id.clone(), call_id: id.clone(), name: call.name.clone(), arguments: move text,
+                })
+            }
+        },
+        .Settle { stop_reason, .. } => {
+            if state.settlement.is_some() { fail Fault.InvalidProviderOutput }
+            state.settlement = .Some(stop_reason)
+        },
+        .Usage { counters } => { state.usage = merge(state.usage, counters)? },
+        .Retry { .. } => {
+            state.usage = .None
+            state.settlement = .None
+            state.pending = []
+            state.held = []
+        },
+        _ => (),
+    }
+    .None
+}
+
+@derive(Eq, std.Json)
+pub struct Outcome {
+    pub frames: Vec<Frame> = [],
+    @std.Json(omit_empty) pub held: Option<Held> = .None,
+    @std.Json(omit_empty) pub failure: Option<Fault> = .None,
+    pub cancelled: bool = false,
+    pub attempts: u64 = 0,
+}
+
+// Wait for EOF. Providers may settle before reporting their last usage.
+priv fn finish(mut result: Outcome, run_id: str, state: Reducer, previous: Option<Usage>) fails { Fault } {
+    let .Some(stop) = state.settlement else { fail Fault.InvalidProviderOutput }
+    let usage = total(previous, state.usage)?
+    if stop is .ToolCalls && !state.held.is_empty() {
+        result.held = .Some(Held { calls: state.held.clone(), usage })
+    } else { result.frames.push(done(run_id, stop, usage)) }
+}

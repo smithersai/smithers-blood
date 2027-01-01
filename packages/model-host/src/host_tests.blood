@@ -1,0 +1,116 @@
+namespace smithers.model_host;
+
+test "AgentToolResult matches byte, line, BOM and UTF-8 boundaries in 20 reference examples" {
+    let all: Vec<BoundedToolResult> = []
+    let budgets: Vec<u64> = [0, 1, 35, 60, 16384]
+    for text in ["", "a\nb\n", std.text.repeat("\u{feff}🦊", 3000), std.text.repeat("line\n", 1000)] {
+        for bytes in budgets {
+            let row = bound_tool_result(text, bytes)
+            assert row.model_output.len() <= bytes && row.total_bytes == text.len()
+            all.push(move row)
+        }
+    }
+    assert smithers.crypto.digest_sync(canonical(all)?) == "a28c6628f2abb795d7b75b016b5e526a01f7d67a809a9f6062502e0d9ad1f656"
+}
+
+@derive(std.Json)
+priv struct Transcript { frames: Vec<Frame>, requests: Vec<Vec<smithers.model.RequestMessage>> }
+
+priv fn tool_events() -> Vec<smithers.model.ModelEvent> {
+    [
+        .Usage { counters: smithers.model.Usage { input_tokens: .Some(2.5), output_tokens: .Some(4.0) } },
+        .ToolCallStart { id: "t", name: "read" },
+        .ToolCallDelta { id: "t", arguments: "{\"n\":" },
+        .ToolCallDelta { id: "t", arguments: "2}" },
+        .ToolCallEnd { id: "t" },
+        .Settle { stop_reason: .ToolCalls },
+    ]
+}
+
+priv fn host_trace(db: smithers.sqlite.Connection, limit: u64) -> Transcript
+    needs { Observer, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, Error } {
+    let turn = fixture_turn("host-$limit")
+    let trace = Transcript { frames: [], requests: [turn.request.messages.clone()] }
+    let run = provide { Fixture(Example { events: tool_events() }) } { run_host_turn(db, turn)? }
+    for link in 0..max_tool_legs {
+        for frame in run.outcome.frames { trace.frames.push(frame.clone()) }
+        let .Some(waiting) = run.pending else { return move trace }
+        let needs_results = waiting.needs_results()
+        if needs_results.len() != 1 || needs_results[0].ordinal != link || needs_results[0].link != link {
+            fail Error.Invalid
+        }
+        let supplied: Vec<Reply> = [Reply { need: needs_results[0].clone(), output: "unknown-tool: read" }]
+        let leg = next_leg(waiting, supplied)?
+        trace.requests.push(leg.turn.request.messages.clone())
+        let events: Vec<smithers.model.ModelEvent> = if link + 1 < limit { tool_events() } else {
+            [
+                .Usage { counters: smithers.model.Usage { input_tokens: .Some(2.5), output_tokens: .Some(4.0) } },
+                sample_text(), .Settle { stop_reason: .Stop },
+            ]
+        }
+        run = provide { Fixture(Example { events: move events }) } { resume_host_turn(db, waiting, supplied)? }
+    }
+    fail Error.Invalid
+}
+
+test "actual HostTools transcripts match through the answer and the eighth-leg tool limit" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-tools", |dir| {
+            let db = connect("$dir/session", true)?
+            defer smithers.sqlite.close(move db)?
+            let answer = host_trace(db, 2)?
+            let limit = host_trace(db, 8)?
+            assert answer.requests.len() == 3 && answer.frames.len() == 2
+            assert limit.requests.len() == 8 && limit.frames.len() == 1
+            assert limit.frames[0] is .Done { reason: .ToolLimit, usage: .Some(usage), .. } &&
+                usage.input_tokens == .Some(24) && usage.output_tokens == .Some(32)
+            let rows: Vec<Transcript> = [move answer, move limit]
+            assert smithers.crypto.digest_sync(canonical(rows)?) == "b928c41e3e1acf63aded29f1f95169f909df9d023bb0157ed57931e3e3f25733"
+        })?
+    }
+}
+
+test "a restarted host checks every supplied call, order, ordinal and previously consumed result" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Observer.Silent } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "host-resume", |dir| {
+            let path = "$dir/session"
+            let turn = fixture_turn()
+            let pair: Vec<smithers.model.ModelEvent> = [
+                .ToolCallStart { id: "a", name: "read" }, .ToolCallEnd { id: "a" },
+                .ToolCallStart { id: "b", name: "read" }, .ToolCallEnd { id: "b" },
+                .Settle { stop_reason: .ToolCalls },
+            ]
+            provide { Fixture(Example { events: move pair }) } {
+                let db = connect(path, true)?
+                defer smithers.sqlite.close(move db)?
+                let first = run_host_turn(db, turn)?
+                assert first.pending.is_some() && first.outcome.frames.is_empty()
+            }
+            provide { Fixture(Example { events: sample_events() }) } {
+                let db = connect(path)?
+                defer smithers.sqlite.close(move db)?
+                let resumed = run_host_turn(db, turn)?
+                assert resumed.replayed && resumed.pending.is_some()
+                if resumed.pending is .Some(waiting) {
+                    let calls = waiting.needs_results()
+                    let a = Reply { need: calls[0].clone(), output: "first" }
+                    let b = Reply { need: calls[1].clone(), output: "second" }
+                    assert (try next_leg(waiting, [a.clone()])) is .Err(.Invalid)
+                    assert (try next_leg(waiting, [b.clone(), a.clone()])) is .Err(.Conflict)
+                    let wrong = a.clone()
+                    wrong.need.call.arguments = "changed"
+                    assert (try next_leg(waiting, [move wrong, b.clone()])) is .Err(.Conflict)
+                    let replies: Vec<Reply> = [move a, move b]
+                    let finished = resume_host_turn(db, waiting, replies)?
+                    assert !finished.replayed && finished.pending.is_none() && finished.outcome.frames.len() == 3
+                    assert resume_host_turn(db, waiting, replies)?.replayed
+                    replies[0].output = "substitution"
+                    let stale = try { let _ = resume_host_turn(db, waiting, replies)?; false }
+                        catch { Error.Conflict => true, _ => ? }
+                    assert stale
+                }
+            }
+        })?
+    }
+}
