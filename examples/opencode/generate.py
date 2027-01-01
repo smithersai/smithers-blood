@@ -72,44 +72,101 @@ def parse_log(path):
     return {"version": extract(r"bun test v([0-9.]+)"), "text": text.strip(), "counts": counts}
 
 
-def parse_factory(path):
+# This viewer replays one pinned merge. Counts alone cannot distinguish
+# two page sets with the same size and different setup requirements.
+SNAPSHOTS = {
+    # SHA-256 over all sorted-key check objects in CLI order, then inventory.
+    "3455b300900391f015a4a587caa98006fae9a43abe26782095699f480fa447ac": (
+        "Original inspection", 280, 1, None),
+    "69c3ebf9c7044d8d3dd22a716310a9000186c66ee1d4ecd66ba624c3b775968c": (
+        "Workflow conditions", 177, 144, "e2869ef5dd95b14dae0c2a621f54d4bff866bbb78abcc7370e5467ebcfffd142"),
+    "b4c4f5e20dfcd6bc50b3765b756411540d70a8a2d92b54f8be0f22fe5c6d7162": (
+        "Setup and dependencies", 177, 144, "56a0aeaceedc1721d19d5cfee9a129d3c2cfa3f2cc034103d7ed6753e0df4e3e"),
+}
+
+
+def fingerprint(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON field in inspection evidence")
+    return result
+
+
+def enrich(view, path, expected):
+    data = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    if not expected or fingerprint(data) != expected or data["commit"] != MERGE:
+        raise ValueError("The inventory does not match the recorded Factory inspection")
+    required = {row["id"]: row for row in view["checks"]}
+    excluded = []
+    for item in data["current"]:
+        details = {k: item[k] for k in ("step", "event", "machine", "matrix", "condition", "conditionProof")}
+        if item["condition"] == "no":
+            if item["obligation"] in required or not item["conditionProof"]:
+                raise ValueError("Expected a witnessed exclusion outside required checks")
+            excluded.append(dict(details, id=item["obligation"], source=item["source"], job=item["job"],
+                                 status="excluded", reason="Trigger" if item["step"] == "trigger" else "Condition"))
+            continue
+        row = required.pop(item["obligation"], None)
+        if not row or row["job"] != item["job"] or row["source"] != item["source"] or (
+                item["blocker"] or "Not run yet") != row["reason"]:
+            raise ValueError("The workflow inventory and required checks disagree")
+        row.update(details)
+    if required or len(excluded) != 61:
+        raise ValueError("The workflow inventory is incomplete")
+    view.update(excluded=excluded, inspection=data["inspectionDigest"], platform=data["platform"])
+
+
+def parse_factory(path, inventory=None):
     """Project the local, pre-verification status and every inspect page."""
-    snapshot = json.loads(path.read_text())
+    snapshot = json.loads(path.read_text(), object_pairs_hook=unique_object)
     status, revision, checks = (snapshot[name] for name in ("status", "revision", "checks"))
     decision, page = revision["originalDecision"], revision["checks"]
     if not (status["unsafeHead"] == revision["oid"] == MERGE and status["sync"]["boundary"] == BASE
             and revision["parents"][0] == BASE and decision["stepId"] == revision["stepId"]
-            and decision["epoch"] == revision["epoch"] == status["epoch"]
-            and page["asOf"] == status["seq"] and page["items"] and page["items"] == checks[:len(page["items"])]):
+            and decision["epoch"] == revision["epoch"] == status["epoch"] == 0
+            and page["asOf"] == status["seq"] == 5 and page["next"] == "o100" and page["items"] == checks[:100]):
         raise ValueError("Factory snapshot differs from the OpenCode #77775 revision or sequence")
-    if not (status["phase"] == "blocked" and status["github"]["state"] == "local" and status["safeHead"] is None
-            and decision["kind"] == "abstained" and revision["verification"] == "not_requested"
-            and revision["proof"] is None and len(status["blockers"]) == 1):
-        raise ValueError("Expected the blocked local Factory snapshot before verification")
+    if not (status["github"]["state"] == "local" and status["safeHead"] is None
+            and decision["kind"] == "abstained" and decision["reason"] == "blocked"
+            and revision["verification"] == "not_requested" and revision["proof"] is None):
+        raise ValueError("Expected local inspection before verification")
+    profile = SNAPSHOTS.get(fingerprint(checks))
+    if not profile:
+        raise ValueError("Factory check pages differ from the pinned OpenCode #77775 records")
+    name, total, held, expected_inventory = profile
     counts = revision["counts"]
-    if not (len(checks) == counts["required"] == counts["incomplete"] == 280
+    reasons = [row["reason"] for row in checks if row["status"] == "blocked"]
+    if not (len(checks) == counts["required"] == counts["incomplete"] == total
             and counts["passedFresh"] == counts["reused"] == counts["failed"] == 0
-            and len({d["id"] for d in checks}) == len(checks)
-            and sum(d["status"] == "blocked" for d in checks) == 1):
-        raise ValueError("Expected all 280 distinct required checks and one blocker")
+            and len(reasons) == held and reasons[:100] == [b["message"] for b in revision["blockers"]]
+            and all(b["code"] == "blocked_check" for b in revision["blockers"])):
+        raise ValueError("Inconsistent check totals or revision blockers")
+    if expected_inventory is None:
+        if not (status["phase"] == "blocked" and len(status["blockers"]) == 1
+                and status["blockers"][0]["code"] == "hosted_directory"):
+            raise ValueError("Expected the original hosted runner requirement")
+        message = status["blockers"][0]["message"]
+        remedy = status["blockers"][0]["remedy"]
+    else:
+        if status["phase"] != "live" or status["blockers"] != []:
+            raise ValueError("Expected a live line with revision-level blockers")
+        message = "The local line is synced. Verification has not started."
+        remedy = "Review the blockers before scheduling these checks."
     fields = ("id", "job", "source", "unit", "status", "reason", "evidence")
-    for check in checks:
-        if not (all(isinstance(check[k], str) and check[k] for k in fields)
-                and re.fullmatch("[0-9a-f]{64}", check["id"]) and check["status"] in {"pending", "blocked"}
-                and check["evidence"] == "none" and check["attempts"] == []):
-            raise ValueError("Unrecognized or previously attempted Factory check")
-    # Keep the report independent of state directories, permissions, arbitrary
-    # commands, environment settings and raw check output.
-    blocker = status["blockers"][0]
-    hold = next(check for check in checks if check["status"] == "blocked")
-    if blocker["code"] != "hosted_directory" or hold["reason"] != "requires_hosted_runner_temp":
-        raise ValueError("Factory blocker does not match the hosted runner requirement")
-    return {
+    view = {
         "repo": status["repo"], "line": status["line"], "oid": revision["oid"], "seq": status["seq"],
-        "step": revision["stepId"], "decision": decision["id"], "at": decision["at"],
-        "message": blocker["message"], "remedy": blocker["remedy"],
+        "step": revision["stepId"], "decision": decision["id"], "at": decision["at"], "profile": name,
+        "message": message, "remedy": remedy, "excluded": [],
         "checks": [{key: row[key] for key in fields} for row in checks],
     }
+    if inventory:
+        enrich(view, inventory, expected_inventory)
+    return view
 
 
 def replay_disclosure(path, log):
@@ -175,10 +232,13 @@ def main():
     parser.add_argument("--log", type=Path)
     parser.add_argument("--factory", type=Path,
                         help="Optional local status, revision and all checks from the same #77775 inspection")
+    parser.add_argument("--inventory", type=Path, help="Optional matching native inspection with exclusion witnesses")
     parser.add_argument("--replays", type=Path,
                         help="Optional recorded run and later Bun observations for the same merge")
     args = parser.parse_args()
-    factory = parse_factory(args.factory) if args.factory else None
+    if args.inventory and not args.factory:
+        parser.error("--inventory requires --factory")
+    factory = parse_factory(args.factory, args.inventory) if args.factory else None
     plan = validate(json.loads(args.input.read_text()))
     log_path = args.log or args.input.with_suffix(".log")
     log = parse_log(log_path)

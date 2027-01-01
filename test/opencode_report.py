@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("run", type=Path)
 parser.add_argument("--log", type=Path)
 parser.add_argument("--factory", type=Path)
+parser.add_argument("--inventory", type=Path)
 args = parser.parse_args()
 recorded = json.loads(args.run.read_text())
 log = args.log or args.run.with_suffix(".log")
@@ -26,7 +27,7 @@ def embedded(page, element):
 with TemporaryDirectory(prefix="offline-report-") as scratch:
     root = Path(scratch)
 
-    def generate(run, factory=None, error=None, replays=None):
+    def generate(run, factory=None, error=None, replays=None, inventory=None):
         source = root / "run.json"
         target = root / "report.html"
         target.unlink(missing_ok=True)
@@ -36,6 +37,10 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
             snapshot = root / "factory.json"
             snapshot.write_text(json.dumps(factory))
             command.extend(["--factory", str(snapshot)])
+        if inventory is not None:
+            inspection = root / "inventory.json"
+            inspection.write_text(json.dumps(inventory))
+            command.extend(["--inventory", str(inspection)])
         if replays is not None:
             history = root / "replays.json"
             history.write_text(json.dumps(replays))
@@ -69,12 +74,14 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         factory = json.loads(args.factory.read_text())
         page = generate(recorded, factory)
         view = embedded(page, "factory-data")
-        assert len(view["checks"]) == 280
+        original = factory["status"]["phase"] == "blocked"
+        assert len(view["checks"]) == (280 if original else 177)
+        assert view["excluded"] == []
         assert [c["id"] for c in view["checks"]] == [c["id"] for c in factory["checks"]]
-        assert sum(c["status"] == "blocked" for c in view["checks"]) == 1
+        assert sum(c["status"] == "blocked" for c in view["checks"]) == (1 if original else 144)
         assert "reproduceCmd" not in view and all("output" not in c for c in view["checks"])
 
-        for key in ("missing", "duplicate", "sequence", "subject", "first-page", "evidence", "blocker"):
+        for key in ("missing", "duplicate", "sequence", "subject", "first-page", "last-page", "cursor", "evidence", "blocker", "line", "safe", "proof"):
             stale = deepcopy(factory)
             if key == "missing":
                 stale["checks"].pop()
@@ -86,14 +93,41 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
                 stale["revision"]["oid"] = recorded["base"]
             elif key == "first-page":
                 stale["revision"]["checks"]["items"][0]["job"] = "other"
+            elif key == "last-page":
+                stale["checks"][-1]["source"] = "unrelated"
+            elif key == "cursor":
+                stale["revision"]["checks"]["next"] = None
+            elif key == "safe":
+                stale["status"]["safeHead"] = recorded["commit"]
+            elif key == "proof":
+                stale["revision"]["proof"] = "external"
+            elif key == "blocker":
+                stale["revision"]["blockers"][0]["message"] = "other"
             elif key == "evidence":
                 stale["checks"][-1]["evidence"] = "fresh"
             else:
-                stale["status"]["blockers"][0]["code"] = "different"
+                stale["status"]["blockers"] = [] if original else [{"code": "different"}]
             generate(recorded, stale, error="ValueError")
 
+        if args.inventory:
+            inventory = json.loads(args.inventory.read_text())
+            detailed = embedded(generate(recorded, factory, inventory=inventory), "factory-data")
+            assert len(detailed["excluded"]) == 61
+            assert all(r["condition"] == "no" and r["conditionProof"] for r in detailed["excluded"])
+            required = detailed["checks"]
+            assert sum(r["condition"] == "unknown" for r in required) == 78
+            assert not {r["id"] for r in detailed["excluded"]} & {r["id"] for r in required}
+            assert detailed["inspection"] == inventory["inspectionDigest"]
+            for key in ("commit", "platform", "inspectionDigest", "conditionProof", "obligation"):
+                stale = deepcopy(inventory)
+                if key in stale:
+                    stale[key] = "mismatch"
+                else:
+                    stale["current"][0][key] = None
+                generate(recorded, factory, error="does not match", inventory=stale)
+            generate(recorded, inventory=inventory, error="requires --factory")
         payload = "</script><span>untrusted</span>"
-        factory["status"]["blockers"][0]["message"] = payload
+        factory["status"]["line"] = payload
         page = generate(recorded, factory)
-        assert payload not in page and embedded(page, "factory-data")["message"] == payload
+        assert payload not in page and embedded(page, "factory-data")["line"] == payload
 print("Verified the offline report and rejection of inconsistent evidence.")
