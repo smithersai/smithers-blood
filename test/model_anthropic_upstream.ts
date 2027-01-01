@@ -78,6 +78,10 @@ await compare([start(0, {type: "tool_use", id: "extreme", name: "fixture"}), par
 await compare([start(0, {type: "tool_use", id: "empty", name: "fixture"}), stop(0), reason(null), terminal])
 await compare([start(0, {type: "tool_use", name: "missing id"})])
 await compare([{type: "message_start", message: {usage: {input_tokens: null}}}])
+await compare([{type: "message_start", message: {usage: {input_tokens: 10, cache_read_input_tokens: 4}}},
+  {type: "message_delta", usage: {input_tokens: null, cache_creation_input_tokens: 2, output_tokens: 7}},
+  {type: "message_delta", usage: {cache_read_input_tokens: 0, input_tokens: 0}}, terminal])
+await compare([{type: "message_delta", usage: {output_tokens: null}}])
 for (const type of ["authentication_error", "overloaded_error", "api_error", "insufficient_quota", "unknown_event"]) {
   await compare([{type: "error", error: {type, message: "fixture"}}])
 }
@@ -105,4 +109,4 @@ for (let trial = 0; trial < 70; trial++) {
   if (trial % 7 !== 0) events.push(reason(trial % 3 ? "tool_use" : "max_tokens"), terminal)
   await compare(events)
 }
-console.log(`Matched 85 Anthropic event streams against the pinned Effect protocol, seed ${seed}.`)
+console.log(`Matched 87 Anthropic event streams against the pinned Effect protocol, seed ${seed}.`)

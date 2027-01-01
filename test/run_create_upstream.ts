@@ -533,8 +533,9 @@ try {
   assert.equal(submitted.exitCode, 0, submitted.stderr.toString())
   const admission = JSON.parse(submitted.stdout.toString())
   assert.equal(admission.status, "pending")
-  await Effect.runPromise(Effect.gen(function*() {
+  const creation = await Effect.runPromise(Effect.gen(function*() {
     const runs = yield* modules.runs.RunStore
+    const journal = yield* modules.journal.Journal
     const row = yield* runs.get(workflowId)
     assert.equal(row.status, "pending")
     assert.equal(row.owner, null)
@@ -542,6 +543,15 @@ try {
     const stored = JSON.parse(row.stateJson)
     assert.equal(stored.bloodWorkflow, admission.workflowKey)
     assert.equal(stored.flowName, definition.name)
+    // The created decision must already be visible before the worker starts.
+    const events = yield* journal.entries({ runId: workflowId, limit: 10 })
+    assert.deepEqual(events.entries.map((entry) => entry.eventType), ["flows.engine.run-decision"])
+    const first = events.entries[0]!
+    assert.deepEqual(first.payload, { decision: "created", status: "pending", state: stored })
+    // Time-travel frames address the producer's explicit journal lineage.
+    const lineageId = (first.meta as { lineageId?: unknown } | null)?.lineageId
+    assert(typeof lineageId === "string" && lineageId.length > 0)
+    return first
   }).pipe(Effect.provide(runStore)))
 
   const summary = Bun.spawnSync([binary, "workflow-example", filename, observations], {
@@ -561,15 +571,29 @@ try {
     assert.deepEqual(JSON.parse(row.stateJson).result, result)
     const events = yield* journal.entries({ runId: workflowId, limit: 10 })
     assert.deepEqual(events.entries.map((entry) => entry.eventType), [
+      "flows.engine.run-decision",
       "flows.engine.attempt-started", "flows.engine.attempt-finished",
       "flows.engine.attempt-started", "flows.engine.attempt-finished",
+      "flows.engine.run-decision",
     ])
-    for (const index of [1, 3]) {
-      const payload = events.entries[index]!.payload as { runId: string; stepKeyDigest: string; attempt: number }
-      const attempt = yield* attempts.get({ runId: payload.runId, stepKeyDigest: payload.stepKeyDigest, attempt: payload.attempt })
+    assert.deepEqual(events.entries[0], creation)
+    assert.deepEqual(events.entries[5]!.payload, {
+      decision: "transitioned", status: "completed", state: JSON.parse(row.stateJson),
+    })
+    events.entries.forEach((event, index) => {
+      assert.equal(event.runId, workflowId)
+      assert.equal(event.seq, index)
+      assert.deepEqual(event.meta, creation.meta)
+    })
+    for (const [output, finished] of [2, 4].entries()) {
+      const { stepKeyDigest } = events.entries[finished]!.payload as { stepKeyDigest: string }
+      const key = { runId: workflowId, stepKeyDigest, attempt: 1 }
+      assert.deepEqual(events.entries[finished - 1]!.payload, { ...key, tier: "compensable" })
+      assert.deepEqual(events.entries[finished]!.payload, { ...key, state: "succeeded" })
+      const attempt = yield* attempts.get(key)
       assert.equal(attempt._tag, "Some")
       assert.equal(attempt.value.state, "succeeded")
-      assert.deepEqual(JSON.parse(JSON.stringify(attempt.value.outcome)), result.outputs[(index - 1) / 2].value)
+      assert.deepEqual(JSON.parse(JSON.stringify(attempt.value.outcome)), result.outputs[output].value)
     }
   }).pipe(Effect.provide(runStore)))
   console.log("Pinned Smithers migrations, ownership recovery, journal, step attempts, workflow admission, and results interoperated with Blood.")

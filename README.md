@@ -199,7 +199,7 @@ Use `recovery-plan` to read pending audits and the evidence for completing or ro
 
 `model transcript` reads normalized model events as NDJSON and returns the assistant message and usage. It preserves the first settlement after the most recent retry and merges later usage. A stream that closes before settlement returns an `aborted` message with its partial text and argument evidence.
 
-`model anthropic` decodes Anthropic Messages SSE into normalized event objects. Pipe its output to `model transcript` to inspect the resulting assistant message and usage. A normally completed tool call requires a finite JSON object. Interrupted and truncated turns preserve the supplied fragments as transcript evidence. The decoder stops reading at the provider's terminal message and bounds normalized output to 128 MiB.
+`model anthropic` decodes Anthropic Messages SSE into normalized event objects. Pipe its output to `model transcript` to inspect the resulting assistant message and usage. Fresh input, cache reads, cache writes and output update independently. Unreported input counters preserve earlier values. An explicit zero replaces a count. A null output count is invalid. A normally completed tool call requires a finite JSON object. Interrupted and truncated turns preserve the supplied fragments as transcript evidence, including partial calls stopped before a disconnect. The decoder stops reading at the provider's terminal message and bounds normalized output to 128 MiB.
 
 `model anthropic-request [--native-deferred]` lowers a Smithers model request from stdin to an Anthropic Messages streaming body. It applies the pinned model defaults, thinking controls, cache breakpoints, and tool history rules. The flag enables deferred tool declarations on the pinned model allowlist. The command accepts up to 8 MiB of input and does not require a credential.
 
@@ -902,6 +902,8 @@ bun /path/to/smithers-blood/test/run_create_upstream.ts /path/to/smithers-blood/
 bun /path/to/smithers-blood/test/keys_upstream.ts /path/to/smithers-blood/dist/smithers-blood
 bun /path/to/smithers-blood/test/retry_upstream.ts /path/to/smithers-blood/dist/smithers-blood
 ```
+
+For journal and rewind queries, read the recorded `lineageId` from event metadata. The native and TypeScript producers can assign different default labels to the same root. Both readers accept the stored identity. The interoperability fixture checks the creation and completion snapshots and both attempts against a live TypeScript reader.
 
 ## Switching from Smithers JS
 

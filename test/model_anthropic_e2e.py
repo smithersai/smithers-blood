@@ -27,6 +27,24 @@ def transcript(events):
     return json.loads(result.stdout)
 
 
+# Independent cumulative counters may arrive on either start or delta.
+partial = native([
+    {"type": "message_start", "message": {"usage": {"input_tokens": None}}},
+    {"type": "message_delta", "usage": {"input_tokens": 10, "cache_read_input_tokens": 4}},
+    {"type": "message_delta", "usage": {"input_tokens": None, "cache_creation_input_tokens": 2, "output_tokens": 7}},
+    {"type": "message_delta", "usage": {"input_tokens": 0, "cache_read_input_tokens": 0}},
+    {"type": "message_stop"},
+])
+assert partial[0] == {"type": "usage"}, partial
+assert partial[1]["inputTokens"] == partial[1]["totalTokens"] == 14
+assert partial[2] == {"type": "usage", "inputTokens": 16, "outputTokens": 7, "cachedInputTokens": 4,
+                      "cacheWriteTokens": 2, "totalTokens": 23}
+assert partial[3]["inputTokens"] == 2 and partial[3]["totalTokens"] == 9
+for invalid in [{"output_tokens": None}, {"input_tokens": "10"}]:
+    assert native([{"type": "message_delta", "usage": invalid}], "invalid_provider_output") == []
+    assert native([{"type": "message_start", "message": {"usage": invalid}}], "invalid_provider_output") == []
+
+
 def start(index, block):
     return {"type": "content_block_start", "index": index, "content_block": block}
 
@@ -98,6 +116,15 @@ pending = [start(0, {"type": "tool_use", "id": "halt", "name": "fixture"}),
 assert transcript(native(pending)) == {"message": {"role": "assistant", "stopReason": "aborted", "content": [
     {"type": "tool-call", "id": "halt", "name": "fixture", "arguments": "{\"incomplete\":"},
 ]}, "usage": {}}
+# EOF after a stopped partial call closes active blocks first, then each
+# earlier partial call once, without manufacturing a successful settlement.
+halted = native(pending + [stop(0), start(1, {"type": "tool_use", "id": "open", "name": "fixture"}),
+                           delta(1, "input_json_delta", partial_json="{}")])
+assert [e for e in halted if e["type"] == "tool-call-end"] == [
+    {"type": "tool-call-end", "id": "open", "arguments": "{}"},
+    {"type": "tool-call-end", "id": "halt", "arguments": '{"incomplete":'},
+]
+assert all(e["type"] != "settle" for e in halted)
 assert native([start(0, {"type": "tool_use", "name": "no id"})], error="invalid_provider_output") == []
 assert native([{"type": "error", "error": {"type": "overloaded_error", "message": "private diagnostic"}}],
               error="rate_limited") == []
