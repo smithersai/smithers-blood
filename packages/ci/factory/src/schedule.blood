@@ -1,0 +1,133 @@
+namespace ci.factory.schedule;
+
+// Scheduling early work does not change verification requirements or the
+// safe head. All times come from the caller's virtual clock.
+pub const min_active_dwell_ms: u64 = 30000
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Pace { Off, Idle, Active, Ineligible, Unavailable }
+
+@derive(Eq, Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ModeState {
+    pub active: bool = false,
+    pub since: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ModeInput {
+    pub preferences: ci.factory.Preferences,
+    pub eligible: bool,
+    pub repair_active: bool,
+    pub review_available: bool,
+    pub ready: u64,
+    pub pressure: f64,
+    pub now: u64,
+    pub tick_ms: u64,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Mode {
+    pub state: ModeState,
+    pub pace: Pace,
+    pub reason: str,
+    pub max_width: u64,
+}
+
+pub fn max_width(throughput: str) -> u64 {
+    match throughput {
+        "balanced" => 4,
+        "throughput" => 8,
+        _ => 1,
+    }
+}
+
+priv fn inactive(pace: Pace, move reason: str) -> Mode {
+    Mode { state: ModeState {}, pace, reason: move reason, max_width: 1 }
+}
+
+priv fn active(input: ModeInput, since: u64) -> Mode {
+    Mode { state: ModeState { active: true, since: .Some(since) }, pace: .Active,
+        reason: "Active · ${input.ready} ready", max_width: max_width(input.preferences.throughput) }
+}
+
+/// Apply vetoes before dwell. Entry and exit use the same aligned tick.
+pub fn next_mode(state: ModeState, input: ModeInput) -> Mode {
+    let p = input.preferences
+    if p.ultra != "auto" || max_width(p.throughput) == 1 { return inactive(.Off, "Off by preference") }
+    if p.confidence_bps >= ci.factory.maximum_confidence { return inactive(.Off, "Off · 100% runs all checks") }
+    if !input.eligible { return inactive(.Ineligible, "Waiting for eligibility") }
+    if input.repair_active { return inactive(.Ineligible, "Waiting · repair in progress") }
+    if !input.review_available { return inactive(.Unavailable, "Unavailable · risk review timed out") }
+    if input.tick_ms == 0 || !std.f64.is_finite(input.pressure) {
+        return inactive(.Unavailable, "Unavailable · invalid scheduler input")
+    }
+    let tick = input.now - input.now % input.tick_ms
+    if state.active && state.since is .Some(since) {
+        if tick < since || tick - since < min_active_dwell_ms || input.ready > 2 { return active(input, since) }
+    }
+    let threshold = if p.throughput == "throughput" { 4u64 } else if input.pressure >= 0.8 { 6u64 } else { 12u64 }
+    if input.ready >= threshold { return active(input, tick) }
+    inactive(.Idle, "Idle · queue below threshold (${input.ready}/$threshold ready)")
+}
+
+/// Only these four fields of a Layer 1 decision participate in scheduling.
+/// Other upstream decision fields are deliberately ignored when decoding.
+@derive(Eq, std.Json)
+pub struct Decision {
+    pub graph: str,
+    pub generation: str,
+    pub abstain: Option<str>,
+    pub missing: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Candidate {
+    pub pr: u64,
+    pub source: str,
+    pub commits: Vec<str>,
+    pub integrated_tip: str,
+    pub decision: Decision,
+    // Keep the untrusted numeric form until barrier_of checks it.
+    pub upper_risk_ppm: f64,
+    pub effective_stage_floor_bps: u64,
+    pub estimated_early_ms: u64,
+    pub estimated_review_ms: u64,
+    pub touch_set: str,
+    pub evidence_valid: bool,
+    pub intervening_dispatch: bool,
+    pub active_incident: bool,
+    pub protected_barrier: bool,
+    pub mandatory_per_sha_gate: bool,
+}
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Barrier {
+    Protected, PerShaGate, Evidence, Incident, InterveningDispatch, UnknownDiff, MissingRisk,
+}
+
+pub fn barrier_of(candidate: Candidate) -> Option<Barrier> {
+    if candidate.protected_barrier { return .Some(.Protected) }
+    if candidate.mandatory_per_sha_gate { return .Some(.PerShaGate) }
+    if !candidate.evidence_valid { return .Some(.Evidence) }
+    if candidate.active_incident { return .Some(.Incident) }
+    if candidate.intervening_dispatch { return .Some(.InterveningDispatch) }
+    if candidate.decision.abstain == .Some("missing_diff") || !candidate.decision.missing.is_empty() {
+        return .Some(.UnknownDiff)
+    }
+    let risk = candidate.upper_risk_ppm
+    if !std.f64.is_finite(risk) || risk < 0.0 || risk > 9007199254740991.0 || risk.floor() != risk {
+        return .Some(.MissingRisk)
+    }
+    .None
+}
+
+pub fn risk_cap_ppm(confidence_bps: u64) -> u64 {
+    if confidence_bps >= ci.factory.maximum_confidence { return 0 }
+    std.num.min(1000, (ci.factory.maximum_confidence - confidence_bps) * 100)
+}

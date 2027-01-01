@@ -1,0 +1,124 @@
+namespace ci.factory.events;
+
+pub const retention_ms: i64 = 30 * ci.factory.time.day_ms
+priv const max_safe: u64 = 9007199254740991
+
+@derive(Eq, Copy)
+pub enum Error { InvalidTime, InvalidData, Overflow }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct EventSource { pub repo: str, pub line: str, pub rev: u64, pub epoch: u64 }
+
+/// The wire envelope is fixed. The event producer owns its payload schema.
+/// Keep the JSON object intact across persistence, paging and redelivery.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Event {
+    pub v: u64,
+    pub id: str,
+    pub repo: str,
+    pub line: str,
+    pub rev: u64,
+    pub epoch: u64,
+    pub seq: u64,
+    pub at: str,
+    @std.Json(rename: "type") pub event_type: str,
+    pub data: std.json.Value,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Entry { pub event: Event, pub at_ms: i64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct EventLog { pub seq: u64, pub floor: u64, pub events: Vec<Entry> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Appended { pub log: EventLog, pub event: Event }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Read {
+    pub ok: bool,
+    @std.Json(omit_empty) pub items: Option<Vec<Event>> = .None,
+    @std.Json(omit_empty) pub next: Option<u64> = .None,
+    @std.Json(omit_empty) pub more: Option<bool> = .None,
+    @std.Json(omit_empty) pub code: Option<str> = .None,
+    @std.Json(omit_empty) pub floor: Option<u64> = .None,
+}
+
+pub fn empty_log() -> EventLog { EventLog { seq: 0, floor: 0, events: [] } }
+
+/// A caller can supply its own typed record or an already decoded JSON object.
+pub fn append<T: std.Json>(log: EventLog, source: EventSource, event_type: str, data: T, at_ms: i64)
+    -> Appended fails { Error } {
+    if log.seq >= max_safe || source.rev > max_safe || source.epoch > max_safe { fail Error.Overflow }
+    let at = try { ci.factory.time.iso_time(at_ms)? } catch { ci.factory.time.RangeError {} => fail Error.InvalidTime }
+    let object = try { std.json.Value.parse(std.json.encode(data))? } catch { std.json.Bad { .. } => fail Error.InvalidData }
+    if !(object is .Object { .. }) { fail Error.InvalidData }
+    let seq = log.seq + 1
+    let event = Event { v: 1, id: "ev_$seq", repo: source.repo.clone(), line: source.line.clone(),
+        rev: source.rev, epoch: source.epoch, seq, at, event_type: event_type.clone(), data: move object }
+    let next = log.clone()
+    next.seq = seq
+    next.events.push(Entry { event: event.clone(), at_ms })
+    Appended { log: move next, event: move event }
+}
+
+/// The retention boundary is exclusive. The last dropped sequence remains a
+/// valid cursor and the next append continues from the log's high water mark.
+pub fn prune(log: EventLog, now: i64) -> EventLog {
+    if now < std.i64.MIN + retention_ms { return log.clone() }
+    let kept: Vec<Entry> = []
+    for entry in log.events {
+        if entry.at_ms > now - retention_ms { kept.push(entry.clone()) }
+    }
+    let dropped = log.events.len() - kept.len()
+    let floor = if dropped == 0 { log.floor } else { log.events[dropped - 1].event.seq }
+    EventLog { seq: log.seq, floor, events: move kept }
+}
+
+pub fn after(log: EventLog, cursor: i64, limit: u64) -> Read {
+    if cursor < 0 || cursor.to_u64() < log.floor {
+        return Read { ok: false, code: .Some("expired"), floor: .Some(log.floor) }
+    }
+    let items: Vec<Event> = []
+    let next = cursor.to_u64()
+    let more = for entry in log.events {
+        if entry.event.seq <= cursor.to_u64() { continue }
+        if items.len() == limit { break true }
+        items.push(entry.event.clone())
+        next = entry.event.seq
+    } else { false }
+    Read { ok: true, items: .Some(move items), next: .Some(next), more: .Some(more) }
+}
+
+priv fn include(mut result: Vec<Event>, mut seen: Map<u64, bool>, events: Vec<Event>) {
+    for event in events {
+        if seen.contains(event.seq) { continue }
+        seen.insert(event.seq, true)
+        result.push(event.clone())
+    }
+}
+
+/// The first copy wins, including when a later delivery has a different body.
+pub fn merge(known: Vec<Event>, delivered: Vec<Event>) -> Vec<Event> {
+    let seen = Map.new<u64, bool>()
+    let result: Vec<Event> = []
+    include(mut result, mut seen, known)
+    include(mut result, mut seen, delivered)
+    result.sort_by { left, right => left.seq.cmp(right.seq) }
+    move result
+}
+
+/// Scan a merged copy in sequence order. A gap holds the acknowledgement.
+pub fn contiguous(events: Vec<Event>, from: u64) -> u64 {
+    let at = from
+    for event in events {
+        if at != std.u64.MAX && event.seq == at + 1 { at = event.seq }
+    }
+    at
+}

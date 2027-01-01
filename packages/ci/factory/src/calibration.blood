@@ -1,0 +1,79 @@
+namespace ci.factory;
+
+@derive(Copy, Eq)
+pub enum CalibrationError { Malformed, InvalidSettings, InvalidEvidence, InvalidScores }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CalibrationRequest {
+    pub input: EligibilityInput,
+    pub scores: Vec<RankedUnit>,
+}
+
+@derive(Eq, std.Json)
+pub struct Calibration {
+    pub verdict: Eligibility,
+    pub selected: Vec<str>,
+}
+
+priv fn valid_name(name: str) -> bool {
+    !smithers.errors.ecma_trim_view(name, true).is_empty() && !name.contains("\0")
+}
+
+/// Repeated observations of a single failing change are one sample. Reject
+/// ambiguous telemetry at ingestion instead of inflating the support count.
+pub fn calibrate(request: CalibrationRequest) -> Calibration fails { CalibrationError } {
+    let p = request.input.preferences
+    if p.confidence_bps < minimum_confidence || p.confidence_bps > maximum_confidence ||
+        p.cold_hours == 0 || p.cold_hours > 168 || !(p.throughput is "individual" | "balanced" | "throughput") ||
+        !(p.ultra is "off" | "auto") || !(p.settlement is "paused" | "safe") ||
+        (p.budget_minutes is .Some(n) && (n == 0 || n > 100000)) { fail CalibrationError.InvalidSettings }
+    let changes = Set.new<str>()
+    for row in request.input.frontier {
+        if !valid_name(row.change) || changes.contains(row.change) ||
+            (row.failed_unit_risk_ppm.any { risk => risk > 1000000 }) { fail CalibrationError.InvalidEvidence }
+        let _ = changes.insert(row.change.clone())
+    }
+    let units = Set.new<str>()
+    for score in request.scores {
+        if !valid_name(score.unit) || units.contains(score.unit) || score.upper_risk_ppm > 1000000 ||
+            score.rank > 9007199254740991 { fail CalibrationError.InvalidScores }
+        let _ = units.insert(score.unit.clone())
+    }
+    let verdict = eligibility(request.input)
+    let selected = select_by_risk(request.scores, !verdict.omit, verdict.threshold_ppm)
+    Calibration { verdict, selected }
+}
+
+// Schema depth is bounded. Check original keys before mapping into records,
+// including escape-equivalent keys in nested inputs and observations.
+priv fn unambiguous(node: std.json.DocNode, depth: u64) -> bool {
+    if depth > 6 { return false }
+    if node.is_object() {
+        let seen = Set.new<str>()
+        let iter = node.fields()
+        while iter.next(node) is .Some(field) {
+            let name = field.key_str()
+            if seen.contains(name) || !unambiguous(field.value, depth+1) { return false }
+            let _ = seen.insert(move name)
+        }
+    } else if node.is_array() {
+        let iter = node.elems()
+        while iter.next(node) is .Some(item) {
+            if !unambiguous(item, depth+1) { return false }
+        }
+    }
+    true
+}
+
+pub const max_calibration_bytes: u64 = 8388608
+
+pub fn calibrate_json(wire: [u8]) -> Calibration fails { CalibrationError } {
+    if wire.len() > max_calibration_bytes { fail CalibrationError.Malformed }
+    let doc = try { std.json.Doc.parse_bytes_with(wire, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { std.json.Bad { .. } => fail CalibrationError.Malformed }
+    if !unambiguous(doc.root(), 0) { fail CalibrationError.Malformed }
+    let request = try { doc.decode<CalibrationRequest>()? }
+        catch { std.json.Bad { .. } => fail CalibrationError.Malformed }
+    calibrate(request)?
+}

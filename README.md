@@ -28,7 +28,7 @@ In an OpenCode Git checkout, preview the previous commit's changes. The first co
 
 Add `--audit` to the second command to also run the omitted files. A failure in either phase exits 1. Bad input or setup exits 2. If the selection passes and the omissions fail, the report records `falseGreen: true`. A prediction never supplies a verified build result.
 
-[OpenCode API and replay](docs/opencode.md) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
+[OpenCode API and replay](docs/opencode.md) · [Factory calibration](packages/ci/factory) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
 
 ## Write a workflow in Blood
 

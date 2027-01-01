@@ -1,0 +1,132 @@
+namespace ci.factory.schedule;
+
+pub const review_prompt_version: str = "ultra-review-v1"
+pub const default_review_timeout_ms: u64 = 10000
+pub const min_review_timeout_ms: u64 = 5000
+pub const max_review_timeout_ms: u64 = 15000
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScheduleError { InvalidGroup, AlreadyScheduled }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ReviewSubject {
+    pub ordered_source_oids: Vec<str>,
+    pub integrated_tree_oids: Vec<str>,
+    pub graph_digest: str,
+    pub generation_digest: str,
+    pub prompt_version: str,
+}
+
+pub fn review_subject_of(group: ProposedGroup, tree_of: str -> str) -> ReviewSubject fails { ScheduleError } {
+    if group.members.len() < 2 { fail ScheduleError.InvalidGroup }
+    let sources: Vec<str> = []
+    let trees: Vec<str> = []
+    for member in group.members {
+        sources.push(member.source.clone())
+        trees.push(tree_of(member.integrated_tip))
+    }
+    let tip = group.members[group.members.len() - 1]
+    ReviewSubject { ordered_source_oids: move sources, integrated_tree_oids: move trees,
+        graph_digest: tip.decision.graph.clone(), generation_digest: tip.decision.generation.clone(),
+        prompt_version: review_prompt_version }
+}
+
+/// Schedule.ts hashes this ordered tuple, not the fields of the wire object.
+/// It contains only arrays and strings. Preserve order and JSON escaping.
+pub fn review_key(subject: ReviewSubject) -> str {
+    let sources = std.json.encode(subject.ordered_source_oids)
+    let trees = std.json.encode(subject.integrated_tree_oids)
+    let graph = std.json.encode(subject.graph_digest)
+    let generation = std.json.encode(subject.generation_digest)
+    let version = std.json.encode(subject.prompt_version)
+    ci.chain.digest("[\"ultra-review\",$sources,$trees,$graph,$generation,$version]")
+}
+
+pub fn review_timeout_ms(configured: f64 = 10000.0) -> Option<u64> {
+    if !std.f64.is_finite(configured) || configured < min_review_timeout_ms.to_f64() ||
+        configured > max_review_timeout_ms.to_f64() || configured.floor() != configured { return .None }
+    .Some(configured.to_u64())
+}
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Verdict { Allow, Hold, Unknown, Timeout, Outage }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ReviewOutcome {
+    pub verdict: Verdict,
+    pub reason_code: str,
+}
+
+pub fn review_outcome(reply: Option<ReviewOutcome>, elapsed_ms: u64,
+    timeout_ms: u64 = default_review_timeout_ms) -> ReviewOutcome {
+    if elapsed_ms > timeout_ms { return ReviewOutcome { verdict: .Timeout, reason_code: "timeout" } }
+    if reply is .Some(outcome) { return outcome.clone() }
+    ReviewOutcome { verdict: .Outage, reason_code: "outage" }
+}
+
+pub fn memoizable(outcome: ReviewOutcome) -> bool {
+    outcome.verdict is .Allow || outcome.verdict is .Hold || outcome.verdict is .Unknown
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Approved { pub group: ProposedGroup, pub key: str, pub reason: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Standalone { pub candidate: Candidate, pub reason: StandaloneReason }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Awaiting { pub group: ProposedGroup, pub key: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Reviewed {
+    pub approved: Vec<Approved> = [],
+    pub standalone: Vec<Standalone> = [],
+    pub awaiting: Vec<Awaiting> = [],
+}
+
+priv fn veto_reason(verdict: Verdict) -> Option<StandaloneReason> {
+    match verdict {
+        .Allow => .None,
+        .Hold => .Some(.ReviewHold),
+        .Unknown => .Some(.ReviewUnknown),
+        .Timeout => .Some(.ReviewTimeout),
+        .Outage => .Some(.ReviewOutage),
+    }
+}
+
+/// Ask exactly once per proposed group. A veto dissolves the entire group;
+/// absence of an answer keeps it pending while standalone work proceeds.
+pub fn apply_reviews(slots: Vec<Slot>, key_of: ProposedGroup -> str fails E,
+    outcome_of: str -> Option<ReviewOutcome>) -> Reviewed fails { E } {
+    let reviewed = Reviewed {}
+    for slot in slots {
+        match slot {
+            .Standalone { candidate, reason } => {
+                reviewed.standalone.push(Standalone { candidate: candidate.clone(), reason })
+            },
+            .Group { group } => {
+                let key = key_of(group)?
+                let .Some(reply) = outcome_of(key) else {
+                    reviewed.awaiting.push(Awaiting { group: group.clone(), key: move key })
+                    continue
+                }
+                if veto_reason(reply.verdict) is .Some(reason) {
+                    for member in group.members {
+                        reviewed.standalone.push(Standalone { candidate: member.clone(), reason })
+                    }
+                } else {
+                    reviewed.approved.push(Approved { group: group.clone(), key: move key, reason: reply.reason_code.clone() })
+                }
+            },
+        }
+    }
+    move reviewed
+}

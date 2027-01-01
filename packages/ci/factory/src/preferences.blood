@@ -1,0 +1,166 @@
+namespace ci.factory;
+
+/// All confidence values are integer basis points. The optional budget is
+/// in minutes per UTC day. Private guidance never belongs in this record.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Preferences {
+    pub confidence_bps: u64 = 9900,
+    pub budget_minutes: Option<u64> = .None,
+    pub throughput: str = "balanced",
+    pub ultra: str = "auto",
+    pub cold_hours: u64 = 24,
+    pub settlement: str = "safe",
+    pub context: bool = false,
+}
+
+pub const minimum_confidence: u64 = 9000
+pub const maximum_confidence: u64 = 10000
+pub const hint_limit: u64 = 2000
+
+@derive(Eq)
+pub struct SettingsRecord {
+    pub preferences: Preferences = Preferences {},
+    pub rev: u64 = 0,
+    priv hint: Option<str> = .None,
+}
+
+pub fn initial_settings() -> SettingsRecord { SettingsRecord {} }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PublicSettings {
+    pub confidence_bps: u64, pub budget_minutes: Option<u64>,
+    pub throughput: str, pub ultra: str, pub cold_hours: u64,
+    pub settlement: str, pub context: bool, pub has_hint: bool, pub rev: u64,
+}
+
+pub fn public_settings(record: SettingsRecord) -> PublicSettings {
+    let p = record.preferences
+    PublicSettings {
+        confidence_bps: p.confidence_bps, budget_minutes: p.budget_minutes,
+        throughput: p.throughput.clone(), ultra: p.ultra.clone(), cold_hours: p.cold_hours,
+        settlement: p.settlement.clone(), context: p.context, has_hint: record.hint.is_some(), rev: record.rev,
+    }
+}
+
+@derive(Eq)
+pub enum SettingsError {
+    Stale { current_rev: u64 },
+    Invalid { fields: Vec<str> },
+    RevisionExhausted,
+}
+
+priv fn next_rev(record: SettingsRecord, expected_rev: u64) -> u64 fails { SettingsError } {
+    if record.rev != expected_rev { fail SettingsError.Stale(record.rev) }
+    if record.rev >= 9007199254740991 { fail SettingsError.RevisionExhausted }
+    record.rev + 1
+}
+
+pub fn percent_to_bps(text: str) -> Option<u64> {
+    let input = smithers.errors.ecma_trim_view(text, true)
+    let digits = 0u64
+    let fraction = false
+    let units = 0u64
+    for b in std.bytes.of_str(input) {
+        if b == '.' && !fraction && digits != 0 {
+            fraction = true
+            digits = 0
+            continue
+        }
+        if !std.text.is_ascii_digit(b) || digits == 3 || (fraction && digits == 2) { return .None }
+        units = units * 10 + (b - '0').to_u64()
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    if !fraction { units *= 100 } else if digits == 1 { units *= 10 }
+    if units < minimum_confidence || units > maximum_confidence { .None } else { .Some(units) }
+}
+
+pub fn bps_to_percent(bps: u64) -> str {
+    "${bps / 100}.${bps / 10 % 10}${bps % 10}%"
+}
+
+// Accept the same integer values as Number.isSafeInteger, including 99e2.
+priv fn integer(value: std.json.DocNode, low: u64, high: u64) -> Option<u64> {
+    let .Some(n) = value.as_f64() else { return .None }
+    if !std.f64.is_finite(n) || n < low.to_f64() || n > high.to_f64() || n.floor() != n { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn assign(mut p: Preferences, key: str, value: std.json.DocNode) -> bool {
+    match key {
+        "confidenceBps" => {
+            let .Some(n) = integer(value, minimum_confidence, maximum_confidence) else { return false }
+            p.confidence_bps = n
+        },
+        "budgetMinutes" => {
+            if value.is_null() { p.budget_minutes = .None }
+            else {
+                let .Some(n) = integer(value, 1, 100000) else { return false }
+                p.budget_minutes = .Some(n)
+            }
+        },
+        "coldHours" => {
+            let .Some(n) = integer(value, 1, 168) else { return false }
+            p.cold_hours = n
+        },
+        "context" => {
+            let .Some(on) = value.as_bool() else { return false }
+            p.context = on
+        },
+        "throughput" => {
+            let mode = value.as_str() ?? ""
+            if !(mode is "individual" | "balanced" | "throughput") { return false }
+            p.throughput = move mode
+        },
+        "settlement" => {
+            let mode = value.as_str() ?? ""
+            if !(mode is "paused" | "safe") { return false }
+            p.settlement = move mode
+        },
+        "ultra" => {
+            let mode = value.as_str() ?? ""
+            if !(mode is "off" | "auto") { return false }
+            p.ultra = move mode
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Apply to a copy so a bad field cannot partially write a policy. Absence of
+/// budgetMinutes preserves it, whereas explicit null removes the daily limit.
+pub fn validate_patch(base: Preferences, patch: str) -> Preferences fails { SettingsError } {
+    let doc = try { std.json.Doc.parse_with(patch, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { std.json.Bad { .. } => fail SettingsError.Invalid(["patch"]) }
+    let root = doc.root()
+    if !root.is_object() || root.len() == 0 { fail SettingsError.Invalid(["patch"]) }
+    let fields = root.fields()
+    let pending = base.clone()
+    let invalid: Vec<str> = []
+    let seen = Set.new<str>()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if seen.contains(key) || !assign(mut pending, key, field.value) { invalid.push(key.clone()) }
+        let _ = seen.insert(move key)
+    }
+    if !invalid.is_empty() { fail SettingsError.Invalid(move invalid) }
+    move pending
+}
+
+pub fn apply_patch(record: SettingsRecord, patch: str, expected_rev: u64) -> SettingsRecord fails { SettingsError } {
+    let rev = next_rev(record, expected_rev)?
+    let preferences = validate_patch(record.preferences, patch)?
+    SettingsRecord { rev, preferences, hint: record.hint.clone() }
+}
+
+/// Count Unicode scalar values, as JavaScript spread does for valid strings.
+pub fn set_hint(record: SettingsRecord, text: Option<str>, expected_rev: u64) -> SettingsRecord fails { SettingsError } {
+    let rev = next_rev(record, expected_rev)?
+    if text is .Some(hint) &&
+        (std.text.char_count(hint) > hint_limit || smithers.errors.ecma_trim_view(hint, true).is_empty()) {
+        fail SettingsError.Invalid(["text"])
+    }
+    SettingsRecord { rev, preferences: record.preferences.clone(), hint: text.clone() }
+}

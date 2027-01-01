@@ -1,0 +1,198 @@
+namespace ci.factory.budget;
+
+priv const max_safe: u64 = 9007199254740991
+
+@derive(Copy, Eq)
+pub enum Error { InvalidTime, InvalidBudget, Overflow }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkKind { Optional, Verification, Recovery, ColdAudit }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Reservation { pub id: str, pub kind: WorkKind, pub ms: u64, pub day: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ReviewSpend { pub ids: Vec<str>, pub ms: u64, pub cost_micros: u64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct BudgetLedger {
+    pub version: u64,
+    pub reservations: Vec<Reservation>,
+    pub charged: Map<str, u64>,
+    pub attempts: Vec<str>,
+    pub review: ReviewSpend,
+}
+
+pub fn empty_ledger() -> BudgetLedger {
+    BudgetLedger { version: 0, reservations: [], charged: Map.new(), attempts: [],
+        review: ReviewSpend { ids: [], ms: 0, cost_micros: 0 } }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Usage {
+    pub day: str, pub used_ms: u64, pub reserved_ms: u64, pub limit_ms: Option<u64>, pub overage_ms: u64,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ReserveRequest {
+    pub id: str, pub kind: WorkKind, pub ms: u64, pub at: i64, pub budget_minutes: Option<u64>,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Interval { pub start_ms: i64, pub end_ms: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Charge { pub reservation_id: str, pub attempt_id: str, pub intervals: Vec<Interval> }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Review { pub id: str, pub ms: u64, pub cost_micros: u64 }
+
+/// Only successful writes carry a ledger. Stale and wait responses include
+/// the current version and the explanation respectively.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct LedgerWrite {
+    pub ok: bool,
+    @std.Json(omit_empty) pub ledger: Option<BudgetLedger> = .None,
+    @std.Json(omit_empty) pub overrun: Option<bool> = .None,
+    @std.Json(omit_empty) pub duplicate: Option<bool> = .None,
+    @std.Json(omit_empty) pub code: Option<str> = .None,
+    @std.Json(omit_empty) pub version: Option<u64> = .None,
+    @std.Json(omit_empty) pub reason: Option<str> = .None,
+}
+
+priv fn add(left: u64, right: u64) -> u64 fails { Error } {
+    if left > max_safe || right > max_safe - left { fail Error.Overflow }
+    left + right
+}
+
+priv fn stale(version: u64) -> LedgerWrite {
+    LedgerWrite { ok: false, code: .Some("stale"), version: .Some(version) }
+}
+
+priv fn same(ledger: BudgetLedger) -> LedgerWrite {
+    LedgerWrite { ok: true, ledger: .Some(ledger.clone()), overrun: .Some(false), duplicate: .Some(true) }
+}
+
+priv fn next(move ledger: BudgetLedger, overrun: bool) -> LedgerWrite fails { Error } {
+    ledger.version = add(ledger.version, 1)?
+    LedgerWrite { ok: true, ledger: .Some(move ledger), overrun: .Some(overrun), duplicate: .Some(false) }
+}
+
+/// Preserve Budget.ts's first ten ISO characters, including expanded years.
+pub fn utc_day(ms: i64) -> str fails { Error } {
+    let date = try { ci.factory.time.iso_date(ms)? } catch { ci.factory.time.RangeError {} => fail Error.InvalidTime }
+    date[..10].clone()
+}
+
+pub fn usage(ledger: BudgetLedger, at: i64, budget_minutes: Option<u64>) -> Usage fails { Error } {
+    let day = utc_day(at)?
+    let used_ms = ledger.charged.get_cloned_str(day) ?? 0
+    if used_ms > max_safe { fail Error.Overflow }
+    let reserved_ms = 0u64
+    for r in ledger.reservations {
+        if r.day == day { reserved_ms = add(reserved_ms, r.ms)? }
+    }
+    let limit_ms: Option<u64> = .None
+    let overage_ms = 0u64
+    if budget_minutes is .Some(minutes) {
+        if minutes == 0 || minutes > max_safe / 60000 { fail Error.InvalidBudget }
+        let limit = minutes * 60000
+        limit_ms = .Some(limit)
+        if used_ms > limit { overage_ms = used_ms - limit }
+    }
+    Usage { day, used_ms, reserved_ms, limit_ms, overage_ms }
+}
+
+pub fn pressure(ledger: BudgetLedger, at: i64, budget_minutes: Option<u64>) -> f64 fails { Error } {
+    let day = usage(ledger, at, budget_minutes)?
+    let .Some(limit) = day.limit_ms else { return 0.0 }
+    add(day.used_ms, day.reserved_ms)?.to_f64() / limit.to_f64()
+}
+
+/// Check version before idempotency. Even a redelivery must retry a stale
+/// version. Only optional work waits for capacity.
+pub fn reserve(ledger: BudgetLedger, request: ReserveRequest, expected_version: u64) -> LedgerWrite fails { Error } {
+    if ledger.version != expected_version { return stale(ledger.version) }
+    if (ledger.reservations.any { r => r.id == request.id }) { return same(ledger) }
+    let day = usage(ledger, request.at, request.budget_minutes)?
+    let total = add(add(day.used_ms, day.reserved_ms)?, request.ms)?
+    let overrun = day.limit_ms is .Some(limit) && total > limit
+    if overrun && request.kind is .Optional {
+        return LedgerWrite { ok: false, code: .Some("wait"), reason: .Some("Budget reached for ${day.day} (UTC)") }
+    }
+    let changed = ledger.clone()
+    changed.reservations.push(Reservation { id: request.id.clone(), kind: request.kind, ms: request.ms, day: day.day })
+    next(move changed, overrun)?
+}
+
+priv fn without(reservations: Vec<Reservation>, id: str) -> Vec<Reservation> {
+    let remaining: Vec<Reservation> = []
+    for entry in reservations { if entry.id != id { remaining.push(entry.clone()) } }
+    move remaining
+}
+
+pub fn release(ledger: BudgetLedger, id: str, expected_version: u64) -> LedgerWrite fails { Error } {
+    if ledger.version != expected_version { return stale(ledger.version) }
+    let remaining = without(ledger.reservations, id)
+    if remaining.len() == ledger.reservations.len() { return LedgerWrite { ok: false, code: .Some("missing") } }
+    let changed = ledger.clone()
+    changed.reservations = move remaining
+    next(move changed, false)?
+}
+
+/// Half-open intervals add independently, so two runners busy for the same
+/// minute consume two minutes. Empty and reversed intervals contribute zero.
+pub fn split_by_day(intervals: Vec<Interval>) -> Map<str, u64> fails { Error } {
+    let costs = Map.new<str, u64>()
+    for interval in intervals {
+        let start = interval.start_ms
+        if start >= interval.end_ms { continue }
+        if start < -ci.factory.time.maximum_ms || interval.end_ms > ci.factory.time.maximum_ms { fail Error.InvalidTime }
+        while start < interval.end_ms {
+            let midnight = try { ci.factory.time.day_start(start)? } catch { ci.factory.time.RangeError {} => fail Error.InvalidTime }
+            let end = std.num.min(interval.end_ms, midnight + ci.factory.time.day_ms)
+            let day = utc_day(start)?
+            let prior = costs.get_cloned_str(day) ?? 0
+            costs.insert(move day, add(prior, (end - start).to_u64())?)
+            start = end
+        }
+    }
+    move costs
+}
+
+/// Completion is keyed by attempt. A late charge still counts if its
+/// reservation has already been released.
+pub fn settle(ledger: BudgetLedger, charge: Charge, expected_version: u64) -> LedgerWrite fails { Error } {
+    if ledger.version != expected_version { return stale(ledger.version) }
+    if ledger.attempts.contains(charge.attempt_id) { return same(ledger) }
+    let costs = split_by_day(charge.intervals)?
+    let changed = ledger.clone()
+    for day in costs.keys_view() {
+        let ms = costs.get_cloned_str(day) ?? 0
+        let prior = changed.charged.get_cloned_str(day) ?? 0
+        changed.charged.insert(day.clone(), add(prior, ms)?)
+    }
+    changed.attempts.push(charge.attempt_id.clone())
+    changed.reservations = without(ledger.reservations, charge.reservation_id)
+    next(move changed, false)?
+}
+
+pub fn record_review(ledger: BudgetLedger, review: Review) -> BudgetLedger fails { Error } {
+    if ledger.review.ids.contains(review.id) { return ledger.clone() }
+    let changed = ledger.clone()
+    changed.version = add(changed.version, 1)?
+    changed.review.ms = add(changed.review.ms, review.ms)?
+    changed.review.cost_micros = add(changed.review.cost_micros, review.cost_micros)?
+    changed.review.ids.push(review.id.clone())
+    move changed
+}

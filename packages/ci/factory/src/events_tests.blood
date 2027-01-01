@@ -1,0 +1,79 @@
+namespace ci.factory.events;
+
+@derive(Copy, Eq, std.Json)
+priv struct Progress { done: u64, total: u64, gap: u64 }
+
+priv fn source() -> EventSource {
+    EventSource { repo: "工厂/🩸", line: "main", rev: 7, epoch: 2 }
+}
+
+priv fn sample(count: u64) -> EventLog fails { Error } {
+    let log = empty_log()
+    for done in 0u64..count {
+        let data = Progress { done, total: count, gap: 0 }
+        log = append(log, source(), "sync.progress", data, done.to_i64())?.log
+    }
+    move log
+}
+
+test "typed event data and Unicode survive persistence and paging" {
+    let log = sample(5)?
+    assert log.seq == 5 && log.floor == 0
+    assert std.json.encode(log.events[0]) ==
+        r#"{"event":{"v":1,"id":"ev_1","repo":"工厂/🩸","line":"main","rev":7,"epoch":2,"seq":1,"at":"1970-01-01T00:00:00.000Z","type":"sync.progress","data":{"done":0,"total":5,"gap":0}},"atMs":0}"#
+    let restored = std.json.decode<EventLog>(std.json.encode(log))?
+    let page = after(restored, 1, 2)
+    assert page.ok && page.next == .Some(3) && page.more == .Some(true)
+    let .Some(items) = page.items else { fail Error.InvalidData }
+    assert items.len() == 2 && items[0].id == "ev_2" && items[1].id == "ev_3"
+    let data = std.json.decode<Progress>(std.json.encode(items[1].data))?
+    assert data.done == 2 && data.total == 5 && data.gap == 0
+    assert std.json.encode(after(log, 5, 10)) == r#"{"ok":true,"items":[],"next":5,"more":false}"#
+    assert std.json.encode(after(log, -3, 10)) == r#"{"ok":false,"code":"expired","floor":0}"#
+    assert std.json.encode(after(log, 1, 0)) == r#"{"ok":true,"items":[],"next":1,"more":true}"#
+    assert std.json.encode(after(empty_log(), 0, 10)) == r#"{"ok":true,"items":[],"next":0,"more":false}"#
+}
+
+test "the retention boundary expires older cursors and preserves the high water mark" {
+    let log = sample(5)?
+    assert std.json.encode(prune(log, 4)) == std.json.encode(log)
+    let pruned = prune(log, retention_ms + 2)
+    assert pruned.floor == 3 && pruned.seq == 5 && pruned.events.len() == 2
+    assert std.json.encode(after(pruned, 2, 10)) == r#"{"ok":false,"code":"expired","floor":3}"#
+    assert after(pruned, 3, 10).next == .Some(5)
+    let empty = prune(pruned, retention_ms + 4)
+    assert empty.events.is_empty() && empty.floor == 5
+    let data = Progress { done: 5, total: 5, gap: 0 }
+    let renewed = append(empty, source(), "sync.progress", data, retention_ms + 4)?
+    assert renewed.event.seq == 6 && renewed.log.floor == 5 && renewed.log.seq == 6
+    assert after(renewed.log, 5, 10).next == .Some(6)
+}
+
+test "a hundred shuffled and repeated events merge once, first write wins and gaps hold the cursor" {
+    let log = sample(100)?
+    let known: Vec<Event> = []
+    let delivered: Vec<Event> = []
+    for entry in log.events {
+        if entry.event.seq <= 5 { known.push(entry.event.clone()) }
+        if entry.event.seq > 10 && entry.event.seq <= 40 { delivered.push(entry.event.clone()) }
+        delivered.push(entry.event.clone())
+    }
+    delivered[0].id = "later"
+    delivered.sort_by { left, right => (left.seq * 7919 % 101).cmp(right.seq * 7919 % 101) }
+    let merged = merge(known, delivered)
+    assert merged.len() == 100
+    for i in 0u64..100 { assert merged[i].seq == i + 1 && merged[i].id == log.events[i].event.id }
+    assert contiguous(merged, 0) == 100
+    assert contiguous([merged[0].clone(), merged[2].clone()], 0) == 1
+    assert contiguous(merged, 50) == 100
+}
+
+test "append rejects invalid data, timestamp and sequence without changing the source log" {
+    let log = empty_log()
+    assert (try append(log, source(), "sync.progress", 4u64, 0)) is .Err(.InvalidData)
+    let data = Progress { done: 0, total: 5, gap: 0 }
+    assert (try append(log, source(), "sync.progress", data, ci.factory.time.maximum_ms + 1)) is .Err(.InvalidTime)
+    log.seq = 9007199254740991
+    assert (try append(log, source(), "sync.progress", data, 0)) is .Err(.Overflow)
+    assert log.events.is_empty()
+}

@@ -1,0 +1,47 @@
+# CI factory
+
+Use `ci.factory` to decide which checks can run early, given a trusted history of failing changes. It is a Blood library with no host capabilities. The [OpenCode selector](../../../docs/opencode.md) retains its pinned model. A factory simulation cannot alter your branch, certify a release or promote the safe head.
+
+## Replay an early decision
+
+Build `blood build ci.main -o dist/smithers-ci` at the workspace root. Pipe one observation to the executable.
+
+```sh
+dist/smithers-ci factory calibrate <<'JSON'
+{
+  "input": {
+    "preferences": {}, "stage": "unsafe", "frontier": [], "psi": 0,
+    "modelValid": true, "modelStale": false, "activeIncident": false,
+    "killSwitch": false, "stratumCertified": true
+  },
+  "scores": [
+    {"unit":"cli", "rank":1, "upperRiskPpm":2000},
+    {"unit":"core", "rank":0, "upperRiskPpm":80000}
+  ]
+}
+JSON
+```
+
+Both checks run, in order `core`, `cli`. Look for `calibration_learning` and `supportRequired: 268` in the verdict. The default 99% target needs at least 268 distinct failing changes. A history of 268 changes with every failure caught just clears the one-sided 95% Wilson lower bound. A history with misses can require more evidence.
+
+Each item in `frontier` has the shape `{"change":"commit-id","failedUnitRiskPpm":[1200,4800]}`. Supply the upper risk scores that were available **before** the outcomes. Each failing change contributes one observation, even when many units failed. An empty list of risks contributes a miss at every positive threshold. Scores use integer parts per million. Unit and change IDs are unique, case-sensitive strings. The CLI rejects ambiguous keys, invalid UTF-8 and inputs over 8 MiB with exit 2.
+
+The fitter picks the largest positive threshold meeting the target. It keeps the first ranked unit and every unit at or above that threshold. Ties preserve input order. A release, 100% target, kill switch, stale or invalid model, open incident, drift outside 0–0.25, uncertified change type or insufficient evidence runs everything. The host must supply those facts from trusted records. A selected run alone cannot satisfy [verification](../chain/README.md).
+
+## Compose a line in Blood
+
+- [Attach](src/attach.blood) takes up to 100 first-parent commits by default and keeps the predecessor as a boundary. `attach_line` initializes a chain, settings, budget, audit clock, queue and settlement state.
+- [Preferences](src/preferences.blood) defines Blood defaults and validates revisioned updates. `FactoryLine.configure` updates settings and cadence together. Public settings expose only whether a private hint exists.
+- [Training](src/training.blood) splits completed runs chronologically without splitting timestamps. [Eligibility](src/eligibility.blood) explains the first veto and [calibration](src/calibration.blood) validates replay inputs.
+- [Scheduling](src/schedule.blood) plans review and batching. [Budgets](src/budget.blood) track reservations by UTC day. Hosts own actual review, execution, cost measurement and atomic persistence.
+- [Audit clock](src/audit_clock.blood) binds a cold audit to a proof, deadline and cadence generation. [Settlement](src/settlement.blood) decides when to hold and how to reconcile a lost acknowledgement. A host owns verifier identity, remote reads and conditional ref writes.
+
+## Verify
+
+```sh
+blood test --engine vm packages/ci/factory/src/
+blood test --guard --engine native --all-reaching packages/ci/factory/src/
+python3 test/factory_e2e.py dist/smithers-ci
+```
+
+The installed test uses an independent exhaustive threshold search. If you also have the Smithers factory sources, compare both implementations with `bun --no-install --no-env-file packages/ci/factory/test/compare.ts dist/smithers-ci /path/to/smithers/packages/ci/src`. The comparison imports the reference functions only during this test.

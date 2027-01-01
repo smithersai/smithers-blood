@@ -1,0 +1,169 @@
+namespace ci.factory.audit_clock;
+
+// The host supplies times in epoch milliseconds and authenticated safe heads.
+// The clock never observes the current tip after a pending audit starts.
+priv const hour_ms: u64 = 3600000
+priv const max_safe: u64 = 9007199254740991
+
+@derive(Copy, Eq)
+pub enum ClockError { OutOfRange }
+
+pub const cold_layers: [str; 7] = [
+    "action_cache", "cas_result", "peer", "coordinator", "engine_memo", "compiler", "test",
+]
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AuditSubject { pub oid: str, pub proof: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct AuditIntent {
+    pub key: str, pub due_time: u64, pub cadence_gen: u64, pub subject: AuditSubject,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct AuditClock {
+    pub line: str,
+    pub cold_hours: u64,
+    pub cadence_gen: u64,
+    pub anchor_at: u64,
+    pub pending: Option<AuditIntent>,
+    pub finished: Vec<str>,
+}
+
+pub fn start_clock(line: str, cold_hours: u64, attached_at: u64) -> AuditClock {
+    AuditClock {
+        line: line.clone(), cold_hours, cadence_gen: 0, anchor_at: attached_at, pending: .None, finished: [],
+    }
+}
+
+pub fn due_time(clock: AuditClock) -> u64 fails { ClockError } {
+    if clock.anchor_at > max_safe || clock.cold_hours > (max_safe - clock.anchor_at) / hour_ms {
+        fail ClockError.OutOfRange
+    }
+    clock.anchor_at + clock.cold_hours * hour_ms
+}
+
+pub fn audit_key(line: str, due: u64, cadence_gen: u64) -> str {
+    // Canonical tuple. Keep numeric entries unquoted and escape line as JSON.
+    let tuple = std.json.Writer.new()
+    tuple.begin_array()
+    tuple.str("cold-audit")
+    tuple.str(line)
+    tuple.u64(due)
+    tuple.u64(cadence_gen)
+    tuple.end_array()
+    let digest = ci.chain.digest(tuple.finish())
+    let prefix = digest[..32]
+    "audit_$prefix"
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Tick { pub clock: AuditClock, pub started: Option<AuditIntent> }
+
+pub fn tick(clock: AuditClock, now: u64, safe_head: Option<AuditSubject>) -> Tick fails { ClockError } {
+    let due = due_time(clock)?
+    if clock.cadence_gen > max_safe || now > max_safe { fail ClockError.OutOfRange }
+    let next = Tick { clock: clock.clone(), started: .None }
+    if clock.pending.is_some() || now < due { return move next }
+    let .Some(subject) = safe_head else { return move next }
+    let key = audit_key(clock.line, due, clock.cadence_gen)
+    if clock.finished.contains(key) { return move next }
+    let intent = AuditIntent { key: move key, due_time: due, cadence_gen: clock.cadence_gen, subject: subject.clone() }
+    next.clock.pending = .Some(intent.clone())
+    next.started = .Some(move intent)
+    move next
+}
+
+pub fn holds_settlement(clock: AuditClock, now: u64) -> bool fails { ClockError } {
+    if now > max_safe { fail ClockError.OutOfRange }
+    clock.pending.is_some() || now >= due_time(clock)?
+}
+
+pub fn reconfigure(clock: AuditClock, cold_hours: u64) -> AuditClock fails { ClockError } {
+    let next = clock.clone()
+    if cold_hours != clock.cold_hours {
+        if clock.cadence_gen >= max_safe { fail ClockError.OutOfRange }
+        next.cold_hours = cold_hours
+        next.cadence_gen += 1
+        let _ = due_time(next)?
+    }
+    move next
+}
+
+/// The receipt uses the exact snake_case names of the seven cache layers.
+/// No default zero is implied by a missing count.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Reads {
+    @std.Json(omit_empty) pub action_cache: Option<u64> = .None,
+    @std.Json(omit_empty) pub cas_result: Option<u64> = .None,
+    @std.Json(omit_empty) pub peer: Option<u64> = .None,
+    @std.Json(omit_empty) pub coordinator: Option<u64> = .None,
+    @std.Json(omit_empty) pub engine_memo: Option<u64> = .None,
+    @std.Json(omit_empty) pub compiler: Option<u64> = .None,
+    @std.Json(omit_empty, rename: "test") pub test_reads: Option<u64> = .None,
+}
+
+pub fn zero_reads(reads: Reads) -> bool {
+    reads.action_cache == .Some(0) && reads.cas_result == .Some(0) && reads.peer == .Some(0) &&
+        reads.coordinator == .Some(0) && reads.engine_memo == .Some(0) &&
+        reads.compiler == .Some(0) && reads.test_reads == .Some(0)
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Ancestor { pub oid: str, pub independent: bool, pub tainted: bool }
+
+/// History is oldest first. When the subject is absent the entire history
+/// precedes it. Stop at the first occurrence if a subject repeats.
+pub fn untainted_anchor(history: Vec<Ancestor>, subject: str) -> Option<str> {
+    let end = 0u64
+    while end < history.len() && history[end].oid != subject { end += 1 }
+    while end > 0 {
+        end -= 1
+        let entry = history[end]
+        if entry.independent && !entry.tainted { return .Some(entry.oid.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum InvalidReason { CacheRead }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields: true)
+pub enum AuditResult {
+    Passed,
+    Failed { anchor: Option<str> },
+    Invalid { reason: InvalidReason },
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Report {
+    pub key: str, pub at: u64, pub passed: bool, pub reads: Reads, pub history: Vec<Ancestor>,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Finished { pub clock: AuditClock, pub result: AuditResult }
+
+pub fn finish(clock: AuditClock, report: Report) -> Option<Finished> {
+    let .Some(pending) = clock.pending else { return .None }
+    if pending.key != report.key { return .None }
+    if !zero_reads(report.reads) {
+        return .Some(Finished { clock: clock.clone(), result: .Invalid { reason: .CacheRead } })
+    }
+    let next = clock.clone()
+    next.pending = .None
+    next.anchor_at = report.at
+    next.finished.push(pending.key.clone())
+    let result: AuditResult = if report.passed { .Passed }
+        else { .Failed { anchor: untainted_anchor(report.history, pending.subject.oid) } }
+    .Some(Finished { clock: move next, result: move result })
+}

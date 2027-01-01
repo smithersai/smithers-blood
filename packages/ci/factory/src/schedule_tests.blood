@@ -1,0 +1,243 @@
+namespace ci.factory.schedule;
+
+// Same inputs as factory/fixtures.ts and Schedule.test.ts (P28/P29/P31).
+priv fn fixture_oid(label: str) -> str { ci.chain.digest("[\"oid\",\"$label\"]")[..40].clone() }
+priv fn fixture_hash(label: str) -> str { ci.chain.digest("[\"hash\",\"$label\"]") }
+
+priv fn fixture_candidate(pr: u64) -> Candidate {
+    let tip = fixture_oid("tip$pr")
+    Candidate { pr, source: fixture_oid("source$pr"), commits: [tip.clone()], integrated_tip: move tip,
+        decision: Decision { graph: fixture_hash("graph"), generation: fixture_hash("generation"), abstain: .None, missing: [] },
+        upper_risk_ppm: 100.0, effective_stage_floor_bps: 9900, estimated_early_ms: 60000, estimated_review_ms: 1000,
+        touch_set: fixture_hash("touch$pr"), evidence_valid: true, intervening_dispatch: false, active_incident: false,
+        protected_barrier: false, mandatory_per_sha_gate: false }
+}
+
+priv fn queue(count: u64) -> PlanInput {
+    let candidates: Vec<Candidate> = []
+    for i in 0..count { candidates.push(fixture_candidate(i + 1)) }
+    PlanInput { candidates: move candidates, confidence_bps: 9900, max_width: 4 }
+}
+
+priv fn cut(input: PlanInput) -> Vec<Slot> { plan(input) { _, _ => false } }
+
+priv fn fixture_key(group: ProposedGroup) -> str fails { ScheduleError } {
+    let subject = review_subject_of(group) { oid => "tree-$oid" }?
+    review_key(subject)
+}
+
+priv fn allow_review(_key: str) -> Option<ReviewOutcome> {
+    .Some(ReviewOutcome { verdict: .Allow, reason_code: "independent_leaves" })
+}
+
+test "factory schedule commits all interior PR commits and serves checkpoints in order" {
+    let input = queue(8)
+    for i in 0..8 {
+        input.candidates[i].integrated_tip = "c${i+2}"
+        input.candidates[i].commits = ["c${i+2}"]
+    }
+    input.candidates[0].commits = ["c1", "c2"]
+    let slots = cut(input)
+    let reviewed = apply_reviews(slots, fixture_key, allow_review)?
+    assert reviewed.standalone.is_empty() && reviewed.awaiting.is_empty() && reviewed.approved.len() == 2
+    let book = empty_ultra_ledger()
+    let first = commit_group(mut book, reviewed.approved[0], 1798588800000, 8)?
+    let second = commit_group(mut book, reviewed.approved[1], 1798588800000, 8)?
+    assert first.review_key == "15bd6f1b86f0a402a0d9cf92b2a697404b474a075c673bd4bde0f38faffd4636"
+    assert first.id == "g_9f46d7da7417d8f21747f8fe" && second.id == "g_e11e49f36abcd5b42c70563b"
+    assert first.upper_risk_ppm == 300 && first.saved_ms == 176000 && first.depth == 8
+    assert book.unrun.len() == 7 && book.intents.len() == 2
+    for oid in ["c1", "c2"] {
+        assert unrun_of(book, oid) is .Some(view) && view.pr == 1 && view.group == first
+    }
+    assert unrun_of(book, "c3") is .Some(middle) && middle.pr == 2 && middle.group.tip == "c5"
+    assert unrun_of(book, "c5").is_none() && unrun_of(book, "c9").is_none()
+    let bytes = std.json.encode(book)
+    assert ci.chain.digest(bytes) == "d365df8ce3d96ad9eba56ed03ef12b0893060c063354907d88b84b242a61a8e4"
+    assert std.json.decode<UltraLedger>(bytes)? == book
+    assert leapfrog_target(book, "c10") == "c5"
+    assert !dispatch_checkpoint(mut book, "c10")
+    assert dispatch_checkpoint(mut book, "c5")
+    assert !dispatch_checkpoint(mut book, "c5") && leapfrog_target(book, "c10") == "c9"
+    assert dispatch_checkpoint(mut book, "c9") && leapfrog_target(book, "c10") == "c10"
+    let dispatched = book.clone()
+    assert (try commit_group(mut book, reviewed.approved[0], 2, 1)) is .Err(.AlreadyScheduled)
+    assert book == dispatched
+}
+
+test "factory schedule review key matches the ordered TypeScript tuple" {
+    let slots = cut(queue(4))
+    let reviewed = apply_reviews(slots, fixture_key, allow_review)?
+    let group = reviewed.approved[0].group
+    let subject = review_subject_of(group) { oid => "tree-$oid" }?
+    let key = review_key(subject)
+    assert key == "fe22b38412e5c03a363e3e7a955f440087debb49fe5b29d630ae36f292137b39"
+    assert key == reviewed.approved[0].key
+    let escaped = ReviewSubject { ordered_source_oids: ["a\"\\\n", "✨"], integrated_tree_oids: ["\u{b}", "a\u{0}b"],
+        graph_digest: "g", generation_digest: "v", prompt_version: review_prompt_version }
+    assert review_key(escaped) == "b4a21bf023b2d28f7d5e6b4e5e266b3261777b54b15870c3734bc2d7462b0ac0"
+    let wire = std.json.encode(slots)
+    assert wire.contains(r#""kind":"group""#) && wire.contains(r#""upperRiskPpm":100"#)
+    let decoded = std.json.decode<Vec<Slot>>(wire)?
+    assert std.json.encode(decoded) == wire
+}
+
+test "factory schedule vetoes precede tick-aligned dwell and invalid clocks stay off" {
+    let input = ModeInput { preferences: ci.factory.Preferences {}, eligible: true, repair_active: false,
+        review_available: true, ready: 6, pressure: 0.8, now: 1500, tick_ms: 1000 }
+    let entered = next_mode(ModeState {}, input)
+    assert entered.state.since == .Some(1000) && entered.max_width == 4 && entered.state.active
+    input.ready = 2
+    input.now = 1000 + min_active_dwell_ms - 1
+    assert next_mode(entered.state, input).pace == .Active
+    input.now += 1
+    assert next_mode(entered.state, input).pace == .Idle
+    input.now = 0
+    assert next_mode(entered.state, input).pace == .Active
+    input.review_available = false
+    assert next_mode(entered.state, input).pace == .Unavailable
+    input.repair_active = true
+    assert next_mode(entered.state, input).reason == "Waiting · repair in progress"
+    input.eligible = false
+    assert next_mode(entered.state, input).reason == "Waiting for eligibility"
+    input.preferences.confidence_bps = 10000
+    assert next_mode(entered.state, input).reason == "Off · 100% runs all checks"
+    input.preferences.ultra = "off"
+    assert next_mode(entered.state, input).reason == "Off by preference"
+    input.preferences = ci.factory.Preferences {}
+    input.eligible = true
+    input.repair_active = false
+    input.review_available = true
+    input.tick_ms = 0
+    assert next_mode(entered.state, input).pace == .Unavailable
+}
+
+test "factory schedule isolates every barrier and preserves surrounding groups" {
+    let input = queue(5)
+    let middle = fixture_candidate(3)
+    middle.protected_barrier = true
+    middle.mandatory_per_sha_gate = true
+    middle.evidence_valid = false
+    middle.active_incident = true
+    middle.intervening_dispatch = true
+    middle.decision.abstain = .Some("missing_diff")
+    middle.decision.missing = ["cargo"]
+    middle.upper_risk_ppm = -1.0
+    for stop in [Barrier.Protected, .PerShaGate, .Evidence, .Incident, .InterveningDispatch, .UnknownDiff, .MissingRisk] {
+        assert barrier_of(middle) == .Some(stop)
+        input.candidates[2] = middle.clone()
+        let slots = cut(input)
+        assert slots.len() == 3 && slots[0] is .Group(_) && slots[2] is .Group(_)
+        assert slots[1] is .Standalone { candidate, reason } && candidate.pr == 3 && reason == reason_of(stop)
+        match stop {
+            .Protected => middle.protected_barrier = false,
+            .PerShaGate => middle.mandatory_per_sha_gate = false,
+            .Evidence => middle.evidence_valid = true,
+            .Incident => middle.active_incident = false,
+            .InterveningDispatch => middle.intervening_dispatch = false,
+            .UnknownDiff => {
+                middle.decision.abstain = .Some("low_support")
+                assert barrier_of(middle) == .Some(.UnknownDiff)
+                middle.decision.missing = []
+            },
+            .MissingRisk => middle.upper_risk_ppm = 0.0,
+        }
+    }
+    assert barrier_of(middle).is_none()
+    for malformed in [0.5f64, 9007199254740992.0, std.f64.log1p(-2.0)] {
+        middle.upper_risk_ppm = malformed
+        assert barrier_of(middle) == .Some(.MissingRisk)
+    }
+    let decision = std.json.decode<Decision>(
+        r#"{"id":"d","oid":"c","graph":"g","generation":"m","abstain":null,"missing":["cargo"],"scores":[]}"#)?
+    assert decision.missing == ["cargo"] && decision.graph == "g"
+}
+
+test "factory schedule charges each interior risk and all reviews including the checkpoint" {
+    assert risk_cap_ppm(9000) == 1000 && risk_cap_ppm(9990) == 1000
+    assert risk_cap_ppm(9995) == 500 && risk_cap_ppm(9999) == 100 && risk_cap_ppm(10000) == 0
+    let input = queue(4)
+    for i in 0..4 { input.candidates[i].upper_risk_ppm = 400.0 }
+    let split = cut(input)
+    assert split.len() == 2 && split[0] is .Group(g) && g.interior_risk_ppm == 800 && g.members.len() == 3
+    input.confidence_bps = 9999
+    assert cut(input).len() == 4
+    input.candidates[0].upper_risk_ppm = 100.0
+    assert cut(input).len() == 3
+    input.confidence_bps = 10000
+    input.max_width = 8
+    assert cut(input).len() == 4
+    let pair = queue(2)
+    pair.candidates[0].estimated_early_ms = 2000
+    for slot in cut(pair) {
+        assert slot is .Standalone { candidate: _, reason: .NoSavings }
+    }
+    pair.candidates[0].estimated_early_ms = 2001
+    assert cut(pair)[0] is .Group(group) && group.saved_ms == 1
+    pair.candidates[0].estimated_early_ms = 9007199254740992
+    assert cut(pair).len() == 2
+    assert cut(queue(0)).is_empty()
+}
+
+test "factory schedule checks nonadjacent overlaps and exact touch digests" {
+    let input = queue(3)
+    input.candidates[0].touch_set = "a"
+    input.candidates[2].touch_set = "b"
+    let split = plan(input) { a, b => a == "a" && b == "b" }
+    assert split.len() == 2 && split[0] is .Group(g) && g.members.len() == 2
+    input.candidates[1].touch_set = "a"
+    let shared = cut(input)
+    assert shared.len() == 2 && shared[1] is .Group(tail) && tail.members[0].pr == 2
+}
+
+test "factory schedule permits only explicit allow and reviews a vetoed group once" {
+    assert review_timeout_ms() == .Some(10000) && review_timeout_ms(5000.0) == .Some(5000)
+    assert review_timeout_ms(15000.0) == .Some(15000)
+    for bad in [4999.0f64, 15001.0, 7500.5] { assert review_timeout_ms(bad).is_none() }
+    let timely = review_outcome(allow_review("k"), 10000)
+    let late = review_outcome(allow_review("k"), 10001)
+    let outage = review_outcome(.None, 0)
+    assert timely.verdict == .Allow && memoizable(timely)
+    assert late.verdict == .Timeout && !memoizable(late)
+    assert outage.verdict == .Outage && !memoizable(outage)
+    let input = queue(5)
+    input.candidates[4].protected_barrier = true
+    let slots = cut(input)
+    let waiting = apply_reviews(slots, { _ => "pending" }) { _ => .None }
+    assert waiting.awaiting.len() == 1 && waiting.awaiting[0].key == "pending"
+    assert waiting.standalone.len() == 1 && waiting.standalone[0].candidate.pr == 5
+    for verdict in [Verdict.Hold, .Unknown, .Timeout, .Outage] {
+        let reply = ReviewOutcome { verdict, reason_code: "audit" }
+        assert memoizable(reply) == (verdict == .Hold || verdict == .Unknown)
+        let calls = 0u64
+        let result = apply_reviews(slots, fixture_key) { _ =>
+            calls += 1
+            .Some(reply.clone())
+        }?
+        assert calls == 1 && result.approved.is_empty() && result.awaiting.is_empty() && result.standalone.len() == 5
+        for i in 0..4 {
+            assert result.standalone[i].candidate.pr == i + 1
+            assert veto_reason(verdict) == .Some(result.standalone[i].reason)
+        }
+        assert result.standalone[4].reason == .Protected
+    }
+}
+
+test "factory schedule refuses collisions without modifying the ledger" {
+    let book = empty_ultra_ledger()
+    let approved = apply_reviews(cut(queue(3)), fixture_key, allow_review)?
+    let record = commit_group(mut book, approved.approved[0], 10, 1)?
+    assert record.depth == 3 && dispatch_checkpoint(mut book, record.tip)
+    let before = book.clone()
+    let other = approved.approved[0].clone()
+    other.group.members = [fixture_candidate(7), fixture_candidate(8)]
+    other.group.members[1].integrated_tip = record.tip.clone()
+    assert (try commit_group(mut book, other, 11, 1)) is .Err(.AlreadyScheduled)
+    other.group.members[1] = fixture_candidate(8)
+    other.group.members[0].commits.push(fixture_oid("tip2"))
+    assert (try commit_group(mut book, other, 11, 1)) is .Err(.AlreadyScheduled)
+    other.group.members = []
+    assert (try commit_group(mut book, other, 11, 1)) is .Err(.InvalidGroup)
+    assert (try fixture_key(other.group)) is .Err(.InvalidGroup)
+    assert book == before
+}
