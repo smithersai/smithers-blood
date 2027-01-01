@@ -116,6 +116,63 @@ python3 packages/flows/example/check_restart.py
 
 The [native tests](example/src/durable_tests.blood) replace the interpreter across handles and make repeat invocation of a settled step fail. The [process test](example/check_restart.py) reads the engine journal and checks that two distinct processes performed exactly two successful action attempts and consumed one signal.
 
+## Ask for a human decision
+
+The [review example](example/src/review.blood) replaces the letter workflow’s ordinary event with a durable `system/human-task` step. The same registered `draft` and `publish` actions run on either side. A task accepts `.Ask` for text, `.Confirm` for a boolean, `.Select` for one option, `.Rank` for an ordered permutation or `.Json` for a value checked against the supported JSON Schema subset.
+
+```blood
+let release = flows.HumanTask {
+    name: "publish#雪", kind: .Confirm, prompt: "Approve this letter?",
+    allowed_principals: .Some(["local-reviewer"]),
+    max_attempts: .Some(3), timeout_ms: .Some(300000.0),
+}
+let approval = release.call("approval")?
+approval.after(draft.planned())
+publish.when(approval.planned(), true, false)?
+```
+
+Use `flows.Input.from(approval.planned())` to pass the answer into an action, or select a field with `approval.planned().get("decision")`. Read final values with `run.value<T>("approval")?`. `false` is a valid confirmation answer. In this example it skips publication. A missing attempt budget defaults to ten, and an omitted timeout leaves the task open without a deadline.
+
+### Bind the reviewer
+
+`host.question(id)?` returns the parked token, the exact published `question` and optional `wake_at` deadline. It is a trusted host read. Authorize the caller before displaying the prompt, options, schema or principal list. The question may remain visible between delivery and resume. A form can use `question.validate(value)?` to preview a complaint and `question.is_principal_allowed(id)` to check the task’s list.
+
+For `host.answer(token, value)?`, supply a `flows.Reviewer` layer. Its `principal(run_id)` returns the host-authenticated identity for this run, or `.None` to refuse access. The example binds its local operator only to `review-1`. A production host must authenticate callers independently of the submitted value and token.
+
+```blood
+let .Some(open) = host.question("review-1")? else { return }
+let delivery = provide { LocalReviewer } { host.answer(open.token, true)? }
+if delivery == .Completed || delivery == .Existing {
+    let run = host.resume("review-1")?
+    // Inspect run.status() and ask for the current question if it parked again.
+}
+```
+
+SQLite checks the current approval token, allow-list, cancellation and deadline in the write transaction. `.Completed` records the first answer. `.Existing` preserves that answer on duplicate delivery. `.Forbidden` denies the reviewer. `.NotWaiting` covers inactive, expired and stale waits. `.InvalidAnswer` rejects an out-of-bounds JSON value before storage. A malformed token fails with `token_invalid`. `host.signal` cannot satisfy an approval.
+
+On resume, the engine validates the recorded answer against the question. An incorrect answer spends one attempt. The next attempt gets a new token and keeps the original deadline. At the exact deadline a new answer is too late, while a previously recorded answer can still win on a later resume. `run.human_failure()` exposes the typed failure code, task, attempts, rejection history and message. Invalid authoring such as an empty selection fails before submission.
+
+### Try a rejected answer and a retry
+
+Use the two executables built above. Every command opens a new handle. The first answer is a JSON string, which the confirmation task rejects. The next answer is a boolean.
+
+```sh
+state=$(mktemp -d)
+db="$state/review.db"
+helper="$PWD/dist/smithers-blood"
+dist/durable-flow "$db" "$helper" review run Ada > "$state/first.json"
+dist/durable-flow "$db" "$helper" review question
+first=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["waitingToken"])' < "$state/first.json")
+dist/durable-flow "$db" "$helper" review answer "$first" '"yes"'
+dist/durable-flow "$db" "$helper" review resume > "$state/second.json"
+second=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["waitingToken"])' < "$state/second.json")
+dist/durable-flow "$db" "$helper" review answer "$second" true
+dist/durable-flow "$db" "$helper" review resume
+python3 packages/flows/example/check_review.py
+```
+
+The [process test](example/check_review.py) alternates the public consumer with `smithers-blood human-task answer`. It checks the stored question and tokens, one shared deadline, a single rejection and the two action attempts. The [native tests](example/src/review_tests.blood) cover all five question kinds, authorization and replay at the deadline.
+
 ## CI batches
 
 The independent `flows.run(selected, audit)` entry point launches Bun through the caller’s process and stdio services. `flows.execute(selected, audit)` uses a supplied `flows.BatchAction` layer. Both run at most three projects at once, serialize each project’s batches, and report a false green when a successful selection misses a failing audited test.

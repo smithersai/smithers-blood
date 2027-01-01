@@ -1,0 +1,67 @@
+namespace flows;
+
+// RunStore.document exposes the workflow state. ReviewWait publishes
+// the prompt in the waiting columns, outside that state document.
+priv fn read_approval(path: str, run_id: str, key: str) -> Option<ApprovalRow>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { Error, smithers.sqlite.Error, std.sys.IoError } {
+    let db = smithers.sqlite.open(path, .Live)?
+    defer smithers.sqlite.close(move db)?
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT waiting_token, waiting_request, waiting_wake_at_ms FROM main.flows_runs
+        WHERE run_id = ?1 AND json_extract(state_json, '$.bloodWorkflow') = ?2 COLLATE BINARY
+          AND status IN ('pending', 'running', 'suspended') AND waiting_reason = 'approval'
+          AND cancel_requested_at_ms IS NULL AND parent_run_id IS NULL
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_text(stmt, 1, .Some(run_id.clone()))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(key.clone()))?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let .Some(token) = smithers.sqlite.text(stmt, 0, smithers.deferred.token_limit)? else {
+        fail Error { code: "question_invalid" }
+    }
+    let .Some(request) = smithers.sqlite.text(stmt, 1, 2 * 1024 * 1024)? else {
+        fail Error { code: "question_invalid" }
+    }
+    let wake_at = smithers.sqlite.natural(stmt, 2)?
+    .Some(ApprovalRow { token: move token, request: move request, wake_at })
+}
+
+priv layer SqlQuestions(move path: str): ApprovalReader needs {
+    smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs
+} {
+    fn waiting(run_id: str, workflow_key: str) -> Option<ApprovalRow> fails { Error } {
+        try { read_approval(path, run_id, workflow_key)? } catch {
+            smithers.sqlite.Error { stage: .Decode, .. } => fail Error { code: "question_invalid" },
+            smithers.sqlite.Error { .. } | std.sys.IoError { .. } => fail Error { code: "persistence_failed" },
+            _ => ?,
+        }
+    }
+}
+
+/// Read the parked question even when another process performed the run.
+/// Delivery and expiry are adjudicated by the store at answer time.
+pub fn Durable.question(host: Durable, run_id: str) -> Option<Approval>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    provide { std.mem.Arena, RunJournals, smithers.run_store.RunStore.Sqlite(host.path.clone(), .Live),
+        SqlQuestions(host.path.clone()) } {
+        host.runtime.question(run_id)?
+    }
+}
+
+/// The host authenticates the reviewer independently of the token and value.
+pub fn Durable.answer<T: std.Json>(host: Durable, token: str, value: T) -> AnswerOutcome
+    needs { Reviewer, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    let .Some(address) = smithers.deferred.decode_token(token) else { fail Error { code: "token_invalid" } }
+    if !smithers.deferred.valid(address) || smithers.human_task.addressed_task(address.name).is_none() {
+        fail Error { code: "token_invalid" }
+    }
+    let .Some(principal) = Reviewer.principal(address.run_id) else { return .Forbidden }
+    provide { std.mem.Arena, RunJournals, smithers.run_store.RunStore.Sqlite(host.path.clone(), .Live),
+        SqlQuestions(host.path.clone()), smithers.journal.DeferredJournal.Sqlite,
+        smithers.human_task.ApprovalStore.Sqlite(host.path.clone(), principal.clone()) } {
+        host.runtime.answer(token, value)?
+    }
+}

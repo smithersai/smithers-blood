@@ -1,0 +1,96 @@
+namespace flows;
+
+/// These are the fields persisted on the run by ReviewWait. Read them
+/// together for the requested run ID and workflow key, ignoring cancelled
+/// runs and wait reasons other than approval.
+pub struct ApprovalRow {
+    pub token: str,
+    pub request: str,
+    pub wake_at: Option<u64>,
+}
+
+pub service ApprovalReader {
+    fn waiting(run_id: str, workflow_key: str) -> Option<ApprovalRow> fails { Error };
+}
+
+pub struct Approval {
+    pub token: str,
+    pub question: HumanQuestion,
+    pub wake_at: Option<u64>,
+}
+
+/// The application binds an authenticated identity and scopes it to the
+/// addressed run. Returning None denies delivery before any write.
+pub service Reviewer {
+    fn principal(run_id: str) -> Option<str>;
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "_tag", deny_unknown_fields: true)
+pub enum AnswerOutcome {
+    Completed, Existing, NotWaiting, Forbidden, InvalidAnswer { complaint: str },
+}
+
+// Match the exact request the engine publishes for this registered task,
+// including its allow-list. A stale or modified row is never a new prompt.
+priv fn check_question(flow: Flow, run_id: str, row: ApprovalRow) -> HumanQuestion fails { Error } {
+    let question = try { std.json.decode<HumanQuestion>(row.request)? } catch {
+        std.json.Bad { .. } => fail Error { code: "question_invalid" },
+    }
+    let definition = flow.raw.definition()
+    for step in definition.steps {
+        if step.action != smithers.human_task.tag { continue }
+        let task = try { smithers.human_task.Task.parse(step.input)? } catch {
+            _ => fail Error { code: "question_invalid" },
+        }
+        if task.name != question.name { continue }
+        if question.attempt == 0 || question.attempt > task.attempts || task.timeout.is_some() != row.wake_at.is_some() ||
+            task.question(question.attempt) != row.request { fail Error { code: "question_invalid" } }
+        let expected = try { smithers.deferred.encode_token(task.address(flow.name, run_id, question.attempt))? } catch {
+            _ => fail Error { code: "question_invalid" },
+        }
+        if expected != row.token { fail Error { code: "question_invalid" } }
+        return move question
+    }
+    fail Error { code: "question_invalid" }
+}
+
+pub fn Runtime.question(runtime: Runtime, run_id: str) -> Option<Approval>
+    needs { ApprovalReader, smithers.run_store.RunStore, std.sys.Random } fails { Error, std.sys.IoError } {
+    let .Some(observed) = runtime.observe(run_id)? else { return .None }
+    if observed.result.is_some() { return .None }
+    let .Some(row) = ApprovalReader.waiting(run_id, observed.workflow_key)? else { return .None }
+    let question = check_question(registered(runtime, observed.flow_name)?, run_id, row)?
+    .Some(Approval { token: row.token.clone(), question: move question, wake_at: row.wake_at })
+}
+
+pub fn Runtime.answer<T: std.Json>(runtime: Runtime, token: str, value: T) -> AnswerOutcome
+    needs { ApprovalReader, smithers.run_store.RunStore, smithers.human_task.ApprovalStore, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    let .Some(address) = smithers.deferred.decode_token(token) else { fail Error { code: "token_invalid" } }
+    if !smithers.deferred.valid(address) || smithers.human_task.addressed_task(address.name).is_none() {
+        fail Error { code: "token_invalid" }
+    }
+    let .Some(parked) = runtime.question(address.run_id)? else { return .NotWaiting }
+    if parked.token != token { return .NotWaiting }
+    // The store rechecks the exact live token, principal, cancellation and
+    // deadline inside the same transaction that records the first answer.
+    let outcome = try {
+        smithers.human_task.ApprovalStore.answer(smithers.human_task.Answer {
+            token: token.clone(), value: std.json.encode(value),
+        })?
+    } catch {
+        smithers.human_task.ApprovalError.TokenInvalid | smithers.deferred.DeferredError.TokenInvalid =>
+            fail Error { code: "token_invalid" },
+        smithers.human_task.ApprovalError.PrincipalInvalid => fail Error { code: "principal_invalid" },
+        smithers.human_task.ApprovalError.QuestionInvalid => fail Error { code: "question_invalid" },
+        smithers.deferred.DeferredError.DecodeFailed => fail Error { code: "decode_failed" },
+        smithers.deferred.DeferredError.InvalidInput => fail Error { code: "invalid_input" },
+        smithers.human_task.ApprovalError.PersistenceError { .. } | smithers.deferred.DeferredError.PersistenceError { .. } =>
+            fail Error { code: "persistence_failed" },
+        error => fail Error { code: error.label() },
+    }
+    try { std.json.decode<AnswerOutcome>(std.json.encode(outcome))? } catch {
+        std.json.Bad { .. } => fail Error { code: "invalid_delivery" },
+    }
+}

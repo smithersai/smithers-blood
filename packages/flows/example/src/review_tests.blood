@@ -1,0 +1,226 @@
+namespace durable_flow;
+
+priv layer Guest: flows.Reviewer {
+    fn principal(_id: str) -> Option<str> { .Some("LOCAL-REVIEWER") }
+}
+
+test "an approval survives restart, binds identity, consumes invalid attempts and guards the actual publish action" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "review", |dir| {
+            let runtime = flows.Runtime.make([reviewed_letter()?])?
+            let first = flows.sqlite(runtime, "$dir/state.db", "first", no_renewal)?
+            let plan = runtime.plan("reviewed-letter", "review-1", Request { recipient: "Ada" })?
+            let waiting = first.run(plan)?
+            assert waiting.status() == "suspended" && waiting.wake_at() == .Some(300000)
+            assert waiting.value<str>("draft")? == "Hello, Ada!"
+            let host = flows.sqlite(flows.Runtime.make([reviewed_letter()?])?, "$dir/state.db", "second", no_renewal)?
+            let .Some(open) = host.question("review-1")? else { assert false; return }
+            assert open.question.task == "human" && open.question.kind == .Confirm && open.question.name == "publish#雪"
+            assert open.question.attempt == 1 && open.question.max_attempts == 3
+            assert open.question.prompt == "Approve this letter?" && open.wake_at == waiting.wake_at()
+            assert waiting.waiting_token() == .Some(open.token.clone())
+            assert open.question.is_principal_allowed("local-reviewer")
+            assert !open.question.is_principal_allowed("LOCAL-REVIEWER")
+            assert open.question.validate(true)?.is_none()
+            assert open.question.validate("yes")? == .Some("The answer must be a boolean.")
+            assert host.signal("review-1", "publish#雪#1", true)? == .NotWaiting
+            provide { Guest } { assert host.answer(open.token, true)? == .Forbidden }
+            provide { LocalReviewer } {
+                assert host.answer(open.token, "yes")? == .Completed
+                assert host.answer(open.token, true)? == .Existing
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 5000000 })
+                let retry = host.resume("review-1")?
+                assert retry.status() == "suspended" && retry.wake_at() == waiting.wake_at()
+                let .Some(next) = first.question("review-1")? else { assert false; return }
+                assert next.question.attempt == 2 && next.token != open.token
+                assert host.answer(open.token, true)? == .NotWaiting
+                assert host.answer(next.token, true)? == .Completed
+                assert host.answer(next.token, false)? == .Existing
+                let complete = first.resume("review-1")?
+                assert complete.status() == "completed" && complete.value<bool>("approval")?
+                assert complete.value<str>("publish")? == "Approved: Hello, Ada!"
+                assert host.resume("review-1")?.json() == complete.json()
+                assert host.run(plan)?.json() == complete.json()
+                assert host.question("review-1")?.is_none() && host.answer(next.token, false)? == .NotWaiting
+                assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning publish\n"
+            }
+        })?
+    }
+}
+
+test "an expired approval refuses the exact cutoff while an earlier answer survives a late resume" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters, LocalReviewer } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "review", |dir| {
+            let runtime = flows.Runtime.make([reviewed_letter()?])?
+            let expired = flows.sqlite(runtime, "$dir/late.db", "worker", no_renewal)?
+            let answered = flows.sqlite(runtime, "$dir/early.db", "worker", no_renewal)?
+            let plan = runtime.plan("reviewed-letter", "review-1", Request { recipient: "Grace" })?
+            let first = expired.run(plan)?
+            let other = answered.run(plan)?
+            assert first.json() == other.json()
+            let .Some(token) = first.waiting_token() else { assert false; return }
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 299999000000 })
+            assert answered.answer(token, false)? == .Completed
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000 })
+            assert expired.answer(token, true)? == .NotWaiting
+            let failed = expired.resume("review-1")?
+            assert failed.status() == "failed" && failed.failed_step() == .Some("approval")
+            let .Some(reason) = failed.human_failure() else { assert false; return }
+            assert reason.code == .Timeout && reason.task == "publish#雪" && reason.attempts == 1
+            assert reason.rejections.is_empty() && expired.resume("review-1")?.json() == failed.json()
+            assert expired.question("review-1")?.is_none()
+            let resolved = answered.resume("review-1")?
+            assert resolved.status() == "completed" && !resolved.value<bool>("approval")?
+            assert resolved.human_failure().is_none() && resolved.skipped().contains("publish")
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning draft\n"
+        })?
+    }
+}
+
+test "transport rejection writes no answer while semantic rejections exhaust the declared attempt budget" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters, LocalReviewer } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "review", |dir| {
+            let runtime = flows.Runtime.make([reviewed_letter()?])?
+            let host = flows.sqlite(runtime, "$dir/state.db", "a", no_renewal)?
+            let plan = runtime.plan("reviewed-letter", "review-1", Request { recipient: "Ada" })?
+            let first = host.run(plan)?
+            let .Some(token) = first.waiting_token() else { assert false; return }
+            let too_large = host.answer(token, std.text.repeat("x", 131072))?
+            assert too_large is .InvalidAnswer { complaint } && !complaint.is_empty()
+            assert host.resume("review-1")?.json() == first.json()
+            for attempt in 1..4 {
+                let .Some(current) = host.question("review-1")? else { assert false; return }
+                assert current.question.attempt == attempt
+                assert host.answer(current.token, "not a boolean")? == .Completed
+                let result = host.resume("review-1")?
+                if attempt < 3 { assert result.status() == "suspended" }
+                else {
+                    let .Some(failure) = result.human_failure() else { assert false; return }
+                    assert failure.code == .Rejected && failure.attempts == 3 && failure.rejections.len() == 3
+                    assert failure.rejections[0] == "attempt 1: The answer must be a boolean."
+                    assert failure.rejections[2] == "attempt 3: The answer must be a boolean."
+                    assert host.resume("review-1")?.json() == result.json()
+                }
+            }
+            assert host.question("review-1")?.is_none() && host.answer(token, true)? == .NotWaiting
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\n"
+        })?
+    }
+}
+
+@derive(std.Json)
+priv struct Choice { pub decision: str }
+
+test "a typed JSON decision supplies its selected field to a registered action and replays after restart" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters, LocalReviewer } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "review", |dir| {
+            let schema = std.json.decode<std.json.Value>(
+                r#"{"type":"object","properties":{"decision":{"type":"string","enum":["ship","hold"]}},"required":["decision"]}"#)?
+            let task = flows.HumanTask { name: "choice", kind: .Json, prompt: "Which path?", schema: .Some(move schema) }
+            let choice = task.call("question")?
+            let input = flows.Input.from(choice.planned().get("decision"))
+            let publish = flows.Action.make("publish", "v1").call("publish", input)
+            let flow = flows.Flow.make("choice", [move choice, move publish])?
+            let runtime = flows.Runtime.make([move flow])?
+            let host = flows.sqlite(runtime, "$dir/choice.db", "a", no_renewal)?
+            let plan = runtime.plan("choice", "review-1", true)?
+            let waiting = host.run(plan)?
+            assert waiting.status() == "suspended" && waiting.wake_at().is_none()
+            let .Some(open) = host.question("review-1")? else { assert false; return }
+            assert open.question.kind == .Json && open.question.schema.is_some() && open.question.max_attempts == 10
+            assert open.question.allowed_principals.is_none() && open.question.is_principal_allowed("anyone")
+            assert open.question.validate(Choice { decision: "wrong" })?.is_some()
+            let answer = Choice { decision: "ship" }
+            assert open.question.validate(answer)?.is_none() && host.answer(open.token, answer)? == .Completed
+            let reopened = flows.sqlite(runtime, "$dir/choice.db", "b", no_renewal)?
+            let result = reopened.resume("review-1")?
+            assert result.value<Choice>("question")?.decision == "ship"
+            assert result.value<str>("publish")? == "Approved: ship"
+            assert host.resume("review-1")?.json() == result.json()
+            assert std.sys.Stdio.Capture.stderr_text()? == "running publish\n"
+        })?
+    }
+}
+
+test "the host refuses unscoped tokens, event tokens and altered parked principal lists" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "review", |dir| {
+            let runtime = flows.Runtime.make([letter()?, reviewed_letter()?])?
+            let path = std.path.join(dir, "state.db")
+            let host = flows.sqlite(runtime, path, "a", no_renewal)?
+            let req = Request { recipient: "Ada" }
+            let plain = host.run(runtime.plan("letter", "plain", req)?)?
+            let review = host.run(runtime.plan("reviewed-letter", "other-run", req)?)?
+            let .Some(token) = review.waiting_token() else { assert false; return }
+            let .Some(event) = plain.waiting_token() else { assert false; return }
+            assert host.question("plain")?.is_none()
+            provide { LocalReviewer } {
+                assert host.answer(token, true)? == .Forbidden
+                for invalid in ["malformed", event.clone()] {
+                    let blocked = try { let _ = host.answer(invalid, true)?; false } catch {
+                        flows.Error { code } => code == "token_invalid", _ => ?,
+                    }
+                    assert blocked
+                }
+            }
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, r#"UPDATE flows_runs SET waiting_request=json_set(waiting_request,
+                    '$.allowedPrincipals',json_array('LOCAL-REVIEWER')) WHERE run_id='other-run'"#)?
+            }
+            provide { Guest } {
+                let blocked = try { let _ = host.answer(token, true)?; false } catch {
+                    flows.Error { code } => code == "question_invalid", _ => ?,
+                }
+                assert blocked
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning draft\n"
+        })?
+    }
+}
+
+test "ask, select and rank publish distinct typed questions and preserve Unicode option order" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters, LocalReviewer } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "review", |dir| {
+            let options: Vec<str> = ["東京", "München"]
+            let who = flows.HumanTask { name: "who", kind: .Ask, prompt: "Recipient?" }
+            let where = flows.HumanTask { name: "where", kind: .Select, prompt: "Destination?", options: .Some(options.clone()) }
+            let order = flows.HumanTask { name: "order", kind: .Rank, prompt: "Preference?", options: .Some(options.clone()) }
+            let ask = who.call("recipient")?
+            let choose = where.call("destination")?
+            choose.after(ask.planned())
+            let rank = order.call("order")?
+            rank.after(choose.planned())
+            let draft = flows.Action.make("draft", "v1").call("draft", flows.Input.from(ask.planned()))
+            draft.after(rank.planned())
+            let flow = flows.Flow.make("itinerary", [move ask, move choose, move rank, move draft])?
+            let runtime = flows.Runtime.make([move flow])?
+            let host = flows.sqlite(runtime, "$dir/places.db", "a", no_renewal)?
+            let plan = runtime.plan("itinerary", "review-1", true)?
+            let _ = host.run(plan)?
+            let .Some(first) = host.question("review-1")? else { assert false; return }
+            assert first.question.kind == .Ask && first.question.options.is_none()
+            assert host.answer(first.token, "Zoë")? == .Completed
+            let _ = host.resume("review-1")?
+            let .Some(second) = host.question("review-1")? else { assert false; return }
+            assert second.question.kind == .Select && second.question.options == .Some(options.clone())
+            assert host.answer(second.token, "東京")? == .Completed
+            let _ = host.resume("review-1")?
+            let .Some(third) = host.question("review-1")? else { assert false; return }
+            assert third.question.kind == .Rank && third.question.options == .Some(options.clone())
+            let preference: Vec<str> = ["München", "東京"]
+            assert host.answer(third.token, preference)? == .Completed
+            let run = host.resume("review-1")?
+            assert run.status() == "completed" && run.value<str>("destination")? == "東京"
+            assert run.value<Vec<str>>("order")? == preference && run.value<str>("draft")? == "Hello, Zoë!"
+            assert host.run(plan)?.json() == run.json() && std.sys.Stdio.Capture.stderr_text()? == "running draft\n"
+        })?
+    }
+}
