@@ -226,7 +226,7 @@ test "verification replay preserves keys while a different line or generation re
 // The model knows only commit numbers. Pending is inferred from progress,
 // independently of the implementation's queue, digests and anchor storage.
 @derive(Copy)
-priv enum Command { Commit, Dispatch, Reply, Block, Release }
+priv enum Command { Commit, Dispatch, Reply, Block, Release, Invalidate }
 
 @derive(Copy)
 priv struct Progress {
@@ -241,9 +241,10 @@ priv fn pending(m: Progress) -> u64 {
 }
 
 priv fn predict(mut m: Progress, command: Command) -> Option<Refusal> {
-    if m.blocked && !(command is .Release) { return .Some(.Blocked) }
+    if m.blocked && !(command is .Release) && !(command is .Invalidate) { return .Some(.Blocked) }
     match command {
         .Commit => m.latest += 1,
+        .Invalidate => m.safe = 0,
         .Dispatch => {
             if m.active != 0 { return .Some(.Busy) }
             if pending(m) == 0 { return .Some(.Idle) }
@@ -268,6 +269,7 @@ priv fn apply_command(mut state: State, mut reply: targets.proof.Attestation, co
     let recorder = targets.proof.Authority { issuers: ["verifier"], records: [reply.clone()] }
     match command {
         .Commit => accept(mut state, next)?,
+        .Invalidate => reduce(mut state, .Invalidated, targets.proof.Authority { issuers: [], records: [] })?,
         .Dispatch => reply = verified(start_verification(mut state)?),
         .Reply => reduce(mut state, .Verified(reply.proof.clone()), recorder)?,
         .Block => reduce(mut state, .Block, recorder)?,
@@ -283,17 +285,17 @@ test "every four-command continuation of an active verifier agrees with the prog
     let prefix = initial()?
     accept(mut prefix, 1)?
     let first = verified(start_verification(mut prefix)?)
-    let actions: Vec<Command> = [.Commit, .Dispatch, .Reply, .Block, .Release]
-    // All 5^4 schedules include retries, idle replies, leapfrogging, nested
-    // blocks, and reissuing a canceled verifier with or without a newer tip.
-    for trace in 0..625 {
+    let actions: Vec<Command> = [.Commit, .Dispatch, .Reply, .Block, .Release, .Invalidate]
+    // All 6^4 schedules include retries, idle replies, leapfrogging,
+    // nested blocks, canceled attempts, and withdrawal of all evidence.
+    for trace in 0..1296 {
         let model = Progress {}
         let state = prefix.clone()
         let reply = first.clone()
         let rest = trace
         for _ in 0..4 {
-            let command = actions[rest % 5]
-            rest /= 5
+            let command = actions[rest % actions.len()]
+            rest /= actions.len()
             let before = heads(state)
             let next = model.latest + 1
             let expected = predict(mut model, command)
@@ -311,4 +313,130 @@ test "every four-command continuation of an active verifier agrees with the prog
             assert after.verifying == expected_oid(model.active)
         }
     }
+}
+
+test "invalidation reschedules the exact tip once and fences every earlier verification" {
+    let state = initial()?
+    accept(mut state, 1)?
+    let first = verified(start_verification(mut state)?)
+    let authority = targets.proof.Authority { issuers: ["verifier"], records: [first.clone()] }
+    reduce(mut state, .Verified(first.proof.clone()), authority)?
+    accept(mut state, 2)?
+    let original = start_verification(mut state)?
+    let prior = verified(original)
+    authority.records.push(prior.clone())
+    reduce(mut state, .Verified(prior.proof.clone()), authority)?
+    let accepted = heads(state)
+    let replay = state.clone()
+    let last = original.clone()
+    for round in 0..3 {
+        authority.revoked.push(prior.proof.id.clone())
+        reduce(mut state, .Invalidated, authority)?
+        let rolled = heads(state)
+        assert rolled.safe_head == .Some("c1") && rolled.unsafe_head == .Some("c2")
+        assert rolled.pending == .Some("c2") && rolled.verifying.is_none()
+        assert rolled.chain == accepted.chain && rolled.seq == accepted.seq
+        reduce(mut state, .Invalidated, authority)?
+        assert heads(state) == rolled
+        let next = start_verification(mut state)?
+        assert next.subject == original.subject && next.seq == original.seq
+        assert next.key != last.key && next.key != original.key
+        if round == 0 {
+            reduce(mut replay, .Invalidated, authority)?
+            assert start_verification(mut replay)? == next
+        }
+        let active = heads(state)
+        // Even a recorder with the old proof still trusted cannot reuse it.
+        let delayed = targets.proof.Authority { issuers: ["verifier"], records: [prior.clone()] }
+        assert (try reduce(mut state, .Verified(prior.proof.clone()), delayed)) is .Err(.Stale)
+        reduce(mut state, .Invalidated, authority)?
+        assert heads(state) == active
+        prior = verified(next)
+        authority.records.push(prior.clone())
+        reduce(mut state, .Verified(prior.proof.clone()), authority)?
+        assert heads(state) == accepted
+        assert (try start_verification(mut state)) is .Err(.Idle)
+        last = move next
+    }
+}
+
+test "invalidation of an older anchor leaves a newer active verifier and queued work intact" {
+    let state = initial()?
+    let authority = targets.proof.Authority { issuers: ["verifier"], records: [] }
+    for n in 1..4 {
+        accept(mut state, n)?
+        let proof = verified(start_verification(mut state)?)
+        authority.records.push(proof.clone())
+        reduce(mut state, .Verified(proof.proof.clone()), authority)?
+    }
+    let approved = heads(state)
+    authority.revoked.push(authority.records[0].proof.id.clone())
+    reduce(mut state, .Invalidated, authority)?
+    assert heads(state) == approved
+    assert (try start_verification(mut state)) is .Err(.Idle)
+    accept(mut state, 4)?
+    let measuring = start_verification(mut state)?
+    authority.revoked.push(authority.records[1].proof.id.clone())
+    reduce(mut state, .Invalidated, authority)?
+    assert heads(state).safe_head == .Some("c3") && heads(state).verifying == .Some("c4")
+    assert heads(state).pending.is_none()
+    accept(mut state, 5)?
+    authority.revoked.push(authority.records[2].proof.id.clone())
+    reduce(mut state, .Invalidated, authority)?
+    assert heads(state).safe_head.is_none() && heads(state).verifying == .Some("c4")
+    assert heads(state).pending == .Some("c5")
+    assert (try start_verification(mut state)) is .Err(.Busy)
+    let reply = verified(measuring)
+    authority.records.push(reply.clone())
+    reduce(mut state, .Verified(reply.proof.clone()), authority)?
+    assert heads(state).safe_head == .Some("c4")
+    assert start_verification(mut state)?.subject == point(5)
+}
+
+test "revoking a cache source requeues its dependent tip without fencing pending analysis" {
+    let state = initial()?
+    accept(mut state, 1)?
+    let one = verified(start_verification(mut state)?)
+    let authority = targets.proof.Authority { issuers: ["verifier"], records: [one.clone()] }
+    reduce(mut state, .Verified(one.proof.clone()), authority)?
+    accept(mut state, 2)?
+    let second = start_verification(mut state)?
+    let cached = verified(second)
+    cached.units[0].key = "k1"
+    cached.units[0].reuse_allowed = true
+    cached.proof.fresh = false
+    cached.proof.rows[0].status = "reused"
+    cached.proof.rows[0].key = "k1"
+    cached.proof.rows[0].tries = []
+    cached.proof.rows[0].source_proof = .Some(one.proof.id.clone())
+    cached.proof.id = verification_id(second, cached.proof)
+    authority.records.push(cached.clone())
+    reduce(mut state, .Verified(cached.proof.clone()), authority)?
+    assert heads(state).safe_head == .Some("c2")
+    let next = derive(state, point(3), "a")?
+    authority.revoked.push(one.proof.id.clone())
+    reduce(mut state, .Invalidated, authority)?
+    assert heads(state).safe_head.is_none() && heads(state).pending == .Some("c2")
+    let redo = start_verification(mut state)?
+    assert redo.subject == second.subject && redo.key != second.key
+    resume(mut state, next.frame, Answer { key: next.key.clone(), issuer: "native", value: "plan3" })?
+    assert heads(state).pending == .Some("c3") && heads(state).verifying == .Some("c2")
+}
+
+test "invalidation during a block queues the disputed tip and a later decision supersedes it" {
+    let state = initial()?
+    accept(mut state, 1)?
+    let proof = verified(start_verification(mut state)?)
+    let authority = targets.proof.Authority { issuers: ["verifier"], records: [proof.clone()] }
+    reduce(mut state, .Verified(proof.proof.clone()), authority)?
+    reduce(mut state, .Block, authority)?
+    authority.revoked.push(proof.proof.id.clone())
+    reduce(mut state, .Invalidated, authority)?
+    assert heads(state).pending == .Some("c1") && heads(state).safe_head.is_none()
+    assert (try start_verification(mut state)) is .Err(.Blocked)
+    reduce(mut state, .Release, authority)?
+    let baseline = state.clone()
+    assert start_verification(mut baseline)?.subject == point(1)
+    accept(mut state, 2)?
+    assert start_verification(mut state)?.subject == point(2)
 }
