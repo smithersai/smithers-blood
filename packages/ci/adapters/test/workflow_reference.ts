@@ -148,6 +148,28 @@ for (const action of actions) for (const prefix of requests) for (const path of 
 }
 check("Version files", "observation_toolchains", "outcomes", resolved, 612)
 
+const goFiles = [
+  "go 1.22\ntoolchain\n  go1.26.0",
+  "go 1.22\ntoolchain \n  go1.26.0\n",
+  "go\n1.22\n",
+  "go 1.22\n toolchain go1.26.0",
+  "go 1.22\ntoolchain go1.26.0 # comment",
+  "go 1.22\r\ntoolchain\r\ngo1.26.0\r\n",
+  "go\u00a01.22\u2028toolchain\u2029go1.24.0",
+  "go 1.24\ntoolchain go",
+  "go 1.24\ntoolchain go1.22\ntoolchain go1.26.0",
+  "toolchain\n# unavailable\ngo 1.22",
+  "go  1.22 extra\n go 1.26\n",
+  "go 1.26\ntoolchain go1.24.0\u0085"
+]
+const directives = []
+for (const path of ["go.mod", "nested/go.work"]) for (const content of goFiles) {
+  for (const go of ["1.22.0", "1.24.0", "1.26.0"]) {
+    directives.push(satisfiedBy("actions/setup-go", "go-version-file=" + path, new Map([[path, content]]), { go }))
+  }
+}
+check("Go version directives", "observation_toolchains", "directives", directives, 72)
+
 const setup = body("observation_toolchains")
 setup.set(".tool-versions", "python 3.11.2").set(".nvmrc", "24.22").set("go.mod", "go 1.26")
 const observed = { node: "24.22.2", python: "3.11.2", go: "1.26.0", java: "21", rust: "1.85.0", zig: "0.13.0" }

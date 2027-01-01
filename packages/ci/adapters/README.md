@@ -63,7 +63,7 @@ python3 packages/ci/adapters/test/host_tools.py dist/smithers-ci
 
 ### Reproduce the workflow comparisons offline
 
-The [reference test](test/workflow_reference.ts) compares nine ordered result sets with the assertions in the Blood tests. It checks the source archive digest before loading Smithers, reads only the literal command table from `HostTools.ts`, and never updates recorded digests. It uses Bun 1.4.5 with an existing trusted dependency directory containing Effect 4.1.1 and YAML 2.9.1. No install or tool probe is part of this comparison.
+The [reference test](test/workflow_reference.ts) compares ten ordered result sets with the assertions in the Blood tests. It checks the source archive digest before loading Smithers, reads only the literal command table from `HostTools.ts`, and never updates recorded digests. It uses Bun 1.4.5 with an existing trusted dependency directory containing Effect 4.1.1 and YAML 2.9.1. No install or tool probe is part of this comparison.
 
 From the repository root, set `SMITHERS` to the local Smithers repository and `REFERENCE_MODULES` to the absolute path of that prepared `node_modules` directory. Run in Bash with the pinned commit available locally.
 
