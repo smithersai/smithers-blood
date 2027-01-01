@@ -1,17 +1,23 @@
 namespace platform_node;
 
-/// Native argument-vector execution shared by the Node and Bun hosts.
-/// The caller explicitly supplies both the process effect and child environment.
-pub fn stream(program: str, cwd: str, args: Vec<str>, files: Vec<str>, env: Vec<str>) -> u8
-    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn start_stream(program: str, cwd: str, args: Vec<str>, files: Vec<str>, env: Vec<str>, timeout_ns: u64)
+    -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.cwd = cwd.clone()
     cmd.env = .Some(env.clone())
     cmd.args = args.clone()
+    cmd.timeout_ns = timeout_ns
     for file in files { std.sys.arg(mut cmd, file) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
     })?
+}
+
+/// Native argument-vector execution shared by the Node and Bun hosts.
+/// The caller explicitly supplies both the process effect and child environment.
+pub fn stream(program: str, cwd: str, args: Vec<str>, files: Vec<str>, env: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let child = start_stream(program, cwd, args, files, env, 0)?
     // Drain stdout incrementally so even verbose test runs leave stdout
     // available for one JSON report without buffering their logs.
     let chunk = std.bytes.Bytes.new()
@@ -19,6 +25,39 @@ pub fn stream(program: str, cwd: str, args: Vec<str>, files: Vec<str>, env: Vec<
         while child.read_stdout_some(mut chunk)? != 0 {
             std.sys.Stdio.write_err_bytes_no_sigpipe(chunk.view_of())?
             chunk.clear()
+        }
+    } catch {
+        error => { child.abort(); fail error },
+    }
+    match child.wait()? { .Code { code } => code, _ => 1 }
+}
+
+priv fn time_left(start: u64, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now < start || now - start >= timeout_ns { fail std.sys.io(.TimedOut, "stream") }
+    timeout_ns - (now - start)
+}
+
+/// A single monotonic deadline covers streaming and exit. A child can
+/// close stdout long before it exits, or keep it open without writing.
+pub fn stream_timed(program: str, cwd: str, args: Vec<str>, files: Vec<str>, env: Vec<str>, timeout_ns: u64) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if timeout_ns == 0 || timeout_ns > std.i64.MAX.to_u64() { fail std.sys.io(.Invalid, "timeout_ns") }
+    let start = std.sys.Clock.now()
+    let child = start_stream(program, cwd, args, files, env, timeout_ns)?
+    let chunk = std.bytes.Bytes.new()
+    try {
+        loop {
+            let remaining = time_left(start, timeout_ns)?
+            if child.read_stdout_within(mut chunk, remaining)? == 0 { break }
+            std.sys.Stdio.write_err_bytes_no_sigpipe(chunk.view_of())?
+            chunk.clear()
+        }
+        while child.try_wait()?.is_none() {
+            let before = std.sys.Clock.now()
+            let delay = std.num.min(time_left(start, timeout_ns)?, 5000000u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })
+            if std.sys.Clock.now() <= before { fail std.sys.io(.TimedOut, "stream") }
         }
     } catch {
         error => { child.abort(); fail error },
