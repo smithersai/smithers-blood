@@ -1,6 +1,6 @@
 # Bloody Smithers package coverage
 
-The package split follows [Smithers bf3be09](https://github.com/smithersai/smithers/tree/bf3be09c2aae2c45024e80e3fd82e1cb2e6407b2/packages/smithers/flows). All 29 workflow package names have Blood manifests. The dependency graph and executable contracts expose partial native coverage. Do not infer production equivalence from package count.
+The [package reference](examples/package-guide/README.md) compares a local build with the [Smithers workspace at ab9230be5](https://github.com/smithersai/smithers/tree/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/smithers). All 29 workflow and 17 agent workspaces have Blood counterparts. Use the reference to inspect actual public signatures, dependencies, tests and upstream export paths. The table below lists verified behavior and remaining gaps.
 
 ## Current additions
 

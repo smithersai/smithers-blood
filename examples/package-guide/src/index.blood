@@ -1,0 +1,174 @@
+namespace package_guide;
+
+@derive(std.Json)
+priv struct Upstream {
+    name: str, path: str, exports: Vec<str>,
+    member: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Dependency { name: str, kind: str }
+
+@derive(std.Json)
+priv struct Member {
+    name: str, dir: str, deps: Vec<Dependency>, test_deps: Vec<Dependency>,
+}
+
+@derive(std.Json)
+priv struct Graph {
+    schema_version: u64, ok: bool, command: str, workspace: bool,
+    toolchain: str, members: Vec<Member>,
+}
+
+@derive(std.Json)
+priv struct Declaration { name: str, file: str, kind: str, visibility: str, sig: str }
+
+@derive(std.Json)
+priv struct Symbols { skipped: u64, sigs: Vec<Declaration> }
+
+@derive(std.Json)
+priv struct Test { name: str, path: str }
+
+@derive(std.Json)
+priv struct Inventory {
+    ok: bool, scope: str, route: str, listed: u64, picked: u64,
+    refused: u64, choices: Vec<Test>,
+}
+
+@derive(std.Json)
+priv struct Package {
+    name: str, dir: str, deps: Vec<Dependency>, test_deps: Vec<Dependency>,
+    api: Vec<Declaration> = [], tests: Vec<Test> = [],
+}
+
+@derive(std.Json)
+priv struct Index {
+    revision: str, toolchain: str, source: str,
+    packages: Vec<Package>, upstream: Vec<Upstream>,
+}
+
+@derive(Copy, Eq)
+priv enum Invalid { Revision, Graph, Signatures, Tests, Input, Reference }
+
+priv fn decode<T: std.Json>(text: str) -> T fails { Invalid } {
+    let .Ok(doc) = try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })
+        else { fail Invalid.Input }
+    if !smithers.canonical.unique_members(doc.root(), 24) { fail Invalid.Input }
+    let .Ok(value) = try doc.decode<T>() else { fail Invalid.Input }
+    move value
+}
+
+priv fn normalized(path: str) -> bool {
+    if path.len() > 512 { return false }
+    for piece in std.text.split_views(path, "/") {
+        if piece.is_empty() || piece == "." || piece == ".." { return false }
+    }
+    for byte in std.bytes.of_str(path) {
+        if !std.text.is_ascii_alnum(byte) && byte != '.' && byte != '/' && byte != '_' && byte != '-' { return false }
+    }
+    true
+}
+
+priv fn revision_id(revision: str) -> bool {
+    if revision.len() != 40 { return false }
+    for b in std.bytes.of_str(revision) {
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
+    }
+    true
+}
+
+// Only workspace packages under src/ are indexed. The compiler may also
+// report installed packages, test fixtures, or a standalone sandbox script.
+priv fn owner(dirs: Map<str, u64>, path: str) -> Option<u64> fails { Invalid } {
+    if !path.starts_with("packages/") && !path.starts_with("examples/") && !path.starts_with("src/") {
+        return .None
+    }
+    if !normalized(path) || !path.ends_with(".blood") { fail Invalid.Input }
+    let dir = if path.starts_with("src/") { "." } else {
+        let segments = path.split("/src/")
+        if segments.len() < 2 { fail Invalid.Input }
+        segments[0].clone()
+    }
+    let .Some(index) = dirs.get_cloned_str(dir) else { fail Invalid.Input }
+    .Some(index)
+}
+
+priv fn check_edges(edges: Vec<Dependency>, names: Set<str>) fails { Invalid } {
+    let seen = Set.new<str>()
+    for edge in edges {
+        if !normalized(edge.name) || edge.name.contains("/") || !seen.insert(edge.name.clone()) ||
+            !(edge.kind is "workspace" | "blood") || (edge.kind == "workspace" && !names.contains(edge.name)) {
+            fail Invalid.Graph
+        }
+    }
+}
+
+// A declaration is evidence of a public name. The reference keys stay in
+// their own table because npm export paths have different semantics.
+priv fn join_reference(move upstream: Vec<Upstream>, dirs: Map<str, u64>, packages: Vec<Package>) -> Vec<Upstream>
+    fails { Invalid } {
+    let matched = Set.new<str>()
+    let result: Vec<Upstream> = []
+    for row in move upstream {
+        let expected = match row.name {
+            "@smthrs/std" => "smithers-std",
+            _ => row.name.replace("@smthrs/", ""),
+        }
+        let dir = match row.name {
+            "@smthrs/cli" => ".",
+            "smithers-ci" => "packages/ci",
+            "@smthrs/std" => "packages/std",
+            _ => "packages/$expected",
+        }
+        if dirs.get_cloned_str(dir) is .Some(i) {
+            if packages[i].name != expected || !matched.insert(expected.clone()) { fail Invalid.Reference }
+            row.member = .Some(move expected)
+        }
+        result.push(move row)
+    }
+    move result
+}
+
+priv fn index(revision: str, move graph: Graph, move symbols: Symbols, move inventory: Inventory) -> Index fails { Invalid } {
+    if !revision_id(revision) { fail Invalid.Revision }
+    if !graph.ok || !graph.workspace || graph.command != "graph" || graph.schema_version != 1 ||
+        graph.toolchain != "0.0.30" || graph.members.is_empty() || graph.members.len() > 1024 { fail Invalid.Graph }
+    if symbols.skipped != 0 { fail Invalid.Signatures }
+    if !inventory.ok || inventory.route != "query-v2" || inventory.scope != "Workspace" ||
+        inventory.refused != 0 || inventory.listed != inventory.choices.len() || inventory.picked != inventory.listed {
+        fail Invalid.Tests
+    }
+    let packages: Vec<Package> = []
+    let names = Set.new<str>()
+    let dirs = Map.new<str, u64>()
+    for member in move graph.members {
+        if !normalized(member.name) || member.name.contains("/") || !names.insert(member.name.clone()) ||
+            (member.dir != "." && !normalized(member.dir)) || dirs.contains_str(member.dir) { fail Invalid.Graph }
+        dirs.insert(member.dir.clone(), packages.len())
+        packages.push(Package { name: move member.name, dir: move member.dir,
+            deps: move member.deps, test_deps: move member.test_deps })
+    }
+    for pkg in packages {
+        check_edges(pkg.deps, names)?
+        check_edges(pkg.test_deps, names)?
+    }
+    let unique = Set.new<str>()
+    for decl in move symbols.sigs {
+        if decl.visibility != "pub" || decl.kind == "impl" { continue }
+        let .Some(i) = owner(dirs, decl.file)? else { continue }
+        if !(decl.kind is "fn" | "struct" | "enum" | "const" | "service" | "layer" | "trait") ||
+            decl.name.is_empty() || decl.sig.is_empty() || !unique.insert("${decl.kind}:${decl.name}") {
+            fail Invalid.Signatures
+        }
+        packages[i].api.push(move decl)
+    }
+    let cases = Set.new<str>()
+    for item in move inventory.choices {
+        let .Some(i) = owner(dirs, item.path)? else { fail Invalid.Tests }
+        if item.name.is_empty() || !cases.insert("${item.path}:${item.name}") { fail Invalid.Tests }
+        packages[i].tests.push(move item)
+    }
+    let upstream = join_reference(reference(), dirs, packages)?
+    Index { revision: revision.clone(), source: original.clone(), toolchain: move graph.toolchain,
+        packages: move packages, upstream: move upstream }
+}

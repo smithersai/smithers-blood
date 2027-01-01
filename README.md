@@ -32,7 +32,7 @@ Add `--audit` alongside `--run` to also run the omitted files. A failure in eith
 
 Open [the offline selection report](docs/opencode.md#review-a-bun-selection) to see which files crossed the cutoff, simulate a different cutoff, or inspect an audit failure.
 
-[OpenCode API and replay](docs/opencode.md) · [Factory calibration](packages/ci/factory) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Offline query replay](packages/chain/cli) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
+[OpenCode API and replay](docs/opencode.md) · [Factory calibration](packages/ci/factory) · [Package coverage](PORTING.md) · [Search the API](examples/package-guide) · [Flow API](packages/flows) · [Offline query replay](packages/chain/cli) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
 
 ## Check OpenCode’s Blood package
 
