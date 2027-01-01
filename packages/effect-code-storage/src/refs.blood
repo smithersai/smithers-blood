@@ -1,0 +1,139 @@
+namespace smithers.code_storage;
+
+pub const max_advertisement_bytes: u64 = 65536;
+pub const max_refs_bytes: u64 = 1048576;
+
+priv fn packet_error(op: Operation, code: str = "invalid_response") -> Error {
+    Error { operation: op, code: code.clone(), status: .Some(200) }
+}
+
+priv fn packet_size(header: Vec<u8>) -> Option<u64> {
+    let size = 0u64
+    for byte in header {
+        size *= 16
+        if byte >= '0' && byte <= '9' { size += (byte - '0').to_u64() }
+        else if byte >= 'a' && byte <= 'f' { size += (byte - 'a').to_u64() + 10 }
+        else { return .None }
+    }
+    if size != 0 && size < 4 { return .None }
+    .Some(size)
+}
+
+priv fn ref_line(line: str, wanted: Option<str>, op: Operation) -> Option<Head> fails { Error } {
+    if line.contains("\n") { fail packet_error(op) }
+    let .Ok(parts) = try std.text.split_once(line, " ") else { fail packet_error(op) }
+    if !hex_id(parts.before) || parts.after.is_empty() { fail packet_error(op) }
+    if wanted is .Some(name) {
+        if !valid_object_id(parts.before) || parts.after.starts_with(" ") { fail packet_error(op) }
+        let exact = if (try std.text.split_once(parts.after, " ")) is .Ok(row) {
+            row.before == name
+        } else { parts.after == name }
+        if !exact { return .None }
+        return .Some(Head { sha: parts.before.clone() })
+    }
+    if parts.after.starts_with("\0") { fail packet_error(op) }
+    if !valid_object_id(parts.before) { fail packet_error(op, "empty") }
+    let head = Head { sha: parts.before.clone() }
+    if (try std.text.split_once(parts.after, "\0")) is .Ok(refs) {
+        if refs.before != "HEAD" { fail packet_error(op, "empty") }
+        let prefix = "symref=HEAD:refs/heads/"
+        for field in refs.after.split(" ") {
+            if field.starts_with(prefix) && field.len() > prefix.len() {
+                head.branch = .Some(field[prefix.len()..].clone())
+                break
+            }
+        }
+    } else if parts.after != "HEAD" { fail packet_error(op, "empty") }
+    .Some(move head)
+}
+
+priv fn accept_packet(op: Operation, wanted: Option<str>, index: u64, packet: Vec<u8>, flush: bool)
+    -> Option<Head> fails { Error } {
+    if op == .Head && index == 1 {
+        if !flush { fail packet_error(op) }
+        return .None
+    }
+    if flush {
+        if op == .ListedRef { fail packet_error(op, "ref_not_found") }
+        if index == 0 { fail packet_error(op) }
+        fail packet_error(op, "empty")
+    }
+    let .Ok(payload) = try std.text.from_utf8_slice(packet.view_of()[4..]) else { fail packet_error(op) }
+    let end = if payload.ends_with("\n") { payload.len() - 1 } else { payload.len() }
+    if op == .Head && index == 0 {
+        if payload[..end] != "# service=git-upload-pack" { fail packet_error(op) }
+        return .None
+    }
+    ref_line(payload[..end], wanted, op)?
+}
+
+/// Accumulate one length-prefixed packet at a time. A final answer (including
+/// a flush) takes precedence over the byte budget ending at that same byte.
+priv fn read_ref(chunks: Vec<Vec<u8>>, wanted: Option<str>, op: Operation, limit: u64, interrupted: bool = false)
+    -> Head fails { Error } {
+    let packet: Vec<u8> = []
+    let size = 4u64
+    let read = 0u64
+    let index = 0u64
+    for chunk in chunks {
+        let start = 0u64
+        while start < chunk.len() {
+            let count = std.num.min(std.num.min(size - packet.len(), chunk.len() - start), limit - read)
+            packet.push_bytes(chunk.view_of()[start..start + count])
+            start += count
+            read += count
+            if packet.len() == 4 {
+                let .Some(length) = packet_size(packet) else { fail packet_error(op) }
+                size = length
+            }
+            if size == 0 || packet.len() == size {
+                if accept_packet(op, wanted, index, packet, size == 0)? is .Some(head) { return head.clone() }
+                index += 1
+                packet.clear()
+                size = 4
+            }
+            if read == limit { fail packet_error(op, "too_large") }
+        }
+    }
+    if interrupted { fail packet_error(op, "transport") }
+    fail packet_error(op)
+}
+
+/// Decode a synthetic v0 service preamble, flush and first ref.
+pub fn advertised_head(chunks: Vec<Vec<u8>>) -> Head fails { Error } {
+    read_ref(chunks, .None, .Head, max_advertisement_bytes)?
+}
+
+/// Project the exact requested ref from a synthetic v2 listing.
+pub fn listed_ref(chunks: Vec<Vec<u8>>, wanted: str) -> str fails { Error } {
+    let found = read_ref(chunks, .Some(wanted.clone()), .ListedRef, max_refs_bytes)?
+    move found.sha
+}
+
+priv fn check_media(op: Operation, reply: Answer, expected: str) fails { Error } {
+    let status = reply.status
+    if status == 401 || status == 403 || status == 404 {
+        fail Error { operation: op, status: .Some(status), code: "not_found" }
+    }
+    if status == 0 || status >= 300 {
+        fail Error { operation: op, status: .Some(status), code: "unavailable" }
+    }
+    let .Some(kind) = reply.content_type else { fail invalid(op, status) }
+    let media = if (try std.text.split_once(kind, ";")) is .Ok(parts) {
+        std.text.ascii_lower_str(parts.before.trim())
+    } else { std.text.ascii_lower_str(kind.trim()) }
+    if status != 200 || media != expected { fail invalid(op, status) }
+}
+
+/// Validate the recorded status and media type before reading a HEAD.
+/// An interrupted tail matters only if the parser still needs more bytes.
+pub fn head(reply: Answer) -> Head fails { Error } {
+    check_media(.Head, reply, "application/x-git-upload-pack-advertisement")?
+    read_ref(reply.chunks, .None, .Head, max_advertisement_bytes, reply.interrupted)?
+}
+
+pub fn ref_value(reply: Answer, wanted: str) -> str fails { Error } {
+    check_media(.ListedRef, reply, "application/x-git-upload-pack-result")?
+    let found = read_ref(reply.chunks, .Some(wanted.clone()), .ListedRef, max_refs_bytes, reply.interrupted)?
+    move found.sha
+}

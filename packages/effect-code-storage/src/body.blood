@@ -1,0 +1,160 @@
+namespace smithers.code_storage;
+
+pub const max_json_bytes: u64 = 8388608;
+pub const max_problem_bytes: u64 = 16384;
+pub const max_safe_integer: u64 = 9007199254740991;
+
+/// A complete modeled reply or a recorded prefix followed by an interruption.
+/// All metadata is explicit, including the clock used for a retry date.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Answer {
+    pub status: u64 = 200,
+    pub chunks: Vec<Vec<u8>> = [],
+    pub interrupted: bool = false,
+    pub content_type: Option<str> = .None,
+    pub content_encoding: Option<str> = .None,
+    pub content_length: Option<str> = .None,
+    pub content_range: Option<str> = .None,
+    pub blob_sha: Option<str> = .None,
+    pub retry_after: Option<str> = .None,
+    pub now_ms: u64 = 0,
+}
+
+pub fn text_answer(body: str, status: u64 = 200) -> Answer {
+    Answer { status, chunks: [std.bytes.of_str(body)] }
+}
+
+@derive(Eq, std.Json)
+pub struct Bounded { pub bytes: Vec<u8>, pub truncated: bool }
+
+/// Reaching the cap is not evidence of truncation. A nonempty byte beyond
+/// it is required, including when that byte starts a later chunk.
+pub fn read_at_most(chunks: Vec<Vec<u8>>, limit: u64) -> Bounded {
+    let bytes: Vec<u8> = []
+    for chunk in chunks {
+        let remaining = limit - bytes.len()
+        if chunk.len() > remaining {
+            bytes.push_bytes(chunk.view_of()[..remaining])
+            return Bounded { bytes: move bytes, truncated: true }
+        }
+        bytes.push_bytes(chunk.view_of())
+    }
+    Bounded { bytes: move bytes, truncated: false }
+}
+
+priv fn decode_body<T: std.Json>(bytes: Vec<u8>, page: bool) -> Option<T> {
+    let offset = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { 3u64 } else { 0u64 }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()[offset..]) else { return .None }
+    let .Ok(doc) = try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) else { return .None }
+    if !smithers.canonical.unique_members(doc.root(), 128) { return .None }
+    if page && doc.root().get("next_cursor") is .Some(node) && !node.as_str().is_some() { return .None }
+    let .Ok(item) = try doc.decode<T>() else { return .None }
+    .Some(move item)
+}
+
+priv fn require_complete(operation: Operation, answer: Answer) fails { Error } {
+    if answer.interrupted { fail Error { operation, status: .Some(answer.status), code: "transport" } }
+}
+
+pub fn file_size(answer: Answer) -> Option<u64> {
+    if answer.content_encoding is .Some(value) && std.text.ascii_lower_str(value.trim()) != "identity" {
+        return .None
+    }
+    let .Some(length) = answer.content_length else { return .None }
+    decimal(length)
+}
+
+priv fn check_file(answer: Answer) fails { Error } {
+    check_status(.ReadFile, answer)?
+    if answer.status != 200 || answer.content_range.is_some() { fail invalid(.ReadFile, answer.status) }
+    if answer.content_length is .Some(value) && digits(value) &&
+        !(answer.content_encoding is .Some(name) && std.text.ascii_lower_str(name.trim()) != "identity") &&
+        !decimal(value).is_some() { fail invalid(.ReadFile, answer.status) }
+}
+
+pub fn file_contents(answer: Answer, max_bytes: u64) -> FileContents fails { Error } {
+    if max_bytes > max_safe_integer { fail Error { operation: .ReadFile, code: "invalid_argument" } }
+    check_file(answer)?
+    let size = file_size(answer)
+    if size is .Some(n) && n > max_bytes {
+        fail Error { operation: .ReadFile, code: "too_large", size, status: .Some(answer.status) }
+    }
+    let body = read_at_most(answer.chunks, max_bytes)
+    if body.truncated { fail Error { operation: .ReadFile, code: "too_large", status: .Some(answer.status) } }
+    require_complete(.ReadFile, answer)?
+    if size is .Some(n) && n != body.bytes.len() { fail invalid(.ReadFile, answer.status) }
+    FileContents { bytes: move body.bytes, blob_sha: answer.blob_sha.clone() }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Transfer {
+    Ready, Reading,
+    @std.Json(rename: "ok") Complete,
+    Cancelled,
+    @std.Json(rename: "transport") Interrupted,
+    @std.Json(rename: "invalid_response") LengthMismatch,
+}
+
+/// Each reply has a single consumer. The stream starts with the first next()
+/// and ends with EOF, failure or cancellation. Only a clean EOF verifies it.
+pub linear struct Download {
+    pub blob_sha: Option<str>,
+    priv answer: Answer,
+    priv size: Option<u64>,
+    priv cursor: u64 = 0,
+    priv count: u64 = 0,
+    priv state: Transfer = .Ready,
+}
+
+pub fn download(move answer: Answer) -> Download fails { Error } {
+    check_file(answer)?
+    let size = file_size(answer)
+    Download { blob_sha: answer.blob_sha.clone(), answer: move answer, size }
+}
+
+/// Discard an unopened reply. Once a reader claims it, only that reader
+/// can end the transfer.
+pub fn Download.release(mut stream: Download) {
+    if stream.state == .Ready { stream.cancel() }
+}
+
+pub fn Download.cancel(mut stream: Download) {
+    if stream.state == .Ready || stream.state == .Reading {
+        stream.state = .Cancelled
+        stream.answer.chunks.clear()
+    }
+}
+
+pub fn Download.close(move stream: Download) {
+    let Download { .. } = move stream
+}
+
+pub fn Download.outcome(stream: Download) -> Transfer { stream.state }
+pub fn Download.bytes_read(stream: Download) -> u64 { stream.count }
+pub fn Download.verified(stream: Download) -> bool { stream.state == .Complete }
+
+pub fn Download.next(mut stream: Download) -> Option<Vec<u8>> fails { Error } {
+    if stream.state != .Ready && stream.state != .Reading {
+        fail Error { operation: .ReadFile, code: "transport", status: .Some(stream.answer.status) }
+    }
+    if stream.cursor < stream.answer.chunks.len() {
+        stream.state = .Reading
+        let at = stream.cursor
+        stream.cursor += 1
+        stream.count += stream.answer.chunks[at].len()
+        return .Some(stream.answer.chunks[at].clone())
+    }
+    stream.answer.chunks.clear()
+    if stream.answer.interrupted {
+        stream.state = .Interrupted
+        fail Error { operation: .ReadFile, code: "transport", status: .Some(stream.answer.status) }
+    }
+    if stream.size is .Some(expected) && stream.count != expected {
+        stream.state = .LengthMismatch
+        fail invalid(.ReadFile, stream.answer.status)
+    }
+    stream.state = .Complete
+    .None
+}

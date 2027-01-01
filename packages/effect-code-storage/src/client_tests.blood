@@ -1,0 +1,162 @@
+namespace smithers.code_storage;
+
+priv fn revision(sha: str, changed: Vec<str>) -> Revision {
+    Revision { commit: Commit { sha: sha.clone(), parent_shas: [], message: "subject",
+        author_name: "A", author_email: "fixture@example.invalid", date: "2024-02-29T00:00:00Z" },
+        changed: changed.clone() }
+}
+
+priv fn repo_fixture() -> Repository {
+    let a = std.text.repeat("a", 40)
+    let b = std.text.repeat("b", 64)
+    let main = Snapshot { reference: "main", files: [
+        Blob { path: "src/nested/one", bytes: [1] },
+        Blob { path: "src/two", bytes: [2], mode: "100755", blob_sha: .Some("v2") },
+        Blob { path: "src-old/two", bytes: [3] },
+        Blob { path: "text", bytes: [4] },
+    ], history: [revision(b,["src-old/two"]), revision(a,["src/two"])] }
+    let next = Snapshot { reference: "next", files: [Blob { path: "text", bytes: [255] }] }
+    Repository { name: "org/test", default_branch: "main", snapshots: [move main, move next],
+        branches: [
+            Branch { name: "main", sha: b.clone(), created_at: "2024-02-29T00:00:00Z" },
+            Branch { name: "next", sha: a.clone(), created_at: "2024-02-28T00:00:00Z" },
+        ],
+        tags: [Tag { name: "beta", sha: b.clone() }, Tag { name: "alpha", sha: a.clone() }] }
+}
+
+test "complete history, tags and branches preserve source order across one-row pages" {
+    provide { Source.Catalog([repo_fixture()]), CodeStorage.Decoded } {
+        let repo = "org/test"
+        let limit: Option<u64> = .Some(1)
+        let bounds = Limits { max_pages: 2, max_rows: 2 }
+        let branches = all_branches(repo, ListBranchesOptions { limit }, bounds)?
+        let tags = all_tags(repo, ListRefsOptions { limit }, bounds)?
+        let commits = all_commits(repo, ListCommitsOptions { limit }, bounds)?
+        assert branches.branches.len() == 2 && tags.tags.len() == 2 && commits.commits.len() == 2
+        assert branches.branches[0].name == "main" && branches.branches[1].name == "next"
+        assert tags.tags[0].name == "beta" && tags.tags[1].name == "alpha"
+        assert tags.tags[0].sha == branches.branches[0].sha && commits.commits[0].sha == tags.tags[0].sha
+        assert commits.commits[1].sha == tags.tags[1].sha
+        let filtered = all_commits(repo, ListCommitsOptions { path: .Some("src") }, bounds)?
+        assert filtered.commits.len() == 1 && filtered.commits[0].sha == tags.tags[1].sha
+        assert tags.next_cursor.is_none() && branches.next_cursor.is_none() && commits.next_cursor.is_none()
+    }
+}
+
+test "complete tree applies directory boundaries and counts actual bytes from each page" {
+    provide { Source.Catalog([repo_fixture()]), CodeStorage.Decoded } {
+        let repo = "org/test"
+        let request = ListFilesOptions { path: .Some("src"), limit: .Some(1) }
+        let first = CodeStorage.list_files(repo,request)?
+        let second = CodeStorage.list_files(repo,ListFilesOptions { path: .Some("src/"), cursor: first.next_cursor.clone() })?
+        let bounds = Limits { max_pages: 2, max_rows: 2, max_bytes: first.bytes_read + second.bytes_read }
+        let page = all_files(repo, request, bounds)?
+        assert page.bytes_read == bounds.max_bytes && page.next_cursor.is_none()
+        assert page.paths == ["src/nested/one","src/two"] && page.entries[1].mode == "100755"
+        let flat = all_files(repo, ListFilesOptions { path: .Some("src"), recursive: .Some(false) },bounds)?
+        assert flat.paths == ["src/two"]
+        for cap in [Limits { max_pages: 0 }, Limits { max_pages: 1 }, Limits { max_rows: 1 },
+            Limits { max_bytes: bounds.max_bytes - 1 }] {
+            assert (try all_files(repo,request,cap)) is .Err(e) && e.code == "too_large"
+        }
+    }
+}
+
+test "same-name default and ephemeral snapshots are isolated for file and stream lookups" {
+    let other = Repository { name: "org/test", space: .Ephemeral, default_branch: "main",
+        snapshots: [Snapshot { reference: "main", files: [Blob { path: "text", bytes: [8] }] }] }
+    provide { Source.Catalog([repo_fixture(),move other]), CodeStorage.Decoded } {
+        let request = ReadFileOptions { path: "text", max_bytes: 1 }
+        assert CodeStorage.read_file("org/test", request)?.bytes == [4]
+        request.space = .Some(.Ephemeral)
+        assert CodeStorage.read_file("org/test", request)?.bytes == [8]
+        request.reference = .Some("next")
+        assert (try CodeStorage.read_file("org/test", request)) is .Err(e) && e.code == "ref_not_found"
+        request.space = .Some(.Default)
+        assert CodeStorage.read_file("org/test", request)?.bytes == [255]
+        let download = CodeStorage.stream_file("org/test", StreamFileOptions { path: "src/two" })?
+        defer download.close()
+        assert download.blob_sha == .Some("v2") && download.next()? == .Some([2])
+        assert download.next()?.is_none() && download.verified()
+        assert (try CodeStorage.read_file("org/missing", request)) is .Err(e) && e.code == "repository_not_found"
+        request.path = "missing"
+        assert (try CodeStorage.read_file("org/test", request)) is .Err(e) && e.code == "not_found"
+    }
+}
+
+priv fn page_record(cursor: Option<str>, more: Option<str>, reference: str = "main") -> Recording {
+    let page = Files { paths: ["x"], entries: [], reference: reference.clone(), has_more: more.is_some(),
+        next_cursor: more.clone() }
+    Recording { repo: "r", query: .Files { options: ListFilesOptions { cursor: cursor.clone() } },
+        answer: text_answer(std.json.encode(page)) }
+}
+
+test "multi-page reads reject long cursor cycles and mid-walk ref changes without issuing another read" {
+    let first = page_record(.None,.Some("A"))
+    let second = page_record(.Some("A"),.Some("B"))
+    let third = page_record(.Some("B"),.Some("A"))
+    provide { Source.Recorded([move first,move second,move third]), CodeStorage.Decoded } {
+        assert (try all_files("r",ListFilesOptions {},Limits {})) is .Err(e) && e.code == "cursor_cycle"
+        assert (try all_files("r",ListFilesOptions { cursor: .Some("A") },Limits {})) is .Err(e) && e.code == "cursor_cycle"
+    }
+    let rows: Vec<Recording> = [page_record(.None,.Some("A")), page_record(.Some("A"),.None,"other")]
+    provide { Source.Recorded(move rows), CodeStorage.Decoded } {
+        assert (try all_files("r",ListFilesOptions {},Limits {})) is .Err(e) && e.code == "ref_changed"
+    }
+}
+
+test "replay keys preserve every query option and reject missing or duplicate records" {
+    let request = ListFilesOptions { path: .Some(""), recursive: .Some(false), reference: .Some("x"), space: .Some(.Default) }
+    let row = Recording { repo: "r", query: .Files { options: request.clone() },
+        answer: text_answer(r#"{"entries":[],"paths":["x"],"ref":"x","has_more":false}"#) }
+    provide { Source.Recorded([row.clone()]), CodeStorage.Decoded } {
+        for _ in 0..2 { assert CodeStorage.list_files("r",request)?.paths == ["x"] }
+        assert (try CodeStorage.list_files("R",request)) is .Err(e) && e.code == "missing_recording"
+        let different = request.clone()
+        different.recursive = .None
+        assert (try CodeStorage.list_files("r",different)) is .Err(e) && e.code == "missing_recording"
+        different = request.clone()
+        different.space = .None
+        assert (try CodeStorage.list_files("r",different)) is .Err(e) && e.code == "missing_recording"
+    }
+    provide { Source.Recorded([row.clone(),move row]), CodeStorage.Decoded } {
+        assert (try CodeStorage.list_files("r",request)) is .Err(e) && e.code == "ambiguous_recording"
+    }
+}
+
+test "selection ambiguity, illegal page bounds and absent source data fail explicitly" {
+    provide { Source.Catalog([repo_fixture(),repo_fixture()]), CodeStorage.Decoded } {
+        assert (try CodeStorage.list_files("org/test",ListFilesOptions {})) is .Err(e) && e.code == "ambiguous_repository"
+    }
+    let repo = repo_fixture()
+    repo.snapshots[0].files.push(Blob { path: "text", bytes: [] })
+    provide { Source.Catalog([move repo]), CodeStorage.Decoded } {
+        assert (try CodeStorage.list_files("org/test",ListFilesOptions {})) is .Err(e) && e.code == "ambiguous_path"
+        let read = ReadFileOptions { path: "text", max_bytes: 5 }
+        assert (try CodeStorage.read_file("org/test",read)) is .Err(e) && e.code == "ambiguous_path"
+        let invalid = ListRefsOptions { limit: .Some(0) }
+        assert (try CodeStorage.list_tags("org/test",invalid)) is .Err(e) && e.code == "invalid_argument"
+        for cursor in ["","-1","03","1e2"," ","3","18446744073709551616"] {
+            let req = ListRefsOptions { cursor: .Some(cursor.clone()) }
+            assert (try CodeStorage.list_tags("org/test",req)) is .Err(e) && e.code == "invalid_cursor"
+        }
+    }
+    provide { Source.Recorded([]), CodeStorage.Decoded } {
+        let invalid = ReadFileOptions { path: "", max_bytes: max_safe_integer + 1 }
+        assert (try CodeStorage.read_file("r",invalid)) is .Err(e) && e.code == "invalid_argument"
+        assert (try CodeStorage.list_tags("a/../b",ListRefsOptions {})) is .Err(e) && e.code == "invalid_argument"
+    }
+}
+
+test "read fields retain explicit defaults, empty paths, opaque cursors and the literal ref" {
+    let absent: Query = .Files { options: ListFilesOptions {} }
+    assert std.json.encode(absent.parameters()) == "{}"
+    let files: Query = .Files { options: ListFilesOptions { reference: .Some("heads/🍇?"),
+        space: .Some(.Default), path: .Some(""), recursive: .Some(false), cursor: .Some("a + b"), limit: .Some(42) } }
+    let printed = std.json.encode(files.parameters())
+    assert printed == r#"{"ref":"heads/🍇?","ephemeral":"false","path":"","recursive":"false","cursor":"a + b","limit":"42"}"#
+    let branch: Query = .Branches { options: ListBranchesOptions { space: .Some(.Ephemeral) } }
+    assert branch.parameters() == Parameters { ephemeral: .Some("true") }
+    let tags: Query = .Tags { options: ListRefsOptions { limit: .Some(0) } }
+    assert tags.parameters() == Parameters { limit: .Some("0") }
+}

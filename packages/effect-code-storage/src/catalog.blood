@@ -1,0 +1,202 @@
+namespace smithers.code_storage;
+
+/// Synthetic snapshots are named explicitly. A commit id, branch or tag can
+/// name a snapshot, but this layer never guesses an alias or reads a checkout.
+pub struct Repository {
+    pub name: str,
+    pub space: RefNamespace = .Default,
+    pub default_branch: str,
+    pub snapshots: Vec<Snapshot> = [],
+    pub branches: Vec<Branch> = [],
+    pub tags: Vec<Tag> = [],
+}
+
+pub struct Snapshot {
+    pub reference: str,
+    pub files: Vec<Blob> = [],
+    pub history: Vec<Revision> = [],
+}
+
+pub struct Blob {
+    pub path: str,
+    pub bytes: Vec<u8>,
+    pub blob_sha: Option<str> = .None,
+    pub mode: str = "100644",
+}
+
+pub struct Revision {
+    pub commit: Commit,
+    pub changed: Vec<str> = [],
+}
+
+priv struct Window { start: u64, end: u64, next: Option<str> }
+
+priv fn window(op: Operation, total: u64, cursor: Option<str>, limit: Option<u64>) -> Window fails { Error } {
+    let size = limit ?? (if op == .ListFiles { 1000u64 } else { 20u64 })
+    let start = 0u64
+    if cursor is .Some(text) {
+        let .Some(n) = decimal(text) else { fail Error { operation: op, code: "invalid_cursor" } }
+        if n > total || "${n}" != text { fail Error { operation: op, code: "invalid_cursor" } }
+        start = n
+    }
+    if size == 0 || size > max_safe_integer { fail Error { operation: op, code: "invalid_argument" } }
+    let end = start + std.num.min(size, total - start)
+    Window { start, end, next: if end < total { .Some("${end}") } else { .None } }
+}
+
+priv fn path_order(a: str, b: str) -> Ordering {
+    if std.text.is_ascii(a) || std.text.is_ascii(b) { return std.text.cmp(a, b) }
+    std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a), std.utf16.utf8_to_utf16(b))
+}
+
+priv fn contains_path(parent: Option<str>, child: str, recursive: bool) -> bool {
+    if parent is .Some(folder) && !folder.is_empty() {
+        if folder == child { return true }
+        let prefix = if folder.ends_with("/") { folder.clone() } else { "${folder}/" }
+        if !child.starts_with(prefix) { return false }
+        return recursive || !child[prefix.len()..].contains("/")
+    }
+    recursive || !child.contains("/")
+}
+
+priv fn tree(snapshot: Snapshot, options: ListFilesOptions) -> Answer fails { Error } {
+    let selected: Vec<u64> = []
+    let seen = Set.new<str>()
+    for i in 0..snapshot.files.len() {
+        let file = snapshot.files[i]
+        if !seen.insert(file.path.clone()) { fail Error { operation: .ListFiles, code: "ambiguous_path" } }
+        if contains_path(options.path, file.path, options.recursive ?? true) { selected.push(i) }
+    }
+    selected.sort_by { a, b => path_order(snapshot.files[a].path, snapshot.files[b].path) }
+    let span = window(.ListFiles, selected.len(), options.cursor, options.limit)?
+    let page = Files { paths: [], reference: snapshot.reference.clone(), entries: [],
+        has_more: span.next.is_some(), next_cursor: span.next.clone() }
+    for i in span.start..span.end {
+        let file = snapshot.files[selected[i]]
+        page.paths.push(file.path.clone())
+        page.entries.push(FileEntry { path: file.path.clone(), kind: "blob", mode: file.mode.clone() })
+    }
+    text_answer(std.json.encode(page))
+}
+
+priv fn blob(snapshot: Snapshot, options: StreamFileOptions) -> Answer fails { Error } {
+    let selected: Option<u64> = .None
+    for i in 0..snapshot.files.len() {
+        if snapshot.files[i].path == options.path {
+            if selected.is_some() { fail Error { operation: .ReadFile, code: "ambiguous_path" } }
+            selected = .Some(i)
+        }
+    }
+    let .Some(at) = selected else { return text_answer("{\"code\":\"not_found\"}", 404) }
+    let file = snapshot.files[at]
+    Answer { chunks: [file.bytes.clone()], blob_sha: file.blob_sha.clone(), content_length: .Some("${file.bytes.len()}") }
+}
+
+priv fn history(snapshot: Snapshot, options: ListCommitsOptions) -> Answer fails { Error } {
+    let selected: Vec<u64> = []
+    for i in 0..snapshot.history.len() {
+        if options.path is .Some(path) && !path.is_empty() {
+            let touched = for file in snapshot.history[i].changed {
+                if contains_path(options.path, file, true) { break true }
+            } else { false }
+            if !touched { continue }
+        }
+        selected.push(i)
+    }
+    let span = window(.ListCommits, selected.len(), options.cursor, options.limit)?
+    let rows: Vec<CommitWire> = []
+    for i in span.start..span.end {
+        let row = snapshot.history[selected[i]].commit
+        rows.push(CommitWire { sha: row.sha.clone(), parent_shas: row.parent_shas.clone(),
+            message: row.message.clone(), author_name: row.author_name.clone(),
+            author_email: row.author_email.clone(), date: row.date.clone() })
+    }
+    text_answer(std.json.encode(Commits { commits: move rows, has_more: span.next.is_some(), next_cursor: span.next.clone() }))
+}
+
+// The per-row cursor is present in the fixture reply but is not a public
+// branch or tag field. Include it for the correct response byte accounting.
+@derive(std.Json)
+priv struct BranchRow { name: str, head_sha: str, created_at: str, cursor: str }
+
+@derive(std.Json)
+priv struct BranchRows {
+    branches: Vec<BranchRow>, has_more: bool,
+    @std.Json(omit_empty) next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct TagRow { name: str, sha: str, cursor: str }
+
+@derive(std.Json)
+priv struct TagRows {
+    tags: Vec<TagRow>, has_more: bool,
+    @std.Json(omit_empty) next_cursor: Option<str>,
+}
+
+priv fn branches(repo: Repository, options: ListBranchesOptions) -> Answer fails { Error } {
+    let span = window(.ListBranches, repo.branches.len(), options.cursor, options.limit)?
+    let rows: Vec<BranchRow> = []
+    for i in span.start..span.end {
+        let row = repo.branches[i]
+        rows.push(BranchRow { name: row.name.clone(), head_sha: row.sha.clone(), created_at: row.created_at.clone(), cursor: "${i}" })
+    }
+    text_answer(std.json.encode(BranchRows { branches: move rows, has_more: span.next.is_some(), next_cursor: span.next.clone() }))
+}
+
+priv fn tags(repo: Repository, options: ListRefsOptions) -> Answer fails { Error } {
+    let span = window(.ListTags, repo.tags.len(), options.cursor, options.limit)?
+    let rows: Vec<TagRow> = []
+    for i in span.start..span.end {
+        let row = repo.tags[i]
+        rows.push(TagRow { name: row.name.clone(), sha: row.sha.clone(), cursor: "${i}" })
+    }
+    text_answer(std.json.encode(TagRows { tags: move rows, has_more: span.next.is_some(), next_cursor: span.next.clone() }))
+}
+
+priv fn selected_space(query: Query) -> RefNamespace {
+    match query {
+        .Files { options } => options.space ?? .Default,
+        .File { options } => options.space ?? .Default,
+        .Commits { options } => options.space ?? .Default,
+        .Branches { options } => options.space ?? .Default,
+        .Tags { .. } => .Default,
+    }
+}
+
+priv fn lookup(repo: Repository, query: Query) -> Answer fails { Error } {
+    let name = match query {
+        .Files { options } => options.reference.clone(),
+        .File { options } => options.reference.clone(),
+        .Commits { options } => options.reference.clone(),
+        .Branches { options } => return branches(repo, options)?,
+        .Tags { options } => return tags(repo, options)?,
+    } ?? repo.default_branch.clone()
+    let index: Option<u64> = .None
+    for i in 0..repo.snapshots.len() {
+        if repo.snapshots[i].reference != name { continue }
+        if index.is_some() { fail Error { operation: query.operation(), code: "ambiguous_ref" } }
+        index = .Some(i)
+    }
+    let .Some(at) = index else { return text_answer("{\"code\":\"ref_not_found\"}", 404) }
+    match query {
+        .Files { options } => tree(repo.snapshots[at], options)?,
+        .File { options } => blob(repo.snapshots[at], options)?,
+        .Commits { options } => history(repo.snapshots[at], options)?,
+        _ => fail Error { operation: query.operation(), code: "invalid_argument" },
+    }
+}
+
+pub layer Source.Catalog(move repositories: Vec<Repository>): Source {
+    fn read(repo: str, query: Query) -> Answer fails { Error } {
+        let space = selected_space(query)
+        let index: Option<u64> = .None
+        for i in 0..repositories.len() {
+            if repositories[i].name != repo || repositories[i].space != space { continue }
+            if index.is_some() { fail Error { operation: query.operation(), code: "ambiguous_repository" } }
+            index = .Some(i)
+        }
+        let .Some(at) = index else { return text_answer("{\"code\":\"repository_not_found\"}", 404) }
+        lookup(repositories[at], query)?
+    }
+}

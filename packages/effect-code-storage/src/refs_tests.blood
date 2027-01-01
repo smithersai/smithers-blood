@@ -1,0 +1,108 @@
+namespace smithers.code_storage;
+
+priv fn framed(text: str) -> Vec<u8> {
+    let hex = "0123456789abcdef"
+    let n = text.len() + 4
+    assert n <= 65535
+    let packet: Vec<u8> = [hex.byte(n / 4096), hex.byte(n / 256 % 16), hex.byte(n / 16 % 16), hex.byte(n % 16)]
+    packet.push_bytes(text)
+    move packet
+}
+
+priv fn service_line() -> Vec<u8> {
+    let line = framed("# service=git-upload-pack\n")
+    line.push_bytes("0000")
+    move line
+}
+
+test "advertisements preserve U+3000 in the symbolic branch even with one byte per chunk" {
+    let sha = std.text.repeat("a", 64)
+    let line = framed("${sha} HEAD\0thin symref=HEAD:refs/heads/🪐　a other\n")
+    let bytes = service_line()
+    bytes.push_bytes(line.view_of())
+    let chunks: Vec<Vec<u8>> = []
+    for byte in bytes { chunks.push([byte]) }
+    chunks.push([255])
+    let found = advertised_head(chunks)?
+    assert found == Head { sha: sha.clone(), branch: .Some("🪐　a") }
+    let detached = advertised_head([service_line(), framed("${sha} HEAD\0symref=HEAD:refs/tags/detached")])?
+    assert detached.sha == sha && detached.branch.is_none()
+}
+
+test "empty and detached advertisements differ from invalid framing and invalid UTF-8" {
+    let zero = std.text.repeat("0", 40)
+    let oid = std.text.repeat("a", 40)
+    for line in [std.bytes.of_str("0000"), framed("${zero} HEAD"), framed("${oid} refs/heads/first")] {
+        assert (try advertised_head([service_line(),line.clone()])) is .Err(e) && e.code == "empty"
+    }
+    for line in ["", "000", "0001", "0002", "0003", "0004", "000A", "ffff", "----"] {
+        assert (try advertised_head([service_line(),std.bytes.of_str(line)])) is .Err(e) && e.code == "invalid_response"
+    }
+    let bad = framed("${oid} HEAD\0symref=HEAD:refs/heads/x")
+    let end = bad.len() - 1
+    bad[end] = 255
+    assert (try advertised_head([service_line(),move bad])) is .Err(e) && e.code == "invalid_response"
+    let head = framed("${oid} HEAD")
+    assert (try advertised_head([framed("# service=git-upload-pack"),head.clone()])) is .Err(e) && e.code == "invalid_response"
+    let service = framed("\u{feff}# service=git-upload-pack\n")
+    assert (try advertised_head([move service,std.bytes.of_str("0000"),move head])) is .Err(e) && e.code == "invalid_response"
+}
+
+test "the last byte of the advertisement budget can deliver a complete answer" {
+    let oid = std.text.repeat("a", 40)
+    let service = service_line()
+    let prefix = "${oid} HEAD\0"
+    let pad = std.text.repeat("x", max_advertisement_bytes - service.len() - prefix.len() - 4)
+    let exact = framed("${prefix}${pad}")
+    assert advertised_head([service.clone(),move exact])?.sha == oid
+    let over = framed("${prefix}${pad}x")
+    assert (try advertised_head([move service,move over])) is .Err(e) && e.code == "too_large"
+}
+
+test "exact matching skips a longer name, rejects malformed predecessors and stops at flush" {
+    let wanted = "refs/heads/topic"
+    let a = std.text.repeat("a",40)
+    let b = std.text.repeat("b",64)
+    let other = framed("${a} ${wanted}-next\n")
+    let exact = framed("${b} ${wanted} peeled:ignored\n")
+    let flush = std.bytes.of_str("0000")
+    assert listed_ref([other.clone(),exact.clone(),[0,0,0,0]],wanted)? == b
+    assert (try listed_ref([other.clone(),flush,exact.clone()],wanted)) is .Err(e) && e.code == "ref_not_found"
+    assert (try listed_ref([other],wanted)) is .Err(e) && e.code == "invalid_response"
+    let zero = std.text.repeat("0",40)
+    assert (try listed_ref([framed("${zero} other"),exact.clone()],wanted)) is .Err(e) && e.code == "invalid_response"
+    assert (try listed_ref([framed("${a}  other"),move exact],wanted)) is .Err(e) && e.code == "invalid_response"
+}
+
+test "a listing with no terminal packet exhausts the byte budget without scanning later refs" {
+    let oid = std.text.repeat("e",40)
+    let prefix = "${oid} refs/heads/other "
+    let pad = std.text.repeat("a", 16384 - prefix.len() - 4)
+    let row = framed("${prefix}${pad}")
+    let chunks: Vec<Vec<u8>> = []
+    for _ in 0..64 { chunks.push(row.clone()) }
+    chunks.push(framed("${oid} refs/heads/found"))
+    assert (try listed_ref(chunks,"refs/heads/found")) is .Err(e) && e.code == "too_large"
+}
+
+test "recorded media and status gate packet parsing while an interrupted tail cannot undo a found ref" {
+    let sha = std.text.repeat("c", 40)
+    let answer = Answer { content_type: .Some(" Application/X-Git-Upload-Pack-Advertisement ; charset=UTF-8"),
+        chunks: [service_line(),framed("${sha} HEAD")], interrupted: true }
+    assert head(answer)?.sha == sha
+    assert (try ref_value(answer, "HEAD")) is .Err(e) && e.code == "invalid_response"
+    answer.chunks = [service_line()]
+    assert (try head(answer)) is .Err(e) && e.code == "transport" && e.message() == "git remote: transport (200)"
+    answer.content_type = .Some("application/x-git-upload-pack-result")
+    answer.chunks = [framed("${sha} refs/heads/main")]
+    assert ref_value(answer, "refs/heads/main")? == sha
+    assert (try ref_value(answer, "refs/heads/main-2")) is .Err(e) && e.code == "transport"
+    for status in [401u64,403,404] {
+        answer.status = status
+        assert (try head(answer)) is .Err(e) && e.code == "not_found" && e.status == .Some(status)
+    }
+    for status in [0u64,301,429,503] {
+        answer.status = status
+        assert (try head(answer)) is .Err(e) && e.code == "unavailable" && e.status == .Some(status)
+    }
+}

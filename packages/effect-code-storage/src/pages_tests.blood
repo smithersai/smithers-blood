@@ -1,0 +1,113 @@
+namespace smithers.code_storage;
+
+test "import plans retain optional values and a receipt distinguishes created from existing" {
+    let minimal = plan_import(CreateRepoOptions { name: "org/r" })?
+    assert std.json.encode(minimal) == r#"{"repo_name":"org/r"}"#
+    let full = plan_import(CreateRepoOptions { name: "org/r", default_branch: .Some(""),
+        github: .Some(GitHubUpstream { owner: "o", name: "r" }) })?
+    assert std.json.encode(full) == r#"{"repo_name":"org/r","default_branch":"","upstream":{"provider":"github","owner":"o","name":"r","access":"public"}}"#
+    let raw = r#"{"repo_name":"actual","future":5}"#
+    assert created_repo(text_answer(raw, 201))? == CreatedRepo { name: "actual", created: true }
+    assert created_repo(text_answer(raw, 200))? == CreatedRepo { name: "actual", created: false }
+    assert (try created_repo(text_answer(r#"{"repo_name":12}"#))) is .Err(e) && e.code == "invalid_response"
+    for repo in ["", ".", "..", "a//b", "a/.", "a/../b", "/a", "a/"] {
+        assert !valid_repo(repo)
+        assert (try plan_import(CreateRepoOptions { name: repo.clone() })) is .Err(e) && e.code == "invalid_argument"
+    }
+    assert valid_repo("α/%2F") && valid_repo("org/📦")
+}
+
+test "options preserve false, namespace and an empty opaque cursor" {
+    let query = ListFilesOptions { space: .Some(.Default), recursive: .Some(false), cursor: .Some("") }
+    assert std.json.encode(query) == r#"{"namespace":"default","recursive":false,"cursor":""}"#
+    assert std.json.encode(ListFilesOptions {}) == "{}"
+    let raw = r#"{"paths":["合"],"entries":[],"ref":"β","has_more":true,"next_cursor":""}"#
+    let page = files_page(text_answer(raw))?
+    assert page.bytes_read == raw.len() && page.next_cursor == .Some("")
+    assert page.paths == ["合"] && page.entries.is_empty()
+    assert (try files_page(text_answer(raw), .Some(""))) is .Err(e) && e.code == "invalid_response"
+    let final = tags_page(text_answer(r#"{"tags":[],"has_more":false,"next_cursor":"old"}"#), .Some("old"))?
+    assert final.next_cursor.is_none()
+}
+
+test "metadata requires a complete unambiguous UTF-8 page with an advancing cursor" {
+    for invalid in [
+        r#"{"tags":[],"has_more":true}"#, r#"{"tags":[],"has_more":false,"next_cursor":null}"#,
+        r#"{"tags":[],"has_more":"false"}"#, r#"{"tags":[],"has_more":false,"has\u005fmore":true}"#,
+        r#"{"tags":[],"has_more":false,"x":{"a":1,"a":2}}"#,
+        r#"{"tags":[],"has_more":false,"next_cursor":"\ud800"}"#,
+        r#"{"tags":[]}"#, r#"{"has_more":false}"#, "[]", "", "{}\0",
+    ] {
+        assert (try tags_page(text_answer(invalid))) is .Err(e) && e.code == "invalid_response"
+    }
+    let answer = text_answer(r#"{"tags":[],"has_more":false}"#)
+    answer.interrupted = true
+    assert (try tags_page(answer)) is .Err(e) && e.status == .Some(200) && e.code == "transport"
+    let split = Answer { chunks: [std.bytes.of_str(r#"{"ref":""#),[240,159],[141,144],
+        std.bytes.of_str(r#"","paths":[],"entries":[],"has_more":false}"#)] }
+    assert files_page(split)?.reference == "🍐"
+    split.chunks[2] = [255]
+    assert (try files_page(split)) is .Err(e) && e.code == "invalid_response"
+}
+
+test "timestamp predicate rejects calendar overflow, incomplete dates and invalid offsets" {
+    for value in ["0000-02-29T00:00:00Z", "2000-02-29t15:00:00.1234z", "2024-04-30T23:59:59-23:59"] {
+        assert valid_timestamp(value)
+    }
+    for value in ["1900-02-29T00:00:00Z", "2001-02-29T00:00:00Z", "2024-04-31T00:00:00Z",
+        "2024-12-01T00:00:00", "2024-13-01T00:00:00Z", "2024-12-01T00:00:00+08:60",
+        "2024-12-01T00:00:00.Z", "2024-12-01T00:00:00.", "2024-12-01T00:00:00.1",
+        "2024-12-01T24:00:00Z", "2024-12-01T00:00:60Z", "2024-12-01T00:00:00界"] {
+        assert !valid_timestamp(value)
+    }
+}
+
+test "stored object ids and all parents must name nonzero objects" {
+    let good = std.text.repeat("9", 40)
+    let parent = std.text.repeat("c", 64)
+    let raw = r#"{"commits":[{"sha":"A","parent_shas":["B"],"author_name":"A.","author_email":"a@example.invalid","message":"🧭","date":"2024-03-01T00:00:00-08:00"}],"has_more":false}"#
+    let wire = raw.replace("\"A\"", std.json.encode(good)).replace("\"B\"", std.json.encode(parent))
+    let page = commits_page(text_answer(wire))?
+    assert page.commits.len() == 1 && page.commits[0].parent_shas == [parent.clone()]
+    assert page.commits[0].date == "2024-03-01T00:00:00-08:00" && page.commits[0].message == "🧭"
+    for bad in ["", std.text.repeat("0", 40), std.text.repeat("A", 40), std.text.repeat("b", 41), std.text.repeat("g", 64)] {
+        assert !valid_object_id(bad)
+        assert (try commits_page(text_answer(wire.replace(parent, bad)))) is .Err(e) && e.code == "invalid_response"
+        assert (try commits_page(text_answer(wire.replace(good, bad)))) is .Err(e) && e.code == "invalid_response"
+    }
+}
+
+test "error classification never reflects detail and retry dates use only the supplied clock" {
+    let answer = text_answer(r#"{"code":"shard_busy","detail":"confidential fixture"}"#, 503)
+    answer.retry_after = .Some("Thu, 01 Jan 1970 00:02:00 GMT")
+    answer.now_ms = 1
+    let .Err(error) = try files_page(answer) else { assert false; return }
+    assert error.code == "service_unavailable" && error.unknown_code == .Some("shard_busy")
+    assert error.retry_after_millis == .Some(119999) && is_transient(error)
+    assert error.message() == "Code Storage listFiles failed: service_unavailable (503, unknown code shard_busy)"
+    assert retry_after_millis(" 0120 ", 0) == .Some(120000)
+    assert retry_after_millis("Thu, 01 Jan 1970 00:02:00 GMT", 130000) == .Some(0)
+    assert retry_after_millis("Sunday, 06-Nov-94 08:49:37 GMT", 0) == .Some(784111777000)
+    assert retry_after_millis("Sun Nov  6 08:49:37 1994", 0) == .Some(784111777000)
+    assert retry_after_millis("n/a", 0).is_none()
+    assert retry_after_millis("18446744073709551616", 0).is_none()
+    answer.status = 418
+    assert (try files_page(answer)) is .Err(e) && e.code == "shard_busy" && !is_transient(e)
+    answer.status = 307
+    assert (try files_page(answer)) is .Err(e) && e.code == "redirect" && e.retry_after_millis.is_none()
+}
+
+test "a failed, oversized or unsafe problem body always falls back to the status" {
+    let body = r#"{"code":"repository_thawing"}"#
+    let pad = std.text.repeat(" ", max_problem_bytes - body.len())
+    let answer = text_answer("${body}${pad}", 409)
+    assert (try tags_page(answer)) is .Err(e) && e.code == "repository_thawing" && is_transient(e)
+    answer.chunks.push([32])
+    assert (try tags_page(answer)) is .Err(e) && e.code == "conflict" && !is_transient(e)
+    answer = text_answer(body, 409)
+    answer.interrupted = true
+    assert (try tags_page(answer)) is .Err(e) && e.code == "conflict"
+    for bad in [r#"{"code":"danger\nhere"}"#, r#"{"code":"!"}"#, r#"{"code":"5foo"}"#, "null"] {
+        assert (try tags_page(text_answer(bad, 404))) is .Err(e) && e.code == "not_found" && e.unknown_code.is_none()
+    }
+}

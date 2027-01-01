@@ -1,0 +1,124 @@
+namespace smithers.code_storage;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Operation { CreateRepo, ListFiles, ReadFile, ListCommits, ListBranches, ListTags, Head, ListedRef }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Error {
+    pub operation: Operation,
+    pub code: str,
+    @std.Json(omit_empty) pub status: Option<u64> = .None,
+    @std.Json(omit_empty) pub retry_after_millis: Option<u64> = .None,
+    @std.Json(omit_empty) pub size: Option<u64> = .None,
+    @std.Json(omit_empty) pub unknown_code: Option<str> = .None,
+}
+
+pub fn is_transient(error: Error) -> bool {
+    for code in ["transport", "request_timeout", "rate_limited", "sync_in_progress", "repository_thawing",
+        "authentication_unavailable"] {
+        if error.code == code { return true }
+    }
+    if error.status is .Some(status) {
+        return status == 500 || status == 502 || status == 503 || status == 504
+    }
+    false
+}
+
+priv fn safe_code(code: str) -> bool {
+    if code.is_empty() || code.len() > 64 || !std.text.is_ascii_lower(code.byte(0)) { return false }
+    for i in 1..code.len() {
+        let c = code.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+pub fn Error.message(error: Error) -> str {
+    let op = std.json.encode(error.operation)
+    let code = if safe_code(error.code) { error.code.clone() } else { "invalid_response" }
+    if error.operation == .Head || error.operation == .ListedRef {
+        if error.status is .Some(status) { return "git remote: ${code} (${status})" }
+        return "git remote: ${code}"
+    }
+    let summary = "Code Storage ${op[1..op.len() - 1]} failed: ${code}"
+    if error.status is .Some(status) {
+        if error.unknown_code is .Some(detail) && safe_code(detail) {
+            return "${summary} (${status}, unknown code ${detail})"
+        }
+        return "${summary} (${status})"
+    }
+    move summary
+}
+
+priv fn generic(status: u64) -> Option<str> {
+    match status {
+        400 => .Some("bad_request"),
+        401 => .Some("unauthorized"),
+        403 => .Some("forbidden"),
+        404 => .Some("not_found"),
+        405 => .Some("method_not_allowed"),
+        408 => .Some("request_timeout"),
+        409 => .Some("conflict"),
+        412 => .Some("precondition_failed"),
+        413 => .Some("payload_too_large"),
+        422 => .Some("unprocessable_entity"),
+        429 => .Some("rate_limited"),
+        499 => .Some("request_canceled"),
+        500 => .Some("internal_error"),
+        501 => .Some("not_implemented"),
+        502 => .Some("bad_gateway"),
+        503 => .Some("service_unavailable"),
+        504 => .Some("gateway_timeout"),
+        _ => .None,
+    }
+}
+
+priv fn documented(code: str) -> bool {
+    for status in [400u64,401,403,404,405,408,409,412,413,422,429,499,500,501,502,503,504] {
+        if generic(status) is .Some(name) && name == code { return true }
+    }
+    for name in ["repo_claim_missing", "repo_name_mismatch", "insufficient_scope", "hosting_not_enabled",
+        "authentication_unavailable", "route_not_found", "repository_not_found", "branch_not_found",
+        "ref_not_found", "deployment_not_found", "hosting_project_not_found", "repository_deleted",
+        "repository_thawing", "sync_in_progress", "upstream_already_configured", "merge_conflict",
+        "deployment_project_name_in_use", "github_app_not_configured", "github_repository_inaccessible",
+        "idempotency_key_reused"] {
+        if name == code { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct Problem { code: str }
+
+priv fn problem_code(answer: Answer) -> Option<str> {
+    if answer.interrupted { return .None }
+    let body = read_at_most(answer.chunks, max_problem_bytes)
+    if body.truncated { return .None }
+    let problem = decode_body<Problem>(body.bytes, false)?
+    if safe_code(problem.code) { .Some(move problem.code) } else { .None }
+}
+
+priv fn invalid(operation: Operation, status: u64) -> Error {
+    Error { operation, code: "invalid_response", status: .Some(status) }
+}
+
+/// No response detail besides the narrow problem identifier enters an error.
+pub fn check_status(operation: Operation, answer: Answer) fails { Error } {
+    let status = answer.status
+    if status == 0 || (status >= 300 && status < 400) {
+        fail Error { operation, status: .Some(status), code: "redirect" }
+    }
+    if status < 300 { return }
+    let error = Error { operation, status: .Some(status), code: generic(status) ?? "http_${status}" }
+    if answer.retry_after is .Some(value) {
+        error.retry_after_millis = retry_after_millis(value, answer.now_ms)
+    }
+    if problem_code(answer) is .Some(sent) {
+        if !generic(status).is_some() || documented(sent) { error.code = sent.clone() }
+        else { error.unknown_code = .Some(sent.clone()) }
+    }
+    fail move error
+}

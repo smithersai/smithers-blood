@@ -1,0 +1,117 @@
+namespace smithers.code_storage;
+
+priv fn inspect_download(move answer: Answer) fails { Error } {
+    let stream = download(move answer)?
+    stream.close()
+}
+
+test "declared and observed excess have different size evidence and strict status requirements" {
+    let answer = Answer { chunks: [[255,1],[0,0]], content_length: .Some("4"), blob_sha: .Some("opaque") }
+    let result = file_contents(answer, 4)?
+    assert result.bytes == [255,1,0,0] && result.blob_sha == .Some("opaque")
+    assert (try file_contents(answer, 3)) is .Err(e) && e.code == "too_large" && e.size == .Some(4)
+    answer.content_encoding = .Some("gzip")
+    assert (try file_contents(answer, 3)) is .Err(e) && e.code == "too_large" && e.size.is_none()
+    answer.content_length = .Some("42")
+    assert file_contents(answer, 4)? == result
+    answer.content_encoding = .Some(" IdentiTY ")
+    assert (try file_contents(answer, 42)) is .Err(e) && e.code == "invalid_response"
+    answer.content_length = .Some(" 42")
+    assert file_contents(answer, 4)? == result
+    answer.content_length = .Some("18446744073709551616")
+    assert (try file_contents(answer, 4)) is .Err(e) && e.code == "invalid_response"
+    answer.content_length = .None
+    answer.content_range = .Some("")
+    assert (try file_contents(answer, 4)) is .Err(e) && e.code == "invalid_response"
+    answer.content_range = .None
+    answer.status = 206
+    assert (try file_contents(answer, 4)) is .Err(e) && e.status == .Some(206) && e.code == "invalid_response"
+    assert (try inspect_download(move answer)) is .Err(e) && e.code == "invalid_response"
+}
+
+test "the first excess byte wins over a later failure while an exactly full prefix needs EOF" {
+    let answer = Answer { chunks: [[], [1,2,3], []], interrupted: true }
+    assert (try file_contents(answer, 2)) is .Err(e) && e.code == "too_large"
+    assert (try file_contents(answer, 3)) is .Err(e) && e.code == "transport"
+    answer.interrupted = false
+    assert file_contents(answer, 3)?.bytes == [1,2,3]
+    answer.chunks = [[], []]
+    assert file_contents(answer, 0)?.bytes.is_empty()
+    answer.chunks.push([0])
+    assert (try file_contents(answer, 0)) is .Err(e) && e.code == "too_large"
+    assert (try file_contents(answer, max_safe_integer + 1)) is .Err(e) && e.code == "invalid_argument"
+}
+
+test "a released prefix and a failed transfer both remain unverified" {
+    let fixture = Answer { chunks: [[0],[],[1]], content_length: .Some("2"), blob_sha: .Some("x") }
+    let stream = download(fixture.clone())?
+    defer stream.close()
+    assert stream.blob_sha == .Some("x") && stream.next()? == .Some([0])
+    assert stream.next()? == .Some([]) && stream.next()? == .Some([1])
+    assert !stream.verified() && stream.next()?.is_none() && stream.verified()
+    stream.release()
+    assert (try stream.next()) is .Err(e) && e.code == "transport" && stream.verified()
+    let early = download(fixture.clone())?
+    defer early.close()
+    assert early.next()? == .Some([0])
+    early.cancel()
+    early.release()
+    assert early.outcome() == .Cancelled && early.bytes_read() == 1 && !early.verified()
+    for interrupted in [false, true] {
+        let failed = download(Answer { chunks: [[9]], content_length: .Some("2"), interrupted })?
+        defer failed.close()
+        assert failed.next()? == .Some([9])
+        let expected = if interrupted { "transport" } else { "invalid_response" }
+        assert (try failed.next()) is .Err(e) && e.code == expected
+        assert !failed.verified() && failed.outcome() == (if interrupted { Transfer.Interrupted } else { Transfer.LengthMismatch })
+    }
+}
+
+test "generated boundaries preserve a binary prefix independently of empty chunks and interruption"
+    (seed: u64, mut tape: std.Tape) {
+    let bytes: Vec<u8> = []
+    let chunks: Vec<Vec<u8>> = []
+    let count = tape.pick(257)
+    for i in 0..count {
+        let sample = tape.pick(256).to_u8()
+        bytes.push(sample)
+        if i == 0 || tape.pick(5) == 0 { chunks.push([]) }
+        let last = chunks.len() - 1
+        chunks[last].push(sample)
+        if tape.pick(4) == 0 { chunks.push([]) }
+    }
+    let interrupted = tape.pick(2) == 1
+    let answer = Answer { chunks: move chunks, interrupted }
+    for cap in [0u64, tape.pick(257), count, count + 1] {
+        let bound = read_at_most(answer.chunks, cap)
+        assert bound.truncated == (count > cap)
+        assert bound.bytes == bytes[..std.num.min(count, cap)].to_vec()
+        if count > cap {
+            assert (try file_contents(answer, cap)) is .Err(e) && e.code == "too_large"
+        } else if interrupted {
+            assert (try file_contents(answer, cap)) is .Err(e) && e.code == "transport"
+        } else { assert file_contents(answer, cap)?.bytes == bytes }
+    }
+}
+
+test "metadata byte accounting includes whitespace and the UTF-8 signature and rejects one byte over" {
+    let prefix = "\u{feff}{\"tags\":[],\"has_more\":false}"
+    let spaces = std.text.repeat(" ", max_json_bytes - prefix.len())
+    let answer = Answer { chunks: [std.bytes.of_str(prefix), std.bytes.of_str(spaces)] }
+    assert tags_page(answer)?.bytes_read == max_json_bytes
+    answer.chunks.push([32])
+    assert (try tags_page(answer)) is .Err(e) && e.code == "invalid_response"
+}
+test "a release before first use claims the body but a release while reading leaves it with the reader" {
+    let unused = download(Answer { chunks: [[1]] })?
+    defer unused.close()
+    unused.release()
+    unused.release()
+    assert (try unused.next()) is .Err(e) && e.code == "transport"
+    let stream = download(Answer { chunks: [[1], [2]] })?
+    defer stream.close()
+    assert stream.next()? == .Some([1])
+    stream.release()
+    assert stream.next()? == .Some([2]) && stream.next()?.is_none() && stream.verified()
+    assert (try stream.next()) is .Err(e) && e.code == "transport"
+}
