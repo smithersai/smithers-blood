@@ -78,6 +78,12 @@ At `2ecef5d1`, the profile checked 62 source files and all 465 tests passed unde
 
 To exercise the CLI with a small local fixture, run `python3 -B test/opencode_ai_e2e.py dist/smithers-ci` from this repository. The test commits a regression, checks that the failing test is named, and verifies checkout preservation, policy refusal and cleanup.
 
+### Reproduce the change against the parent
+
+In [OpenCode #77922](https://github.com/anomalyco/opencode/pull/77922), a body override could silently drop an image URL. The [request comparison](../examples/opencode/parity/README.md) sends 31 synthetic requests through the parent and merged Blood encoders and scores both against the unchanged TypeScript implementation. The parent matched 22 cases. The merge matched all 31. No API requests are sent.
+
+Keep this check separate from both the pure library run and [OpenCode’s cassette suite](https://github.com/anomalyco/opencode/blob/773da6773e0afe1ce06f5c46f338efd1a74a910d/packages/ai-blood/AGENTS.md). At this revision, the upstream TypeScript comparison matched 414 of 414 evaluated interactions out of 543 indexed rows. It lists one audited skip and 128 remaining rows. Those include all 40 video interactions. The upstream noncore check exercised these 40 in Blood. It checks replay outcomes and counts, so it cannot establish equality of submission bodies. The independent 31 cases check that specific boundary.
+
 ### Explore the tests offline
 
 Save the JSON even when a test fails. This example preserves the original exit code and renders only complete results.

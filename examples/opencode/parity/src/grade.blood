@@ -1,0 +1,109 @@
+namespace opencode.parity;
+
+@derive(Copy)
+priv struct Invalid {}
+
+@derive(std.Json)
+priv struct Answer { name: str, value: std.json.Value }
+
+@derive(std.Json)
+priv struct Comparison { reference: Vec<Answer>, candidate: Vec<Answer> }
+
+@derive(std.Json)
+priv struct Summary {
+    reference: str,
+    candidate: str,
+    checked: u64,
+    matched: u64,
+    mismatches: Vec<str>,
+    grade: smithers.scorers.Grade,
+}
+
+priv fn canonical<T: std.Json>(value: T) -> str fails { Invalid } {
+    try { smithers.canonical.encode(smithers.canonical.parse(std.json.encode(value))?)? }
+    catch { _ => fail Invalid {} }
+}
+
+priv fn identify(cases: Vec<Probe>, answers: Vec<Answer>) -> str fails { Invalid } {
+    let requests = canonical(cases)?
+    let responses = canonical(answers)?
+    smithers.crypto.digest_sync("$requests\n$responses")
+}
+
+// Exact normalizes prose. Score digests to preserve every distinction
+// in JSON string contents, including case and significant whitespace.
+priv fn payload(answer: Answer) -> str fails { Invalid } {
+    if !answer.value.is_object() && answer.value.as_str() != .Some("unsupported") { fail Invalid {} }
+    smithers.crypto.digest_sync(canonical(answer.value)?)
+}
+
+priv layer Captured: smithers.evals.CaseExecutor {
+    fn run(item: smithers.evals.Case, _trial: u64) -> smithers.evals.Executed
+        fails { smithers.evals.EvalError, smithers.scorers.Interrupted } {
+        let .Some(role) = (item.input.get_view("role") ?? std.json.Value.Null).as_str() else {
+            fail smithers.evals.EvalError { code: .Executor, message: "Missing encoder identity" }
+        }
+        let .Some(value) = (item.input.get_view("digest") ?? std.json.Value.Null).as_str() else {
+            fail smithers.evals.EvalError { code: .Executor, message: "Missing response digest" }
+        }
+        // OpenCode's two independent implementations need distinct step keys.
+        // A score change at an identical step means nondeterministic replay.
+        let execution = smithers.evals.Execution {
+            output: .Str { value: value.clone() }, latency_ms: 0.0, step_key: "$role/${item.name}",
+            target: smithers.evals.Target { name: "alibaba-video" },
+        }
+        smithers.evals.Executed { target_id: 1, execution: move execution }
+    }
+}
+
+priv fn evaluate(reference: Vec<Answer>, answers: Vec<Answer>, run_id: str) -> smithers.evals.RunResult
+    needs { smithers.evals.CaseExecutor, smithers.evals.ScoreBatch, std.tasks.Tasks } fails { Invalid } {
+    if answers.len() != reference.len() { fail Invalid {} }
+    let cases: Vec<smithers.evals.Case> = []
+    for i in 0..answers.len() {
+        let event = std.json.object()
+        event.push("role", .Str { value: run_id.clone() })
+        event.push("digest", .Str { value: payload(answers[i])? })
+        cases.push(smithers.evals.Case { name: answers[i].name.clone(), input: event.finish(),
+            expected: .Some(.Str { value: payload(reference[i])? }) })
+    }
+    try {
+        let binding = smithers.scorers.Binding { scorer: smithers.scorers.exact()?, applies_to: "alibaba-video" }
+        let suite = smithers.evals.make(smithers.evals.SuiteOptions {
+            name: "alibaba-video", concurrency: 4,
+            bindings: [smithers.evals.Binding { target_id: 1, binding: move binding }],
+        }, cases)?
+        // Use the merge timestamp as a fixed evaluation clock for replay.
+        smithers.evals.run(suite, smithers.evals.RunOptions {
+            run_id: run_id.clone(), at: "2027-01-01T07:03:01.000Z",
+        })?
+    } catch { _ => fail Invalid {} }
+}
+
+priv fn grade(input: Comparison) -> Summary
+    needs { smithers.evals.CaseExecutor, smithers.evals.ScoreBatch, std.tasks.Tasks } fails { Invalid } {
+    let probes = matrix()
+    if input.reference.len() != probes.len() || input.candidate.len() != probes.len() ||
+        identify(probes, input.reference)? != reference_id { fail Invalid {} }
+    for i in 0..probes.len() {
+        let name = probes[i].name
+        if input.reference[i].name != name || input.candidate[i].name != name { fail Invalid {} }
+    }
+    let candidate = identify(probes, input.candidate)?
+    try {
+        let baseline = smithers.evals.from_run(evaluate(input.reference, input.reference, "typescript")?)?
+        let run = evaluate(input.reference, input.candidate, "blood")?
+        let report = smithers.evals.compare(baseline, run)?
+        let verdict = smithers.evals.check(report, smithers.evals.GateOptions { min: .Some(1.0) })?
+        let result = smithers.evals.ci_grade(verdict)
+        let data = report.data()
+        if !data.missing.is_empty() || !data.nondeterminism.is_empty() ||
+            run.observations.len() != probes.len() || result.exit_code > 1 { fail Invalid {} }
+        let mismatches: Vec<str> = []
+        for row in data.regressions { mismatches.push(row.case_name.clone()) }
+        if (result.exit_code == 0) != mismatches.is_empty() || mismatches.len() > probes.len() ||
+            (result.exit_code == 0) != (candidate == reference_id) { fail Invalid {} }
+        Summary { reference: reference_id.clone(), candidate: move candidate, checked: probes.len(),
+            matched: probes.len() - mismatches.len(), mismatches: move mismatches, grade: move result }
+    } catch { _ => fail Invalid {} }
+}
