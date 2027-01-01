@@ -1,0 +1,116 @@
+namespace ci.adapters.git;
+
+@derive(Eq)
+pub struct Error { pub message: str }
+
+/// A fresh, privately owned bare repository. No operation accepts a caller's
+/// unrelated Git directory or runs a command in the user's working tree.
+pub struct Repository {
+    priv directory: str,
+    priv identity: std.sys.FileId,
+    priv parent: str,
+    priv source: str,
+}
+
+pub struct Snapshot { pub repo: Repository, pub head: str }
+
+pub fn git_dir(repo: Repository) -> str { repo.directory.clone() }
+
+priv fn valid_oid(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn require_oid(value: str) fails { Error } {
+    if !valid_oid(value) { fail Error { message: "Expected a full lowercase Git object id." } }
+}
+
+priv fn reference(name: str) -> bool {
+    if name == "HEAD" { return true }
+    if !name.starts_with("refs/") || name.contains("..") || name.contains("@{") || name.ends_with(".") { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b == 127 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn text(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail Error { message: "Git returned non-UTF-8 data." },
+    }
+}
+
+priv fn verified(repo: Repository) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = repo.directory
+    let stat = std.sys.Fs.lstat(path)?
+    if !(stat.kind is .Dir) || stat.file_id() != .Some(repo.identity) || stat.mode & 0o077u16 != 0 ||
+        std.sys.Fs.resolve(path)? != path {
+        fail Error { message: "Private repository ownership changed." }
+    }
+}
+
+/// Release only the directory that this adapter created. The caller owns
+/// any separate materialized worktrees and must retire those independently.
+pub fn cleanup(repo: Repository) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    verified(repo)?
+    std.sys.Fs.remove_tree(repo.directory)?
+}
+
+// The binary and environment are fixed. Never inherit credentials, Git
+// indirection, configuration, hooks, lazy fetching or shell command strings.
+priv fn command(cwd: str, args: Vec<str>, clone_local: bool = false) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = cwd.clone()
+    let protocols = if clone_local { "file" } else { "" }
+    let ceiling = std.path.parent(cwd) ?? "/"
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "HOME=/dev/null", "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1",
+        "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=$protocols",
+        "GIT_CEILING_DIRECTORIES=$ceiling", "GIT_PROTOCOL_FROM_USER=0", "GIT_OPTIONAL_LOCKS=0", "GIT_PAGER=cat",
+        "GIT_COMMITTER_NAME=smithers-ci", "GIT_COMMITTER_EMAIL=ci@smithers.invalid",
+    ])
+    cmd.args = [
+        "--no-pager", "--no-optional-locks", "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null",
+        "-c", "core.symlinks=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+        "-c", "submodule.recurse=false", "-c", "protocol.allow=never", "-c", "credential.helper=",
+        "-c", "commit.gpgSign=false", "-c", "pack.threads=1", "-c", "checkout.workers=1",
+    ]
+    if !clone_local { cmd.args.push("--git-dir=$cwd") }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = if clone_local { 120000000000u64 } else { 30000000000u64 }
+    move cmd
+}
+
+priv fn captured(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let result = std.sys.run_bytes(cmd, limit)?
+    if result.truncated { fail Error { message: "Git output exceeded the byte limit." } }
+    if result.timed_out { fail Error { message: "Git timed out." } }
+    move result
+}
+
+priv fn run(cmd: std.sys.Command, action: str, limit: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let result = captured(cmd, limit)?
+    if !(result.status is .Code(0)) { fail Error { message: "Git $action failed." } }
+    move result.stdout
+}
+
+priv fn git(repo: Repository, args: Vec<str>, limit: u64 = 16777216) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    verified(repo)?
+    let bytes = run(command(repo.directory, args), args[0], limit)?
+    text(bytes.view_of())?
+}

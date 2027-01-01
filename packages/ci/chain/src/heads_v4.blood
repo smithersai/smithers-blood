@@ -1,0 +1,149 @@
+namespace ci.chain.heads;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Scheduled { pub state: ci.chain.core.State, pub requests: Vec<ci.chain.core.Requested> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Promotion { pub state: ci.chain.core.State, pub refused: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Revocation { pub state: ci.chain.core.State, pub revoked: Vec<str> }
+
+/// Bind the frozen plan to the current epoch without rewriting history.
+pub fn subject_at(state: ci.chain.core.State, entry: ci.chain.core.SpineEntry) -> ci.chain.proof.Subject {
+    let subject = entry.subject.clone()
+    subject.epoch = state.epoch
+    move subject
+}
+
+priv fn membership(values: Vec<str>) -> Set<str> {
+    let ids = Set.new<str>()
+    for value in values { let _ = ids.insert(value.clone()) }
+    move ids
+}
+
+/// Construct the proof authority solely from the accepted line.
+pub fn current_for(state: ci.chain.core.State, oid: str) -> Option<ci.chain.proof.Current> {
+    for entry in state.spine {
+        if entry.oid != oid { continue }
+        let revoked = membership(state.revoked)
+        let admissible: Vec<str> = []
+        for proof in state.proofs {
+            if !revoked.contains_str(proof.id) { admissible.push(proof.id.clone()) }
+        }
+        return .Some(ci.chain.proof.Current {
+            subject: subject_at(state, entry), obligations: entry.obligations.clone(), units: entry.units.clone(),
+            issuers: state.issuers.clone(), open_traps: state.open_traps.clone(), revoked: state.revoked.clone(),
+            taint: state.taint.clone(), admissible: move admissible,
+        })
+    }
+    .None
+}
+
+pub fn advance_unsafe(state: ci.chain.core.State, oid: str) -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    if state.generation >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    let next = state.clone()
+    next.unsafe_head = .Some(oid.clone())
+    next.generation += 1
+    move next
+}
+
+/// One verifier per line. An idle verifier skips any backlog and checks the
+/// latest tip. Completion and acknowledgement belong to the event reducer.
+pub fn schedule(state: ci.chain.core.State) -> Scheduled fails { ci.chain.EncodingError } {
+    let .Some(tip) = state.unsafe_head else { return Scheduled { state: state.clone(), requests: [] } }
+    if state.verifying.is_some() || state.incident.is_some() || state.head_lock.is_some() ||
+        (state.safe_head is .Some(safe) && safe.oid == tip) {
+        return Scheduled { state: state.clone(), requests: [] }
+    }
+    let i = ci.chain.commit.spine_index(state, tip)
+    if i < 0 || state.seq > 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    let entry = state.spine[i.to_u64()]
+    let subject = ci.chain.proof.subject_digest(subject_at(state, entry))?
+    let units: Vec<str> = []
+    for unit in entry.units { units.push(unit.id.clone()) }
+    let seq = state.seq
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: tip.clone(), subject: subject.clone(), input: ci.chain.canonical_digest(units)?, phase: "measure", attempt: "$seq",
+    })?
+    let next = state.clone()
+    next.verifying = .Some(ci.chain.core.Verifying { oid: tip.clone(), key: key.clone(), subject: subject.clone() })
+    let request = ci.chain.core.Requested {
+        key: move key, demand: .Measure { subject: move subject, units: move units, fresh: false },
+    }
+    Scheduled { state: move next, requests: [move request] }
+}
+
+/// The host authenticates the proof issuer before the compare-and-set.
+/// Preserve the complete ordered list of refusals without mutating state.
+pub fn promote(state: ci.chain.core.State, proof: ci.chain.proof.Proof) -> Promotion fails { ci.chain.EncodingError } {
+    let refused: Vec<str> = []
+    if state.head_lock.is_some() { refused.push("locked") }
+    if state.incident.is_some() { refused.push("incident") }
+    let oid = proof.subject.oid
+    let to = ci.chain.commit.spine_index(state, oid)
+    let from = if state.safe_head is .Some(safe) { ci.chain.commit.spine_index(state, safe.oid) } else { -1 }
+    if to <= from { refused.push("not_forward") }
+    if current_for(state, oid) is .Some(current) {
+        for denial in ci.chain.proof.denials(proof, current)? {
+            let name = denial.condition.label()
+            let detail = denial.detail
+            refused.push("$name:$detail")
+        }
+    } else { refused.push("off_line") }
+    if !refused.is_empty() { return Promotion { state: state.clone(), refused: move refused } }
+    let anchor = ci.chain.core.Anchor {
+        oid: oid.clone(), tree: proof.subject.tree.clone(), proof: proof.id.clone(), epoch: state.epoch, seq: state.seq,
+    }
+    let next = state.clone()
+    next.safe_head = .Some(anchor.clone())
+    next.anchors.push(move anchor)
+    next.proofs.push(ci.chain.proof.record_of(proof))
+    if state.disputed is .Some(disputed) && disputed == oid { next.disputed = .None }
+    Promotion { state: move next, refused: [] }
+}
+
+// Scan the accepted prefix once, then walk anchors in reverse issue order.
+// An earlier anchor temporarily off the current spine cannot restore safety.
+priv fn previous(state: ci.chain.core.State, safe: ci.chain.core.Anchor, fallen: Set<str>) -> Option<ci.chain.core.Anchor> {
+    let end = ci.chain.commit.spine_index(state, safe.oid)
+    if end <= 0 { return .None }
+    let earlier = Set.new<str>()
+    for i in 0..end.to_u64() { let _ = earlier.insert(state.spine[i].oid.clone()) }
+    let at = state.anchors.len()
+    while at > 0 {
+        at -= 1
+        let anchor = state.anchors[at]
+        if !fallen.contains_str(anchor.proof) && earlier.contains_str(anchor.oid) { return .Some(anchor.clone()) }
+    }
+    .None
+}
+
+pub fn revoke(state: ci.chain.core.State, roots: Vec<str>, keys: Vec<str>) -> Revocation {
+    let all = state.revoked.clone()
+    all.append_cloned(roots)
+    let revoked = ci.chain.proof.revoke_transitive(state.proofs, all, keys)
+    let fallen = membership(revoked)
+    let taint = state.taint.clone()
+    taint.append_cloned(keys)
+    let next = state.clone()
+    next.revoked = revoked.clone()
+    next.taint = ci.chain.sorted_unique(taint)
+    if state.safe_head is .Some(safe) && fallen.contains_str(safe.proof) {
+        next.safe_head = previous(state, safe, fallen)
+        next.disputed = .Some(safe.oid.clone())
+    }
+    Revocation { state: move next, revoked: move revoked }
+}
+
+pub fn revoked_oids(state: ci.chain.core.State, revoked: Vec<str>) -> Set<str> {
+    let ids = membership(revoked)
+    let oids = Set.new<str>()
+    for proof in state.proofs {
+        if ids.contains_str(proof.id) { let _ = oids.insert(proof.oid.clone()) }
+    }
+    move oids
+}

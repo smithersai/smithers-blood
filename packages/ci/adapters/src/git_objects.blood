@@ -1,0 +1,115 @@
+namespace ci.adapters.git;
+
+@derive(Eq, std.Json)
+pub struct CommitInfo { pub oid: str, pub tree: str, pub parents: Vec<str> }
+
+@derive(Eq, std.Json)
+pub struct TreeEntry {
+    pub mode: str,
+    pub kind: str,
+    pub oid: str,
+    pub size: Option<u64>,
+    pub path: str,
+}
+
+priv fn malformed() -> Error { Error { message: "Malformed Git object data." } }
+
+pub fn read_ref(repo: Repository, ref_name: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !reference(ref_name) { fail Error { message: "Expected HEAD or a fully qualified Git ref." } }
+    verified(repo)?
+    let cmd = command(repo.directory, ["rev-parse", "-q", "--verify", "--end-of-options", ref_name.clone()])
+    let result = captured(cmd, 8192)?
+    if result.status is .Code(1) { return .None }
+    if !(result.status is .Code(0)) { fail Error { message: "Git ref lookup failed." } }
+    let oid = text(result.stdout.view_of())?.trim()
+    require_oid(oid)?
+    .Some(move oid)
+}
+
+pub fn commit_info(repo: Repository, oid: str) -> CommitInfo
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    require_oid(oid)?
+    let line = git(repo, ["log", "-1", "--format=%H %T %P", oid.clone(), "--"], 131072)?
+    let parts = line.trim().split(" ")
+    if parts.len() < 2 || parts[0] != oid { fail malformed() }
+    require_oid(parts[1])?
+    let parents: Vec<str> = []
+    for i in 2..parts.len() { require_oid(parts[i])?; parents.push(parts[i].clone()) }
+    CommitInfo { oid: oid.clone(), tree: parts[1].clone(), parents: move parents }
+}
+
+/// The newest limit commits on the first-parent path, returned oldest
+/// first. Request n + 1 when the oldest entry is needed as a boundary.
+pub fn first_parents(repo: Repository, base: Option<str>, tip: str, limit: u64 = 1000) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    require_oid(tip)?
+    let range = if base is .Some(start) { require_oid(start)?; "$start..$tip" } else { tip.clone() }
+    if limit > 100000 { fail Error { message: "Git history limit exceeds 100000 commits." } }
+    if limit == 0 { return [] }
+    let listing = git(repo, ["rev-list", "--first-parent", "--reverse", "--max-count=$limit", move range, "--"])?
+    let result: Vec<str> = []
+    for line in listing.split("\n") {
+        if line.is_empty() { continue }
+        require_oid(line)?
+        result.push(line.clone())
+    }
+    move result
+}
+
+pub fn certified_base(repo: Repository, local: str, remote: str, certified: Set<str>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    require_oid(local)?
+    require_oid(remote)?
+    verified(repo)?
+    let result = captured(command(repo.directory, ["merge-base", local.clone(), remote.clone()]), 8192)?
+    if result.status is .Code(1) { return .None }
+    if !(result.status is .Code(0)) { fail Error { message: "Git merge-base failed." } }
+    let common = text(result.stdout.view_of())?.trim()
+    let commits = first_parents(repo, .None, common, 100000)?
+    let i = commits.len()
+    while i > 0 {
+        i -= 1
+        if certified.contains(commits[i]) { return .Some(commits[i].clone()) }
+    }
+    .None
+}
+
+/// Use explicit parent and child operands for a merge. Without both Git
+/// suppresses the patch for a merge, including changes made on its side line.
+pub fn patch_of(repo: Repository, oid: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let info = commit_info(repo, oid)?
+    let args: Vec<str> = ["diff-tree", "-p", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv"]
+    if !info.parents.is_empty() { args.push(info.parents[0].clone()) }
+    args.push(oid.clone())
+    args.push("--")
+    git(repo, args, 33554432)?.trim()
+}
+
+priv fn size_of(raw: str) -> u64 fails { Error } {
+    try { std.num.parse_u64(raw)? } catch { _ => fail malformed() }
+}
+
+/// NUL terminates entries. Only the first tab separates the fixed Git
+/// metadata from the unquoted path, which may contain tabs or newlines.
+pub fn list_tree(repo: Repository, tree: str) -> Vec<TreeEntry>
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    require_oid(tree)?
+    let listing = git(repo, ["ls-tree", "-r", "-z", "--full-tree", "-l", tree.clone(), "--"], 33554432)?
+    let items: Vec<TreeEntry> = []
+    for row in listing.split("\0") {
+        if row.is_empty() { continue }
+        let tab = std.text.find_byte_in(row, 0, row.len(), 9)
+        if tab + 1 >= row.len() { fail malformed() }
+        let parts: Vec<str> = []
+        let header = row[..tab].clone()
+        for part in header.split(" ") { if !part.is_empty() { parts.push(part.clone()) } }
+        if parts.len() != 4 { fail malformed() }
+        require_oid(parts[2])?
+        let size: Option<u64> = if parts[3] == "-" { .None } else { .Some(size_of(parts[3])?) }
+        items.push(TreeEntry { mode: parts[0].clone(), kind: parts[1].clone(), oid: parts[2].clone(),
+            size, path: row[tab + 1..].clone() })
+    }
+    move items
+}

@@ -1,0 +1,95 @@
+namespace ci.adapters.git;
+
+pub fn read_blob_bytes(repo: Repository, oid: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    require_oid(oid)?
+    verified(repo)?
+    run(command(repo.directory, ["cat-file", "blob", oid.clone()]), "cat-file", 16777216)?
+}
+
+/// Blob content is exact. In particular, preserve leading whitespace,
+/// trailing newlines and embedded NULs. Binary callers use read_blob_bytes.
+pub fn read_blob(repo: Repository, oid: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let bytes = read_blob_bytes(repo, oid)?
+    text(bytes.view_of())?
+}
+
+priv fn input_command(repo: Repository, args: Vec<str>, input: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    verified(repo)?
+    let cmd = command(repo.directory, args)
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd)?
+    try { child.write_all(input)? } catch {
+        error => { child.abort(); fail error },
+    }
+    let output = child.close()?
+    if !(output.status is .Code(0)) || output.timed_out { fail Error { message: "Git ${args[0]} failed." } }
+    output.stdout.trim()
+}
+
+pub fn write_blob(repo: Repository, value: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if value.len() > 16777216 { fail Error { message: "Git blob exceeds 16 MiB." } }
+    let oid = input_command(repo, ["hash-object", "-w", "--stdin"], value)?
+    require_oid(oid)?
+    move oid
+}
+
+// One outstanding request at a time bounds buffering and prevents pipe
+// deadlocks. Parse the length-prefixed reply, never split blob contents.
+priv fn batch_item(mut child: std.sys.PipeChild, oid: str, limit: u64) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    child.write_all("$oid\n")?
+    let data = std.bytes.Bytes.new()
+    let start = 0u64
+    let size = 0u64
+    while start == 0 {
+        if child.read_some(mut data)? == 0 { fail malformed() }
+        let raw = data.view_of()
+        let i = 0u64
+        while i < raw.len() && i < 128 && raw[i] != 10 { i += 1 }
+        if i == 128 { fail malformed() }
+        if i == raw.len() { continue }
+        let header = text(raw[..i])?
+        let prefix = "$oid blob "
+        if !header.starts_with(prefix) { fail malformed() }
+        size = size_of(header[prefix.len()..])?
+        if size > limit { fail Error { message: "Blob batch exceeds its byte limit." } }
+        start = i + 1
+    }
+    while data.len() < start + size + 1 {
+        if child.read_some(mut data)? == 0 { fail malformed() }
+    }
+    if data.len() != start + size + 1 || data.view_of()[start + size] != 10 { fail malformed() }
+    text(data.view_range(start, start + size))?
+}
+
+pub fn read_blobs(repo: Repository, oids: Vec<str>, max_blob_bytes: u64 = 262144, max_total_bytes: u64 = 67108864)
+    -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if oids.len() > 100000 || max_blob_bytes > 16777216 || max_total_bytes > 268435456 {
+        fail Error { message: "Invalid blob batch limits." }
+    }
+    for oid in oids { require_oid(oid)? }
+    let results = Map.new<str, str>()
+    if oids.is_empty() { return move results }
+    verified(repo)?
+    let cmd = command(repo.directory, ["cat-file", "--batch"])
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd)?
+    let remaining = max_total_bytes
+    try {
+        for oid in oids {
+            if results.contains_str(oid) { continue }
+            let value = batch_item(mut child, oid, std.num.min(max_blob_bytes, remaining))?
+            remaining -= value.len()
+            results.insert(oid.clone(), move value)
+        }
+        child.close_stdin()
+    } catch {
+        error => { child.abort(); fail error },
+    }
+    if child.close_exit()? != .Code(0) { fail Error { message: "Git cat-file batch failed." } }
+    move results
+}

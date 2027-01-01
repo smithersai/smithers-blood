@@ -1,0 +1,130 @@
+namespace ci.chain.commit;
+
+priv fn nonempty(values: Vec<str>) -> bool { values.all { id => !id.is_empty() } }
+
+priv fn valid_order(value: i64) -> bool {
+    value >= -9007199254740991 && value <= 9007199254740991
+}
+
+pub fn valid_commit(commit: ci.chain.classifier.Commit) -> bool {
+    if commit.oid.is_empty() || commit.tree.is_empty() || !nonempty(commit.parents) ||
+        commit.order > 9007199254740991 || (commit.diff is .Some(diff) && diff.is_empty()) { return false }
+    let .Some(input) = commit.enrichment else { return true }
+    if input.external_context is .Some(context) {
+        if !valid_order(context.as_of_order) || context.source_id.is_empty() || context.data_digest.is_empty() { return false }
+    }
+    if input.user_hints is .Some(hints) {
+        for hint in hints {
+            if !valid_order(hint.as_of_order) || hint.id.is_empty() || hint.text.is_empty() { return false }
+            if hint.critical_file_globs is .Some(paths) && !nonempty(paths) { return false }
+            if hint.critical_target_patterns is .Some(targets) && !nonempty(targets) { return false }
+        }
+    }
+    true
+}
+
+// Preserve Schema.NullOr versus optionalKey. A diff must be present, even
+// when null. Optional enrichment and its channels cannot be explicit nulls.
+priv fn present(node: std.json.DocNode, key: str) -> bool {
+    if node.get(key) is .Some(value) { !value.is_null() } else { true }
+}
+
+priv fn valid_presence(root: std.json.DocNode) -> bool {
+    if !root.is_object() || root.get("diff").is_none() { return false }
+    let .Some(input) = root.get("enrichment") else { return true }
+    if !input.is_object() || !present(input, "externalContext") { return false }
+    let .Some(hints) = input.get("userHints") else { return true }
+    if !hints.is_array() { return false }
+    let entries = hints.elems()
+    while entries.next(hints) is .Some(hint) {
+        if !hint.is_object() || !present(hint, "criticalFileGlobs") || !present(hint, "criticalTargetPatterns") {
+            return false
+        }
+    }
+    true
+}
+
+pub fn decode_commit(text: str) -> ci.chain.classifier.Commit fails { ci.chain.EncodingError } {
+    if text.len() > smithers.canonical.max_input_bytes { fail ci.chain.EncodingError.ResourceLimit }
+    let doc = try { std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { std.json.Bad { .. } => fail ci.chain.EncodingError.Invalid }
+    if !smithers.canonical.unique_members(doc.root(), 64) || !valid_presence(doc.root()) {
+        fail ci.chain.EncodingError.Invalid
+    }
+    // decodeCommit sees JavaScript numbers. Normalize integer-valued
+    // decimals and exponents only after checking the original members.
+    let normalized = try { smithers.canonical.encode(smithers.canonical.parse(text)?)? } catch {
+        smithers.canonical.CanonicalError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
+        _ => fail ci.chain.EncodingError.Invalid,
+    }
+    let commit = try { std.json.decode<ci.chain.classifier.Commit>(normalized)? }
+        catch { std.json.Bad { .. } => fail ci.chain.EncodingError.Invalid }
+    if !valid_commit(commit) { fail ci.chain.EncodingError.Invalid }
+    move commit
+}
+
+pub fn spine_index(state: ci.chain.core.State, oid: str) -> i64 {
+    for i in 0..state.spine.len() {
+        if state.spine[i].oid == oid { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn succession_refusal(state: ci.chain.core.State, commit: ci.chain.classifier.Commit) -> Option<str> {
+    let seen = Set.new<str>()
+    for parent in commit.parents {
+        if !seen.insert(parent.clone()) { return .Some("duplicate_parent") }
+    }
+    if seen.contains_str(commit.oid) { return .Some("self_parent") }
+    if spine_index(state, commit.oid) >= 0 { return .Some("duplicate_commit") }
+    let .Some(cursor) = state.cursor else { return .None }
+    let .Some(order) = state.order else { return .Some("out_of_order") }
+    if commit.order <= order { return .Some("out_of_order") }
+    if commit.parents.is_empty() || commit.parents[0] != cursor { return .Some("not_first_parent_successor") }
+    .None
+}
+
+/// Only the first commit of an imported suffix declares its unseen parents.
+pub fn boundary_after(state: ci.chain.core.State, commit: ci.chain.classifier.Commit) -> Option<ci.chain.core.Boundary> {
+    if state.cursor.is_none() && state.boundary.is_none() && !commit.parents.is_empty() {
+        return .Some(ci.chain.core.Boundary { parents: commit.parents.clone(), order: commit.order })
+    }
+    state.boundary.clone()
+}
+
+priv fn context_key(context: ci.chain.classifier.ExternalContext) -> str {
+    let order = context.as_of_order
+    let source = context.source_id
+    let digest = context.data_digest
+    "$order\0$source\0$digest"
+}
+
+/// Existing hints win over new hints with the same ID. The scorer later
+/// gates the merged log by the order of the commit being evaluated.
+pub fn merge_enrichment(log: ci.chain.classifier.Enrichment, input: Option<ci.chain.classifier.EnrichmentInput>)
+    -> ci.chain.classifier.Enrichment {
+    let .Some(batch) = input else { return log.clone() }
+    let by_id = Map.new<str, ci.chain.classifier.UserHint>()
+    for hint in log.user_hints { by_id.insert(hint.id.clone(), hint.clone()) }
+    if batch.user_hints is .Some(hints) {
+        for hint in hints {
+            if !by_id.contains_str(hint.id) { by_id.insert(hint.id.clone(), hint.clone()) }
+        }
+    }
+    let user_hints = by_id.values()
+    user_hints.sort_by { a, b =>
+        if a.as_of_order != b.as_of_order { a.as_of_order.cmp(b.as_of_order) }
+        else { ci.chain.compare_text(a.id, b.id) }
+    }
+    let contexts = Map.new<str, ci.chain.classifier.ExternalContext>()
+    for context in log.external_context { contexts.insert(context_key(context), context.clone()) }
+    if batch.external_context is .Some(extra) { contexts.insert(context_key(extra), extra.clone()) }
+    let ordered = contexts.into_entries()
+    ordered.sort_by { a, b =>
+        if a.1.as_of_order != b.1.as_of_order { a.1.as_of_order.cmp(b.1.as_of_order) }
+        else { ci.chain.compare_text(a.0, b.0) }
+    }
+    let external_context: Vec<ci.chain.classifier.ExternalContext> = []
+    for (_, context) in move ordered { external_context.push(move context) }
+    ci.chain.classifier.Enrichment { user_hints: move user_hints, external_context: move external_context }
+}

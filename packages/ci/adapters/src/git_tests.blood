@@ -1,0 +1,267 @@
+namespace ci.adapters.git;
+
+// The only writable source here is a new checkout inside the test-owned
+// directory. Every fixture command is explicitly pinned to its own .git.
+priv fn fixture(source: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = command(source, [], true)
+    for arg in ["-c", "user.name=Fixture", "-c", "user.email=fixture@ci.invalid", "-c", "core.symlinks=true",
+        "--git-dir=$source/.git", "--work-tree=$source"] { cmd.args.push(arg.clone()) }
+    for arg in args { cmd.args.push(arg.clone()) }
+    let out = run(cmd, args[0], 65536)?
+    text(out.view_of())?.trim()
+}
+
+priv fn save(source: str, label: str) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let _ = fixture(source, ["add", "-A", "--", "."])?
+    let _ = fixture(source, ["commit", "--quiet", "-m", label.clone()])?
+    fixture(source, ["rev-parse", "HEAD"])?
+}
+
+priv fn setup(base: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let source = "$base/-checkout with spaces"
+    std.sys.Fs.create_dir_mode(source, 0o700)?
+    let _ = fixture(source, ["init", "--quiet", "--template=", "--initial-branch=main"])?
+    std.sys.Fs.write("$source/start", b"initial\n")?
+    let _ = save(source, "root")?
+    move source
+}
+
+test "Git isolate pins detached HEAD, copies objects, and never changes a dirty checkout" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-isolate", |dir| {
+            let source = setup(dir)?
+            let root = fixture(source, ["rev-parse", "HEAD"])?
+            let _ = fixture(source, ["switch", "--quiet", "--detach"])?
+            let odd = "-strange\tfile\n雪.txt"
+            std.sys.Fs.write("$source/$odd", b" \ttext\n\n")?
+            std.sys.Fs.write("$source/.gitignore", b"ignored\n")?
+            std.sys.Fs.write("$source/.gitattributes", b"start filter=blocked\n")?
+            let detached = save(source, "detached")?
+            let _ = fixture(source, ["config", "--local", "filter.blocked.smudge", "false"])?
+            let _ = fixture(source, ["config", "--local", "filter.blocked.required", "true"])?
+            std.sys.Fs.write("$source/untracked", b"mine\n")?
+            std.sys.Fs.write("$source/ignored", b"preserve\n")?
+            std.sys.Fs.write("$source/start", b"dirty\n")?
+            let index = std.sys.Fs.read_text("$source/.git/HEAD")?
+            let old_index = std.sys.Fs.stat("$source/.git/index")?
+            let old_config = std.sys.Fs.read_text("$source/.git/config")?
+            let snapshot = isolate("$dir/copy.git", source, "local")?
+            let repo = snapshot.repo
+            assert snapshot.head == detached && read_ref(repo, "HEAD")? == .Some(detached.clone())
+            assert read_ref(repo, "refs/smithers/mirror/local/heads/main")? == .Some(root.clone())
+            assert read_ref(repo, "refs/smithers/mirror/local/HEAD")? == .Some(detached.clone())
+            assert read_ref(repo, "refs/heads/absent")?.is_none()
+            assert !std.sys.Fs.read_text("$dir/copy.git/config")?.contains("origin")
+            let loose = "objects/${detached[..2]}/${detached[2..]}"
+            assert std.sys.Fs.stat("$dir/copy.git/$loose")?.file_id() != std.sys.Fs.stat("$source/.git/$loose")?.file_id()
+            let info = commit_info(repo, detached)?
+            assert info.oid == detached && info.parents == [root.clone()]
+            let found = false
+            for item in list_tree(repo, info.tree)? {
+                if item.path != odd { continue }
+                assert item.kind == "blob" && item.mode == "100644" && item.size == .Some(8)
+                assert read_blob(repo, item.oid)? == " \ttext\n\n"
+                found = true
+            }
+            assert found && patch_of(repo, detached)?.contains("+ \ttext")
+            materialize(repo, detached, "$dir/-view")?
+            assert std.sys.Fs.read_text("$dir/-view/start")? == "initial\n"
+            assert std.sys.Fs.read_text("$dir/-view/$odd")? == " \ttext\n\n"
+            assert std.sys.Fs.read_text("$source/.git/HEAD")? == index
+            assert std.sys.Fs.stat("$source/.git/index")? == old_index
+            assert std.sys.Fs.read_text("$source/.git/config")? == old_config
+            assert std.sys.Fs.read_text("$source/start")? == "dirty\n"
+            assert std.sys.Fs.read_text("$source/untracked")? == "mine\n"
+            assert std.sys.Fs.read_text("$source/ignored")? == "preserve\n"
+            cleanup(repo)?
+            assert !std.sys.Fs.exists("$dir/copy.git")? && std.sys.Fs.exists("$source/.git")?
+        })?
+    }
+}
+
+test "Git blob batches preserve boundaries and enforce per-blob and aggregate limits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-blobs", |dir| {
+            let repo = init_private("$dir/empty.git")?
+            let empty = write_blob(repo, "")?
+            let raw = "line\n\0next 🩸\n"
+            let one = write_blob(repo, raw)?
+            let large = std.text.repeat("a雪", 20000)
+            let two = write_blob(repo, large)?
+            let ids: Vec<str> = [one.clone(), empty.clone(), two.clone(), one.clone()]
+            let blobs = read_blobs(repo, ids, large.len(), large.len() + raw.len())?
+            assert blobs.len() == 3 && blobs.get_cloned_str(one) == .Some(raw.clone())
+            assert blobs.get_cloned_str(empty) == .Some("") && blobs.get_cloned_str(two) == .Some(large.clone())
+            let denied: Option<Map<str, str>> = try read_blobs(repo, ids, 32, 100000)
+            assert denied.is_none()
+            let capped: Option<Map<str, str>> = try read_blobs(repo, ids, large.len(), large.len())
+            assert capped.is_none()
+            assert git_dir(repo) == "$dir/empty.git"
+            cleanup(repo)?
+        })?
+    }
+}
+
+test "Git history preserves merge parents, bounded first-parent order and first-parent changes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-history", |dir| {
+            let source = setup(dir)?
+            let root = fixture(source, ["rev-parse", "HEAD"])?
+            let _ = fixture(source, ["switch", "-q", "-c", "side"])?
+            std.sys.Fs.write("$source/side.txt", b"from side\n")?
+            let side = save(source, "feature")?
+            let _ = fixture(source, ["switch", "-q", "main"])?
+            std.sys.Fs.write("$source/main.txt", b"from main\n")?
+            let main = save(source, "main")?
+            let _ = fixture(source, ["merge", "--quiet", "--no-ff", "-m", "merge", "side"])?
+            let merged = fixture(source, ["rev-parse", "HEAD"])?
+            let snapshot = isolate("$dir/history.git", source, "main")?
+            let repo = snapshot.repo
+            assert snapshot.head == merged
+            assert commit_info(repo, merged)?.parents == [main.clone(), side.clone()]
+            assert commit_info(repo, root)?.parents.is_empty()
+            assert first_parents(repo, .None, merged, 101)? == [root.clone(), main.clone(), merged.clone()]
+            assert first_parents(repo, .None, merged, 2)? == [main.clone(), merged.clone()]
+            assert first_parents(repo, .Some(main.clone()), merged)? == [merged.clone()]
+            assert first_parents(repo, .Some(merged.clone()), merged)?.is_empty()
+            assert first_parents(repo, .None, merged, 0)?.is_empty()
+            let patch = patch_of(repo, merged)?
+            assert patch.contains("+from side") && !patch.contains("+from main")
+            assert patch_of(repo, root)?.contains("+initial")
+            let certified = Set.new<str>()
+            assert certified_base(repo, side, main, certified)?.is_none()
+            let _ = certified.insert(root.clone())
+            assert certified_base(repo, side, main, certified)? == .Some(root.clone())
+            std.sys.Fs.write("$source/later", b"new\n")?
+            let next = save(source, "later")?
+            let newer = isolate("$dir/sync.git", source, "main")?
+            assert newer.head == next && read_ref(repo, "HEAD")? == .Some(merged.clone())
+            assert first_parents(newer.repo, .Some(merged.clone()), next, 101)? == [next.clone()]
+            std.sys.Fs.rename(source, "$dir/moved")?
+            assert commit_info(newer.repo, next)?.parents == [merged.clone()]
+            assert git(newer.repo, ["worktree", "list", "--porcelain"])?.contains("bare")
+            cleanup(newer.repo)?
+            cleanup(repo)?
+        })?
+    }
+}
+
+test "Git isolates linked detached worktrees using reciprocal administrative pointers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-linked", |dir| {
+            let source = setup(dir)?
+            let detached = "$dir/linked checkout"
+            let _ = fixture(source, ["worktree", "add", "--quiet", "--detach", detached.clone(), "HEAD"])?
+            std.sys.Fs.write("$detached/new", b"linked\n")?
+            let tip = save(detached, "linked tip")?
+            let pointer_before = std.sys.Fs.read_text("$detached/.git")?
+            let head_before = std.sys.Fs.read_text("$source/.git/HEAD")?
+            let snap = isolate("$dir/private.git", detached, "attached")?
+            assert snap.head == tip && std.sys.Fs.read_text("$detached/.git")? == pointer_before
+            assert std.sys.Fs.read_text("$source/.git/HEAD")? == head_before
+            assert !std.sys.Fs.exists("$source/new")?
+            cleanup(snap.repo)?
+        })?
+    }
+}
+
+test "Git refuses symlink destinations and materializes tracked links as data with hooks disabled" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-links", |dir| {
+            let source = setup(dir)?
+            std.sys.Fs.write("$dir/outside", b"untouched")?
+            std.sys.Fs.symlink("../outside", "$source/redirect")?
+            let tip = save(source, "link")?
+            std.sys.Fs.symlink(source, "$dir/link")?
+            let bad_source: Option<Snapshot> = try isolate("$dir/copy.git", "$dir/link", "local")
+            let bad_dest: Option<Snapshot> = try isolate("$dir/link/copy.git", source, "local")
+            let nested: Option<Snapshot> = try isolate("$source/in-place", source, "local")
+            assert bad_source.is_none() && bad_dest.is_none() && nested.is_none()
+            assert !std.sys.Fs.exists("$source/copy.git")? && !std.sys.Fs.exists("$source/in-place")?
+            let snap = isolate("$dir/private.git", source, "local")?
+            let repo = snap.repo
+            let existing: Option<Snapshot> = try isolate("$dir/private.git", source, "local")
+            assert existing.is_none()
+            let hidden: Option<()> = try materialize(repo, tip, "$dir/link")
+            assert hidden.is_none()
+            std.sys.Fs.symlink("$dir/missing", "$dir/dangling")?
+            let dangling: Option<()> = try materialize(repo, tip, "$dir/dangling")
+            assert dangling.is_none()
+            // A failing post-checkout hook would veto checkout if enabled.
+            std.sys.Fs.make_dir_all("$dir/private.git/hooks")?
+            let hook = "$dir/private.git/hooks/post-checkout"
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hook), .ReadWriteCreateNew, 448u32)?
+            std.sys.Fs.close(move fd)?
+            std.sys.Fs.write(hook, b"#!/bin/sh\nexit 97\n")?
+            materialize(repo, tip, "$dir/view")?
+            assert std.sys.Fs.lstat("$dir/view/redirect")?.kind is .File
+            assert std.sys.Fs.read_text("$dir/view/redirect")? == "../outside"
+            assert std.sys.Fs.read_text("$dir/outside")? == "untouched"
+            let replaced: Option<()> = try materialize(repo, tip, "$dir/view")
+            assert replaced.is_none() && std.sys.Fs.read_text("$dir/view/redirect")? == "../outside"
+            cleanup(repo)?
+        })?
+    }
+}
+
+test "Git rejects revision syntax and cleanup never adopts another directory" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-owner", |dir| {
+            let source = setup(dir)?
+            for name in ["", "-c", "../main", "x.lock", "x/y", "two words", "x\ncreate refs/y"] {
+                let refused: Option<Snapshot> = try isolate("$dir/test.git", source, name)
+                assert refused.is_none() && !std.sys.Fs.exists("$dir/test.git")?
+            }
+            let repo = init_private("$dir/test.git")?
+            for name in ["-c", "HEAD~1", "@{u}", "--help", "refs/a..b", "refs/heads/bad:query", "refs/bad\nref"] {
+                let refused: Option<Option<str>> = try read_ref(repo, name)
+                assert refused.is_none()
+                let info: Option<CommitInfo> = try commit_info(repo, name)
+                assert info.is_none()
+            }
+            std.sys.Fs.rename("$dir/test.git", "$dir/saved")?
+            std.sys.Fs.create_dir_mode("$dir/test.git", 0o700)?
+            std.sys.Fs.write("$dir/test.git/other", b"keep")?
+            let refused: Option<()> = try cleanup(repo)
+            assert refused.is_none() && std.sys.Fs.read_text("$dir/test.git/other")? == "keep"
+            std.sys.Fs.remove_tree("$dir/test.git")?
+            std.sys.Fs.rename("$dir/saved", "$dir/test.git")?
+            std.sys.Fs.symlink(source, "$dir/test.git/redirect")?
+            cleanup(repo)?
+            assert std.sys.Fs.read_text("$source/start")? == "initial\n"
+        })?
+    }
+}
+
+test "Git missing objects and early child exits fail cleanly without breaking later batch reads" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.sys.Fs.resolve(".")?
+        std.r#test.with_temp_dir_in(base, "git-pipe", |dir| {
+            let repo = init_private("$dir/only.git")?
+            let valid = write_blob(repo, "ok")?
+            let missing = std.text.repeat("f", valid.len())
+            let batch: Vec<str> = [valid.clone(), missing.clone()]
+            for _ in 0..4096 { batch.push(valid.clone()) }
+            let lookup: Option<Map<str, str>> = try read_blobs(repo, batch)
+            assert lookup.is_none()
+            // cat-file --batch reports "missing" in-band. Force a separate
+            // early exit with a writer larger than the kernel pipe buffer.
+            let pending = std.text.repeat("$missing\n", 20000)
+            let closed: Option<str> = try input_command(repo, ["cat-file", "-t", missing.clone()], pending)
+            assert closed.is_none()
+            let after = read_blobs(repo, [valid.clone()])?
+            assert after.get_cloned_str(valid) == .Some("ok")
+            let invalid: Option<Map<str, str>> = try read_blobs(repo, [valid.clone()], 16777217, 0)
+            assert invalid.is_none()
+            let empty = write_blob(repo, "")?
+            assert read_blobs(repo, [empty.clone()], 0, 0)?.contains_str(empty)
+            cleanup(repo)?
+        })?
+    }
+}

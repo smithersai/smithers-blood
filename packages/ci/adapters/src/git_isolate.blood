@@ -1,0 +1,145 @@
+namespace ci.adapters.git;
+
+priv fn unsafe_path() -> Error { Error { message: "Expected a canonical, trusted local Git or scratch path." } }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        error => fail error,
+    }
+}
+
+priv fn directory(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !path.starts_with("/") || path == "/" || path.contains("\0") || std.sys.Fs.resolve(path)? != path ||
+        !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail unsafe_path() }
+}
+
+priv fn within(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+priv fn pointer(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16384)?
+    text(bytes.view_of())?.trim()
+}
+
+// Permit detached linked worktrees with a reciprocal Git administrative
+// pointer, not arbitrary gitfiles pointing at another repository.
+priv fn common_directory(source: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    directory(source)?
+    let control = "$source/.git"
+    let kind = std.sys.Fs.lstat(control)?.kind
+    if kind is .Dir {
+        if exists("$control/commondir")? { fail unsafe_path() }
+        return move control
+    }
+    if !(kind is .File) { fail unsafe_path() }
+    let line = pointer(control)?
+    if !line.starts_with("gitdir: /") { fail unsafe_path() }
+    let admin = line[8..].clone()
+    directory(admin)?
+    let root = std.sys.Fs.resolve("$admin/../..")?
+    if !admin.starts_with("$root/worktrees/") || pointer("$admin/gitdir")? != control ||
+        pointer("$admin/commondir")? != "../.." { fail unsafe_path() }
+    move root
+}
+
+priv fn trusted_source(source: str, destination: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let common = common_directory(source)?
+    directory(common)?
+    directory("$common/objects")?
+    directory("$common/refs")?
+    let main = std.path.parent(common) ?? ""
+    if within(destination, source) || within(destination, common) ||
+        (common.ends_with("/.git") && within(destination, main)) || !(std.sys.Fs.lstat("$common/config")?.kind is .File) {
+        fail unsafe_path()
+    }
+    for path in ["objects/info/alternates", "objects/info/http-alternates"] {
+        if exists("$common/$path")? { fail Error { message: "Git alternates are not isolated local object stores." } }
+    }
+}
+
+priv fn reserve(path: str, source: str) -> Repository needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !path.starts_with("/") || path.contains("\0") || path == "/" { fail unsafe_path() }
+    let parent = std.path.parent(path) ?? ""
+    directory(parent)?
+    if std.sys.Fs.resolve(path)? != path || exists(path)? || std.sys.Fs.lstat(parent)?.mode & 0o022u16 != 0 {
+        fail unsafe_path()
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    let .Some(identity) = std.sys.Fs.lstat(path)?.file_id() else { fail unsafe_path() }
+    let repo = Repository { directory: path.clone(), identity, parent: move parent, source: source.clone() }
+    verified(repo)?
+    move repo
+}
+
+/// Initialize a new private repository. Existing directories, including
+/// empty ones, are never adopted and can never become cleanup targets.
+pub fn init_private(git_dir: str) -> Repository
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let repo = reserve(git_dir, "")?
+    try {
+        let cmd = command(git_dir, ["init", "--bare", "--quiet", "--template=", "."], true)
+        let _ = run(cmd, "init", 8192)?
+    } catch {
+        error => { cleanup(repo)?; fail error },
+    }
+    move repo
+}
+
+priv fn mirror(repo: Repository, name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(head) = read_ref(repo, "HEAD")? else { fail Error { message: "The checkout has no HEAD commit." } }
+    let refs = git(repo, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"])?
+    let prefix = "refs/smithers/mirror/$name"
+    let transaction = "start\ncreate $prefix/HEAD $head\n"
+    for row in refs.split("\n") {
+        if row.is_empty() { continue }
+        let parts = row.split(" ")
+        if parts.len() != 2 || !parts[1].starts_with("refs/heads/") || !reference(parts[1]) { fail malformed() }
+        require_oid(parts[0])?
+        transaction.push("create $prefix/${parts[1][5..]} ${parts[0]}\n")
+    }
+    transaction.push("prepare\ncommit\n")
+    let _ = input_command(repo, ["update-ref", "--stdin"], transaction)?
+    move head
+}
+
+/// Snapshot the explicit checkout into a fresh local bare clone. Copy Git
+/// objects instead of borrowing them, discard the origin and pin even a
+/// detached HEAD under the mirror namespace. Re-isolate on a later sync.
+pub fn isolate(git_dir: str, source: str, name: str) -> Snapshot
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if name.len() > 100 || name.contains("/") || name.starts_with("-") || !reference("refs/mirror/$name") {
+        fail Error { message: "Invalid Git mirror name." }
+    }
+    trusted_source(source, git_dir)?
+    let repo = reserve(git_dir, source)?
+    let head = try {
+        let cmd = command(git_dir, ["clone", "--bare", "--local", "--no-hardlinks", "--no-tags",
+            "--quiet", "--template=", "--", source.clone(), "."], true)
+        let _ = run(cmd, "local clone", 65536)?
+        let _ = git(repo, ["config", "--local", "--remove-section", "remote.origin"])?
+        mirror(repo, name)?
+    } catch {
+        error => { cleanup(repo)?; fail error },
+    }
+    Snapshot { repo: move repo, head: move head }
+}
+
+/// Create a detached worktree in a fresh sibling of the private bare
+/// repository. Git writes tracked links as ordinary files. No checkout
+/// destination is removed or recycled, even when a previous run failed.
+pub fn materialize(repo: Repository, oid: str, directory: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    require_oid(oid)?
+    verified(repo)?
+    if (std.path.parent(directory) ?? "") != repo.parent || (!repo.source.is_empty() && within(directory, repo.source)) {
+        fail unsafe_path()
+    }
+    let owned = reserve(directory, repo.source)?
+    try {
+        let _ = git(repo, ["worktree", "add", "--quiet", "--detach", "--", directory.clone(), oid.clone()])?
+        verified(owned)?
+    } catch {
+        error => { cleanup(owned)?; fail error },
+    }
+}

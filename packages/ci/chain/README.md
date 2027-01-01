@@ -28,3 +28,9 @@ Use [decode_proof](src/proof_model.blood) on the original wire text. It rejects 
 For each result, `binding_of` binds the planned unit ID, inputs and expected outputs to the observed key and outputs. Resealing a changed result alone fails the comparison. Use `denials` to report all failed predicates in order. Store `record_of` for accepted proofs so [revoke_transitive](src/proof_revocation.blood) can follow reuse across generations when a source or key is withdrawn.
 
 [Reference cases](src/proof_tests.blood) cover a twelve-unit proof, every subject field and 24 revocation closures. [Independent mutations](src/proof_mutation_tests.blood) exercise refusals even when other parts of the candidate are internally consistent.
+
+## Move a line between commits
+
+Create the [v4 state](src/model_state.blood) from a trusted `core.LineInit`. The tenant, repository and line determine lineage. Trust, rules and toolset are recorded separately. [Commit decoding](src/commit_v4.blood) distinguishes an explicit null diff from a missing field. Validate first-parent succession before accepting a new commit, including at the start of a bounded import.
+
+[heads.schedule](src/heads_v4.blood) returns the next state and its measurement requests. A scheduled revision stays unsafe until `promote` admits a complete proof for the current subject. After revocation only a surviving on-spine anchor can restore the safe head. The [head tests](src/heads_v4_tests.blood) exercise reuse, rollback and fresh recovery. [State](src/model_state_tests.blood) and [commit](src/commit_v4_tests.blood) cases pin identities, causal ordering and wire details.
