@@ -1,0 +1,158 @@
+namespace ci.report.pair;
+
+// Logs live only in this one-way input type. No raw log, assertion text,
+// unparsed field or unredacted test title can reach a rendered receipt.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+priv struct Log { exit_code: u8, elapsed_ms: u64, log: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CaptureBatch {
+    phase: Phase, project: str, script: str, files: Vec<str>, parent: Log, merge: Log,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Capture { schema: str, base: str, commit: str, runtime: str, batches: Vec<CaptureBatch> }
+
+priv fn count(value: str) -> u64 fails { Invalid } {
+    if value.is_empty() || value.len() > 11 { fail Invalid.Log }
+    for c in std.bytes.of_str(value) { if !std.text.is_ascii_digit(c) { fail Invalid.Log } }
+    let n: Option<u64> = try std.num.parse_u64(value)
+    let .Some(found) = n else { fail Invalid.Log }
+    found
+}
+
+priv fn duration(text: str) -> bool {
+    if text.len() > 24 || !text.ends_with("s") { return false }
+    let end = if text.ends_with("ms") { text.len() - 2 } else { text.len() - 1 }
+    let parts = text[..end].clone().split(".")
+    if parts.len() > 2 { return false }
+    for p in parts { if (try count(p)) is .Err(_) { return false } }
+    true
+}
+
+priv fn ending(line: str, observation: Observation, file_count: u64) fails { Invalid } {
+    let words = line.split(" ")
+    if words.len() != 7 || words[0] != "Ran" || !(words[2] is "test" | "tests") ||
+        words[3] != "across" || !(words[5] is "file." | "files.") ||
+        !words[6].starts_with("[") || !words[6].ends_with("]") { fail Invalid.Log }
+    if !duration(words[6][1..words[6].len() - 1]) ||
+        count(words[1])? != observation.passed + observation.failed + observation.skipped ||
+        count(words[4])? != file_count { fail Invalid.Log }
+}
+
+priv fn counter(mut row: Observation, part: str, mut seen: Set<str>) fails { Invalid } {
+    let at = std.text.find_byte_in(part, 0, part.len(), ' ')
+    if at == part.len() { fail Invalid.Log }
+    let value = count(part[..at])?
+    let key = match part[at + 1..] {
+        "pass" => "pass", "skip" => "skip", "fail" => "fail", "error" | "errors" => "errors",
+        "snapshot" | "snapshots" => "snapshots", "expect() call" | "expect() calls" => "assertions",
+        _ => fail Invalid.Log,
+    }
+    if !seen.insert(key.clone()) { fail Invalid.Log }
+    match key {
+        "pass" => row.passed = value, "skip" => row.skipped = value, "fail" => row.failed = value,
+        "errors" => row.errors = value, "snapshots" => row.snapshots = value,
+        _ => row.assertions = value,
+    }
+}
+
+// Anchor to the final complete Bun summary. Truncated, repeated, ambiguous
+// and unrecognized summaries are refused instead of estimating totals.
+priv fn summary(mut row: Observation, lines: Vec<str>, files: u64) -> u64 fails { Invalid } {
+    if lines.len() < 3 { fail Invalid.Log }
+    let end = lines.len() - 1
+    let start = end
+    let seen = Set.new<str>()
+    while start > 0 && end - start < 7 {
+        start -= 1
+        let line = lines[start]
+        if !line.starts_with(" ") || line.len() > 200 { fail Invalid.Log }
+        for part in line.trim().split(", ") { counter(mut row, part, mut seen)? }
+        if seen.contains("pass") { break }
+    }
+    if !seen.contains("pass") || !seen.contains("fail") { fail Invalid.Log }
+    // A second counter immediately before the pass line is ambiguous.
+    // Bun separates the footer from diagnostics by a blank line. Also
+    // accept a bare footer and the common no-separator failure excerpt.
+    if start > 0 && lines[start - 1].starts_with(" ") {
+        let previous = lines[start - 1].trim()
+        if !previous.is_empty() && std.text.is_ascii_digit(previous.byte(0)) { fail Invalid.Log }
+    }
+    ending(lines[end], row, files)?
+    start
+}
+
+priv fn title_end(line: str) -> Option<u64> {
+    if !line.ends_with("ms]") { return .None }
+    let at: Option<u64> = try std.text.rfind(line, " [")
+    let .Some(index) = at else { return .None }
+    if !duration(line[index + 2..line.len() - 1]) { return .None }
+    .Some(index)
+}
+
+priv fn titles(mut row: Observation, lines: Vec<str>, end: u64) fails { Invalid } {
+    let title = ""
+    let in_title = false
+    for i in 0..end {
+        let line = lines[i]
+        if line.starts_with("Ran ") && line.contains(" across ") { fail Invalid.Log }
+        let start = line.starts_with("(fail) ")
+        if start {
+            if in_title { fail Invalid.Log }
+            in_title = true
+        } else if in_title { title.push("\n") }
+        if in_title {
+            let fragment = if start { line[7..].clone() } else { line.clone() }
+            if title_end(fragment) is .Some(stop) {
+                title.push(fragment[..stop])
+                if title.trim().is_empty() || title.len() > 16384 { fail Invalid.Log }
+                row.failures.push(std.enc.hex_str(std.crypto.sha256(title)))
+                in_title = false
+                title = ""
+            } else {
+                if fragment.len() + title.len() > 16384 { fail Invalid.Log }
+                title.push(fragment)
+            }
+        } else if line.starts_with("error: Cannot find package 'prettier' from ") {
+            row.diagnostics.push("Missing Prettier")
+        }
+    }
+    if in_title || !valid(row) { fail Invalid.Log }
+    row.failures.sort_by { a, b => std.text.cmp(a, b) }
+}
+
+/// Import one colorless Bun process. A missing title requires a recognized
+/// load diagnostic. Neither category is inferred from the exit code.
+pub fn observe(log: str, exit_code: u8, elapsed_ms: u64, files: u64) -> Observation fails { Invalid } {
+    if files == 0 || log.len() > 2097152 { fail Invalid.Size }
+    let count_lines = 0u64
+    for i in 0..log.len() {
+        if log.byte(i) == '\n' { count_lines += 1 }
+        if count_lines > 100000 { fail Invalid.Size }
+    }
+    let lines = log.replace("\r\n", "\n").trim_end().split("\n")
+    let row = Observation { exit_code, elapsed_ms, passed: 0, failed: 0, skipped: 0, errors: 0,
+        assertions: 0, failures: [], diagnostics: [] }
+    let end = summary(mut row, lines, files)?
+    titles(mut row, lines, end)?
+    move row
+}
+
+pub fn capture(source: str) -> Pair fails { Invalid } {
+    let input = decode<Capture>(source, "smithers.opencode.capture.v1")?
+    if input.batches.is_empty() || input.batches.len() > 1024 { fail Invalid.Size }
+    let batches: Vec<Batch> = []
+    for item in input.batches {
+        let a = observe(item.parent.log, item.parent.exit_code, item.parent.elapsed_ms, item.files.len())?
+        let b = observe(item.merge.log, item.merge.exit_code, item.merge.elapsed_ms, item.files.len())?
+        batches.push(Batch { phase: item.phase, project: item.project.clone(), files: item.files.clone(),
+            script: item.script.clone(), parent: move a, merge: move b })
+    }
+    let pair = Pair { base: move input.base, commit: move input.commit, runtime: move input.runtime, batches: move batches }
+    validate(pair)?
+    pair
+}

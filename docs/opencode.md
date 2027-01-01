@@ -52,6 +52,18 @@ smithers-ci opencode blood render --pr 77922 < run-77922.json > tests.html
 node test/opencode_browser.mjs files.html tests.html
 ```
 
+## Compare a merge with its parent
+
+Use the [comparison guide](../packages/ci/report/PAIR.md) to run the same batch list on both revisions and import the two Bun logs per batch. A passing selection can hide a failed audit. A failure shared with the parent still blocks the merge comparison. The report keeps duplicate failure titles by digest and counts load diagnostics separately.
+
+```sh
+smithers-ci opencode compare capture < private-input.json > paired.json
+smithers-ci opencode compare < paired.json > comparison.json
+smithers-ci opencode compare render --pr 77775 < paired.json > comparison.html
+```
+
+The comparison commands write a report and exit 1 on a failed merge batch, or 3 for incomplete evidence. The offline page lets you compare process outcomes, search file arguments and export the exact JSON. Its counts describe the recorded inputs. Use coverage to check which files were omitted.
+
 ## Audit coverage across runs
 
 One selection can have several audits. Keep each command's stdout in its own file **outside the checkout**. The example replays the recorded scoring time on [#77775](https://github.com/anomalyco/opencode/pull/77775). Use a trusted, clean checkout with the dependencies installed. Each `--run` executes repository tests.

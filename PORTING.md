@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [OpenCode parent and merge](packages/ci/report/PAIR.md) | Convert colorless Bun logs to bounded receipts, match repeated failures within batches and export a self-contained red comparison page | Recorded commands and checkouts are supplied by the caller. No promotion or causal inference |
 | [CI execution evidence](packages/ci/adapters/README.md) | Reconcile individual attempts, cache use and process outcomes. Isolate cold runs and read versioned receipts | Stage 7 draft. The host must supply the engine and authenticate the measurements |
 | [CI evaluation profiles](packages/ci/chain/EVALUATION.md) | Check Stage 7 snapshot bindings, simulation policy, all 14 floors, TAP and Vitest verdicts | Offline evaluation only. External execution evidence and verified provenance are still required for release |
 | [CI proof admission](packages/ci/chain/SIGNING.md) | Sign, verify and replay v4 proofs against an explicitly supplied issuer policy. Recompute content IDs before admission | Stage 7 draft compatibility with stricter handling of unconfigured signers. Provisioning, transport and release authorization remain external |

@@ -1,0 +1,146 @@
+namespace ci.report.pair;
+
+priv fn sample(pass: bool = true) -> Observation {
+    Observation { exit_code: if pass { 0u8 } else { 1u8 }, elapsed_ms: 25, passed: 4, skipped: 1,
+        failed: 0, assertions: 7, errors: 0, failures: [], diagnostics: [] }
+}
+
+priv fn cases(names: Vec<str>) -> Observation {
+    let row = sample(false)
+    for name in names { row.failures.push(std.enc.hex_str(std.crypto.sha256(name))) }
+    row.failed = names.len()
+    row
+}
+
+priv fn example() -> Pair {
+    Pair { base: std.text.repeat("a", 40), commit: std.text.repeat("b", 40), runtime: "Bun 1.4.5", batches: [
+        Batch { project: "packages/core", phase: .Selected, files: ["./a.test.ts"], script: "bun test",
+            parent: sample(), merge: sample() },
+        Batch { project: "packages/core", phase: .Audit, files: ["./b.test.ts", "./c.test.ts"], script: "bun test",
+            parent: cases(["a", "b", "a"]), merge: cases(["b", "a", "a"]) },
+    ] }
+}
+
+test "a repeated failed audit blocks even if both revisions have the same failures" {
+    let pair = read(std.json.encode(example()))?
+    assert pair == example()
+    let result = compare(move pair)?
+    assert result.files == 3 && result.selected == 1 && result.projects == 1
+    assert result.parent == result.merge && result.merge.failed == 3 && result.merge.failed_batches == 1
+    assert result.shared == 3 && result.added == 0 && result.cleared == 0
+    assert result.matches[0].outcome == .Passed && result.matches[1].outcome == .Shared
+    assert result.exit_code == 1 && result.safe_head.is_none() && result.merge.false_green == .Some(true)
+}
+
+test "equal failure counts never cancel replacements or failures from other processes" {
+    let input = example()
+    input.batches[0].parent = cases(["c"])
+    input.batches[0].merge = cases(["a"])
+    input.batches[1].merge = cases(["a", "b", "c"])
+    let result = compare(move input)?
+    assert result.matches[0].outcome == .Changed && result.matches[1].outcome == .Changed
+    assert result.shared == 2 && result.added == 2 && result.cleared == 2 && result.exit_code == 1
+    assert result.parent.false_green == .Some(false) && result.merge.false_green == .Some(false)
+}
+
+test "a clean merge and a successful process without tests remain distinguishable" {
+    let input = example()
+    input.batches[1].merge = sample()
+    let result = compare(input.clone())?
+    assert result.exit_code == 0 && result.cleared == 3 && result.matches[1].outcome == .Cleared
+    assert result.safe_head.is_none()
+    input.batches[1].merge.passed = 0
+    let partial = compare(input.clone())?
+    assert partial.exit_code == 3 && partial.merge.empty_batches == 1 && partial.merge.false_green.is_none()
+    assert partial.matches[1].outcome == .Incomplete
+    input.batches[1].merge = sample(false)
+    assert compare(move input)?.exit_code == 1
+}
+
+test "pair validation rejects ambiguous paths and contradictory process evidence" {
+    for path_name in ["./a.test.ts", "./../b", "/root", "./a//b", "a", "./a\\b", "./"] {
+        let p = example()
+        p.batches[1].files[0] = path_name.clone()
+        assert (try compare(move p)) is .Err(.File)
+    }
+    let p = example()
+    p.batches[1].project = "."
+    p.batches[1].files[0] = "./packages/core/a.test.ts"
+    assert (try compare(move p)) is .Err(.File)
+    let q = example()
+    q.batches[0].merge.errors = 1
+    assert (try compare(q.clone())) is .Err(.Observation)
+    q.batches[0].merge = sample()
+    q.batches[1].parent.failed = 4
+    assert (try compare(q.clone())) is .Err(.Observation)
+    q.batches[1].parent.failed = 3
+    q.batches[1].parent.failures[1] = "private title"
+    assert (try compare(move q)) is .Err(.Observation)
+}
+
+test "capture retains singular errors and counts on combined Bun snapshot lines" {
+    let log = "error: Cannot find package 'prettier' from '/tmp/private.ts'\r\n\r\n 694 pass\r\n 1 fail\r\n 1 error\r\n 15 snapshots, 23822 expect() calls\r\nRan 695 tests across 47 files. [2.88s]\r\n"
+    let item = observe(log, 1, 3456, 47)?
+    assert item.diagnostics == ["Missing Prettier"] && item.failures.is_empty()
+    assert item.errors == 1 && item.failed == 1 && item.snapshots == 15 && item.assertions == 23822
+    assert !std.json.encode(item).contains("private")
+    let ok = " 1 pass\n 0 fail\n 1 snapshot, 1 expect() call\nRan 1 test across 1 file. [12.00ms]"
+    assert observe(ok, 0, 12, 1)?.assertions == 1
+    assert (try observe(" 1 pass\n$ok", 0, 12, 1)) is .Err(.Log)
+    assert (try observe(" 3 errors\n$ok", 0, 12, 1)) is .Err(.Log)
+    assert (try observe(ok, 0, 12, 2)) is .Err(.Log)
+    assert (try observe("$ok\n$ok", 0, 24, 1)) is .Err(.Log)
+}
+
+test "multiline Bun failure identity includes whitespace but omits timing and console output" {
+    let tail = "\n 0 pass\n 1 fail\nRan 1 test across 1 file. [3.4ms]"
+    let a = observe("private data\n(fail) first\n  second [1.00ms]$tail", 1, 7, 1)?
+    let b = observe("(fail) first\n  second [33.83ms]$tail", 1, 7, 1)?
+    assert a == b && a.failures == cases(["first\n  second"]).failures
+    assert a.failures != cases(["first\n second"]).failures
+    assert !std.json.encode(a).contains("first")
+    assert (try observe("(fail) first$tail", 1, 1, 1)) is .Err(.Log)
+    assert (try observe("(fail) first [1ms]$tail", 0, 1, 1)) is .Err(.Log)
+    assert (try observe(tail, 1, 1, 1)) is .Err(.Log)
+    assert (try observe(" 1 pass\n 0 fail", 0, 1, 1)) is .Err(.Log)
+}
+
+test "generated failure multisets conserve every occurrence under reversal" (seed: u64, mut tape: std.Tape) {
+    let a: Vec<str> = []
+    let b: Vec<str> = []
+    let expected = 0u64
+    for i in 0..8 {
+        let x = tape.pick(8)
+        let y = tape.pick(8)
+        expected += std.num.min(x, y)
+        for _ in 0..x { a.push("$seed/$i") }
+        for _ in 0..y { b.push("$seed/$i") }
+    }
+    let before = delta(a, b)
+    let after = delta(b, a)
+    assert before.shared == after.shared && before.shared.len() == expected
+    assert before.added == after.cleared && before.cleared == after.added
+    assert before.shared.len() + before.added.len() == b.len()
+    assert before.shared.len() + before.cleared.len() == a.len()
+}
+
+test "offline comparison keeps the original pair available without interpreting markup" {
+    let input = example()
+    input.batches[0].script = "</script><div>hidden</div>"
+    input.batches[0].files = ["./a&b.test.ts"]
+    let page = ci.report.render_pair(move input, "77775", "@@STYLE@@ <offline>")?
+    assert page.exit_code == 1 && page.html.contains("3</strong> failures")
+    assert !page.html.contains("</script><div>hidden") && page.html.contains("\\u003c/script\\u003e")
+    assert page.html.contains("@@STYLE@@ &lt;offline&gt;") && page.html.contains("a&amp;b.test.ts")
+    assert page.html.contains("data-index=\"1\"") && page.html.contains("No safe head issued")
+}
+
+test "an observation with process errors cannot claim a clean exit" {
+    let input = example()
+    input.batches[0].merge.errors = 1
+    assert (try compare(move input)) is .Err(.Observation)
+    let second = example()
+    second.batches[0].merge = cases([])
+    let page = ci.report.render_pair(move second)?
+    assert page.exit_code == 1 && page.html.contains("Exit 1")
+}
