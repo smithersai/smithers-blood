@@ -1,0 +1,108 @@
+namespace ci.chain.heads;
+
+// Only the synthetic Proof.test.ts key. Persistence and reconstruction use
+// the public state and event schemas, never a serialized verifier.
+priv fn signing_key() -> ci.chain.proof.SigningKey fails { ci.chain.proof.SigningError } {
+    ci.chain.proof.SigningKey.new("host", "line-key-1", std.Redacted.new(std.text.repeat("a", 64)))?
+}
+
+priv fn require_signature() -> ci.chain.proof.ProofSigning fails { ci.chain.proof.SigningError } {
+    ci.chain.proof.ProofSigning.new(true, [signing_key()?])?
+}
+
+priv fn measurement_event(state: ci.chain.core.State, proof: ci.chain.proof.Proof)
+    -> ci.chain.core.CoreEvent fails { ci.chain.EncodingError, std.json.Bad } {
+    let .Some(waiting) = state.verifying else { fail ci.chain.EncodingError.Invalid }
+    let payload = std.json.decode<std.json.Value>(std.json.encode(proof))?
+    let reply = ci.chain.evidence.answer(waiting.key, waiting.subject, "host", payload)?
+    .Observed { reply: move reply }
+}
+
+test "Stage 7 requires the first proof to be signed and replays from public state and event bytes" {
+    let line = incident_line()?
+    let policy = require_signature()?
+    let pending = schedule(line)?.state
+    let plain = attested(line, 2, .None)?
+    let signed = ci.chain.proof.sign(plain, signing_key()?)?
+    let event = measurement_event(pending, signed)?
+    let unsigned = measurement_event(pending, plain)?
+    assert promote(line, plain, policy)?.refused == ["issuer_authenticated:missing_signature"]
+    let refused = ci.chain.derive.reduce(pending, unsigned, policy)?
+    assert refused.facts == ["denied:issuer_authenticated:missing_signature"]
+    assert refused.state.safe_head.is_none() && refused.state.proofs.is_empty()
+    let unverified = ci.chain.derive.reduce(pending, event)?
+    assert unverified.facts == ["denied:issuer_authenticated:unknown_key"]
+    assert unverified.state.safe_head.is_none() && unverified.state.proofs.is_empty()
+    let typed = ci.chain.derive.reduce(pending, event, policy)?
+    assert typed.facts == ["promoted:c2"]
+    assert typed.state.safe_head is .Some(anchor) && anchor.proof == signed.id
+    assert typed.state.proofs == [ci.chain.proof.record_of(signed)?]
+    let snapshot = ci.chain.core.state_json(pending)?
+    let wire = ci.chain.canonical_json(event)?
+    let restored = ci.chain.decode_wire<ci.chain.core.State>(snapshot)?
+    let replayed = ci.chain.derive.reduce_wire(restored, wire, require_signature()?)?
+    assert ci.chain.canonical_digest(typed)? == ci.chain.canonical_digest(replayed)?
+    for bytes in [move snapshot, move wire, ci.chain.core.state_json(typed.state)?] {
+        assert !bytes.contains(std.text.repeat("a", 64))
+    }
+}
+
+test "Stage 7 checks red evidence against the same policy before opening reconciliation" {
+    let line = incident_line()?
+    let policy = require_signature()?
+    let prior = ci.chain.proof.sign(attested(line, 0, .None)?, signing_key()?)?
+    let anchored = promote(line, prior, policy)?
+    let pending = schedule(anchored.state)?.state
+    let failed = attested(line, 2, .None)?
+    failed.rows[0].status = .Failed
+    failed.rows[0].tries = [.Fail]
+    failed.rows[0].failure.value = .Some("boom")
+    failed.coverage = ci.chain.proof.coverage_of(failed.rows)?
+    failed.id = ci.chain.proof.proof_id(failed)?
+    let denied = ci.chain.derive.reduce(pending, measurement_event(pending, failed)?, policy)?
+    assert denied.facts[0] == "denied:issuer_authenticated:missing_signature"
+    assert denied.requests.is_empty() && denied.state.incident.is_none()
+    let signed = ci.chain.proof.sign(failed, signing_key()?)?
+    let event = measurement_event(pending, signed)?
+    let red = ci.chain.derive.reduce_wire(pending, std.json.encode(event), policy)?
+    assert red.state.incident is .Some(open) && open.trigger == .Failure && open.fingerprint == .Some("boom")
+    assert red.state.safe_head == anchored.state.safe_head && red.state.proofs == anchored.state.proofs
+    let unverified = ci.chain.derive.reduce(pending, event)?
+    assert unverified.requests.is_empty() && unverified.state.incident.is_none()
+}
+
+test "Stage 7 cold repair needs a fresh signed proof of the captured revision" {
+    let cold = ci.chain.reconcile.open(incident_line()?, .Guard, .Some("c0"), "c2", .None)?
+    let pending = observed_probe(cold, .Pass)?.state
+    let policy = require_signature()?
+    let fresh = attested(pending, 2, .None)?
+    let unsigned = std.json.encode(measurement_event(pending, fresh)?)
+    let denied = ci.chain.derive.reduce_wire(pending, unsigned, policy)?
+    assert denied.facts == ["denied:issuer_authenticated:missing_signature", "conflict:reverify"]
+    assert denied.state.incident is .Some(open) && open.phase == .Conflict
+    assert denied.state.closed.is_empty() && denied.state.safe_head.is_none()
+    let signed = ci.chain.proof.sign(fresh, signing_key()?)?
+    let observed = std.json.encode(measurement_event(pending, signed)?)
+    let green = ci.chain.derive.reduce_wire(pending, observed, policy)?
+    assert green.facts == ["repaired_same_oid:c2", "promoted:c2"]
+    assert green.state.closed.len() == 1 && green.state.incident.is_none()
+    assert green.state.safe_head is .Some(head) && head.proof == signed.id
+    fresh.fresh = false
+    let warm = ci.chain.proof.sign(fresh, signing_key()?)?
+    let retry = ci.chain.derive.reduce(pending, measurement_event(pending, warm)?, policy)?
+    assert retry.facts == ["denied:fresh_required", "conflict:reverify"]
+}
+
+test "Stage 7 revocation follows the signed source identity through reused rows" {
+    let line = accepted_line()?
+    let policy = require_signature()?
+    let first = ci.chain.proof.sign(attested(line, 0, .None)?, signing_key()?)?
+    let next = ci.chain.proof.sign(attested(line, 1, .Some(first.id.clone()))?, signing_key()?)?
+    let a = promote(line, first, policy)?
+    let b = promote(a.state, next, policy)?
+    assert a.refused.is_empty() && b.refused.is_empty()
+    assert b.state.proofs[1].sources == [first.id.clone()]
+    let withdrawn = revoke(b.state, [first.id.clone()], [])
+    assert withdrawn.state.safe_head.is_none() && withdrawn.revoked.len() == 2
+    assert !promote(withdrawn.state, next, policy)?.refused.is_empty()
+}

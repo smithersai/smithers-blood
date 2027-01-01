@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [CI proof admission](packages/ci/chain/SIGNING.md) | Sign, verify and replay v4 proofs against an explicitly supplied issuer policy. Recompute content IDs before admission | Stage 7 draft compatibility with stricter handling of unconfigured signers. Provisioning, transport and release authorization remain external |
 | [flow](packages/flow), [patterns](packages/patterns) | Nested calls, branches, timers, approvals, race, quorum, compensating sagas, discovered check suites, escalation and [two-round delegation](packages/patterns/README.md) | Full schema parity, arbitrary nested actions in delegation and durable compensation for irreversible actions |
 | [flows](packages/flows) | Typed declarations, plan preflight, opt-in local and durable retry policies, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe, resume, [same-host crash recovery](packages/flows/README.md#recover-a-worker-that-exited-mid-action) and five typed human question kinds | Local execution defaults to one attempt. Local retries keep no state across restarts. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
 | [core](packages/core) | Skill and Markdown lowering, permission ceilings, model gates, [durable SQLite dispatch](packages/core/sqlite) and restart | General discovery, provider adapters and remote enforcement |
