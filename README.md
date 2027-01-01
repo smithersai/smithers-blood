@@ -30,6 +30,19 @@ Add `--audit` to the second command to also run the omitted files. A failure in 
 
 [OpenCode API and replay](docs/opencode.md) · [Factory calibration](packages/ci/factory) · [Package coverage](PORTING.md) · [Flow API](packages/flows) · [Decision history](packages/ci/chain) · [Proof checks](packages/targets/src/proof_tests.blood)
 
+## Track a local CI line
+
+Run these commands in a trusted Git checkout. The local factory records the committed head, derives required checks from manifests and workflows, and stores its journal outside the checkout.
+
+```sh
+"$BLOODY_CI" attach --history 1
+"$BLOODY_CI" status
+"$BLOODY_CI" inspect HEAD --limit 20
+"$BLOODY_CI" check --unsafe
+```
+
+The head stays speculative until an authenticated runner supplies a complete proof. Local verification reports a blocked operation while that runner is unavailable. The standalone selector can run tests separately. See the [local CLI guide](packages/ci/local/CLI.md) for JSON, settings, event replay and read-only MCP.
+
 ## Write a workflow in Blood
 
 The [example application](examples/hello-flow) depends on `flows`. It declares a typed input, binds the name to an action and provides that action through an interpreter layer. It needs no database or subprocess permission.

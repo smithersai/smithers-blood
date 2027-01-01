@@ -1,0 +1,120 @@
+namespace ci.journal;
+
+priv const lineage_id: str = "51c8d53b4d05da17d6f1932e49c72fed14aa28afbe0206e996e931730563bb83"
+priv const initial_digest: str = "43a5bc26c261bf349347bc94098a8e6d4a176069a1d53648879281f6cd9a6bca"
+
+priv fn fresh_state() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    ci.chain.core.initial_state(ci.chain.core.LineInit { tenant: "local", repo: "acme/ci", line: "topic/雪's", issuers: [] })?
+}
+
+priv fn sample_decision(id: str) -> ci.chain.classifier.Decision {
+    ci.chain.classifier.Decision {
+        id: id.clone(), step_id: "s", oid: "oid", epoch: 0, graph: "g", generation: "m",
+        features: "f", scores: [], abstain: .None, assumptions: [], missing: [], reasons: [],
+    }
+}
+
+priv fn pending(key: str) -> ci.chain.core.Requested {
+    ci.chain.core.Requested { key: key.clone(), demand: .Inspect { tree: "tree", rules: "rules" } }
+}
+
+priv fn first_step() -> Committed fails { ci.chain.EncodingError } {
+    Committed {
+        before: "first", state: fresh_state()?, decision: .Some(sample_decision("one")),
+        verdict: .Some(ci.chain.core.Verdict {
+            step_id: "s", oid: "oid", decision: ci.chain.core.Ref { digest: "one", codec: "json", bytes: 11 },
+            readiness: .Ranked, needs: [],
+        }),
+        requests: [pending("z"), pending("a"), pending("z")], facts: ["one", "two"],
+    }
+}
+
+priv fn seed(directory: str)
+    needs { std.sys.Fs, std.Unsafe, smithers.sqlite.Native, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error, ci.chain.EncodingError } {
+    let db = smithers.sqlite.open(ready_database(directory)?, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    initialize(db, directory)?
+    assert load(db, directory, lineage_id)?.is_none()
+    let step = first_step()?
+    assert step.state.lineage == lineage_id
+    assert ci.chain.core.state_digest(step.state)? == initial_digest
+    commit(db, directory, step)?
+    assert outbox(db, lineage_id)? == [pending("z"), pending("a")]
+    acknowledge(db, lineage_id, "z")?
+    acknowledge(db, lineage_id, "z")?
+    assert claim_effect(db, lineage_id, "a")? == .New
+    assert number(db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [])? == l1_tables.len()
+    assert number(db, "SELECT COUNT(*) FROM l1_step WHERE facts = ? AND verdict = ? AND decision = ?",
+        [.Text(encode(step.facts)?), .Text(encode(step.verdict)?), .Text(encode(step.decision)?)])? == 1
+}
+
+test "restart preserves verified canonical state, ordered decisions, ack and an unresolved claim" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let .Some(state) = load(db, dir, lineage_id)? else { fail Error.Corrupt }
+            assert ci.chain.core.state_digest(state)? == initial_digest
+            commit(db, dir, first_step()?)?
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 1
+            assert outbox(db, lineage_id)? == [pending("a")]
+            assert claim_effect(db, lineage_id, "a")? == .Unknown
+            settle_effect(db, lineage_id, "a", "first")?
+            settle_effect(db, lineage_id, "a", "ignored")?
+            assert claim_effect(db, lineage_id, "a")? == .Settled { result: "first" }
+            assert claim_effect(db, "other", "a")? == .New
+            let second = state.clone()
+            second.seq += 1
+            let step = Committed {
+                before: initial_digest, state: move second, decision: .Some(sample_decision("two")),
+                requests: [pending("z"), pending("c")],
+            }
+            commit(db, dir, step)?
+            let conflict = try { commit(db, dir, first_step()?)?; false } catch { Error.Conflict => true, _ => ? }
+            assert conflict
+            assert outbox(db, lineage_id)? == [pending("a"), pending("c")]
+            let rows = decisions(db, lineage_id)?
+            assert rows.len() == 2 && rows[0].id == "one" && rows[1].id == "two"
+            assert decisions(db, "other")?.is_empty()
+            forget(db, lineage_id)?
+            assert load(db, dir, lineage_id)?.is_none() && outbox(db, lineage_id)?.is_empty()
+            assert claim_effect(db, lineage_id, "a")? == .Settled { result: "first" }
+            commit(db, dir, Committed { before: "new", state: move state })?
+            assert number(db, "SELECT seq FROM l1_line", [])? == 3
+            assert decisions(db, lineage_id)?.len() == 2
+        })?
+    }
+}
+
+test "two writers agree on first effect claim and reject stale or fabricated replay" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            let path = ready_database(dir)?
+            let first = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move first)?
+            initialize(first, dir)?
+            let second = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move second)?
+            initialize(second, dir)?
+            settle_effect(first, lineage_id, "key", "unclaimed")?
+            assert claim_effect(second, lineage_id, "key")? == .New
+            assert claim_effect(first, lineage_id, "key")? == .Unknown
+            settle_effect(first, lineage_id, "key", "result")?
+            assert claim_effect(second, lineage_id, "key")? == .Settled { result: "result" }
+            commit(first, dir, first_step()?)?
+            let stale = first_step()?
+            stale.before = "fabricated"
+            assert try { commit(second, dir, stale)?; false } catch { Error.Conflict => true, _ => ? }
+            stale.before = initial_digest
+            stale.state.seq = 1
+            commit(second, dir, stale)?
+            stale.state.seq = 2
+            assert try { commit(first, dir, stale)?; false } catch { Error.Conflict => true, _ => ? }
+            let .Some(winner) = load(first, dir, lineage_id)? else { fail Error.Corrupt }
+            assert winner.seq == 1
+        })?
+    }
+}

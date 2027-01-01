@@ -1,0 +1,113 @@
+namespace ci.journal;
+
+// Digests from the TypeScript State adapter over the same synthetic line.
+priv const projected_digest: str = "c7cdbba311bf212e6a090ba58854b1e6c783f5f6f70fac009f930eec7ecba93a"
+priv const closed_digest: str = "0e2692b1d0e527203523c43cd10623a72c3d4a7122c90cf40ed920bdb396a9ac"
+
+priv fn projected_state() -> ci.chain.core.State fails { ci.chain.EncodingError, Error } {
+    let state = fresh_state()?
+    state.seq = 1
+    state.proofs = [ci.chain.proof.ProofRecord {
+        id: "proof", oid: "c1", epoch: 1, sources: ["source"], keys: ["a", "b", "a"],
+    }]
+    state.incident = .Some(ci.chain.core.Incident {
+        id: "open", trigger: .Audit, phase: .AwaitingLock, spine: ["c1"], lo: 0, hi: 1,
+        fingerprint: .None, candidate: .None, probes: [], awaiting: .None, captured: "c1", holding: false,
+        blamed: [], blocked: [], outcome: .None, intent: .None,
+    })
+    state.closed = [ci.chain.core.Closed { id: "closed", trigger: .Guard, outcome: .FlakeCleared, blamed: [] }]
+    let signal = decode<std.json.Value>(r#"{"severity":"non_catastrophic","kind":"unexpected_cache_miss","source":"strict_bazel","decisionId":"d1","epoch":1,"oid":"c1","target":"lib","causeFingerprint":"stamp","detail":"volatile stamp"}"#)?
+    let item = ci.chain.core.CacheLookupRecord {
+        lineage: lineage_id, epoch: 1, oid: "c1", decision_id: "d1", source: .StrictBazel, obligation: "o",
+        target: "lib", key_class: "read", input_fingerprint: "i", expected_reuse: true, actual_outcome: .Miss,
+        not_reused_reason: .None, witness_digest: "w", attempt: "att", signal: .Some(move signal),
+    }
+    state.cache.ledger = [ci.chain.core.Lookup { id: "lookup", record: move item }]
+    state.cache.silences = [ci.chain.cache.CacheSilenceRule {
+        id: "silence", source: .StrictBazel, allowed_severity: .NonCatastrophic, kind: .UnexpectedCacheMiss,
+        target_pattern: "lib", cause_fingerprint: "stamp", obligation_scope: "ob", scope_digest: "sc",
+        rationale: "repeat", model_digest: "model", distinct_commits_at_silence: 2, silenced_at_order: 2, silenced_at_oid: "c1",
+    }]
+    state.cache.cases = [ci.chain.core.CacheImprovementCase {
+        id: "case", fingerprint: "f", source: .StrictBazel, kind: .UnexpectedCacheMiss,
+        target: "lib", cause_fingerprint: "stamp", scope_digest: "sc", opened_at_order: 1, opened_at_oid: "c1",
+        status: .Open, fix: .None, validation: .None,
+    }]
+    move state
+}
+
+priv fn projected_step() -> Committed fails { ci.chain.EncodingError, Error } {
+    Committed {
+        before: initial_digest, state: projected_state()?, decision: .Some(sample_decision("two")),
+        requests: [pending("z"), pending("c")],
+    }
+}
+
+priv fn close_incident(state: ci.chain.core.State) -> Committed {
+    let next = state.clone()
+    next.seq = 2
+    next.revoked = ["proof"]
+    next.incident = .None
+    next.closed.push(ci.chain.core.Closed { id: "open", trigger: .Audit, outcome: .Rebased, blamed: ["c1"] })
+    next.cache.silences = []
+    next.cache.cases[0].status = .NoFix
+    Committed { before: projected_digest, state: move next }
+}
+
+test "project proof uses, incidents and cache records atomically, then update mutable fields" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            commit(db, dir, projected_step()?)?
+            let .Some(state) = load(db, dir, lineage_id)? else { fail Error.Corrupt }
+            assert ci.chain.core.state_digest(state)? == projected_digest
+            assert number(db, "SELECT COUNT(*) FROM l1_proof WHERE revoked = 0 AND epoch = 1", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_uses", [])? == 2
+            assert number(db, "SELECT COUNT(*) FROM l1_incident WHERE status IN ('awaiting_lock','flake_cleared')", [])? == 2
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_lookup WHERE outcome = 'miss' AND record = ?",
+                [.Text(encode(state.cache.ledger[0].record)?)])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_signal WHERE severity = 'non_catastrophic'", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_silence", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_improvement WHERE status = 'open'", [])? == 1
+            commit(db, dir, close_incident(state))?
+            let .Some(updated) = load(db, dir, lineage_id)? else { fail Error.Corrupt }
+            assert ci.chain.core.state_digest(updated)? == closed_digest
+            assert number(db, "SELECT revoked FROM l1_proof WHERE id = 'proof'", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_incident WHERE status = 'rebased' AND id = 'open'", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_silence", [])? == 0
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_improvement WHERE status = 'no_fix'", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_signal", [])? == 1
+        })?
+    }
+}
+
+test "late projection constraint failure rolls back head, step, outbox and earlier projections" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let broken = projected_step()?
+            let duplicate = broken.state.cache.silences[0].clone()
+            broken.state.cache.silences.push(move duplicate)
+            let failed = try { commit(db, dir, broken)?; false } catch {
+                smithers.sqlite.Error { stage: .Step, .. } => true,
+                _ => ?,
+            }
+            assert failed
+            let .Some(prior) = load(db, dir, lineage_id)? else { fail Error.Corrupt }
+            assert ci.chain.core.state_digest(prior)? == initial_digest
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 1
+            assert number(db, "SELECT COUNT(*) FROM l1_proof", [])? == 0
+            assert number(db, "SELECT COUNT(*) FROM l1_incident", [])? == 0
+            assert number(db, "SELECT COUNT(*) FROM l1_cache_lookup", [])? == 0
+            assert outbox(db, lineage_id)? == [pending("a")]
+            commit(db, dir, projected_step()?)?
+            assert outbox(db, lineage_id)? == [pending("a"), pending("c")]
+        })?
+    }
+}

@@ -1,0 +1,94 @@
+namespace ci.journal;
+
+test "publish verifies bytes before rename and restart sweeps orphans, missing files and corrupt blobs" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let id = ci.chain.digest("hello")
+            let torn = try { publish(dir, b"hell", id, 5)?; false } catch { Error.CorruptWrite => true, _ => ? }
+            assert torn && std.sys.Fs.list("$dir/blobs/tmp")?.is_empty() && get_blob(dir, id)?.is_none()
+            let damaged = try { publish(dir, b"HELLO", id, 5)?; false } catch { Error.CorruptWrite => true, _ => ? }
+            assert damaged && get_blob(dir, id)?.is_none()
+            std.sys.Fs.write("$dir/blobs/tmp/$id.tmp", b"torn")?
+            assert put_blob(db, dir, b"hello")? == id
+            assert put_blob(db, dir, b"hello")? == id
+            let .Some(content) = get_blob(dir, id)? else { fail Error.Corrupt }
+            assert content.into_str()? == "hello"
+            let binary = put_blob(db, dir, [0u8, 255u8, 0u8, 1u8])?
+            let .Some(bytes) = get_blob(dir, binary)? else { fail Error.Corrupt }
+            assert bytes.len() == 4 && bytes.view_of()[1] == 255
+            let empty = put_blob(db, dir, [])?
+            assert number(db, "SELECT COUNT(*) FROM l1_blob", [])? == 3
+            let prefix = id[..2]
+            let location = "$dir/blobs/$prefix/$id"
+            std.sys.Fs.remove(location)?
+            std.sys.Fs.write(location, b"broken")?
+            let empty_prefix = empty[..2]
+            std.sys.Fs.remove("$dir/blobs/$empty_prefix/$empty")?
+            std.sys.Fs.write("$dir/blobs/tmp/orphan.tmp", b"interrupted")?
+            let cleaned = recover(db, dir)?
+            assert cleaned.temporaries == 1 && cleaned.dropped == [id.clone(), empty.clone()]
+            assert !std.sys.Fs.exists(location)?
+            assert number(db, "SELECT COUNT(*) FROM l1_blob", [])? == 1
+            assert recover(db, dir)? == Recovery { temporaries: 0, dropped: [] }
+            assert put_blob(db, dir, b"hello")? == id
+        })?
+    }
+}
+
+test "a corrupt line stays corrupt until explicit forget, while effects and history survive" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let digest = initial_digest
+            let prefix = digest[..2]
+            let location = "$dir/blobs/$prefix/$digest"
+            std.sys.Fs.remove(location)?
+            std.sys.Fs.write(location, b"{}")?
+            assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert recover(db, dir)?.dropped == [initial_digest]
+            assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+            let other = ci.chain.core.initial_state(ci.chain.core.LineInit {
+                tenant: "local", repo: "acme/ci", line: "other", issuers: [],
+            })?
+            let key = put_blob(db, dir, std.bytes.of_str(encode(other)?))?
+            run(db, "UPDATE l1_line SET blob = ?, digest = ?", [.Text(key.clone()), .Text(key.clone())])?
+            assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+            forget(db, lineage_id)?
+            assert claim_effect(db, lineage_id, "a")? == .Unknown
+            assert decisions(db, lineage_id)?.len() == 1
+            commit(db, dir, first_step()?)?
+            assert load(db, dir, lineage_id)?.is_some()
+            assert number(db, "SELECT seq FROM l1_line", [])? == 2
+        })?
+    }
+}
+
+test "digest and symlink checks contain publication, recovery and database creation" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal", |dir| {
+            let root = "$dir/state"
+            let db = smithers.sqlite.open(ready_database(root)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, root)?
+            let id = ci.chain.digest("outside")
+            let prefix = id[..2]
+            let target = "$dir/$id"
+            std.sys.Fs.write(target, b"untouched")?
+            std.sys.Fs.symlink(dir, "$root/blobs/$prefix")?
+            assert try { let _ = get_blob(root, id)?; false } catch { Error.UnsafePath => true, _ => ? }
+            assert try { let _ = put_blob(db, root, b"outside")?; false } catch { Error.UnsafePath => true, _ => ? }
+            assert try { let _ = get_blob(root, "../../outside")?; false } catch { Error.Corrupt => true, _ => ? }
+            std.sys.Fs.symlink(target, "$root/blobs/tmp/alias")?
+            assert try { let _ = recover(db, root)?; false } catch { Error.UnsafePath => true, _ => ? }
+            std.sys.Fs.symlink(target, "$dir/l1.sqlite")?
+            assert try { let _ = ready_database(dir)?; false } catch { Error.UnsafePath => true, _ => ? }
+            assert std.sys.Fs.read_text(target)? == "untouched"
+        })?
+    }
+}

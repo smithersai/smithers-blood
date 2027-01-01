@@ -1,0 +1,24 @@
+# Local Layer 1 journal
+
+The host supplies a private, trusted state directory outside any checkout. Its parent must already exist. Use the same directory for one connection throughout a session. The adapter rejects symlinks at the database, blob directory, shard and file boundaries. The host controls the parent path and prevents other writers from replacing directories.
+
+```blood
+let path = ci.journal.ready_database(directory)?
+let db = smithers.sqlite.open(path, .Writer)?
+defer smithers.sqlite.close(move db)?
+ci.journal.initialize(db, directory)?
+let recovered = ci.journal.recover(db, directory)?
+let current = ci.journal.load(db, directory, lineage)?
+let decisions = ci.journal.decisions(db, lineage)?
+```
+
+The caller provides `std.sys.Fs`, `std.Unsafe`, `smithers.sqlite.Native` and `std.mem.Arena`. Calls borrow the connection. Keep transactions outside one another. SQLite and filesystem failures retain their native types. `ci.journal.Error` distinguishes conflicts, corrupt records, corrupt writes, rejected inputs, resource limits, unavailable WAL mode and unsafe paths.
+
+* `commit(db, directory, Committed { before, state, verdict, decision, requests, facts })` publishes the canonical state blob and then atomically compares the line digest, appends the step, replaces the head, enqueues requests and projects proof uses, incidents and cache records. Optional verdict and decision default to null. The two lists default to empty. Replay of an already committed transition to the current head is a no-op when the supplied prior digest is stale.
+* `load` returns an optional authenticated core state. Only an absent head returns None. A mismatched digest, undecodable state or cross-line substitution fails. This is storage for core-produced states. The caller authenticates all evidence before deriving a state. The journal does not perform independent proof admission.
+* `decisions(db, lineage)` returns non-null decisions in ascending step order, including earlier decisions for a repeated OID. Proofs and lookup attempts also survive in the state. The public proof timeline belongs to the Layer 2 head.safe log.
+* `outbox(db, lineage)` returns pending demands in step and ordinal order, skipping invalid demands. `acknowledge(db, lineage, key)` is idempotent. `claim_effect(db, lineage, key)` returns New once, Unknown while unresolved or Settled with the original result. Reconcile Unknown with the interpreter before retrying an effect. The first `settle_effect(db, lineage, key, result)` after a claim wins.
+* `put_blob(db, directory, bytes)` returns a lowercase SHA-256 digest. `get_blob(directory, digest)` returns verified optional byte storage. The limit is 64 MiB per binary blob. Canonical records inherit the chain encoder limits of 2 MiB input and 100,000 values. An aborted transaction can leave an unreferenced verified blob.
+* `recover(db, directory)` removes interrupted temporary writes and reports missing or corrupt blob metadata in digest order. It leaves a broken line visibly corrupt. `forget(db, lineage)` clears that head and its outbox for a host-directed rebuild. Step history, projections and effects remain.
+
+The shared schema consists of the twelve `l1_tables` definitions under WAL. It never reads a factory table. Run `blood test --guard --engine native packages/ci/journal/src/` for restart, concurrent connections, projection rollback, byte integrity and schema fixtures.

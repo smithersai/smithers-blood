@@ -1,0 +1,202 @@
+namespace ci.factory_args;
+
+priv fn method_of(words: Vec<str>) -> str fails { Usage } {
+    let n = words.len()
+    if n == 0 { fail usage("Expected a command.") }
+    let verb = words[0]
+    let action = if n > 1 { words[1].clone() } else { "" }
+    match verb {
+        "attach" | "sync" | "status" | "detach" | "hint" | "watch" | "check" => {
+            if n != 1 { fail usage("Unexpected positional argument.") }
+            if verb == "watch" { "events" } else if verb == "check" { "sync" } else { verb.clone() }
+        },
+        "inspect" | "verify" => {
+            if n > 2 { fail usage("Expected at most one revision.") }
+            verb.clone()
+        },
+        "queue" => {
+            if n == 1 { return "queue" }
+            if n == 3 && action == "add" { return "enqueue" }
+            if n == 3 && action == "withdraw" { return "withdraw" }
+            fail usage("queue [add | withdraw] PR --source OID")
+        },
+        "repairs" => {
+            if n == 1 { return "repairs" }
+            if n == 2 && action != "retry" { return "repair" }
+            if n == 3 && action == "retry" { return "retryRepair" }
+            fail usage("repairs [ID] | repairs retry ID")
+        },
+        "cache" => {
+            if n == 2 && action == "signals" { return "cacheSignals" }
+            if n == 2 && action == "silences" { return "cacheSilences" }
+            if n == 3 && action == "unsilence" { return "unsilenceCache" }
+            fail usage("cache signals | cache silences [--all] | cache unsilence SILENCE_ID --reason TEXT")
+        },
+        "settings" => {
+            if n == 1 { return "settings" }
+            if n == 2 && action == "set" { return "configure" }
+            fail usage("settings | settings set OPTIONS")
+        },
+        "op" => {
+            if n > 2 { fail usage("op ID | op --key IDEMPOTENCY_KEY") }
+            "operation"
+        },
+        _ => fail usage("Unknown command."),
+    }
+}
+
+priv fn write_method(method: str) -> bool {
+    method is "attach" | "sync" | "verify" | "enqueue" | "withdraw" | "retryRepair" | "configure" |
+        "hint" | "unsilenceCache" | "detach"
+}
+
+priv fn label_of(method: str, flags: Map<str, str>, verb: str) -> str {
+    match method {
+        "attach" => "Attached",
+        "sync" => if verb == "check" { "Speculative check" } else { "Synced" },
+        "verify" => if flags.contains_str("--cold") { "Cold verification" } else { "Verification" },
+        "enqueue" => "Queued",
+        "withdraw" => "Withdrawn",
+        "retryRepair" => "Retry",
+        "unsilenceCache" => "Unsilenced",
+        "configure" => "Saved",
+        "hint" => if flags.contains_str("--clear") { "Hint cleared" } else { "Hint saved" },
+        "detach" => "Detached",
+        "operation" => "Operation",
+        _ => "",
+    }
+}
+
+priv fn push_id(mut fields: std.json.ObjectBuilder, key: str, value: str) fails { Usage } {
+    if !valid_name(value, false) { fail usage("Invalid identifier.") }
+    fields.push(key, .Str { value: value.clone() })
+}
+
+priv fn cache_filters(mut flags: Map<str, str>, mut fields: std.json.ObjectBuilder) fails { Usage } {
+    if flags.remove("--source") is .Some(source) {
+        if source != "classifier" && source != "strict_bazel" { fail usage("--source is classifier or strict_bazel.") }
+        fields.push("source", .Str { value: source.clone() })
+    }
+    if flags.remove("--severity") is .Some(severity) {
+        if severity != "catastrophic" && severity != "non_catastrophic" {
+            fail usage("--severity is catastrophic or non_catastrophic.")
+        }
+        fields.push("severity", .Str { value: severity.clone() })
+    }
+}
+
+/// Consume only options accepted by the chosen command. Any leftover flag
+/// is an error, even when another command accepts the same spelling.
+pub fn parse(args: Vec<str>) -> Parsed fails { Usage } {
+    let flags = Map.new<str, str>()
+    let words = tokenize(args, mut flags)?
+    let method = method_of(words)?
+    let parsed = Parsed {
+        verb: words[0].clone(), label: label_of(method, flags, words[0]), write: write_method(method),
+        method: method.clone(), json: flags.remove("--json").is_some(),
+        state_dir: flags.remove("--state-dir"), repo: flags.remove("--repo"), line: flags.remove("--line"),
+        key: .None, rev: .None, requires_stdin: false, revision_to_resolve: .None,
+        once: false, after: .None, wait: false, fixed_oid: .None, fields: .Null,
+    }
+    if parsed.write {
+        parsed.key = flags.remove("--key")
+        if parsed.key is .Some(key) && !valid_name(key, false) { fail usage("Invalid --key.") }
+        parsed.rev = integer(mut flags, "--rev")?
+    }
+    let fields = std.json.object()
+    match method {
+        "attach" => {
+            if flags.remove("--history") is .Some(history) {
+                if history == "all" { fields.push("history", .Str { value: "all" }) }
+                else { fields.push("history", std.json.Value.from_u64(whole(history, "--history", 1, 10000)?)) }
+            }
+        },
+        "sync" => { if parsed.verb == "check" { let _ = flags.remove("--unsafe") } },
+        "inspect" | "verify" => {
+            let target = if words.len() == 2 { words[1].clone() } else { "HEAD" }
+            if valid_oid(target) { parsed.fixed_oid = .Some(move target) }
+            else { parsed.revision_to_resolve = .Some(move target) }
+            if method == "inspect" {
+                if integer(mut flags, "--epoch")? is .Some(epoch) { fields.push("epoch", std.json.Value.from_u64(epoch)) }
+                page(mut flags, mut fields)?
+            } else {
+                parsed.wait = flags.remove("--wait").is_some()
+                if flags.remove("--cold").is_some() { fields.push("cold", .Bool { value: true }) }
+            }
+        },
+        "queue" | "repairs" => page(mut flags, mut fields)?,
+        "enqueue" | "withdraw" => {
+            let pr = whole(words[2], "PR", 1, max_safe)?
+            let .Some(source) = flags.remove("--source") else { fail usage("Missing --source OID.") }
+            if !valid_oid(source) { fail usage("--source must be a full commit OID.") }
+            fields.push("pr", std.json.Value.from_u64(pr))
+            fields.push("source", .Str { value: move source })
+        },
+        "repair" | "retryRepair" => push_id(mut fields, "id", words[words.len()-1])?,
+        "cacheSignals" => cache_filters(mut flags, mut fields)?,
+        "cacheSilences" => fields.push("activeOnly", .Bool { value: flags.remove("--all").is_none() }),
+        "unsilenceCache" => {
+            let .Some(reason) = flags.remove("--reason") else { fail usage("cache unsilence SILENCE_ID --reason TEXT") }
+            if std.text.char_count(reason) > 512 { fail usage("--reason is limited to 512 characters.") }
+            push_id(mut fields, "silenceId", words[2])?
+            fields.push("reason", .Str { value: move reason })
+        },
+        "events" => {
+            parsed.after = integer(mut flags, "--after")?
+            parsed.once = flags.remove("--once").is_some()
+        },
+        "operation" => {
+            let key = flags.remove("--key")
+            if words.len() == 2 && key.is_none() { push_id(mut fields, "id", words[1])? }
+            else if words.len() == 1 && key is .Some(id) { push_id(mut fields, "key", id)? }
+            else { fail usage("op ID | op --key IDEMPOTENCY_KEY") }
+        },
+        "configure" => fields.push("patch", settings_patch(mut flags)?),
+        "hint" => {
+            parsed.requires_stdin = flags.remove("--stdin").is_some()
+            let clear = flags.remove("--clear").is_some()
+            if clear == parsed.requires_stdin { fail usage("hint --stdin | hint --clear") }
+            if clear { fields.push("text", .Null) }
+        },
+        _ => {},
+    }
+    if !flags.is_empty() { fail usage("Option not valid for this command.") }
+    parsed.fields = fields.finish()
+    move parsed
+}
+
+/// Complete the request with host-supplied values. The parser never opens a
+/// checkout, reads stdin or generates a key. A cleared hint is explicit null.
+pub fn build(parsed: Parsed, context: Context) -> Call fails { Usage } {
+    let input = std.json.object()
+    if parsed.write {
+        let key = parsed.key.clone() ?? context.random_key.clone()
+        let rev = parsed.rev ?? context.current_rev
+        if !valid_name(key, false) { fail usage("Invalid idempotency key.") }
+        if rev > max_safe { fail usage("Revision is out of range.") }
+        input.push("key", .Str { value: move key })
+        input.push("rev", std.json.Value.from_u64(rev))
+    }
+    if parsed.method == "inspect" || parsed.method == "verify" {
+        let oid = parsed.fixed_oid.clone() ?? context.resolved_oid.clone().unwrap_or("")
+        if !valid_oid(oid) { fail usage("Unknown revision.") }
+        input.push("oid", .Str { value: move oid })
+    }
+    if parsed.method == "events" {
+        let after = parsed.after ?? context.current_seq
+        if after > max_safe { fail usage("Event sequence is out of range.") }
+        input.push("after", std.json.Value.from_u64(after))
+    }
+    if parsed.requires_stdin {
+        let .Some(raw) = context.stdin_text else { fail usage("Expected a hint on stdin.") }
+        let text = ci.ecma_trim(raw)
+        if text.is_empty() || text.contains("\0") || std.text.char_count(text) > ci.factory.hint_limit {
+            fail usage("A hint must contain 1 to 2000 characters.")
+        }
+        input.push("text", .Str { value: text.to_owned() })
+    }
+    if parsed.fields is .Object { keys, values } {
+        for i in 0u64..keys.len() { input.push(keys[i], values[i]) }
+    }
+    Call { method: parsed.method.clone(), input: input.finish() }
+}

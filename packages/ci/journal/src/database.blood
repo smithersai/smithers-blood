@@ -1,0 +1,110 @@
+namespace ci.journal;
+
+@derive(Copy, Eq)
+pub enum Error { Conflict, Corrupt, CorruptWrite, Invalid, Limit, NotWal, UnsafePath }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Committed {
+    pub before: str,
+    pub state: ci.chain.core.State,
+    pub verdict: Option<ci.chain.core.Verdict> = .None,
+    pub decision: Option<ci.chain.classifier.Decision> = .None,
+    pub requests: Vec<ci.chain.core.Requested> = [],
+    pub facts: Vec<str> = [],
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "status", rename_all: "snake_case", deny_unknown_fields: true)
+pub enum EffectStatus { New, Unknown, Settled { result: str } }
+
+@derive(Eq, std.Json)
+pub struct Recovery { pub temporaries: u64, pub dropped: Vec<str> }
+
+priv const text_limit: u64 = 8 * 1024 * 1024
+
+priv fn encode<T: std.Json>(value: T) -> str fails { Error } {
+    try { ci.chain.canonical_json(value)? } catch {
+        ci.chain.EncodingError.ResourceLimit => fail Error.Limit,
+        ci.chain.EncodingError.Invalid => fail Error.Invalid,
+    }
+}
+
+priv fn optional_text<T: std.Json>(value: Option<T>) -> Option<str> fails { Error } {
+    if value is .Some(data) { .Some(encode(data)?) } else { .None }
+}
+
+priv fn decode<T: std.Json>(data: str) -> T fails { Error } {
+    try { ci.chain.decode_wire<T>(data)? } catch {
+        ci.chain.EncodingError.ResourceLimit => fail Error.Limit,
+        ci.chain.EncodingError.Invalid => fail Error.Corrupt,
+    }
+}
+
+priv fn configure(db: smithers.sqlite.Connection, sql: str, wal: bool)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail Error.Invalid }
+    if wal && smithers.sqlite.text(stmt, 0, 16)? != .Some("wal") { fail Error.NotWal }
+    if smithers.sqlite.next(stmt)? { fail Error.Invalid }
+}
+
+pub fn initialize(db: smithers.sqlite.Connection, directory: str)
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    ensure_directory(directory)?
+    ensure_directory("$directory/blobs")?
+    ensure_directory("$directory/blobs/tmp")?
+    configure(db, "PRAGMA busy_timeout = 5000", false)?
+    configure(db, "PRAGMA journal_mode = WAL", true)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    for ddl in l1_ddl { smithers.sqlite.execute(db, ddl)? }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+// Every statement binds its parameters. No user data becomes SQL.
+priv enum Param { Text(str), Natural(u64), Nullable(Option<str>) }
+
+priv fn bind(stmt: smithers.sqlite.Statement, params: Vec<Param>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let index = 1i32
+    for param in params {
+        match param {
+            .Text(value) => {
+                if value.len() > text_limit { fail Error.Limit }
+                smithers.sqlite.bind_text(stmt, index, .Some(value.clone()))?
+            },
+            .Natural(value) => smithers.sqlite.bind_natural(stmt, index, .Some(value))?,
+            .Nullable(value) => smithers.sqlite.bind_text(stmt, index, value)?,
+        }
+        index += 1
+    }
+}
+
+priv fn run(db: smithers.sqlite.Connection, sql: str, params: Vec<Param>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, params)?
+    if smithers.sqlite.next(stmt)? { fail Error.Invalid }
+}
+
+priv fn text(stmt: smithers.sqlite.Statement, column: i32) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let .Some(value) = smithers.sqlite.text(stmt, column, text_limit)? else { fail Error.Corrupt }
+    move value
+}
+
+priv fn number(db: smithers.sqlite.Connection, sql: str, params: Vec<Param>) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, params)?
+    if !smithers.sqlite.next(stmt)? { fail Error.Corrupt }
+    let .Some(value) = smithers.sqlite.natural(stmt, 0)? else { fail Error.Corrupt }
+    value
+}

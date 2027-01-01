@@ -1,0 +1,90 @@
+namespace ci;
+
+priv struct Client {
+    location: Location,
+    principal: ci.factory.commands.Principal,
+    requests: u64 = 0,
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn data_field(value: std.json.Value, name: str) -> Option<str> {
+    let .Some(part) = value.get_view(name) else { return .None }
+    part.as_str()
+}
+
+priv fn issue_patch(code: str, message: str, remedy: str) -> ci.factory.commands.OperationUpdate
+    fails { ci.local.Error } {
+    let issue = ci.factory.projection.Issue { code: code.clone(), message: message.clone(), remedy: remedy.clone() }
+    let value = try { std.json.Value.parse(std.json.encode(issue))? } catch { _ => fail ci.local.Error.Invalid }
+    ci.factory.commands.OperationUpdate { state: .Some("blocked"), issue: .Some(.Some(move value)) }
+}
+
+priv fn handle_job(db: smithers.sqlite.Connection, client: Client, job: ci.factory.commands.Dispatch)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { ci.local.Error, smithers.sqlite.Error } {
+    let layer = current_snapshot(client.location)?
+    let running = ci.factory.commands.OperationUpdate { state: .Some("running") }
+    ci.local.advance(db, layer, ci.local.Progress {
+        operation: job.operation.clone(), patch: .Some(move running),
+    }, wall_ms())?
+    let update = match job.method {
+        "detach" => ci.factory.commands.OperationUpdate { state: .Some("done") },
+        "attach" | "sync" => sync_job(db, client.location, job)?,
+        "verify" => issue_patch("build_unavailable", "A trusted verification runner is not configured.", "Inspect the revision and run its required checks on a trusted host.")?,
+        _ => issue_patch("unsupported_locally", "The local host has no merge queue or repair retry.", "Use Smithers Cloud.")?,
+    }
+    ci.local.advance(db, current_snapshot(client.location)?, ci.local.Progress {
+        operation: job.operation.clone(), patch: .Some(move update), detach: job.method == "detach",
+    }, wall_ms())?
+}
+
+// The acceptance transaction finishes before dispatch. A retry at that
+// boundary retrieves the saved operation without starting the job twice.
+priv fn request(db: smithers.sqlite.Connection, mut client: Client, method: str, input: str)
+    -> ci.factory.commands.Outcome needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error } {
+    client.requests += 1
+    let call = ci.local.Call {
+        principal: client.principal.clone(), method: method.clone(), input: input.clone(),
+        request: "req_${client.requests}",
+    }
+    let result = ci.local.answer(db, current_snapshot(client.location)?, call, wall_ms())?
+    if result.dispatch is .Some(job) { handle_job(db, client, job)? }
+    move result.outcome
+}
+
+priv fn value_of(reply: ci.factory.commands.Outcome) -> std.json.Value
+    fails { ci.local.Error, ci.factory.commands.ErrorBody } {
+    if reply.error is .Some(body) { fail body.clone() }
+    let .Some(value) = reply.value else { fail ci.local.Error.Invalid }
+    value.clone()
+}
+
+priv fn factory_context(db: smithers.sqlite.Connection, client: Client, parsed: factory_args.Parsed)
+    -> factory_args.Context needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { ci.local.Error, smithers.sqlite.Error, factory_args.Usage } {
+    let loc = client.location
+    let row = ci.local.read(db, loc.repo, loc.line, wall_ms())?
+    let context = factory_args.Context { current_rev: row.rev, current_seq: row.log.seq }
+    if parsed.write && parsed.key.is_none() {
+        let uuid: Option<std.Uuid> = try std.Uuid.v4()
+        let .Some(id) = uuid else { fail ci.local.Error.Invalid }
+        context.random_key = id.text()
+    }
+    if parsed.requires_stdin {
+        let hint = try { std.sys.Stdio.read_all_bytes(65536)?.to_str()? } catch {
+            _ => fail factory_args.Usage { message: "Expected a UTF-8 hint on stdin up to 64 KiB." },
+        }
+        context.stdin_text = .Some(move hint)
+    }
+    if parsed.revision_to_resolve is .Some(name) {
+        if name == "HEAD" { context.resolved_oid = current_snapshot(loc)?.state.unsafe_head }
+        if context.resolved_oid.is_none() {
+            let found: Option<str> = try revision(name)
+            context.resolved_oid = move found
+        }
+    }
+    move context
+}

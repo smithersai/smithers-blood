@@ -14,8 +14,9 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | [ci.execution](packages/ci/execution) | Drive the two-phase derivation loop on an isolated commit | Remote scheduling and authenticated measurement |
 | [ci.adapters](packages/ci/adapters) | Isolated Git snapshots, first-parent history, patch and blob reads, private materialization, language units and workflow inspection | Remote transport, rebase and provider writes |
 | [ci.chain](packages/ci/chain) | Obligations, dependency closure, v4 ranking and learning, resumable analysis, proof-gated heads and rollback | Authenticated recorder, remote refs and reorg execution |
-| [ci.local](packages/ci/local) | Transactional SQLite line snapshots, event retention, idempotent writes, operation recovery and evidence-backed revision views | Private directory, authenticated execution and hosted synchronization |
-| [ci.api](packages/ci/api) | MCP framing and routing, exported schemas, tool grants, resource templates, input, output and semantic validation | Transport, authenticating principals and executing methods |
+| [ci.journal](packages/ci/journal) | State blobs, line and step commits, effects, projections, outbox and recovery | Hosted persistence and multi-tenant access |
+| [ci.local](packages/ci/local) | Transactional SQLite line snapshots, event retention, idempotent writes, event replay, local CLI and revision views | Authenticated execution and hosted synchronization |
+| [ci.api](packages/ci/api) | MCP stdio, framing and routing, exported schemas, tool grants, resource templates, input, output and semantic validation | Hosted HTTP transport, authentication and webhooks |
 | [ci.factory](packages/ci/factory) | Command dispatch, event projection, settings, confidence calibration, queue and budget decisions, cold audits and settlement policy | Authenticated evidence, durable line operations and ref writes |
 | [run-store](packages/run-store), [journal](packages/journal), [engine-store](packages/engine-store) | Public store and journal services with shared SQLite implementation | Remote backends and distributed conformance |
 | [merge-queue](packages/merge-queue), [sync](packages/sync) | Queue reducer, replay, scheduling, interval validation, UTF-16 edits | Live JJ, RPC and hosted adapters |

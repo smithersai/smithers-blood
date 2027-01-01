@@ -1,0 +1,145 @@
+namespace ci;
+
+priv fn journal_path(location: Location) -> str { std.path.join(location.directory, "l1") }
+
+priv fn read_state(db: smithers.sqlite.Connection, directory: str, location: Location)
+    -> ci.chain.core.State needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.journal.Error, smithers.sqlite.Error, std.sys.IoError, ci.chain.EncodingError } {
+    let init = ci.execution.local_init(location.repo, location.line)
+    let lineage = ci.chain.core.lineage_of(init.tenant, init.repo, init.line)?
+    if ci.journal.load(db, directory, lineage)? is .Some(state) { return state.clone() }
+    ci.chain.core.initial_state(init)?
+}
+
+priv fn current_snapshot(location: Location) -> ci.local.Snapshot
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { ci.local.Error, smithers.sqlite.Error } {
+    try {
+        let dir = journal_path(location)
+        let path = ci.journal.ready_database(dir)?
+        let db = smithers.sqlite.open(path, .Writer)?
+        defer smithers.sqlite.close(move db)?
+        ci.journal.initialize(db, dir)?
+        let state = read_state(db, dir, location)?
+        ci.local.snapshot_of(state, ci.journal.decisions(db, state.lineage)?)?
+    } catch {
+        ci.journal.Error.Conflict => fail ci.local.Error.Conflict,
+        ci.local.Error.Conflict => fail ci.local.Error.Conflict,
+        smithers.sqlite.Error { stage, code } => fail smithers.sqlite.Error { stage, code },
+        _ => fail ci.local.Error.Invalid,
+    }
+}
+
+priv fn history_of(job: ci.factory.commands.Dispatch) -> Option<u64> fails { ci.local.Error } {
+    if job.method == "sync" { return .None }
+    let .Some(value) = job.input.get_view("history") else { return .Some(ci.factory.default_history) }
+    if value.as_str_view() == .Some("all") { return .None }
+    let .Some(n) = value.as_f64() else { fail ci.local.Error.Invalid }
+    if n < 1.0 || n > 10000.0 || n.to_u64().to_f64() != n { fail ci.local.Error.Invalid }
+    .Some(n.to_u64())
+}
+
+priv fn sync_window(chain: Vec<str>, cursor: Option<str>, history: Option<u64>)
+    -> Option<ci.factory.HistoryWindow> {
+    let .Some(previous) = cursor else { return .Some(ci.factory.history_window(chain, history)) }
+    for i in 0..chain.len() {
+        if chain[i] == previous {
+            return .Some(ci.factory.HistoryWindow { commits: chain.slice(i + 1, chain.len()), boundary: .None })
+        }
+    }
+    .None
+}
+
+priv fn blockers_of(state: ci.chain.core.State) -> Vec<ci.factory.projection.Issue> {
+    let issues: Vec<ci.factory.projection.Issue> = []
+    if state.spine.is_empty() { return move issues }
+    let required = ci.chain.obligations.required_of(state.spine[state.spine.len()-1].obligations)
+    if required.is_empty() {
+        issues.push(ci.factory.projection.Issue {
+            code: "no_checks", message: "No checks found on the unsafe head.", remedy: "Add a test script or a GitHub workflow.",
+        })
+    }
+    for item in required {
+        if item.blocker.value == .Some("requires_hosted_runner_temp") {
+            issues.push(ci.factory.projection.Issue {
+                code: "hosted_directory", message: "A required check uses the hosted runner's temporary directory.",
+                remedy: "Verify this revision on a compatible runner.",
+            })
+            break
+        }
+    }
+    move issues
+}
+
+priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.factory.commands.Dispatch)
+    -> ci.factory.commands.OperationUpdate
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, ci.journal.Error, ci.chain.EncodingError, std.sys.IoError, ci.adapters.git.Error,
+        ci.adapters.observation.Error, ci.execution.Error } {
+    let dir = journal_path(location)
+    let path = ci.journal.ready_database(dir)?
+    let journal = smithers.sqlite.open(path, .Writer)?
+    defer smithers.sqlite.close(move journal)?
+    ci.journal.initialize(journal, dir)?
+    let state = read_state(journal, dir, location)?
+    let rows = ci.journal.decisions(journal, state.lineage)?
+    let uuid: Option<std.Uuid> = try std.Uuid.v4()
+    let .Some(id) = uuid else { fail ci.local.Error.Invalid }
+    let git = ci.adapters.git.isolate(std.path.join(location.directory, "git-${id.text()}"), location.checkout, "local")?
+    defer ci.adapters.git.cleanup(git.repo)?
+    let chain = ci.adapters.git.first_parents(git.repo, .None, git.head, 100000)?
+    if chain.len() == 100000 {
+        return issue_patch("history_limit", "The first-parent history reached the local limit.", "Choose a bounded checkout.")?
+    }
+    let .Some(window) = sync_window(chain, state.cursor, history_of(job)?) else {
+        return issue_patch("history_rewritten", "The checkout no longer contains the line's tip.", "Reattach the line.")?
+    }
+    let total = window.commits.len()
+    for index in 0..total {
+        let oid = window.commits[index]
+        let before = ci.chain.core.state_digest(state)?
+        let result = ci.execution.derive_commit(state, git.repo, oid, chain.len() - total + index)?
+        let step = ci.journal.Committed {
+            before: move before, state: move result.state, verdict: .Some(move result.verdict),
+            decision: move result.decision, facts: ["accepted:$oid"],
+        }
+        ci.journal.commit(journal, dir, step)?
+        if step.decision is .Some(row) { rows.push(row.clone()) }
+        state = move step.state
+        let at = wall_ms()
+        let time = ci.local.DecisionTime { oid: oid.clone(), at, history: job.method == "attach" }
+        let sync = ci.factory.projection.Sync {
+            done: index + 1, total: .Some(total), boundary: window.boundary.clone(), gap: total - index - 1,
+        }
+        let progress = ci.local.derived(job.operation, time, sync)?
+        ci.local.advance(db, ci.local.snapshot_of(state, rows)?, progress, at)?
+    }
+    ci.local.advance(db, ci.local.snapshot_of(state, rows)?, ci.local.Progress {
+        operation: job.operation.clone(), blockers: .Some(blockers_of(state)),
+    }, wall_ms())?
+    ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(git.head.clone())) }
+}
+
+priv fn sync_job(db: smithers.sqlite.Connection, location: Location, job: ci.factory.commands.Dispatch)
+    -> ci.factory.commands.OperationUpdate
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ci.local.Error } {
+    let reason = try { return synchronize(db, location, job)? } catch {
+        ci.adapters.git.Error { message } => message,
+        ci.adapters.observation.Error { message } => message,
+        ci.execution.Error { message } => message,
+        ci.chain.EncodingError.ResourceLimit => "A snapshot exceeded its canonical encoding limit.",
+        ci.chain.EncodingError.Invalid => "An observation was invalid.",
+        ci.journal.Error.Conflict => "Another worker advanced this line.",
+        ci.journal.Error.Limit => "A journal entry exceeded the local limit.",
+        std.sys.IoError { .. } => "Cannot read the checkout or save its state.",
+        smithers.sqlite.Error { .. } => "Cannot commit to SQLite.",
+        ci.journal.Error.Corrupt | ci.journal.Error.CorruptWrite => "The journal failed its integrity check.",
+        ci.journal.Error.UnsafePath => "Choose a private state directory outside the checkout.",
+        ci.journal.Error.NotWal | ci.local.Error.NotWal => "The state directory needs SQLite WAL support.",
+        ci.journal.Error.Invalid | ci.local.Error.Invalid => "Cannot commit this revision to the line.",
+        ci.local.Error.Conflict => "This operation is no longer active.",
+    }
+    let patch = issue_patch("sync_failed", "The line could not be synced: $reason", "Retry.")?
+    patch.state = .Some("failed")
+    move patch
+}

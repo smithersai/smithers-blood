@@ -1,0 +1,93 @@
+namespace ci.journal;
+
+// Every string inside a Demand is an Id, Digest or Oid (NonEmptyString).
+// The typed decoder also rejects extra members and mismatched variants.
+priv fn valid_demand(demand: ci.chain.core.Demand) -> bool {
+    match demand {
+        .Inspect { tree, rules } => !tree.is_empty() && !rules.is_empty(),
+        .ProposeTools { inventory, allowed } => !inventory.is_empty() && !allowed.is_empty(),
+        .Analyze { graph, tools } => !graph.is_empty() && !tools.is_empty(),
+        .Measure { subject, units, .. } => !subject.is_empty() && !units.contains(""),
+        .Probe { bracket, oid, predicate } => !bracket.is_empty() && !oid.is_empty() && !predicate.is_empty(),
+        .QuarantineCache { keys, trust_scope } => !keys.contains("") && !trust_scope.is_empty(),
+        .ProposeCacheFix { case_id, signal, scope_digest } => {
+            !case_id.is_empty() && !signal.is_empty() && !scope_digest.is_empty()
+        },
+        .JudgeBenignRecurrence { fingerprint, commits, scope_digest } => {
+            !fingerprint.is_empty() && !commits.contains("") && !scope_digest.is_empty()
+        },
+        .Acquire { intent } | .Replace { intent } | .Release { intent } => !intent.is_empty(),
+    }
+}
+
+pub fn outbox(db: smithers.sqlite.Connection, lineage: str) -> Vec<ci.chain.core.Requested>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT key, demand FROM l1_outbox WHERE lineage = ? AND acked = 0 ORDER BY seq, ordinal")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(lineage.clone())])?
+    let rows: Vec<ci.chain.core.Requested> = []
+    while smithers.sqlite.next(stmt)? {
+        let raw = text(stmt, 1)?
+        // A stale or malformed demand must never be delivered.
+        let .Ok(demand) = try ci.chain.decode_wire<ci.chain.core.Demand>(raw) else { continue }
+        if valid_demand(demand) {
+            rows.push(ci.chain.core.Requested { key: text(stmt, 0)?, demand: move demand })
+        }
+    }
+    move rows
+}
+
+pub fn acknowledge(db: smithers.sqlite.Connection, lineage: str, key: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    run(db, "UPDATE l1_outbox SET acked = 1 WHERE lineage = ? AND key = ?", [.Text(lineage.clone()), .Text(key.clone())])?
+}
+
+priv fn existing_claim(db: smithers.sqlite.Connection, lineage: str, key: str) -> Option<EffectStatus>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT status, result FROM l1_effect WHERE lineage = ? AND key = ?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind(stmt, [.Text(lineage.clone()), .Text(key.clone())])?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let status = text(stmt, 0)?
+    let result = smithers.sqlite.text(stmt, 1, text_limit)?
+    if status == "claimed" && result.is_none() { return .Some(.Unknown) }
+    if status == "settled" && result is .Some(value) { return .Some(.Settled { result: value.clone() }) }
+    fail Error.Corrupt
+}
+
+/// New is returned only after the claim has committed. Unknown survives a
+/// restart and must be reconciled before attempting the effect again.
+pub fn claim_effect(db: smithers.sqlite.Connection, lineage: str, key: str) -> EffectStatus
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let claim = existing_claim(db, lineage, key)?
+    if claim.is_none() {
+        run(db, "INSERT INTO l1_effect VALUES (?, ?, 'claimed', NULL)", [.Text(lineage.clone()), .Text(key.clone())])?
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    claim ?? .New
+}
+
+/// The first settlement of a previously claimed key wins.
+pub fn settle_effect(db: smithers.sqlite.Connection, lineage: str, key: str, result: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    run(db, "UPDATE l1_effect SET status = 'settled', result = ? WHERE lineage = ? AND key = ? AND result IS NULL",
+        [.Text(result.clone()), .Text(lineage.clone()), .Text(key.clone())])?
+}
+
+/// Keep history and effect claims. A rebuild resumes sequence numbering
+/// from the last recorded step even though the current head is gone.
+pub fn forget(db: smithers.sqlite.Connection, lineage: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    run(db, "DELETE FROM l1_line WHERE lineage = ?", [.Text(lineage.clone())])?
+    run(db, "DELETE FROM l1_outbox WHERE lineage = ?", [.Text(lineage.clone())])?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}

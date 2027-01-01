@@ -1,0 +1,126 @@
+namespace ci;
+
+priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn report_operation(db: smithers.sqlite.Connection, mut client: Client, parsed: factory_args.Parsed,
+    started: std.json.Value) -> u8
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError, factory_text.Error, ci.factory.commands.ErrorBody } {
+    let .Some(id) = data_field(started, "id") else { fail ci.local.Error.Invalid }
+    let filter = std.json.object()
+    filter.push("id", .Str { value: move id })
+    let settled = value_of(request(db, mut client, "operation", filter.finish().encode())?)?
+    let .Some(state) = data_field(settled, "state") else { fail ci.local.Error.Invalid }
+    if parsed.verb == "check" {
+        let status = value_of(request(db, mut client, "status", "{}")?)?
+        let head = data_field(status, "unsafeHead")
+        let code = factory_args.check_exit(state, head.is_some())
+        if code == 0 && head is .Some(oid) {
+            let query = std.json.object()
+            query.push("oid", .Str { value: oid.clone() })
+            let detail = value_of(request(db, mut client, "inspect", query.finish().encode())?)?
+            if parsed.json {
+                let out = std.json.object()
+                out.push("status", status)
+                out.push("revision", detail)
+                print_line(out.finish().encode())?
+            } else { print_line(factory_text.check_text(status, detail)?)? }
+            return 0
+        }
+        print_line(if parsed.json { settled.encode() } else { factory_text.render(parsed, settled)? })?
+        return code
+    }
+    print_line(if parsed.json { settled.encode() } else { factory_text.render(parsed, settled)? })?
+    factory_args.operation_exit(state)
+}
+
+priv fn watch(db: smithers.sqlite.Connection, mut client: Client, parsed: factory_args.Parsed, start: u64) -> u8
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError, factory_text.Error, ci.factory.commands.ErrorBody } {
+    let after = start
+    loop {
+        let page = value_of(request(db, mut client, "events", "{\"after\":$after}")?)?
+        let .Some(.List(rows)) = page.get_view("items") else { fail ci.local.Error.Invalid }
+        for event in std.buf.view_of(rows) {
+            let .Some(seq) = event.get_view("seq") else { fail ci.local.Error.Invalid }
+            let .Some(next) = seq.as_u64() else { fail ci.local.Error.Invalid }
+            if next <= after { fail ci.local.Error.Invalid }
+            print_line(if parsed.json { event.encode() } else { factory_text.event_text(event)? })?
+            after = next
+        }
+        if std.buf.view_of(rows).is_empty() { std.sys.Clock.sleep(std.time.millis(500)) }
+    }
+}
+
+priv fn invoke(db: smithers.sqlite.Connection, mut client: Client, parsed: factory_args.Parsed) -> u8
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError, factory_text.Error, ci.factory.commands.ErrorBody, factory_args.Usage } {
+    let context = factory_context(db, client, parsed)?
+    let call = factory_args.build(parsed, context)?
+    if parsed.method == "events" && !parsed.once {
+        return watch(db, mut client, parsed, parsed.after ?? context.current_seq)?
+    }
+    let value = value_of(request(db, mut client, call.method, call.input.encode())?)?
+    if parsed.write { return report_operation(db, mut client, parsed, value)? }
+    print_line(if parsed.json { value.encode() } else { factory_text.render(parsed, value)? })?
+    if parsed.method == "operation" {
+        let .Some(state) = data_field(value, "state") else { fail ci.local.Error.Invalid }
+        return factory_args.operation_exit(state)
+    }
+    0
+}
+
+priv fn run_client(parsed: factory_args.Parsed, mcp: Option<ci.api.mcp.Options>) -> u8
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { ci.local.Error, smithers.sqlite.Error, std.sys.IoError, Error, factory_text.Error, factory_args.Usage } {
+    let location = locate(parsed)?
+    let db = smithers.sqlite.open(location.database, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    ci.local.initialize(db)?
+    let principal = if mcp is .Some(options) {
+        ci.factory.commands.Principal { id: "mcp", scopes: options.grants.clone() }
+    } else { ci.factory.commands.Principal { id: "local", scopes: ci.api.scopes() } }
+    let client = Client { location: move location, principal: move principal }
+    if mcp is .Some(options) { return factory_stdio(db, mut client, options)? }
+    try { invoke(db, mut client, parsed)? } catch {
+        ci.factory.commands.ErrorBody { code, message, remedy, retryable, request, current_rev } => {
+            if parsed.json {
+                let error = ci.factory.commands.ErrorBody { code: code.clone(), message, remedy, retryable, request, current_rev }
+                print_line(std.json.encode(error))?
+            } else {
+                let text = factory_text.display("$message $remedy")
+                std.sys.Stdio.eprintln("smithers-ci: $text")
+            }
+            factory_args.error_exit(code)
+        },
+        _ => ?,
+    }
+}
+
+priv fn factory_command(args: Vec<str>) -> u8 needs { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let problem = try {
+        let mcp: Option<ci.api.mcp.Options> = .None
+        let parsed = if !args.is_empty() && args[0] == "mcp" {
+            let session = mcp_options(args)?
+            mcp = .Some(move session.options)
+            move session.location
+        } else { factory_args.parse(args)? }
+        return run_client(parsed, mcp)?
+    } catch {
+        factory_args.Usage { message } => {
+            std.sys.Stdio.eprintln("smithers-ci: ${factory_text.display(message)}")
+            return 2
+        },
+        Error { message } => factory_text.display(message),
+        std.sys.IoError { .. } => "Cannot read the checkout, access private state or write the response.",
+        smithers.sqlite.Error { .. } => "Cannot open or update the local factory database.",
+        ci.local.Error.Conflict => "The operation changed. Read status and retry.",
+        ci.local.Error.NotWal => "The local factory needs a state directory with SQLite WAL support.",
+        ci.local.Error.Invalid => "Invalid factory state. Check the local journal and database.",
+        factory_text.Error.Invalid => "Invalid response from the local factory.",
+    }
+    std.sys.Stdio.eprintln("smithers-ci: $problem")
+    4
+}
