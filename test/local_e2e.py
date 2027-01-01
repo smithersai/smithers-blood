@@ -127,4 +127,58 @@ with tempfile.TemporaryDirectory(prefix="bloody-smithers-") as temp:
         with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as connection:
             assert connection.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
     assert git('status', '--porcelain') == ''
+
+    # The reference local host reports line and revision issues separately.
+    # Keep this checkout independent of the earlier package test obligation.
+    repo = root / 'workflows'
+    repo.mkdir()
+    env['SMITHERS_CI_STATE_DIR'] = str(root / 'workflow-state')
+    git('init', '-q', '--initial-branch=main')
+    workflow = repo / '.github' / 'workflows' / 'ci.yml'
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text('on: release\njobs:\n  check:\n    steps:\n      - run: touch test-ran\n')
+    release = commit('release only')
+    assert cli('attach', '--history', '1')['oid'] == release
+    empty = cli('status')
+    assert empty['phase'] == 'blocked' and empty['blockers'][0]['code'] == 'no_checks'
+    assert cli('inspect')['counts']['required'] == 0
+
+    workflow.write_text("""on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        version: [1, "1"]
+    steps:
+      - run: touch test-ran
+        working-directory: ${{ runner.temp }}
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: example/unsupported@v1
+  matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    steps:
+      - run: touch test-ran
+""")
+    tip = commit('required checks')
+    assert cli('sync')['oid'] == tip
+    status = cli('status')
+    assert status['phase'] == 'live' and status['blockers'] == [] and status['safeHead'] is None
+    revised = cli('inspect', '--limit', '2')
+    assert revised['counts']['required'] == revised['counts']['incomplete'] == 4
+    assert revised['verification'] == 'not_requested' and revised['proof'] is None
+    assert len(revised['blockers']) == 4 and revised['checks']['next'] == 'o2'
+    more = cli('inspect', '--after', revised['checks']['next'])
+    items = revised['checks']['items'] + more['checks']['items']
+    assert len({row['id'] for row in items}) == 4
+    assert sorted(row['reason'] for row in items) == [
+        'expression', 'expression', 'matrix', 'unsupported_action:example/unsupported',
+    ]
+    assert all(row['status'] == 'blocked' and row['evidence'] == 'none' and not row['attempts'] for row in items)
+    assert not (repo / 'test-ran').exists() and git('status', '--porcelain') == ''
 print('Local factory restart, history, checkout preservation, hints, settings, events and read-only MCP passed.')

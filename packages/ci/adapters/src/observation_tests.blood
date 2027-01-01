@@ -51,34 +51,40 @@ test "text discovery and labels use the same boundaries as Observation.ts" {
     assert unit_id(std.text.repeat("a", 98)) == std.text.repeat("a", 96)
 }
 
-test "reference preview orders checks and hashes complete check records for coarse units" {
+test "reference preview retains blocked jobs and plans only runnable commands" {
     let tree = observed_tree()
     let checks = checks_of(tree)
-    assert checks.len() == 3
-    assert checks[0] == Check { id: ".github/workflows/ci.yml#build#1", source: ".github/workflows/ci.yml",
+    assert checks.len() == 7
+    assert ci.chain.canonical_digest(checks)? == "62f2825a4cebf2e5eca5e7c03ba8fc56f124f00541be6a08ddb1e790d8b77ed3"
+    assert checks[0].blocker == .Some("malformed_workflow")
+    assert checks[1] == Check { id: ".github/workflows/ci.yml#build#1", source: ".github/workflows/ci.yml",
         job: "build", run: "pnpm vitest run", machine: "self-hosted,linux", step: "Unit", cwd: "web" }
-    assert checks[1].id == ".github/workflows/ci.yml#lint#0" && checks[1].step == "step 1" && checks[1].cwd == "core"
-    assert checks[2].id == "package.json#test" && checks[2].cwd == "." && checks[2].machine == "local"
+    assert checks[2].id == ".github/workflows/ci.yml#lint#0" && checks[2].step == "step 1" && checks[2].cwd == "core"
+    assert checks[6].id == "package.json#test" && checks[6].cwd == "." && checks[6].machine == "local"
     let inspection = inspection_of(tree, "linux-x64")?
-    assert ci.chain.canonical_digest(inspection)? == "2001e478b597289460d203f5816800bfe5d1a8015ca53c5e0e8c73b7cf697a9f"
+    assert ci.chain.canonical_digest(inspection)? == "953fec4c6890570bdaa65481f37f9009d67b4bc8cdf86594ea2e4b1143e71776"
     assert inspection.declarations == [
         ("ts-loose-lsp_web", "(cd 'web' && pnpm vitest run)"),
         ("rust-cargo_core", "(cd 'core' && cargo test)"),
         ("coarse_package_json_test", "(cd '.' && node --test)"),
     ]
     let frozen = ci.chain.obligations.freeze(inspection, [])?
-    assert frozen.len() == 3 && ci.chain.obligations.needs_of(frozen).is_empty()
+    assert frozen.len() == 7 && ci.chain.obligations.needs_of(frozen).len() == 4
     let inventory = inventory_of(tree)
     assert inspection.inventory == ci.adapters.languages.inventory_digest(inventory)?
     let planned = ci.adapters.languages.plan_units(tree, inventory.commands)?
     assert ci.chain.canonical_digest(planned)? == "ff7baf739f2a71f27c649b3222a265156958a0c20eee5b95af046005e991d072"
-    assert planned[2].inputs != inspection.units[2].inputs
-    assert (try strict_inspection_of(tree, "linux-x64")) is .Err(_)
+    assert planned[2].inputs == inspection.units[2].inputs
+    assert ci.adapters.languages.plan_checks(tree, checks)? == planned
+    let strict = strict_inspection_of(tree, "linux-x64")?
+    assert strict.workflows.len() == 9 && strict.declarations == inspection.declarations
 }
 
 test "declarations preserve literal and folded blocks and quote each working directory" {
-    let tree = workflow_tree(r#"jobs:
+    let tree = workflow_tree(r#"on: push
+jobs:
   test:
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ./it's here/
@@ -98,7 +104,7 @@ test "declarations preserve literal and folded blocks and quote each working dir
     let checks = checks_of(tree)
     assert checks.len() == 2
     assert checks[0].step == "Build 🐝" && checks[0].run == "echo \"雪\"\necho '# retained'\n"
-    assert checks[1].cwd == "." && checks[1].run == "echo foo bar" && checks[1].machine == "unknown"
+    assert checks[1].cwd == "." && checks[1].run == "echo foo bar" && checks[1].machine == "ubuntu-latest"
     let inspection = strict_inspection_of(tree, "linux-x64")?
     assert inspection.workflows.len() == 2 && inspection.declarations.len() == 2
     assert inspection.workflows[0].units == ["ts-loose-lsp_", "vitest-units_"]
@@ -106,35 +112,45 @@ test "declarations preserve literal and folded blocks and quote each working dir
     for entry in inspection.declarations { assert entry.1 == commands }
 }
 
-test "actions do not invent runs and nonstring scalars cannot become commands" {
-    let actions = workflow_tree("jobs:\n  x:\n    steps:\n      - uses: actions/checkout@v4\n")
-    actions.insert(".github/workflows/shared.yaml", "jobs: {shared: {uses: './.github/workflows/reusable.yml'}}")
-    let empty = strict_inspection_of(actions, "host")?
-    assert empty.declarations.is_empty() && empty.workflows.is_empty() && empty.units.is_empty()
-    let tree = workflow_tree("jobs: {x: {steps: [{run: 42}, {run: true}, {run: 'true'}, {run: '4'}]}}")
+test "nonstring scalars stay blocked beside legitimate quoted numbers and booleans" {
+    let tree = workflow_tree("on: push\njobs: {x: {runs-on: ubuntu-latest, steps: [{run: 42}, {run: true}, {run: 'true'}, {run: '4'}]}}")
     let checks = checks_of(tree)
     assert checks.len() == 2 && checks[0].run == "true" && checks[1].run == "4"
-    assert (try strict_inspection_of(tree, "host")) is .Err(_)
+    let strict = strict_inspection_of(tree, "linux-x64")?
+    assert strict.workflows.len() == 4 && strict.declarations.len() == 2
+    assert strict.workflows[0].blocker.value == .Some("malformed_step")
+    assert strict.workflows[1].blocker.value == .Some("malformed_step")
 }
 
-test "strict inspection cannot lose a required check to a malformed record or identity collision" {
+test "malformed records are required blockers even when no commands can be planned" {
     for source in [
         "name: nothing", "jobs: {}", "jobs: {x: {run: ignored}}", "jobs: {x: {steps: []}}",
         "jobs: {x: {steps: [{name: lost}]}}", "jobs: {x: {steps: [{run: ''}]}}",
         "jobs: {x: {defaults: {run: 7}, steps: [{run: ignored}]}}",
         "jobs: [bad", "jobs: {x: {steps: 5}}", "jobs: {x: {steps: [{run: [bad]}]}}",
-        "jobs: {x: {steps: [{run: echo, working-directory: ../outside}]}}",
-        "jobs: {x: {steps: [{run: echo, working-directory: /tmp}]}}",
         "jobs: {x: {steps: [{run: echo, uses: checkout}]}}",
-        "jobs: {x: {steps: [{name: same, run: first}, {name: same, run: second}]}}",
     ] {
-        let tree = workflow_tree(source)
-        assert (try strict_inspection_of(tree, "host")) is .Err(_)
+        let inspection = strict_inspection_of(workflow_tree("on: push\n$source"), "linux-x64")?
+        assert inspection.declarations.is_empty() && inspection.units.is_empty()
+        let required = ci.chain.obligations.required_of(ci.chain.obligations.freeze(inspection, [])?)
+        assert required.len() == 1 && required[0].blocker.value.is_some()
     }
     let tree = Map.new<str, str>()
     tree.insert("package.json", r#"{"scripts":{"test":42}}"#)
-    assert (try strict_inspection_of(tree, "host")) is .Err(_)
-    tree.insert("package.json", "{}")
+    let inspection = strict_inspection_of(tree, "linux-x64")?
+    assert inspection.workflows[0].blocker.value == .Some("malformed_manifest")
+}
+
+test "duplicate step names are disambiguated while checkout escapes and label collisions are refused" {
+    let named = "on: push\njobs: {x: {runs-on: ubuntu-latest, steps: [{name: same, run: first}, {name: same, run: second}]}}"
+    let inspection = strict_inspection_of(workflow_tree(named), "linux-x64")?
+    assert inspection.workflows[0].origin.step == "same (1)" && inspection.workflows[1].origin.step == "same (2)"
+    assert ci.chain.obligations.freeze(inspection, [])?.len() == 2
+    for path in ["../outside", "/tmp", ".//root", "foo/../bar"] {
+        let tree = workflow_tree("on: push\njobs: {x: {steps: [{run: echo, working-directory: $path}]}}")
+        assert (try strict_inspection_of(tree, "host")) is .Err(_)
+    }
+    let tree = Map.new<str, str>()
     tree.insert("a.b/Cargo.toml", "")
     tree.insert("a b/Cargo.toml", "")
     assert (try strict_inspection_of(tree, "host")) is .Err(_)
@@ -158,16 +174,18 @@ test "local proposal deduplicates scopes in plugin order and admits at most sixt
 }
 
 test "a hosted temporary directory remains a blocked check and cannot yield a local command" {
-    let tree = workflow_tree(r#"jobs:
+    let tree = workflow_tree(r#"on: push
+jobs:
   release:
+    runs-on: ubuntu-latest
     steps:
       - name: check
         working-directory: ${{ runner.temp }}
         run: echo hosted
 "#)
     let preview = inspection_of(tree, "linux-x64")?
-    assert preview.workflows.len() == 1 && !preview.declarations.is_empty()
+    assert preview.workflows.len() == 1 && preview.declarations.is_empty()
     let host = strict_inspection_of(tree, "linux-x64")?
-    assert host.workflows.len() == 1 && host.workflows[0].blocker.value == .Some("requires_hosted_runner_temp")
+    assert host.workflows.len() == 1 && host.workflows[0].blocker.value == .Some("expression")
     assert host.declarations.is_empty()
 }

@@ -13,7 +13,7 @@ The local host reads **committed** Git objects. It stores receipts under a priva
 
 ## What a check means
 
-`check --unsafe` updates the first-parent history and displays a speculative decision. The local classifier leaves unmeasured inputs missing. An abstention keeps all required checks in scope. A hosted workflow using the runner's temporary directory remains blocked locally. You can inspect every required check even on a blocked line.
+`check --unsafe` updates the first-parent history and displays a speculative decision. The local classifier leaves unmeasured inputs missing. An abstention keeps all required checks in scope. A synced line can be `live` while its unsafe revision still contains blocked checks and has no safe head. `status` reports line-level issues such as `no_checks`. Use `inspect` for the required checks, including platform, matrix and workflow blockers. The revision summarizes at most 100 blockers. Page through `checks.next` to see every check and its reason.
 
 `opencode --base HEAD^1 --run` is a separate, opt-in test selection. Its success cannot issue a factory proof. `verify --wait` returns `build_unavailable` until a trusted measurement runner is connected. There is no promotion or external status write. A checkout containing arbitrary scripts is never a verification authority.
 

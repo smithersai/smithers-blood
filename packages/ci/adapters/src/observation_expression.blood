@@ -1,0 +1,188 @@
+namespace ci.adapters.observation;
+
+// A bounded expression reader for static GitHub Actions contexts. The
+// reader never consults the process environment, repository or a shell.
+@derive(Copy, Eq)
+priv enum TokenKind { Word, Symbol, Number, Quoted }
+
+priv struct Token { kind: TokenKind, value: str }
+priv struct Parser { tokens: Vec<Token>, index: u64 }
+@derive(Copy, Eq)
+priv struct Syntax {}
+
+// ECMAScript WhiteSpace and LineTerminator for workflow expressions and
+// publication patterns. Consume the whole scalar to preserve UTF-8 boundaries.
+priv fn space_size(text: str, start: u64) -> u64 {
+    let c = text.byte(start)
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    let point = std.text.decode_char(text, start)
+    if point.c == 0xfeff || (point.c != 0x85 && std.text.is_whitespace(point.c)) { point.len } else { 0 }
+}
+
+priv fn ascii_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+priv fn tokenize(source: str) -> Parser fails { Syntax } {
+    let tokens: Vec<Token> = []
+    let at = 0u64
+    while at < source.len() {
+        if tokens.len() >= 1024 { fail Syntax {} }
+        let start = at
+        let size = space_size(source, at)
+        if size != 0 { at += size; continue }
+        let c = source.byte(at)
+        at += 1
+        if c == '\'' {
+            let value = ""
+            let from = at
+            loop {
+                let end = std.text.find_byte_in(source, at, source.len(), '\'')
+                if end == source.len() { fail Syntax {} }
+                value.push(source[from..end])
+                at = end + 1
+                if at == source.len() || source.byte(at) != '\'' { break }
+                value.push("'")
+                at += 1
+                from = at
+            }
+            tokens.push(Token { kind: .Quoted, value: move value })
+            continue
+        }
+        let numeric = std.text.is_ascii_digit(c) || c == '-' ||
+            (c == '.' && at < source.len() && std.text.is_ascii_digit(source.byte(at)))
+        if numeric {
+            let first = if c == '-' { at } else { start }
+            if first + 2 < source.len() && source.byte(first) == '0' &&
+                (source.byte(first+1) == 'x' || source.byte(first+1) == 'X') {
+                at = first + 2
+                while at < source.len() && radix_digit(source.byte(at)) < 16 { at += 1 }
+                tokens.push(Token { kind: .Number, value: source[start..at].clone() })
+                continue
+            }
+            while at < source.len() {
+                let d = source.byte(at)
+                if !std.text.is_ascii_digit(d) && d != '.' && d != 'e' && d != 'E' && d != '+' && d != '-' { break }
+                at += 1
+            }
+            tokens.push(Token { kind: .Number, value: source[start..at].clone() })
+        } else if ascii_word(c) {
+            while at < source.len() && (ascii_word(source.byte(at)) || source.byte(at) == '-') { at += 1 }
+            tokens.push(Token { kind: .Word, value: source[start..at].clone() })
+        } else {
+            if c >= 128 { fail Syntax {} }
+            if at < source.len() && ((source.byte(at) == '=' && (c == '=' || c == '!' || c == '<' || c == '>')) ||
+                (source.byte(at) == c && (c == '&' || c == '|'))) { at += 1 }
+            tokens.push(Token { kind: .Symbol, value: source[start..at].clone() })
+        }
+    }
+    Parser { tokens: move tokens, index: 0 }
+}
+
+priv fn symbol(parser: Parser) -> str {
+    if parser.index >= parser.tokens.len() || parser.tokens[parser.index].kind != .Symbol { return "" }
+    parser.tokens[parser.index].value.clone()
+}
+
+priv fn take(mut parser: Parser, name: str) -> bool {
+    if symbol(parser) != name { return false }
+    parser.index += 1
+    true
+}
+
+priv fn reference(name: str, field_name: str, cell: Cell, event: str) -> Atom {
+    let field = field_name.lower()
+    if name == "secrets" { return .Secret(field_name.clone()) }
+    if name == "github" && field == "event_name" { return .Text(event.clone()) }
+    if name == "matrix" {
+        let i = cell.pairs.len()
+        while i > 0 {
+            i -= 1
+            if cell.pairs[i].0.lower() == field { return cell.pairs[i].1.clone() }
+        }
+        return .Null
+    }
+    .Unknown
+}
+
+priv fn precedence(op: str) -> u64 {
+    match op { "||" => 1, "&&" => 2, "==" | "!=" => 3, "<" | "<=" | ">" | ">=" => 4, _ => 0 }
+}
+
+priv fn operand(mut parser: Parser, cell: Cell, event: str, depth: u64) -> Atom fails { Syntax } {
+    if depth > 48 || parser.index >= parser.tokens.len() { fail Syntax {} }
+    if take(mut parser, "!") {
+        let inner = operand(mut parser, cell, event, depth + 1)?
+        if unresolved(inner) { return move inner }
+        return .Bool(!truthy(inner))
+    }
+    if take(mut parser, "(") {
+        let inner = binary(mut parser, cell, event, 1, depth + 1)?
+        if !take(mut parser, ")") { fail Syntax {} }
+        return move inner
+    }
+    let token = parser.tokens[parser.index].clone()
+    parser.index += 1
+    if token.kind == .Quoted { return .Text(token.value.clone()) }
+    if token.kind == .Number {
+        let negative = token.value.starts_with("-")
+        let text = if negative { token.value[1..].clone() } else { token.value.clone() }
+        let .Some(magnitude) = numeric_value(text) else { fail Syntax {} }
+        let number = if negative { -magnitude } else { magnitude }
+        if !std.f64.is_finite(number) { fail Syntax {} }
+        return .Number(number)
+    }
+    if token.kind != .Word { fail Syntax {} }
+    let name = token.value.lower()
+    if take(mut parser, "(") {
+        let args: Vec<Atom> = []
+        if !take(mut parser, ")") {
+            loop {
+                args.push(binary(mut parser, cell, event, 1, depth + 1)?)
+                if take(mut parser, ")") { break }
+                if !take(mut parser, ",") { fail Syntax {} }
+            }
+        }
+        return call_value(name, args)
+    }
+    let item: Atom = match name { "true" => .Bool(true), "false" => .Bool(false), "null" => .Null, _ => .Unknown }
+    let first = true
+    while symbol(parser) == "." || symbol(parser) == "[" {
+        let member = if take(mut parser, ".") {
+            if parser.index >= parser.tokens.len() || parser.tokens[parser.index].kind != .Word { fail Syntax {} }
+            parser.index += 1
+            parser.tokens[parser.index-1].value.clone()
+        } else {
+            parser.index += 1
+            let key = binary(mut parser, cell, event, 1, depth + 1)?
+            if !take(mut parser, "]") || unresolved(key) { fail Syntax {} }
+            atom_text(key)
+        }
+        if first { item = reference(name, member, cell, event) }
+        else if !unresolved(item) { item = .Null }
+        first = false
+    }
+    move item
+}
+
+priv fn binary(mut parser: Parser, cell: Cell, event: str, minimum: u64, depth: u64) -> Atom fails { Syntax } {
+    let value = operand(mut parser, cell, event, depth)?
+    loop {
+        let op = symbol(parser)
+        let level = precedence(op)
+        if level < minimum { break }
+        parser.index += 1
+        let right = binary(mut parser, cell, event, level + 1, depth + 1)?
+        // Parse both sides, but only a reachable operand can read a secret.
+        if unresolved(value) { continue }
+        if level <= 2 {
+            if truthy(value) == (op == "&&") { value = move right }
+        } else if unresolved(right) { value = move right }
+        else { value = .Bool(compare_values(op, value, right)) }
+    }
+    move value
+}
+
+priv fn evaluate(source: str, cell: Cell, event: str) -> Atom {
+    let .Ok(parser) = try tokenize(source) else { return .Unknown }
+    let .Ok(result) = try binary(mut parser, cell, event, 1, 0) else { return .Unknown }
+    if parser.index == parser.tokens.len() { move result } else { .Unknown }
+}

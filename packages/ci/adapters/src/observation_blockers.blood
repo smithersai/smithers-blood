@@ -1,0 +1,161 @@
+namespace ci.adapters.observation;
+
+priv fn setup_action(action: str) -> bool {
+    match action.lower() {
+        "actions/checkout" | "actions/cache" | "actions/cache/restore" | "actions/upload-artifact" |
+        "actions/setup-node" | "actions/setup-go" | "actions/setup-python" | "actions/setup-java" |
+        "actions/setup-dotnet" | "pnpm/action-setup" | "oven-sh/setup-bun" | "denoland/setup-deno" |
+        "dtolnay/rust-toolchain" | "actions-rs/toolchain" | "swatinem/rust-cache" | "mlugg/setup-zig" |
+        "goto-bus-stop/setup-zig" | "ruby/setup-ruby" | "astral-sh/setup-uv" => true,
+        _ => false,
+    }
+}
+
+priv fn spaces_after(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let size = space_size(text, i)
+        if size == 0 { break }
+        i += size
+    }
+    i
+}
+
+priv fn word_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && ascii_word(text.byte(i)) { i += 1 }
+    i
+}
+
+// Workflows.ts publication patterns are command words with whitespace
+// between them. This is an inventory warning, never a shell safety check.
+priv fn publishes(text: str) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        if !ascii_word(text.byte(at)) { at += 1; continue }
+        let start = at
+        at = word_end(text, at)
+        let first = text[start..at]
+        if first == "deploy" || first == "goreleaser" { return true }
+        if first == "push" && start >= 2 && text.byte(start-1) == '-' && text.byte(start-2) == '-' { return true }
+        if first == "semantic" && at < text.len() && text.byte(at) == '-' && text[at+1..word_end(text, at+1)] == "release" {
+            return true
+        }
+        let next = spaces_after(text, at)
+        if next == at { continue }
+        let end = word_end(text, next)
+        let second = text[next..end]
+        let matched = match first {
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let third = spaces_after(text, end)
+                second == "publish" || (second == "npm" && third > end && text[third..word_end(text, third)] == "publish")
+            },
+            "cargo" | "lerna" | "changeset" | "wrangler" => second == "publish",
+            "twine" => second == "upload",
+            "gem" | "docker" | "git" => second == "push",
+            "terraform" => second is "apply" | "destroy",
+            "kubectl" => second is "apply" | "create" | "delete" | "rollout",
+            "helm" => second is "install" | "upgrade",
+            "gh" => second == "release",
+            "aws" => second is "s3" | "cloudformation" | "lambda" | "ecs" | "ecr",
+            _ => false,
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn secret_in_text(text: str) -> Option<str> {
+    let at = 0u64
+    while std.text.find_sub_in(text, at, text.len(), "secrets") is .Some(start) {
+        at = start + 7
+        if start != 0 && ascii_word(text.byte(start-1)) { continue }
+        let sep = spaces_after(text, at)
+        if sep == text.len() { break }
+        if text.byte(sep) != '.' && text.byte(sep) != '[' { continue }
+        let key = spaces_after(text, sep + 1)
+        if key >= text.len() { continue }
+        if text.byte(sep) == '.' && ascii_word(text.byte(key)) && !std.text.is_ascii_digit(text.byte(key)) {
+            let name = text[key..word_end(text, key)]
+            return .Some("secret:$name")
+        }
+        if text.byte(sep) == '[' && text.byte(key) == '\'' {
+            let end = std.text.find_byte_in(text, key + 1, text.len(), '\'')
+            let close = spaces_after(text, end + 1)
+            if end > key + 1 && close < text.len() && text.byte(close) == ']' {
+                let name = text[key+1..end]
+                return .Some("secret:$name")
+            }
+        }
+    }
+    .None
+}
+
+// Inspect configuration nodes only. Never resolve a secret or copy an
+// environment value into a public diagnostic.
+priv fn secret_node(doc: yaml.Doc, node: yaml.NodeId, skip_steps: bool, depth: u64, mut left: u64) -> Option<str> {
+    if depth == 0 || left == 0 { return .Some("expression") }
+    left -= 1
+    if doc.kind(node) == .Scalar {
+        if doc.as_str(node) is .Some(value) { return secret_in_text(value) }
+        return .None
+    }
+    let mapping = doc.kind(node) == .Map
+    if mapping && text_field(doc, node, "secrets") == .Some("inherit") { return .Some("secret:inherit") }
+    let cursor = doc.first_child(node)
+    while cursor is .Some(child) {
+        let raw = if mapping { doc.next_child(node, child) ?? child } else { child }
+        cursor = doc.next_child(node, raw)
+        if skip_steps && mapping && doc.as_str(child) == .Some("steps") { continue }
+        let .Some(item) = doc.resolve(raw) else { return .Some("expression") }
+        let found = secret_node(doc, item, false, depth-1, mut left)
+        if found.is_some() { return move found }
+    }
+    .None
+}
+
+priv fn secret_in(doc: yaml.Doc, node: Option<yaml.NodeId>, skip_steps: bool = false) -> Option<str> {
+    let .Some(root) = node else { return .None }
+    let left = 65536u64
+    secret_node(doc, root, skip_steps, 64, mut left)
+}
+
+priv fn writes(doc: yaml.Doc, node: Option<yaml.NodeId>) -> bool {
+    let .Some(id) = node else { return false }
+    if doc.kind(id) != .Map { return doc.as_str(id) == .Some("write-all") }
+    let next = doc.first_child(id)
+    while next is .Some(key) {
+        let .Some(value) = doc.next_child(id, key) else { break }
+        if doc.resolve(value) is .Some(level) && doc.as_str(level) == .Some("write") { return true }
+        next = doc.next_child(id, value)
+    }
+    false
+}
+
+priv fn job_blockers(doc: yaml.Doc, root: yaml.NodeId, job: yaml.NodeId) -> Vec<str> {
+    let blockers: Vec<str> = []
+    if field(doc, job, "environment").is_some() { blockers.push("deployment_environment") }
+    let permissions = field(doc, job, "permissions")
+    let scoped = if permissions is .Some(node) && !doc.is_null(node) { permissions } else { field(doc, root, "permissions") }
+    if writes(doc, scoped) { blockers.push("write_permissions") }
+    if field(doc, job, "services").is_some() || field(doc, job, "container").is_some() { blockers.push("container") }
+    if secret_in(doc, .Some(job), true) is .Some(why) { blockers.push(why.clone()) }
+    else if secret_in(doc, field(doc, root, "env")) is .Some(why) { blockers.push(why.clone()) }
+    move blockers
+}
+
+pub fn machine_blocker(machine: str, platform: str) -> Option<str> {
+    if machine == "local" { return .None }
+    let raw = platform.split("-")[0].lower()
+    let host = if raw == "macos" { "darwin" } else { raw.clone() }
+    let systems = Set.new<str>()
+    for value in machine.split(",") {
+        let label = smithers.errors.ecma_trim_view(value, true).to_owned().lower()
+        if label.starts_with("ubuntu") || label.starts_with("linux") { let _ = systems.insert("linux") }
+        if label.starts_with("macos") || label.starts_with("osx") || label.starts_with("darwin") {
+            let _ = systems.insert("darwin")
+        }
+        if label.starts_with("windows") || label == "win32" { let _ = systems.insert("win32") }
+    }
+    if systems.len() == 1 && systems.contains_str(host) { .None } else { .Some("runs_on:$machine") }
+}

@@ -1,0 +1,246 @@
+namespace ci.adapters.observation;
+
+test "unsupported and reusable actions remain visible beside a runnable job" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cypress-io/github-action@v6
+  reusable:
+    uses: ./.github/workflows/reusable.yml
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm test
+"#)
+    let result = strict_inspection_of(tree, "linux-x64")?
+    assert result.workflows.len() == 4
+    assert result.workflows[0].blocker.value == .Some("unsupported_action:cypress-io/github-action")
+    assert result.workflows[1].blocker.value == .Some("reusable_workflow:./.github/workflows/reusable.yml")
+    assert result.workflows[2].blocker.value == .Some("no_runnable_steps")
+    assert result.declarations.len() == 1 && result.declarations[0].1 == "(cd '.' && npm test)"
+    let frozen = ci.chain.obligations.freeze(result, [])?
+    assert frozen.len() == 4 && ci.chain.obligations.needs_of(frozen).len() == 3
+}
+
+test "typed products preserve numeric and string cells and a foreign runner never covers a check" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  x:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [1, "1"]
+    steps:
+      - run: node${{ matrix.node }} test
+"#)
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.workflows.len() == 4
+    assert view.workflows[0].origin.matrix_typed != view.workflows[2].origin.matrix_typed
+    assert view.workflows[0].blocker.value.is_none() && view.workflows[1].units.is_empty()
+    assert view.workflows[1].blocker.value == .Some("runs_on:macos-latest")
+    assert ci.chain.obligations.freeze(view, [])?.len() == 4
+}
+
+test "publish workflows receive an exclusion witness for release or tags and blockers for branch pushes" {
+    let body = r#"on:
+  push:
+    tags: ["v*"]
+  release: {}
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm publish
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+"#
+    let view = strict_inspection_of(workflow_tree(body), "linux-x64")?
+    assert view.units.is_empty() && view.declarations.is_empty()
+    let row = view.workflows[0]
+    assert row.condition == .No && row.condition_proof.value.is_some() && row.blocker.value.is_none()
+    let frozen = ci.chain.obligations.freeze(view, [])?
+    assert ci.chain.obligations.required_of(frozen).is_empty()
+    let branch = body.replace("tags:", "branches:")
+    let included = strict_inspection_of(workflow_tree(branch), "linux-x64")?
+    assert included.workflows[0].blocker.value == .Some("write_permissions,secret:NPM_TOKEN,publish_step")
+    assert included.units.is_empty() && included.declarations.is_empty()
+}
+
+// Workflows.ts checksOf over 26 guards on each event set. The digest covers
+// source, step identity, blockers, trigger choice and the exact proof bytes.
+test "generated applicability cases agree with all 78 reference records" {
+    let guards = [
+        r#"always()"#,
+        r#"success()"#,
+        r#"failure()"#,
+        r#"cancelled()"#,
+        r#"false"#,
+        r#"github.event_name == 'release'"#,
+        r#"github.event_name == 'push'"#,
+        r#"github.ref == 'refs/heads/main'"#,
+        r#"vars.ENABLED"#,
+        r#"secrets.TOKEN != ''"#,
+        r#"contains(github.event_name, 'PUSH')"#,
+        r#"startsWith(github.event_name, 'pull')"#,
+        r#"endsWith(github.event_name, 'request')"#,
+        r#"!failure() && success()"#,
+        r#"(true && false) || false"#,
+        r#"false && secrets.TOKEN"#,
+        r#"true || secrets.KEY"#,
+        r#"github.event_name != 'pull_request' && always()"#,
+        r#"! (false || false)"#,
+        r#"github.actor && secrets.TOKEN != ''"#,
+        r#"secrets['Ab_C'] == 'secret'"#,
+        r#"github['event_name'] == 'pull_request'"#,
+        r#"github.event_name == 'PUSH'"#,
+        r#"1 < 2 && true"#,
+        r#"1 >= 5 || null == ''"#,
+        r#"${{ false }}"#,
+    ]
+    let all: Vec<Check> = []
+    for events in ["push", "pull_request", "[push, pull_request]"] {
+        for guard in guards {
+            let body = "on: $events\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n        if: \"$guard\"\n"
+            let checks = checks_of(workflow_tree(body))
+            assert checks.len() == 1
+            all.push(checks[0].clone())
+        }
+    }
+    assert all.len() == 78
+    assert ci.chain.canonical_digest(all)? == "a533436461edec231486fc68f06e2afedf7c382ad4af8909ebed28cf21f58939"
+}
+
+test "unresolved job and step guards retain the obligation even beside a false condition" {
+    let tree = workflow_tree(r#"on: [push, pull_request]
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    if: github.actor == 'human'
+    steps:
+      - run: pending
+      - run: skip
+        if: false
+      - run: event
+        if: github.event_name == 'push'
+"#)
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.workflows.len() == 3 && view.declarations.len() == 2
+    let frozen = ci.chain.obligations.freeze(view, [])?
+    assert ci.chain.obligations.required_of(frozen).len() == 2
+    assert ci.chain.obligations.needs_of(frozen) == ["unknown_condition:x", "unknown_condition:x"]
+}
+
+priv fn matrix_body(axes: str) -> str {
+    "on: push\njobs:\n  x:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n$axes    steps:\n      - run: make\n"
+}
+
+test "dynamic, irregular and over-limit products stay blocked while 64 typed cells are retained" {
+    let axes = ""
+    for n in 0u64..6 { axes.push("        a$n: [1, 2]\n") }
+    let view = strict_inspection_of(workflow_tree(matrix_body(axes)), "linux-x64")?
+    assert view.workflows.len() == max_matrix_cells
+    assert ci.chain.obligations.freeze(view, [])?.len() == max_matrix_cells
+    for body in [
+        "        include: [{os: mac}]\n", "        os: [linux]\n        exclude: [{os: linux}]\n",
+        "        os: []\n", "        os: [null]\n", "        os: [1, {name: x}]\n",
+        r#"        os: ${{ fromJSON(inputs.os) }}
+"#, r#"        os: ["${{ inputs.os }}"]
+"#, "${axes}        a6: [1, 2]\n",
+    ] {
+        let result = strict_inspection_of(workflow_tree(matrix_body(body)), "linux-x64")?
+        assert result.workflows.len() == 1 && result.workflows[0].blocker.value == .Some("matrix")
+        assert result.units.is_empty() && result.declarations.is_empty()
+    }
+}
+
+test "runner and job constraints remain ordered and deduplicated in the blocked inventory" {
+    let tree = workflow_tree(r#"on: push
+permissions:
+  contents: write
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    container: node:20
+    env:
+      TOKEN: ${{ secrets['A B'] }}
+    steps:
+      - run: ./deploy.sh
+        env:
+          OTHER: ${{ secrets['A B'] }}
+      - run: echo ${{ github.sha }}
+        shell: bash
+  local:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: make
+        shell: sh
+"#)
+    let checks = checks_of(tree)
+    assert checks.len() == 3
+    let shared = "deployment_environment,write_permissions,container,secret:A B"
+    assert checks[0].blocker == .Some("$shared,publish_step,shell:pwsh")
+    assert checks[1].blocker == .Some("$shared,expression")
+    assert checks[2].blocker.is_none()
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.declarations.len() == 1 && view.declarations[0].1 == "(cd '.' && make)"
+    for command in ["cargo publish", "docker push x", "terraform apply", "git push origin", "./deploy.sh"] {
+        assert publishes(command)
+    }
+    assert !publishes("echo undeployed && git status")
+    for machine in ["macos-latest", "windows-latest", "self-hosted", "ubuntu-latest,macos-latest", "unknown"] {
+        assert machine_blocker(machine, "linux-x64") == .Some("runs_on:$machine")
+    }
+    assert machine_blocker("self-hosted,linux", "linux-arm64").is_none()
+    assert machine_blocker("macos-14", "darwin-arm64").is_none()
+    assert machine_blocker("local", "anything").is_none()
+}
+
+test "commands retain transitive dependencies through roots which have no declaration" {
+    let tree = workflow_tree(r#"on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test
+        working-directory: app
+      - run: cargo test
+        working-directory: math
+"#)
+    tree.insert("app/Cargo.toml", "name=\"app\"")
+    tree.insert("app/build.rs", "println!(\"cargo:rustc-link-lib=dylib=native\");")
+    tree.insert("bridge/go.mod", "module x/native\n")
+    tree.insert("bridge/main.go", "package main\n//export Hi\n// #cgo LDFLAGS: -lmath\n")
+    tree.insert("math/Cargo.toml", "name=\"math\"\ncrate-type=[\"cdylib\"]")
+    tree.insert("idle/tsconfig.json", "{}")
+    let view = strict_inspection_of(tree, "linux-x64")?
+    assert view.units.len() == 2 && view.declarations.len() == 2
+    assert view.units[0].id == "rust-cargo_app" && view.units[0].deps == ["rust-cargo_math"]
+    for i in 0..view.units.len() { assert view.declarations[i].0 == view.units[i].id }
+    assert ci.chain.obligations.needs_of(ci.chain.obligations.freeze(view, [])?).is_empty()
+}
+
+test "Unicode case and numeric coercion cannot turn a required guard into a false exclusion" {
+    let cell = Cell { pairs: [] }
+    for guard in ["'É' == 'é'", "'ß' != 'SS'", "contains('café', 'É')",
+        "1 == '1'", "'0xf' == 15", "'0o7' == 7", "0xff == 255", "true\u{00a0}&&\u{00a0}true"] {
+        assert evaluate(guard, cell, "push") is .Bool(true)
+    }
+    assert publishes("npm\u{00a0}publish")
+    assert secret_in_text("secrets\u{00a0}.TOKEN") == .Some("secret:TOKEN")
+}

@@ -16,9 +16,13 @@ Run `blood test --guard --engine native --all-reaching packages/ci/adapters/src/
 
 Use [read_tree](src/observation.blood) with the tree ID returned by `commit_info`. It reads selected manifests and workflows up to 256 KiB. Other paths retain Git object identities, and symlinks and submodules are excluded. The [registry](src/languages_inventory.blood) and [planner](src/languages.blood) compute build units, inputs and outputs.
 
-Use [inspection_of](src/observation_inspection.blood) for a permissive reference preview. Use `strict_inspection_of` for a local decision. The latter refuses malformed jobs, duplicate labels, ambiguous origins and checkout escapes. GitHub's explicit `${{ runner.temp }}` is a known hosted location. Its obligation remains in the plan with a blocker, and the affected units lose their local command declarations.
+[checks_of](src/observation_checks.blood) inventories workflows and package test scripts in deterministic order. Each workflow check carries the trigger, job, step, runner and digest of the typed matrix cell. Literal matrices expand up to 64 cells per job. A dynamic, irregular or larger matrix produces one blocked job. Reusable workflows, unsupported actions and jobs with only setup steps stay visible.
 
-The [workflow tests](src/observation_tests.blood), [tree tests](src/observation_git_tests.blood) and [language tests](src/languages_tests.blood) cover those boundaries and stable digests. A check declaration is data. No repository script runs during inspection.
+A local run stands for branch pushes and pull requests. A workflow limited to other triggers gets an exclusion witness per job. A false guard gets a witness only if every applicable event agrees. Unknown conditions still require evidence. The [bounded expression reader](src/observation_expression.blood) handles literal values, matrix fields, event names, comparisons, boolean operators, status functions and string predicates. A guard that needs runner state or an unsupported expression stays unknown. An unresolved command, working directory or runner expression blocks that check. The reader never obtains secret values.
+
+Use [inspection_of](src/observation_inspection.blood) for a permissive reference preview and `strict_inspection_of` for a local decision. Both preserve malformed files as blockers. Strict inspection also records malformed steps and invalid package test fields alongside valid checks, and refuses checkout escapes, ambiguous origins and colliding build labels. A foreign runner can contribute to the observed plan, but its obligation has a runner blocker and no covering units. An emitted build unit always has a declaration. Dependencies through omitted roots are preserved.
+
+See [workflow applicability](src/observation_workflow_tests.blood), [inspection](src/observation_tests.blood), [tree](src/observation_git_tests.blood) and [language](src/languages_tests.blood) tests. A check declaration is data. No repository script runs during inspection.
 
 ## Convert authenticated measurement evidence
 

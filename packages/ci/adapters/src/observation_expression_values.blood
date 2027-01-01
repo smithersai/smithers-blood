@@ -1,0 +1,174 @@
+namespace ci.adapters.observation;
+
+priv fn unresolved(value: Atom) -> bool { value is .Unknown || value is .Secret(_) }
+
+priv fn truthy(value: Atom) -> bool {
+    match value { .Bool(b) => b, .Number(n) => n != 0.0, .Text(text) => !text.is_empty(), _ => false }
+}
+
+priv fn atom_text(value: Atom) -> str {
+    match value {
+        .Text(text) => text.clone(), .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => std.json.encode(n), _ => "",
+    }
+}
+
+priv fn radix_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return 10 + (c - 'a').to_u64() }
+    if c >= 'A' && c <= 'F' { return 10 + (c - 'A').to_u64() }
+    16
+}
+
+// A hex or octal string compares numerically with a value of a different
+// type. Convert once after collecting the leading 54 bits plus a sticky bit
+// so repeated floating-point rounding cannot change a guard.
+priv fn numeric_value(text: str) -> Option<f64> {
+    let base = if text.starts_with("0x") || text.starts_with("0X") { 16u64 }
+        else if text.starts_with("0o") || text.starts_with("0O") { 8u64 } else { 10u64 }
+    if base == 10 {
+        let parsed: Option<f64> = try std.num.parse_f64(text)
+        return parsed
+    }
+    if text.len() < 3 { return .None }
+    let mantissa = 0u64
+    let dropped = 0u64
+    let sticky = false
+    for i in 2u64..text.len() {
+        let digit = radix_digit(text.byte(i))
+        if digit >= base { return .None }
+        let mask = base / 2
+        while mask > 0 {
+            let bit = (digit & mask) != 0
+            if mantissa < (1u64 << 53) {
+                mantissa = 2 * mantissa + (if bit { 1u64 } else { 0u64 })
+            } else {
+                sticky = sticky || bit
+                dropped += 1
+            }
+            mask /= 2
+        }
+    }
+    if mantissa < (1u64 << 53) { return .Some(mantissa.to_f64()) }
+    let round_up = (mantissa & 1) != 0 && (sticky || (mantissa & 2) != 0)
+    let rounded = mantissa / 2 + (if round_up { 1u64 } else { 0u64 })
+    .Some(rounded.to_f64() * std.f64.pow(2.0, (dropped + 1).to_f64()))
+}
+
+priv fn number_of(value: Atom) -> Option<f64> {
+    match value {
+        .Null => .Some(0.0),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Number(n) => .Some(n),
+        .Text(s) => {
+            let text = smithers.errors.ecma_trim_view(s, true)
+            if text.is_empty() { return .Some(0.0) }
+            numeric_value(text)
+        },
+        _ => .None,
+    }
+}
+
+priv fn compare_values(op: str, left: Atom, right: Atom) -> bool {
+    let order = if left is .Text(a) && right is .Text(b) {
+        ci.chain.compare_text(std.text.upper(a), std.text.upper(b))
+    } else {
+        let .Some(a) = number_of(left) else { return op == "!=" }
+        let .Some(b) = number_of(right) else { return op == "!=" }
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) { return op == "!=" }
+        let numeric: Ordering = if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        numeric
+    }
+    match op {
+        "==" => order is .Equal, "!=" => !(order is .Equal),
+        "<=" => !(order is .Greater), ">=" => !(order is .Less),
+        "<" => order is .Less, ">" => order is .Greater, _ => false,
+    }
+}
+
+priv fn call_value(name: str, args: Vec<Atom>) -> Atom {
+    if args.is_empty() {
+        return match name {
+            "success" | "always" => .Bool(true), "cancelled" | "failure" => .Bool(false), _ => .Unknown,
+        }
+    }
+    for arg in args { if unresolved(arg) { return arg.clone() } }
+    if args.len() == 2 {
+        let text = std.text.upper(atom_text(args[0]))
+        let part = std.text.upper(atom_text(args[1]))
+        if name == "startswith" { return .Bool(text.starts_with(part)) }
+        if name == "endswith" { return .Bool(text.ends_with(part)) }
+        if name == "contains" { return .Bool(text.contains(part)) }
+    }
+    .Unknown
+}
+
+priv struct Filled { text: str, blocker: Option<str> }
+
+priv fn closing(source: str, start: u64) -> Option<u64> {
+    let quoted = false
+    let i = start
+    while i + 1 < source.len() {
+        if source.byte(i) == '\'' { quoted = !quoted }
+        if !quoted && source.byte(i) == '}' && source.byte(i+1) == '}' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn filled(source: str, cell: Cell, event: str) -> Filled {
+    let text = ""
+    let at = 0u64
+    while std.text.find_sub_in(source, at, source.len(), r#"${{"#) is .Some(open) {
+        let .Some(close) = closing(source, open + 3) else {
+            return Filled { text: source.clone(), blocker: .Some("expression") }
+        }
+        let value = evaluate(source[open+3..close], cell, event)
+        if value is .Secret(name) { return Filled { text: source.clone(), blocker: .Some("secret:$name") } }
+        if value is .Unknown { return Filled { text: source.clone(), blocker: .Some("expression") } }
+        text.push(source[at..open])
+        text.push(atom_text(value))
+        at = close + 2
+    }
+    text.push(source[at..])
+    Filled { text: move text, blocker: .None }
+}
+
+priv struct Verdict {
+    condition: ci.chain.graph.Condition, proof: Option<str> = .None, blocker: Option<str> = .None,
+}
+
+priv fn whole(written: str) -> Option<str> {
+    if !written.contains(r#"${{"#) { return .Some(written.clone()) }
+    if !written.starts_with(r#"${{"#) { return .None }
+    let .Some(close) = closing(written, 3) else { return .None }
+    if close + 2 != written.len() { return .None }
+    .Some(smithers.errors.ecma_trim_view(written[3..close], true).to_owned())
+}
+
+priv fn condition_of(doc: yaml.Doc, owner: yaml.NodeId, cell: Cell, events: Vec<str>) -> Verdict fails { Error } {
+    let .Some(node) = field(doc, owner, "if") else { return Verdict { condition: .Yes } }
+    if doc.is_null(node) { return Verdict { condition: .Yes } }
+    let raw = if doc.as_bool(node) is .Some(value) { std.json.encode(value) }
+        else { string_value(doc, node) ?? "" }
+    let .Some(expr) = whole(raw) else { return Verdict { condition: .Unknown } }
+    let yes = false
+    let no = false
+    let unknown = false
+    for event in events {
+        let result = evaluate(expr, cell, event)
+        if result is .Secret(name) { return Verdict { condition: .Unknown, blocker: .Some("secret:$name") } }
+        if result is .Unknown { unknown = true } else if truthy(result) { yes = true } else { no = true }
+    }
+    if unknown || yes == no { return Verdict { condition: .Unknown } }
+    if yes { return Verdict { condition: .Yes } }
+    let data = cell_value(cell)?
+    let proof = try { ci.chain.canonical_digest(("if", expr.clone(), events.clone(), move data))? }
+        catch { _ => fail invalid_workflow() }
+    Verdict { condition: .No, proof: .Some(move proof) }
+}
+
+priv fn both(job: Verdict, step: Verdict) -> Verdict {
+    if job.condition == .No || (job.condition == .Unknown && step.condition != .No) { job.clone() }
+    else { step.clone() }
+}

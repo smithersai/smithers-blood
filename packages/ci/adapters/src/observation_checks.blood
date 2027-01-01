@@ -4,24 +4,7 @@ priv fn invalid_workflow() -> Error {
     Error { message: "A workflow could not be represented as local checks." }
 }
 
-priv fn invalid_package() -> Error {
-    Error { message: "A package test declaration could not be read." }
-}
-
 priv fn nonblank(value: str) -> bool { !smithers.errors.ecma_trim_view(value, true).is_empty() }
-
-priv fn package_check(path: str, content: str, strict: bool) -> Option<Check> fails { Error } {
-    let body = try { std.json.Value.parse(content)? } catch { _ => fail invalid_package() }
-    if !(body is .Object { .. }) { fail invalid_package() }
-    let .Some(scripts) = body.get_view("scripts") else { return .None }
-    if !(scripts is .Object { .. }) { fail invalid_package() }
-    let .Some(script) = scripts.get_view("test") else { return .None }
-    let .Some(run) = script.as_str() else { fail invalid_package() }
-    if !nonblank(run) || run.contains("no test specified") { return .None }
-    if strict && run.contains("\0") { fail invalid_package() }
-    .Some(Check { id: "$path#test", cwd: ci.adapters.languages.dir_of(path), run: move run,
-        source: path.clone(), job: "test", step: "test", machine: "local" })
-}
 
 priv fn field(doc: yaml.Doc, node: yaml.NodeId, name: str) -> Option<yaml.NodeId> {
     if doc.kind(node) != .Map { return .None }
@@ -64,10 +47,6 @@ priv fn directory_of(path: str) -> str {
     if start >= end { "." } else { path[start..end].clone() }
 }
 
-// A hosted runner's temporary directory has no local checkout analogue.
-// Preserve the obligation but never turn it into a local invocation.
-priv fn runner_temp(path: str) -> bool { path == r#"${{ runner.temp }}"# }
-
 priv fn safe_directory(path: str) -> bool {
     if path.starts_with("/") || path.starts_with("-") || path.contains("\\") ||
         path.contains("\0") || path.contains("\n") || path.contains("\r") || path.contains("$") { return false }
@@ -75,96 +54,105 @@ priv fn safe_directory(path: str) -> bool {
     true
 }
 
-priv fn working_dir(doc: yaml.Doc, id: yaml.NodeId, strict: bool) -> Option<str> fails { Error } {
-    let .Some(node) = field(doc, id, "working-directory") else { return .None }
-    let .Some(value) = string_value(doc, node) else {
-        if strict { fail invalid_workflow() }
-        return .None
-    }
-    if !nonblank(value) { return .None }
-    if strict && !runner_temp(value) && (!safe_directory(value) || value.contains("//") || value.contains("/./") || value.ends_with("/.")) {
-        fail Error { message: "A workflow working directory is not checkout-relative." }
-    }
-    .Some(move value)
+priv struct StepKey { id: str, label: str }
+
+priv fn blocked(source: str, job: str, key: Option<StepKey>, blocker: str) -> Check {
+    let step = key ?? StepKey { id: "$source#$job", label: "job" }
+    Check { id: step.id.clone(), source: source.clone(), job: job.clone(), step: step.label.clone(), machine: "unknown",
+        cwd: ".", run: "", blocker: .Some(blocker.clone()) }
 }
 
-priv fn defaults_of(doc: yaml.Doc, job: yaml.NodeId, strict: bool) -> str fails { Error } {
-    let .Some(defaults) = field(doc, job, "defaults") else { return "." }
-    if strict && doc.kind(defaults) != .Map { fail invalid_workflow() }
-    let .Some(run) = field(doc, defaults, "run") else { return "." }
-    if strict && doc.kind(run) != .Map { fail invalid_workflow() }
-    working_dir(doc, run, strict)? ?? "."
+priv fn package_check(path: str, content: str, strict: bool) -> Option<Check> {
+    let check = Check { id: "$path#test", cwd: ci.adapters.languages.dir_of(path), run: "",
+        source: path.clone(), job: "test", step: "test", machine: "local", blocker: .Some("malformed_manifest") }
+    let .Ok(body) = try ci.chain.decode_wire<std.json.Value>(content) else { return .Some(move check) }
+    if !(body is .Object { .. }) { return if strict { .Some(move check) } else { .None } }
+    let .Some(scripts) = body.get_view("scripts") else { return .None }
+    if !(scripts is .Object { .. }) { return if strict { .Some(move check) } else { .None } }
+    let .Some(script) = scripts.get_view("test") else { return .None }
+    let .Some(run) = script.as_str() else { return if strict { .Some(move check) } else { .None } }
+    if !nonblank(run) || run.contains("no test specified") { return .None }
+    if strict && run.contains("\0") { return .Some(move check) }
+    check.run = move run
+    check.blocker = .None
+    .Some(move check)
 }
 
-priv struct Job { path: str, name: str, machine: str, cwd: str }
+priv struct Triggers { named: Vec<str>, applicable: Vec<str> }
 
-priv fn step_check(doc: yaml.Doc, node: yaml.NodeId, job: Job, index: u64, strict: bool)
-    -> Option<Check> fails { Error } {
-    if strict && doc.kind(node) != .Map { fail invalid_workflow() }
-    let .Some(run_node) = field(doc, node, "run") else {
-        if strict && text_field(doc, node, "uses").is_none() { fail invalid_workflow() }
-        return .None
+priv fn triggers_of(doc: yaml.Doc, root: yaml.NodeId) -> Triggers fails { Error } {
+    let .Some(on) = field(doc, root, "on") else { fail invalid_workflow() }
+    let named: Vec<str> = []
+    if string_value(doc, on) is .Some(event) { named.push(event.clone()) }
+    else if doc.kind(on) == .Map || doc.kind(on) == .Seq {
+        let next = doc.first_child(on)
+        while next is .Some(key) {
+            if doc.kind(on) == .Map {
+                let .Some(name) = doc.as_str(key) else { fail invalid_workflow() }
+                named.push(move name)
+                let .Some(value) = doc.next_child(on, key) else { fail invalid_workflow() }
+                next = doc.next_child(on, value)
+            } else {
+                if doc.resolve(key) is .Some(id) && string_value(doc, id) is .Some(name) { named.push(name.clone()) }
+                next = doc.next_child(on, key)
+            }
+        }
     }
-    let .Some(run) = string_value(doc, run_node) else {
-        if strict { fail invalid_workflow() }
-        return .None
+    if named.is_empty() || named.contains("") { fail invalid_workflow() }
+    named.sort_by { a, b => ci.chain.compare_text(a, b) }
+    let applicable: Vec<str> = []
+    for event in ["push", "pull_request"] {
+        if !named.contains(event) { continue }
+        if field(doc, on, event) is .Some(filter) {
+            let tags = field(doc, filter, "tags").is_some() || field(doc, filter, "tags-ignore").is_some()
+            let branches = field(doc, filter, "branches").is_some() || field(doc, filter, "branches-ignore").is_some()
+            if tags && !branches { continue }
+        }
+        applicable.push(event.clone())
     }
-    if strict && (!nonblank(run) || run.contains("\0") || field(doc, node, "uses").is_some()) { fail invalid_workflow() }
-    if !nonblank(run) { return .None }
-    let cwd = working_dir(doc, node, strict)? ?? job.cwd.clone()
-    .Some(Check { id: "${job.path}#${job.name}#$index", cwd: directory_of(cwd), run: move run,
-        source: job.path.clone(), job: job.name.clone(), step: text_field(doc, node, "name") ?? "step ${index + 1}",
-        machine: job.machine.clone() })
+    Triggers { named: move named, applicable: move applicable }
 }
 
-priv fn job_checks(doc: yaml.Doc, body: yaml.NodeId, path: str, name: str, strict: bool, mut checks: Vec<Check>)
-    fails { Error } {
-    if strict && (doc.kind(body) != .Map || !nonblank(name)) { fail invalid_workflow() }
-    let .Some(steps) = field(doc, body, "steps") else {
-        if strict && text_field(doc, body, "uses").is_none() { fail invalid_workflow() }
-        return
-    }
-    if strict && (field(doc, body, "uses").is_some() || doc.first_child(steps).is_none()) { fail invalid_workflow() }
-    if doc.kind(steps) != .Seq {
-        if strict { fail invalid_workflow() }
-        return
-    }
-    let job = Job { path: path.clone(), name: name.clone(), machine: machine_of(doc, body),
-        cwd: defaults_of(doc, body, strict)? }
-    let index = 0u64
-    let next = doc.first_child(steps)
-    while next is .Some(raw) {
-        let .Some(step) = doc.resolve(raw) else { fail invalid_workflow() }
-        if step_check(doc, step, job, index, strict)? is .Some(check) { checks.push(check.clone()) }
-        index += 1
-        next = doc.next_child(steps, raw)
-    }
-}
-
-priv fn workflow_checks(path: str, content: str, strict: bool) -> Vec<Check> fails { Error } {
+priv fn workflow_checks(path: str, content: str, strict: bool) -> Vec<Check> fails { Error, DirectoryError } {
+    if content.len() > max_read_bytes { fail invalid_workflow() }
+    // Git trims the blob. The reference YAML reader still clips a final
+    // literal or folded scalar to one newline, unless its indicator strips it.
+    let source = if content.ends_with("\n") { content.clone() } else { "$content\n" }
     let options = yaml.Options {
-        max_depth: 64, max_nodes: 65536, max_alias_expansions: 100, max_input_bytes: max_read_bytes,
+        max_depth: 64, max_nodes: 65536, max_alias_expansions: 100, max_input_bytes: max_read_bytes + 1,
         max_decoded_bytes: 1048576, allow_duplicate_keys: false, validate_aliases: true,
     }
-    let doc = try { yaml.Doc.parse(content, options)? } catch { _ => fail invalid_workflow() }
+    let doc = try { yaml.Doc.parse(source, options)? } catch { _ => fail invalid_workflow() }
     let .Some(root) = doc.root_id() else { fail invalid_workflow() }
     if doc.doc_count() != 1 || doc.kind(root) != .Map { fail invalid_workflow() }
     let .Some(jobs) = field(doc, root, "jobs") else { fail invalid_workflow() }
     if doc.kind(jobs) != .Map { fail invalid_workflow() }
+    let triggers = triggers_of(doc, root)?
     let entries: Vec<(str, yaml.NodeId)> = []
     let child = doc.first_child(jobs)
     while child is .Some(key) {
         let .Some(name) = doc.as_str(key) else { fail invalid_workflow() }
+        if !nonblank(name) { fail invalid_workflow() }
         let .Some(value) = doc.next_child(jobs, key) else { fail invalid_workflow() }
         let .Some(body) = doc.resolve(value) else { fail invalid_workflow() }
         entries.push((move name, body))
         child = doc.next_child(jobs, value)
     }
-    if strict && entries.is_empty() { fail invalid_workflow() }
+    if entries.is_empty() { fail invalid_workflow() }
     entries.sort_by { a, b => ci.chain.compare_text(a.0, b.0) }
     let checks: Vec<Check> = []
-    for entry in entries {
-        job_checks(doc, entry.1, path, entry.0, strict, mut checks)?
+    if triggers.applicable.is_empty() {
+        let proof = try { ci.chain.canonical_digest(("trigger", path.clone(), triggers.named.clone()))? }
+            catch { _ => fail invalid_workflow() }
+        for (name, _) in entries {
+            checks.push(Check { id: "$path#$name#trigger", source: path.clone(), job: name.clone(), step: "trigger",
+                machine: "unknown", run: "", cwd: ".", event: triggers.named[0].clone(),
+                condition: .No, condition_proof: .Some(proof.clone()) })
+        }
+    } else {
+        for (name, body) in entries {
+            job_checks(doc, root, body, path, name, triggers.applicable, strict, mut checks)?
+        }
     }
     move checks
 }
@@ -173,29 +161,32 @@ priv fn checks_in(tree: Map<str, str>, strict: bool) -> Vec<Check> fails { Error
     let checks: Vec<Check> = []
     for path in ci.adapters.languages.sorted_files(tree) {
         if ci.adapters.languages.base_of(path) == "package.json" {
-            let check = try { package_check(path, tree.get_cloned_str(path) ?? "", strict)? }
-                catch { err => { if strict { fail err }; continue } }
-            if check is .Some(value) { checks.push(value.clone()) }
+            if package_check(path, tree.get_cloned_str(path) ?? "", strict) is .Some(check) { checks.push(check.clone()) }
         } else if is_workflow(path) {
             let steps = try { workflow_checks(path, tree.get_cloned_str(path) ?? "", strict)? }
-                catch { err => { if strict { fail err }; continue } }
+                catch {
+                    DirectoryError.OutsideCheckout => fail Error { message: "A workflow working directory is not checkout-relative." },
+                    Error { .. } => {
+                        let key = StepKey { id: "$path#parse", label: "parse" }
+                        checks.push(blocked(path, "workflow", .Some(move key), "malformed_workflow"))
+                        continue
+                    },
+                }
             for step in steps { checks.push(step.clone()) }
         }
     }
     move checks
 }
 
-/// Inventory discovery skips malformed files as the upstream preview does.
-/// Hosts use strict_inspection_of to turn an unreadable job into a blocker.
+/// Blocked and witnessed checks are inventory records, even without a local command.
 pub fn checks_of(tree: Map<str, str>) -> Vec<Check> {
     try { checks_in(tree, false)? } catch { Error { .. } => [] }
 }
 
+pub fn is_runnable(check: Check) -> bool { check.condition != .No && check.blocker.is_none() }
+
 priv fn inventory_with(tree: Map<str, str>, checks: Vec<Check>) -> ci.adapters.languages.Inventory {
-    let commands: Vec<ci.adapters.languages.Command> = []
-    for check in checks {
-        commands.push(ci.adapters.languages.Command { id: check.id.clone(), cwd: check.cwd.clone(), run: check.run.clone() })
-    }
+    let commands = ci.adapters.languages.commands_of(checks)
     ci.adapters.languages.Inventory { files: ci.adapters.languages.sorted_files(tree), commands, notes: [] }
 }
 

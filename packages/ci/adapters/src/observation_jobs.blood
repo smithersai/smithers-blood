@@ -1,0 +1,162 @@
+namespace ci.adapters.observation;
+
+@derive(Copy, Eq)
+priv enum DirectoryError { OutsideCheckout }
+
+priv struct Job {
+    prefix: str, source: str, name: str, machine: Filled, condition: Verdict,
+    shell: Option<str>, cwd: str, shared: Vec<str>, suffix: str, matrix: str,
+}
+
+priv fn unique_reason(mut reasons: Vec<str>, reason: Option<str>) {
+    if reason is .Some(value) && !reasons.contains(value) { reasons.push(value.clone()) }
+}
+
+priv fn default_run(doc: yaml.Doc, owner: yaml.NodeId) -> Option<yaml.NodeId> {
+    let .Some(defaults) = field(doc, owner, "defaults") else { return .None }
+    field(doc, defaults, "run")
+}
+
+priv fn setting(doc: yaml.Doc, root: yaml.NodeId, body: yaml.NodeId, name: str) -> Option<str> {
+    for owner in [body, root] {
+        if default_run(doc, owner) is .Some(run) && text_field(doc, run, name) is .Some(value) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn bad_defaults(doc: yaml.Doc, owner: yaml.NodeId) -> bool {
+    if field(doc, owner, "defaults") is .Some(defaults) && doc.kind(defaults) != .Map { return true }
+    let .Some(run) = default_run(doc, owner) else { return false }
+    if doc.kind(run) != .Map { return true }
+    for name in ["shell", "working-directory"] {
+        if field(doc, run, name).is_some() && text_field(doc, run, name).is_none() { return true }
+    }
+    false
+}
+
+priv fn step_check(doc: yaml.Doc, node: yaml.NodeId, index: u64, label: str,
+    job: Job, cell: Cell, events: Vec<str>, strict: bool) -> Option<Check> fails { Error, DirectoryError } {
+    let uses = text_field(doc, node, "uses")
+    let run = text_field(doc, node, "run")
+    let malformed = doc.kind(node) != .Map || (run.is_none() && uses.is_none()) ||
+        (field(doc, node, "run").is_some() && field(doc, node, "uses").is_some()) ||
+        (field(doc, node, "working-directory").is_some() && text_field(doc, node, "working-directory").is_none()) ||
+        (field(doc, node, "shell").is_some() && text_field(doc, node, "shell").is_none())
+    let id = "${job.prefix}#$index${job.suffix}"
+    if malformed && strict {
+        let key = StepKey { id: move id, label: label.clone() }
+        let check = blocked(job.source, job.name, .Some(move key), "malformed_step")
+        check.matrix = job.matrix.clone()
+        check.event = events[0].clone()
+        check.machine = job.machine.text.clone()
+        return .Some(move check)
+    }
+    if uses.is_none() && run.is_none() { return .None }
+    let reasons = job.shared.clone()
+    if uses is .Some(action) {
+        let name = action[..std.text.find_byte_in(action, 0, action.len(), '@')]
+        if setup_action(name) { return .None }
+        unique_reason(mut reasons, .Some("unsupported_action:$name"))
+    }
+    let step = condition_of(doc, node, cell, events)?
+    let condition = both(job.condition, step)
+    let command = filled(run ?? "", cell, events[0])
+    let written = text_field(doc, node, "working-directory") ?? job.cwd.clone()
+    let directory = filled(written, cell, events[0])
+    let cwd = if directory.blocker.is_some() { "." } else { directory_of(directory.text) }
+    if strict && directory.blocker.is_none() && (!safe_directory(directory.text) || directory.text.contains("//") ||
+        directory.text.contains("/./") || directory.text.ends_with("/.") || !safe_directory(cwd)) {
+        fail DirectoryError.OutsideCheckout
+    }
+    if strict && command.text.contains("\0") { fail invalid_workflow() }
+    unique_reason(mut reasons, job.machine.blocker)
+    unique_reason(mut reasons, job.condition.blocker)
+    unique_reason(mut reasons, step.blocker)
+    let env = secret_in(doc, field(doc, node, "env"))
+    if env.is_some() { unique_reason(mut reasons, env) }
+    else { unique_reason(mut reasons, secret_in(doc, field(doc, node, "with"))) }
+    unique_reason(mut reasons, command.blocker)
+    unique_reason(mut reasons, directory.blocker)
+    if command.blocker.is_none() && publishes(command.text) { unique_reason(mut reasons, .Some("publish_step")) }
+    let shell = text_field(doc, node, "shell")
+    let chosen = if shell.is_some() { move shell } else { job.shell.clone() }
+    if chosen is .Some(name) && name != "sh" && name != "bash" { unique_reason(mut reasons, .Some("shell:$name")) }
+    .Some(Check {
+        id: move id, cwd: move cwd, run: command.text.clone(), source: job.source.clone(), job: job.name.clone(),
+        step: label.clone(), machine: job.machine.text.clone(), event: events[0].clone(), matrix: job.matrix.clone(),
+        condition: condition.condition, condition_proof: condition.proof.clone(),
+        blocker: if reasons.is_empty() { .None } else { .Some(std.text.join(reasons, ",")) },
+    })
+}
+
+priv struct Steps { nodes: Vec<yaml.NodeId>, labels: Vec<str> }
+
+// Duplicate display names still identify different steps. Count before
+// dropping setup actions so numbering follows the original workflow.
+priv fn steps_of(doc: yaml.Doc, body: yaml.NodeId) -> Steps fails { Error } {
+    let steps = Steps { nodes: [], labels: [] }
+    let .Some(list) = field(doc, body, "steps") else { return move steps }
+    if doc.kind(list) != .Seq { return move steps }
+    let counts = Map.new<str, u64>()
+    let item = doc.first_child(list)
+    while item is .Some(raw) {
+        let .Some(node) = doc.resolve(raw) else { fail invalid_workflow() }
+        let ordinal = steps.nodes.len() + 1
+        let label = text_field(doc, node, "name") ?? "step $ordinal"
+        let times = counts.get_cloned_str(label) ?? 0
+        counts.insert(label.clone(), times+1)
+        steps.nodes.push(node)
+        steps.labels.push(move label)
+        item = doc.next_child(list, raw)
+    }
+    for i in 0..steps.labels.len() {
+        let label = steps.labels[i].clone()
+        if (counts.get_cloned_str(label) ?? 0) > 1 { steps.labels[i] = "$label (${i+1})" }
+    }
+    move steps
+}
+
+priv fn job_checks(doc: yaml.Doc, root: yaml.NodeId, body: yaml.NodeId, path: str, name: str, events: Vec<str>,
+    strict: bool, mut checks: Vec<Check>) fails { Error, DirectoryError } {
+    let prefix = "$path#$name"
+    if doc.kind(body) != .Map || !nonblank(name) || (strict && (bad_defaults(doc, root) || bad_defaults(doc, body))) {
+        checks.push(blocked(path, name, .None, "malformed_job"))
+        return
+    }
+    if text_field(doc, body, "uses") is .Some(workflow) {
+        checks.push(blocked(path, name, .None, "reusable_workflow:$workflow"))
+        return
+    }
+    let shared = job_blockers(doc, root, body)
+    let .Some(cells) = cells_of(doc, body) else {
+        shared.push("matrix")
+        checks.push(blocked(path, name, .None, std.text.join(shared, ",")))
+        return
+    }
+    let steps = steps_of(doc, body)?
+    let template = machine_of(doc, body)
+    let shell = setting(doc, root, body, "shell")
+    let cwd = setting(doc, root, body, "working-directory") ?? "."
+    for n in 0..cells.len() {
+        let cell = cells[n]
+        let machine = filled(template, cell, events[0])
+        if machine.blocker.is_some() || machine.text.is_empty() { machine.text = "unknown" }
+        let job = Job { prefix: prefix.clone(), source: path.clone(), name: name.clone(), machine: move machine,
+            condition: condition_of(doc, body, cell, events)?, shell: shell.clone(), cwd: cwd.clone(),
+            shared: shared.clone(), suffix: if cells.len() == 1 { "" } else { "#$n" }, matrix: cell_digest(cell)? }
+        let before = checks.len()
+        for i in 0..steps.nodes.len() {
+            let check = step_check(doc, steps.nodes[i], i, steps.labels[i], job, cell, events, strict)?
+            if move check is .Some(found) { checks.push(move found) }
+        }
+        if checks.len() == before {
+            let key = StepKey { id: "$prefix${job.suffix}", label: "job" }
+            let check = blocked(path, name, .Some(move key), "no_runnable_steps")
+            check.machine = job.machine.text.clone()
+            check.matrix = job.matrix.clone()
+            checks.push(move check)
+        }
+    }
+}
