@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as home:
 
     public = set("""
         agent-session artifacts attempts catalog code-mode codemode control database deferred harness human-task
-        integration jj journal keys ls model permission plan retry rounds runs step-cache time-travel
+        integration jj journal keys ls migrate model permission plan retry rounds runs step-cache time-travel
         workflow-child-submit workflow-drain workflow-example workflow-next-wake workflow-ready
         workflow-submit workflow-watch
     """.split())
@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory() as home:
 
     for command, verbs in {
         "plan": "admit append compile diff elaborate get record rehearse verify workflow",
+        "migrate": "--plan --notice",
         "model": "frames transcript anthropic anthropic-request anthropic-send anthropic-complete cell",
         "harness": "detect models model-spec",
         "control": "health incarnation run-status summary cancel",

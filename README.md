@@ -190,6 +190,10 @@ These commands normalize workspace paths, layer names, and capability names with
 
 An imported action must declare a sealed, versioned contract. The projected step pins the declaration digest and version. Before creating a run, Blood checks that the injected action catalog attests to both and provides a replayable handler without external effects. The example catalog includes `portable-count-lines` with a schema for `{"text":"..."}`. Imported actions use the native attempt and replay path. Sharing the upstream action cache remains open.
 
+## Inspect a 0.x project
+
+Run `smithers-blood migrate --plan < snapshot.json` for a JSON report or add `--markdown` for the review copy. The [snapshot example](packages/smthrs/README.md) illustrates a blocked workflow. Exit zero means the plan was generated. Review its findings before an upgrade. This command never opens the source tree or applies changes.
+
 ## Initialize or upgrade an engine database
 
 ```sh

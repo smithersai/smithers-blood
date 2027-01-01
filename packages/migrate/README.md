@@ -2,6 +2,10 @@
 
 Depend on `migrate` and call `smithers.migrate` with an immutable snapshot. The library inventories Smithers 0.x usage, orders migration units, identifies decisions that need an operator and renders the 1.0 migration report. It has no capabilities. The caller supplies paths, source text, optional historical database evidence and time.
 
+## Use the CLI
+
+The [native command and snapshot format](../smthrs/README.md) expose `smithers.migrate.render_plan(input, markdown)`. The same bounded JSON input yields a validated 1.0 report or its Markdown rendering. This interface takes explicit project files. Use the typed snapshot API below when a host also has database evidence.
+
 ## Inspect a small project
 
 The example includes a legacy task that permits an operator to take over a running step. Smithers 1.0 has no equivalent. A plan reports the blocked unit even though its process exit code is zero.
