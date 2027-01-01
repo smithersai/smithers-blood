@@ -10,7 +10,7 @@ for (const [name, expected] of [
 const { CodeMode, Tool } = await import("@opencode/codemode")
 const { Effect, Schema } = await import("effect")
 const request = JSON.parse(await Bun.stdin.text())
-const { commit, base, total, selected, excluded } = request.report
+const { commit, base, total, selected, excluded, suite } = request.report
 const fields = {
   file: Schema.String,
   project: Schema.String,
@@ -25,13 +25,13 @@ const summary = Tool.make({
   output: Schema.Struct({ commit: Schema.String, base: Schema.String, total: Schema.Int, selected: Schema.Int }),
   execute: () => Effect.succeed({ commit, base, total, selected: selected.length }),
 })
-const page = (rows, label) => Tool.make({
+const page = (rows, label, item = row) => Tool.make({
   description: "Return " + label + " tests in report order. Offset starts at zero. Limit defaults to 50 and cannot exceed 100.",
   input: Schema.Struct({
     offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
     limit: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100))),
   }),
-  output: Schema.Array(row),
+  output: Schema.Array(item),
   execute: ({ offset = 0, limit = 50 }) => Effect.succeed(rows.slice(offset, offset + limit)),
 })
 const explain = Tool.make({
@@ -46,8 +46,47 @@ const explain = Tool.make({
   },
 })
 // The host omits excluded rows before dispatch unless explicitly requested.
-const ci = { summary, selected: page(selected, "selected"), explain }
-if (excluded !== undefined) ci.excluded = page(excluded, "excluded")
+function fileTools() {
+  const ci = { summary, selected: page(selected, "selected"), explain }
+  if (excluded !== undefined) ci.excluded = page(excluded, "excluded")
+  return ci
+}
+
+function suiteTools({ packageRoot, sourceFiles, base, tests, executed, passed, failed }) {
+  const item = Schema.Struct({
+    target: Schema.String,
+    distance: Schema.Int,
+    score: Schema.Number,
+    mandatory: Schema.Boolean,
+    reason: Schema.String,
+    status: Schema.String,
+  })
+  const count = Schema.NullOr(Schema.Int)
+  const summary = Tool.make({
+    description: "OpenCode Blood package and native test counts. Null counts mean preview only.",
+    input: Schema.Struct({}),
+    output: Schema.Struct({
+      commit: Schema.String,
+      base: Schema.NullOr(Schema.String),
+      packageRoot: Schema.String,
+      sourceFiles: Schema.Int,
+      total: Schema.Int,
+      executed: count,
+      passed: count,
+      failed: count,
+    }),
+    execute: () => Effect.succeed({ commit, base, packageRoot, sourceFiles, total, executed, passed, failed }),
+  })
+  const test = Tool.make({
+    description: "Look up a Blood test by its exact path#qualified-name target. Return null if absent.",
+    input: Schema.Struct({ target: Schema.String }),
+    output: Schema.NullOr(item),
+    execute: ({ target }) => Effect.succeed(tests.find(t => t.target === target) ?? null),
+  })
+  return { summary, tests: page(tests, "ranked Blood", item), test }
+}
+
+const ci = suite === undefined ? fileTools() : suiteTools(suite)
 const runtime = CodeMode.make({
   tools: { ci },
   limits: { timeoutMs: 2000, maxToolCalls: 32, maxOutputBytes: 65536 },

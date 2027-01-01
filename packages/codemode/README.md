@@ -12,6 +12,7 @@ cp packages/codemode/provider/{provider.mjs,package.json,bun.lock} "$runtime/"
 (cd "$runtime" && bun install --frozen-lockfile --ignore-scripts)
 python3 packages/codemode/check-provider.py /absolute/path/to/smithers-ci "$runtime"
 python3 packages/codemode/check-boundary.py /absolute/path/to/smithers-ci
+python3 packages/codemode/check-suite.py /absolute/path/to/smithers-ci "$runtime"
 ```
 
 The boundary test uses a temporary transport that treats the program as data. It checks exact byte limits, invalid Unicode, projection and error exits. The provider smoke test runs the installed interpreter on temporary plans and checks the missing-provider failure. To compare every page and a lookup per page against a real OpenCode report, pass its path as a third argument to `check-provider.py`. No dependencies are installed by the CLI. Run the same test with the combined Smithers Blood binary if using that entry point.
@@ -61,6 +62,34 @@ The report must be a regular UTF-8 file up to 16 MiB, with unique test file name
 The program limit is 64 KiB. The default runtime allows two seconds of guest execution, 32 tool calls and 64 KiB of retained output. The host sets a ten-second process deadline and rejects result documents larger than 256 KiB. These limits do not impose an OS memory quota.
 
 Success writes the Code Mode JSON result and exits 0. Guest failures write the diagnostic JSON and exit 1. Bad input, a missing dependency, failed transport or invalid response exits 2. Check the installed versions and repeat the locked install in a fresh directory if the provider cannot start. For upgrades, switch the trusted directory only after the smoke test passes. Remove the temporary provider directory when finished. No database migration is involved.
+
+## Inspect an OpenCode Blood run
+
+Use a saved [OpenCode ai report](../../docs/opencode.md#check-the-pure-ai-package). The tools for Blood operate on individual test names. The Bun tools above operate on files. The host selects the tools from the validated report.
+
+```sh
+smithers-ci opencode blood --base HEAD^1 > ai.json
+smithers-ci codemode --runtime "$runtime" --report ai.json \
+  --code 'return await tools.ci.summary({})'
+
+smithers-ci codemode --runtime "$runtime" --report ai.json --code '
+  const page = await tools.ci.tests({limit: 10})
+  const first = await tools.ci.test({target: page[0].target})
+  return [first.status, first.reason, first.distance]
+'
+```
+
+| Tool | What it returns |
+| --- | --- |
+| `ci.summary({})` | Commit, optional base, package root, source-file count, test count and native totals. A preview has null execution counts. |
+| `ci.tests({offset, limit})` | A ranked page of tests. Offset starts at zero. The default limit is 50, with a maximum of 100. |
+| `ci.test({target})` | One exact `path#qualified-name` match or null. Slashes inside the test name are significant. |
+
+A test status is `unrun`, `passed` or `failed`. The reason is `full-package` when the command had no base. For a comparison, `edited` marks a direct input, `reachable` marks a compiler dependency, `conservative` marks an unresolved change and `retained` marks other tests kept in scope. All tests stay scheduled. The host rejects `--include-excluded` on Blood results.
+
+The host matches candidates to decisions, checks their order, checks failure identities against the same list and verifies the counts. It exposes no compiler outline, trace history or test output to the guest. Consistency checks cannot authenticate an external report. Treat scores as rankings and keep the original run evidence.
+
+For an alternate provider, check `request.report.suite` first. Use its optional `base` and native counts, `codemode.tests(report, offset, limit)` and `codemode.test_for(report, target)`. The file-only `selected` helper returns `WrongReport` for these inputs.
 
 ## Supply another provider
 

@@ -33,7 +33,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 | [secrets](packages/secrets), [observability](packages/observability) | Scoped bindings, policy validation, arbitrary byte-stream redaction and local telemetry | HTTP forwarding, key rotation, audit persistence and external telemetry |
 | [smithers-ci](packages/ci), [targets](packages/targets) | [OpenCode selector](docs/opencode.md), cache triage and deterministic proof validation | End-to-end authenticated evidence, training, hosted execution and settlement |
 | [build](packages/build), [build-cli](packages/build-cli) | Explicit Bun targets, isolated inputs, content-addressed local cache, regression replay | General rule graph, remote workers and remote cache |
-| [codemode](packages/codemode) | Read-only plan queries through the Anomaly runtime or an injected Blood provider | No guest access to mutation tools |
+| [codemode](packages/codemode) | Read-only Bun file explanations and ranked Blood test outcomes through the Anomaly runtime or an injected Blood provider | No guest access to mutation tools |
 
 ## Prior inventory
 
