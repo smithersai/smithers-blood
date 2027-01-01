@@ -39,9 +39,33 @@ The three-argument `observe_checkout` is for plans explicitly inspected as `loca
 
 [The optional checkout runner](../execution/runner/README.md) connects these helpers to the durable verifier. Pass the observed generation to `measure_checkout` when present. Use `pending_records` only after joining the request to the current verifier and checking its outbox entry.
 
+### Execution attempts
+
+Use [the execution tap](src/build_tap.blood) inside a trusted engine. Keep one tap per run. Record lookups and publications under their actual resolved keys. Record a discarded failed or cancelled attempt before retrying, and report concrete failure exits with `exited`. Calling `of` snapshots that label's history, including the terminal attempt. The final duration is the report total less the earlier durations, floored at zero.
+
+```blood
+let tap = ci.adapters.build.execution_tap()
+tap.looked_up(row.label, .Miss, resolved_key)
+tap.discarded(row.label, .Failed, .Some(17), 2.0)
+tap.stored(row.label, resolved_key, ci.adapters.build.tap_output(output)?)
+row.evidence = .Some(tap.of(row))
+let summary = ci.adapters.build.ExecutionSummary {
+    verb: "test", ok: true, results: [move row], cache_reads: .Some(1),
+}
+let run = ci.adapters.build.attest(session, request, false, summary, patterns, receipt)?
+```
+
+Here `row` is a settled `TargetReport`, and `request`, `output` and `receipt` are the original JSON values. [The ledger](src/build_ledger.blood) resolves dependency keys across the whole summary, preserves missing dependencies as null in the input digest and emits ordered lookup records. It rejects contradictory evidence before returning. In this example the proof still carries `[Fail, Pass]`, so the independent checker refuses a clean result.
+
+The host supplies any authenticated cache witness digest to `tap_output`. This library does not decode sealed store wrappers, run package scripts, decide retries or establish trust. [Engine payload hashing](src/build_digest.blood) follows JavaScript integer-key enumeration and refuses ambiguous `__proto__` members. Proof hashing retains the chain serializer.
+
+An omitted target `attempts` list preserves legacy status-only projection. A present list must be nonempty, numbered from one, and agree with the settled status. The `exitCode` member is required and can be null when no exit was observed. A fresh pass requires zero. A failure requires a nonzero or unknown exit. Cancellations become infrastructure tries and skips contribute no try. The last exit reaches the proof, with one for an unknown failure and zero otherwise.
+
+[The offline oracle](test/stage7_reference.py) verifies the pinned Stage 7 draft checksums before extracting pure TypeScript functions. Run the two commands in its header with a local copy of the listed sources. [Synthetic vectors](test/stage7_vectors.ts) cover [225 retry histories](src/build_attempt_tests.blood), warm and cold proof IDs, the seven cache paths and a [six-target ledger](src/build_ledger_tests.blood). They use plain JSON outputs and exercise no repository execution, external authority or signing.
+
 ### Cache evidence
 
-`decode_evidence` accepts the engine's optional integer `cacheReads`. A cold run must have zero reads when counted. A warm run cannot claim a cold bypass. A stored publication requires an actual output. Both a fenced publication and a refusal to store require a reason and its fingerprint. The lookup outcome describes the read, independently of whether publication was fenced.
+`decode_evidence` accepts the engine's optional integer `cacheReads`. Historical evidence without a count can be decoded. A fresh request or a cold probe requires affirmative `cold: true`, `cacheReads: 0`, no reuse and no hit or miss. The direct proof projection sets `fresh` only when the request and the evidence both qualify. The measurement APIs refuse an unmeasured fresh request before issuing an answer. A warm run cannot claim a cold bypass. A stored publication requires an actual output. Both a fenced publication and a refusal to store require a reason and its fingerprint. The lookup outcome describes the read, independently of whether publication was fenced.
 
 Use `lookup_records(evidence, context, obligation_of)?` with the generation observed when the host started the run. The call is fallible and requires internally consistent evidence. Bind each output by the exact target label. An expected reuse with cause `not_reused` supplies a non-catastrophic unexpected-miss signal. A deliberate bypass, a first run or changed inputs supply none. The [reference vectors](src/build_tests.blood) exercise 32 combinations from [Build.ts at ab9230be](https://github.com/smithersai/smithers/blob/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/ci/src/adapters/Build.ts).
 
@@ -57,7 +81,7 @@ Provide a trusted [ProbeEngine](src/build_probe.blood) layer. Call `run_probe_on
 
 A normal probe rebuilds the historically frozen graph from a clean detached checkout. A [counterfactual](src/git_probe.blood) starts at the named base, applies each requested change, then reverts each requested change. A merge uses its first parent as the mainline. The adapter replans from the resulting staged tree under the line’s obligations. The engine receives the tree ID, directory, platform, graph and every target. It must use the trusted synthesized workspace, run cold, authenticate the response and return `.None` if any of these guarantees is unavailable.
 
-An unplannable or blocked graph, conflicting tree, missing engine result, warm hit, skipped or missing target, or contradictory verdict yields `infra`. It assigns no blame. Dispose of the private directory after each call, including failures. These adapters never edit the original checkout or publish refs.
+An unplannable or blocked graph, conflicting tree, missing engine result, missing read count, warm hit, mixed retry history, skipped or missing target, or contradictory verdict yields `infra`. It assigns no blame. Dispose of the private directory after each call, including failures. These adapters never edit the original checkout or publish refs.
 
 [Git regressions](src/git_probe_tests.blood) compare resulting trees to real commit trees. [Probe regressions](src/build_probe_tests.blood) exercise the entire request, private checkout, test interpreter and incident reducer. The interpreter inspects fixture files and never evaluates repository code.
 

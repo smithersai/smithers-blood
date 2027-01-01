@@ -1,0 +1,137 @@
+namespace ci.adapters.build;
+
+priv fn report(label: str, status: RunStatus, digit: str) -> TargetReport {
+    TargetReport { label: label.clone(), status, key: hex_id(digit), target: "shell", duration_ms: 5.0 }
+}
+
+priv fn evidence_summary() -> ExecutionSummary fails { ci.chain.EncodingError } {
+    let tap = execution_tap()
+    let a = report("a", .Ran, "a")
+    a.not_reused = .Some("inputs changed;   key abcdef0123456789\nin 雪")
+    tap.looked_up("a", .Miss, hex_id("1"))
+    tap.discarded("a", .Failed, .Some(17), 2.0)
+    tap.discarded("a", .Cancelled, .None, 1.5)
+    tap.stored("a", hex_id("2"), tap_output("settled")?)
+    a.evidence = .Some(tap.of(a, .Some(Planned { key_preview: .Some(hex_id("b")), dependencies: ["b", "unknown"] })))
+    let b = report("b", .Hit, "c")
+    tap.looked_up("b", .Hit, hex_id("3"), .Some(tap_output("replay")?))
+    b.evidence = .Some(tap.of(b))
+    let c = report("c", .Ran, "d")
+    tap.looked_up("c", .Hit, hex_id("4"), .Some(tap_output("stale")?))
+    tap.publication_fenced("c", hex_id("6"))
+    tap.stored("c", hex_id("7"), tap_output("before fence")?)
+    tap.publication_fenced("c", hex_id("5"))
+    c.evidence = .Some(tap.of(c))
+    let d = report("d", .Failed, "6")
+    tap.looked_up("d", .Miss, hex_id("6"))
+    tap.discarded("d", .Failed, .None, 8.0)
+    tap.exited("d", .Some(42))
+    tap.exited("d", .None)
+    d.evidence = .Some(tap.of(d))
+    let e = report("e", .Skipped, "e")
+    e.evidence = .Some(tap.of(e, .Some(Planned { cacheable: false })))
+    let f = report("f", .Cancelled, "f")
+    f.evidence = .Some(tap.of(f))
+    ExecutionSummary { verb: "test", ok: false, results: [move a, move b, move c, move d, move e, move f], cache_reads: .Some(4) }
+}
+
+test "the Stage 7 tap and ledger match resolved dependencies, ordered attempts, lookups and fenced publication" {
+    let summary = evidence_summary()?
+    let run = attest("scope", "request", false, summary, ["a"], "receipt")?
+    assert run.targets.len() == 6 && run.lookups.len() == 5
+    assert run.targets[0].key == hex_id("2") && run.targets[1].key == hex_id("3")
+    assert run.targets[0].dependencies == ["b", "unknown"]
+    let .Some(history) = run.targets[0].attempts else { fail Error.Evidence }
+    assert history[0].exit_code.value == .Some(17) && history[1].status == .Cancelled && history[2].duration_ms == 1.5
+    let (tries, exit) = attempts_of(run.targets[0])
+    assert tries == [.Fail, .Infra, .Pass] && exit == 0
+    assert run.lookups[0].cause.kind == .InputsChanged && run.lookups[0].publication == .Stored
+    assert run.lookups[1].cause.kind == .ExpectedHit && run.lookups[1].outcome == .Hit
+    assert run.lookups[2].key == hex_id("5") && run.lookups[2].publication == .Fenced
+    assert run.targets[2].outputs.value.is_none() && run.lookups[2].cause.kind == .NotReused
+    let .Some(last) = run.targets[3].attempts else { fail Error.Evidence }
+    assert last[1].duration_ms == 0.0 && last[1].exit_code.value == .Some(42)
+    assert run.lookups[3].cause.kind == .FirstRun && run.lookups[4].cause.kind == .NotCacheable
+    let round_trip = decode_evidence(std.json.encode(run))?
+    assert ci.chain.canonical_digest(round_trip.targets)? == "19d4a50ea39dab4fe74e75c5e7269fe14ea8397cfc4a18d1e6d236cbde009dc2"
+    assert ci.chain.canonical_digest(round_trip.lookups)? == "48ed9c51eb55aa881fad184168f81262904bddb914a151ebe977a35166089357"
+    assert ci.chain.canonical_digest(round_trip)? == "788485473ae7f6795a0304f67e93befe5d205c956d636875e3c0563f8a151f30"
+}
+
+test "lookups and publication do not leak stale outputs or unrelated exits across targets" {
+    let tap = execution_tap()
+    let output = tap_output("hit", .Some(hex_id("1")))?
+    tap.looked_up("a", .Hit, hex_id("a"), .Some(output.clone()))
+    tap.looked_up("a", .Miss, hex_id("b"))
+    assert tap.of(report("a", .Hit, "a")).output_digest.is_none()
+    tap.publication_fenced("a", hex_id("c"))
+    tap.stored("a", hex_id("d"), output)
+    let a = report("a", .Ran, "e")
+    a.evidence = .Some(tap.of(a))
+    let b = report("b", .Ran, "b")
+    b.not_stored = .Some("tool refused")
+    tap.looked_up("b", .Fenced, hex_id("b"))
+    tap.exited("b", .Some(-1))
+    b.evidence = .Some(tap.of(b))
+    let c = report("c", .Failed, "c")
+    c.evidence = .Some(tap.of(c))
+    let summary = ExecutionSummary { verb: "test", ok: false, results: [move a, move b, move c] }
+    let run = attest("case", "request", false, summary, ["a"], "receipt")?
+    assert run.targets[0].key == hex_id("d") && run.lookups[0].publication == .Stored
+    assert run.targets[0].witness.value == .Some(hex_id("1")) && run.lookups[0].witness_digest == run.targets[0].witness
+    assert run.lookups[1].cause.kind == .Quarantined && run.lookups[1].publication == .NotStored
+    assert run.lookups[1].not_stored_reason == .Some("tool refused")
+    let .Some(history) = run.targets[2].attempts else { fail Error.Evidence }
+    assert history.len() == 1 && history[0].exit_code.value.is_none()
+}
+
+test "contradictions never enter an attested summary and missing history stays absent" {
+    let tap = execution_tap()
+    let a = report("a", .Ran, "a")
+    let summary = ExecutionSummary { verb: "test", ok: true, results: [a.clone()], cache_reads: .Some(0) }
+    let plain = attest("s", "request", true, summary, ["a"], "receipt")?
+    assert plain.targets[0].attempts.is_none() && plain.lookups.is_empty()
+    for kind in 0..6 {
+        let copy = summary.clone()
+        match kind {
+            0 => copy.results.push(a.clone()),
+            1 => copy.results[0].status = .Hit,
+            2 => copy.cache_reads = .Some(1),
+            3 => copy.results[0].duration_ms = -0.5,
+            4 => {
+                tap.discarded("a", .Failed, .Some(0), 1.0)
+                copy.results[0].evidence = .Some(tap.of(a))
+            },
+            _ => copy.results[0].evidence = .Some(TargetEvidence {
+                planned_key: hex_id("b"), lookup: .Some(.Miss), dependencies: [],
+            }),
+        }
+        let result: Option<ExecutionEvidence> = try attest("s", "r", true, copy, ["a"], "t")
+        assert result.is_none()
+    }
+}
+
+test "exit extraction and diagnostic grouping preserve integer and word boundaries" {
+    for raw in ["{}", "null", "{\"exitCode\":0}", "{\"exitCode\":1.25}", "{\"exitCode\":\"2\"}", "{\"exitCode\":null}"] {
+        assert exit_code_of(ci.chain.decode_wire<std.json.Value>(raw)?).is_none()
+    }
+    assert exit_code_of(ci.chain.decode_wire<std.json.Value>("{\"exitCode\":-9.0}")?) == .Some(-9)
+    assert cause_fingerprint("refused", .Some("  a\t0123456789abcdef\n雪   "))? ==
+        cause_fingerprint("refused", .Some("a # 雪"))?
+    assert normalized_detail(" x0123456789abcdef  0123456789abcdef_  0123456789ABCDEF") ==
+        "x0123456789abcdef 0123456789abcdef_ 0123456789ABCDEF"
+    assert normalized_detail("雪0123456789abcdef雪  0123456789abcde") == "雪#雪 0123456789abcde"
+    assert changed_inputs("file added; why") && changed_inputs("input removed") && changed_inputs("changed;")
+    assert !changed_inputs("unchanged") && !changed_inputs("key_changed;") && !changed_inputs("changed ")
+}
+
+test "engine payload digests follow integer property enumeration within nested objects" {
+    let input = "{\"雪\":[{\"10\":2,\"2\":1,\"!\":null,\"02\":0,\"4294967294\":true,\"4294967295\":false}],\"z\":1e-9}"
+    let payload = ci.chain.decode_wire<std.json.Value>(input)?
+    let expected = "96d24367f43c02d069c2dab7a294e4dfcd403a90fcc3c446070bdf9e433f6275"
+    assert digest_of(payload)? == expected
+    assert ci.chain.canonical_digest(payload)? != expected
+    let reserved = ci.chain.decode_wire<std.json.Value>("{\"__proto__\":{}}")?
+    let refused: Option<str> = try digest_of(reserved)
+    assert refused.is_none()
+}

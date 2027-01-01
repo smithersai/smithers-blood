@@ -1,0 +1,65 @@
+namespace ci.execution.explicit;
+
+// Rebuild a pre-attempt batch independently from a real comparison, store
+// its exact legacy bytes in a new journal and replay without a second run.
+test "v1 immutable receipts still authenticate historical batches while unknown receipt versions are refused" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "compare-v1", |dir| {
+            let (source, root, _) = revisions(dir, .Cmp)?
+            let repo = ci.adapters.git.isolate("$dir/check.git", source, "line")?.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let receipts = "$dir/receipts"
+            std.sys.Fs.create_dir_mode(receipts, 0o700)?
+            let state = ci.execution.derive_commit(initial()?, repo, root, 0)?.state
+            let journal = "$dir/v2"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, state)?
+            let approval = allow(state, .Cmp, true)?
+            let ask = Request { oid: root.clone(), cold: true, speculative: true, run: 12 }
+            let green = run(db, journal, repo, receipts, state, approval, ask)?
+            let row = recorded(db, journal)?
+            let bound = prepare_host(repo, receipts, state, approval, row.request, true)?
+            let original = std.sys.Fs.read_text("$receipts/receipt-${row.evidence.receipt}.json")?
+            let receipt = ci.chain.decode_wire<Receipt>(original)?
+            assert receipt.version == 2 && row.evidence.targets[0].attempts.is_some()
+            receipt.version = 1
+            let legacy = serialize(receipt)?
+            let digest = ci.chain.digest(legacy)
+            publish(receipts, "$receipts/receipt-$digest.json", legacy)?
+            row.evidence.receipt = digest.clone()
+            row.evidence.targets[0].attempts = .None
+            let bytes = std.json.encode(row)
+            assert !bytes.contains("\"attempts\":")
+            let proof = green.proof.clone()
+            proof.receipt.digest = digest.clone()
+            proof.id = ci.chain.proof.proof_id(proof)?
+            let old = "$dir/v1"
+            let path = ci.journal.ready_database(old)?
+            let stored = {
+                let previous = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move previous)?
+                seed(previous, old, state)?
+                let blob = ci.journal.put_blob(previous, old, std.bytes.of_str(bytes))?
+                ci.execution.line.commit_step(previous, old, state, ci.chain.core.Transition {
+                    state: state.clone(), requests: [], facts: ["measurement:$blob"],
+                })?
+                move blob
+            }
+            assert stored == ci.chain.digest(bytes)
+            let reopened = smithers.sqlite.open(ci.journal.ready_database(old)?, .Writer)?
+            defer smithers.sqlite.close(move reopened)?
+            assert authenticate(reopened, old, receipts, state, bound, proof)?
+            assert (try authenticate(reopened, old, receipts, state, bound, green.proof)) is .Err(e) &&
+                e.detail == "comparison:batch"
+            for version in [0u64, 3u64] {
+                receipt.version = version
+                let text = serialize(receipt)?
+                let id = ci.chain.digest(text)
+                publish(receipts, "$receipts/receipt-$id.json", text)?
+                let invalid: Option<ci.execution.runner.Run> = try receipt_run(receipts, bound, id)
+                assert invalid.is_none()
+            }
+        })?
+    }
+}

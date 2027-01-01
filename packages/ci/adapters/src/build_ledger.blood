@@ -1,0 +1,96 @@
+namespace ci.adapters.build;
+
+pub struct ExecutionSummary {
+    pub verb: str, pub ok: bool, pub results: Vec<TargetReport>,
+    pub cache_reads: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Inputs {
+    key: str, planned_key: str, rule: str, dependencies: Vec<(str, Option<str>)>,
+}
+
+priv fn resolved(report: TargetReport) -> str {
+    if report.evidence is .Some(evidence) && evidence.key is .Some(key) { return key.clone() }
+    report.key.clone()
+}
+
+// Resolve every key before traversing dependencies. The input commitment
+// preserves dependency order and an explicit null for absent reports.
+priv fn target_row(report: TargetReport, evidence: TargetEvidence, keys: Map<str, str>)
+    -> TargetExecutionEvidence fails { ci.chain.EncodingError } {
+    let key = resolved(report)
+    let inputs = Inputs {
+        key: key.clone(), planned_key: evidence.planned_key.clone(), rule: report.target.clone(), dependencies: [],
+    }
+    for dep in evidence.dependencies { inputs.dependencies.push((dep.clone(), keys.get_cloned_str(dep))) }
+    TargetExecutionEvidence {
+        label: report.label.clone(), rule: report.target.clone(), run_status: report.status,
+        status: status_of(report.status), fresh: report.status == .Ran, key: move key,
+        planned_key: evidence.planned_key.clone(), inputs: ci.chain.canonical_digest(inputs)?,
+        outputs: ci.chain.graph.Nullable { value: evidence.output_digest.clone() },
+        witness: ci.chain.graph.Nullable { value: evidence.witness_digest.clone() },
+        dependencies: evidence.dependencies.clone(), duration_ms: report.duration_ms, attempts: evidence.attempts.clone(),
+    }
+}
+
+priv fn publication_of(report: TargetReport, evidence: TargetEvidence) -> Publication {
+    if report.status != .Ran { return .NotApplicable }
+    if evidence.publication_fenced { return .Fenced }
+    if report.not_stored.is_some() { return .NotStored }
+    if evidence.output_digest.is_some() { return .Stored }
+    .NotApplicable
+}
+
+priv fn lookup_row(session: str, sequence: u64, report: TargetReport, evidence: TargetEvidence,
+    lookup: Lookup, row: TargetExecutionEvidence) -> CacheLookupEmission fails { ci.chain.EncodingError } {
+    let (kind, reason) = cause_of(lookup, report)
+    let outcome = outcome_of(kind)
+    let cause = Cause { kind, fingerprint: cause_fingerprint(ci.chain.core.wire_label(kind)?, reason)? }
+    let publication = publication_of(report, evidence)
+    let stored_reason: Option<str> = .None
+    let stored_fingerprint: Option<str> = .None
+    if publication == .NotStored || publication == .Fenced {
+        stored_reason = .Some(report.not_stored.clone() ?? "a quarantine fenced its key")
+        stored_fingerprint = .Some(cause_fingerprint(ci.chain.core.wire_label(publication)?, stored_reason)?)
+    }
+    CacheLookupEmission {
+        sequence, session: session.clone(), label: row.label.clone(), rule: row.rule.clone(), source: .StrictBazel,
+        key_class: if row.key == row.planned_key { .Planned } else { .ResolvedAtRun },
+        key: row.key.clone(), planned_key: row.planned_key.clone(), input_fingerprint: row.inputs.clone(),
+        expected_reuse: outcome == .Hit || outcome == .Miss, outcome, cause: move cause, not_reused_reason: move reason,
+        publication, not_stored_reason: move stored_reason, not_stored_fingerprint: move stored_fingerprint,
+        witness_digest: row.witness.clone(),
+    }
+}
+
+/// Construct and validate the measurement once all reports have settled.
+/// Both request and receipt are the original JSON values, before hashing.
+/// This operation issues no proof and grants no authority to the caller.
+pub fn attest<R: std.Json, T: std.Json>(session: str, request: R, cold: bool, summary: ExecutionSummary,
+    patterns: Vec<str>, receipt: T) -> ExecutionEvidence fails { Error, ci.chain.EncodingError } {
+    let keys = Map.new<str, str>()
+    for report in summary.results {
+        if keys.contains_str(report.label) { fail Error.Evidence }
+        keys.insert(report.label.clone(), resolved(report))
+    }
+    let result = ExecutionEvidence {
+        version: 1, session: session.clone(), request: digest_of(request)?,
+        verb: summary.verb.clone(), patterns: patterns.clone(), cold, cache_reads: summary.cache_reads,
+        ok: summary.ok, receipt: digest_of(receipt)?, targets: [], lookups: [],
+    }
+    for report in summary.results {
+        let evidence = report.evidence.clone() ?? TargetEvidence {
+            planned_key: report.key.clone(), dependencies: [], lookup: .None,
+        }
+        let row = target_row(report, evidence, keys)?
+        if evidence.lookup is .Some(lookup) {
+            let sequence = result.lookups.len()
+            result.lookups.push(lookup_row(session, sequence, report, evidence, lookup, row)?)
+        }
+        result.targets.push(move row)
+    }
+    if !valid_evidence(result) { fail Error.Evidence }
+    move result
+}

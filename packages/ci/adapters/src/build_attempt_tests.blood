@@ -1,0 +1,112 @@
+namespace ci.adapters.build;
+
+test "cache intent without measured reads cannot satisfy a fresh request or decide a cold probe" {
+    let run = example_run()
+    run.cache_reads = .None
+    assert valid_evidence(run)
+    assert !decisive_run(run, run.patterns)
+    let reply = probe_reply("key", "s", "host", .Some(run.clone()))?
+    assert ci.chain.decode_wire<ProbeReply>(std.json.encode(reply.payload))?.outcome == .Infra
+    let state = line_state()?
+    assert try { let _ = measured(state, run, true)?; false } catch { Error.Evidence => true, _ => ? }
+    assert !measured(state, run, false)?.fresh
+}
+
+test "a failed retry survives wire decode and cannot produce a clean proof" {
+    let data = std.json.encode(example_run())
+    let first = "{\"attempt\":1,\"status\":\"failed\",\"exitCode\":17,\"durationMs\":1.5}"
+    let last = "{\"attempt\":2,\"status\":\"passed_fresh\",\"exitCode\":0,\"durationMs\":2}"
+    let json = data.replace("\"durationMs\":3.5", "\"durationMs\":3.5,\"attempts\":[$first,$last]")
+    assert data != json
+    let run = decode_evidence(json)?
+    let state = line_state()?
+    let proof = measured(state, run, true)?
+    assert proof.rows[0].tries == [.Fail, .Pass] && proof.rows[0].exit == 0
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    assert !ci.chain.proof.complete(proof, current)?
+    assert !decisive_run(run, run.patterns)
+}
+
+priv fn attempt(number: u64, status: ci.chain.classifier.ResultStatus, exit: Option<i64>, elapsed: f64) -> TargetAttempt {
+    TargetAttempt { attempt: number, status, exit_code: ExitCode { value: exit }, duration_ms: elapsed }
+}
+
+test "Stage 7 reference validation and proof projections agree on 225 two-attempt histories" {
+    let statuses: Vec<ci.chain.classifier.ResultStatus> = [.Reused, .PassedFresh, .Failed, .Skipped, .Cancelled]
+    let exits: Vec<Option<i64>> = [.None, .Some(0), .Some(7)]
+    let cases: Vec<(Option<str>, Vec<ci.chain.classifier.Try>, i64)> = []
+    let row = example_run().targets[0].clone()
+    for first in statuses {
+        for last in statuses {
+            for a in exits {
+                for b in exits {
+                    let history: Vec<TargetAttempt> = [attempt(1, first, a, 1.0), attempt(2, last, b, 2.0)]
+                    let problem = attempts_problem(last, history)
+                    if problem.is_some() { cases.push((move problem, [], 0)); continue }
+                    row.status = last
+                    row.attempts = .Some(move history)
+                    let (tries, exit) = attempts_of(row)
+                    cases.push((.None, move tries, exit))
+                }
+            }
+        }
+    }
+    assert cases.len() == 225
+    assert ci.chain.canonical_digest(cases)? == "d65253564b2e88d373d8ce64c2a8887ea5cf0bb78e40bd150102f1a58c2f1b26"
+}
+
+test "strict attempts ingress distinguishes empty, missing, null, invalid ordinals and unclean exits" {
+    let legacy = std.json.encode(example_run())
+    assert !legacy.contains("attempts")
+    let run = decode_evidence(legacy)?
+    run.targets[0].attempts = .Some([attempt(1, .Cancelled, .None, 1.0), attempt(2, .PassedFresh, .Some(0), 2.5)])
+    let data = std.json.encode(run)
+    assert std.json.encode(decode_evidence(data)?) == data
+    let (tries, exit) = attempts_of(run.targets[0])
+    assert tries == [.Infra, .Pass] && exit == 0
+    for bad in [
+        legacy.replace("\"durationMs\":3.5", "\"durationMs\":3.5,\"attempts\":null"),
+        legacy.replace("\"durationMs\":3.5", "\"durationMs\":3.5,\"attempts\":[]"),
+        data.replace("\"exitCode\":null,", ""),
+        data.replace("\"attempt\":1", "\"attempt\":0"),
+        data.replace("\"attempt\":2", "\"attempt\":1"),
+        data.replace("\"attempt\":2", "\"attempt\":3"),
+        data.replace("\"exitCode\":null", "\"exitCode\":1.5"),
+        data.replace("\"exitCode\":null", "\"exitCode\":9007199254740992"),
+        data.replace("\"exitCode\":null", "\"exitCode\":null,\"unknown\":1"),
+        data.replace("\"exitCode\":0", "\"exitCode\":null"),
+        data.replace("\"durationMs\":2.5", "\"durationMs\":-1"),
+    ] {
+        assert bad != legacy && bad != data
+        let parsed: Option<ExecutionEvidence> = try decode_evidence(bad)
+        assert parsed.is_none()
+    }
+    run.targets[0].attempts = .Some([attempt(1, .Failed, .Some(2), 2.0)])
+    assert !valid_evidence(run)
+    let failed = red_run()
+    failed.targets[0].attempts = .Some([attempt(1, .Failed, .Some(42), 1.0)])
+    assert measured(line_state()?, failed, true)?.rows[0].exit == 42
+    assert decisive_run(failed, failed.patterns)
+}
+
+test "projection distinguishes measured zero reads from cold intent and caller demand" {
+    let state = line_state()?
+    let run = example_run()
+    let context = ProofContext {
+        subject: ci.chain.heads.subject_at(state, state.spine[0]), units: state.spine[0].units.clone(),
+        required: ["required"], issuer: "host", issued_seq: state.seq, fresh: true, observed: seen_inputs(), proofs: [],
+    }
+    assert measured_cold(run) && proof_of(run, context)?.fresh
+    context.fresh = false
+    assert !proof_of(run, context)?.fresh
+    context.fresh = true
+    run.cache_reads = .None
+    assert !measured_cold(run) && !proof_of(run, context)?.fresh
+    run.cache_reads = .Some(0)
+    run.lookups[0].outcome = .Miss
+    assert !measured_cold(run)
+    run.lookups.clear()
+    run.targets[0].status = .Reused
+    assert !measured_cold(run)
+    assert !measured_cold(replay())
+}

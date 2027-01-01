@@ -42,6 +42,10 @@ provide {
 
 The permit's `cache` field must equal `!fresh` for that exact request. All comparisons run cold, including when cache use is allowed. There are zero cache reads, lookups and publications. The journal sink still records the entire measurement before delivery. A different attempt needs a separately authorized key and permit.
 
+Version 2 receipts reconstruct one [recorded target attempt](src/engine.blood) with the command's exit and elapsed milliseconds. Version 1 replay uses the original batch bytes without a history field. Reopening a historical journal verifies the matching receipt, batch, measurement step and proof. Other versions are refused. [The compatibility test](src/legacy_receipt_tests.blood) reopens a synthetic SQLite journal and also rejects a substituted version.
+
+For a cache-disabled dispatch the engine requires the runner's [cold scope](../runner/README.md#cold-execution). The immutable workspace contains only the pinned base environment. The engine applies the seven temporary cache paths to the subprocess after checking the workspace and before claiming the operation. Neither the temporary path nor its ownership metadata changes the action key.
+
 ## Check without promotion
 
 Use [the audit API](../runner/README.md#audit-one-revision) for a speculative run. Make the permit for the exact `audit_request` key and set `cache` to `!call.cold`. Install only `Installed` around the call to `ci.execution.runner.audit`. A check can be complete while the safe head is still absent. The [native audit test](src/audit_tests.blood) compares equal and unequal files, verifies the exit code recorded in each receipt and repeats each operation from SQLite. The test also passes the recorded proof to the [local view](../../local/README.md#show-actual-attempts) and checks that a modified attempt cannot reuse the proof ID. No test changes public refs or runs a repository script.

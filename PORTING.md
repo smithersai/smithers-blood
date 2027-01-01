@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [CI execution evidence](packages/ci/adapters/README.md) | Reconcile individual attempts, cache use and process outcomes. Isolate cold runs and read versioned receipts | Stage 7 draft. The host must supply the engine and authenticate the measurements |
 | [CI evaluation profiles](packages/ci/chain/EVALUATION.md) | Check Stage 7 snapshot bindings, simulation policy, all 14 floors, TAP and Vitest verdicts | Offline evaluation only. External execution evidence and verified provenance are still required for release |
 | [CI proof admission](packages/ci/chain/SIGNING.md) | Sign, verify and replay v4 proofs against an explicitly supplied issuer policy. Recompute content IDs before admission | Stage 7 draft compatibility with stricter handling of unconfigured signers. Provisioning, transport and release authorization remain external |
 | [flow](packages/flow), [patterns](packages/patterns) | Nested calls, branches, timers, approvals, race, quorum, compensating sagas, discovered check suites, escalation and [two-round delegation](packages/patterns/README.md) | Full schema parity, arbitrary nested actions in delegation and durable compensation for irreversible actions |

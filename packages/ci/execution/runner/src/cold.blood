@@ -1,0 +1,60 @@
+namespace ci.execution.runner;
+
+/// Only this module can mint a lease. Its path is outside the source tree
+/// and the synthetic workspace, and never enters the stable action key.
+pub struct ColdScope { priv directory: str, priv identity: std.sys.FileId }
+
+priv fn cold_path(job: Job) -> str fails { Failure } {
+    let .Ok(parent) = try std.path.parent(job.checkout) else { fail Failure.Lost }
+    if parent == "/" || !parent.starts_with("/") || job.key.is_empty() { fail Failure.Lost }
+    "$parent/smithers-ci-cold-${ci.chain.digest(job.key)}"
+}
+
+priv fn check_scope(scope: ColdScope) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(scope.directory)?
+    if !(info.kind is .Dir) || info.mode & 0o077u16 != 0 || info.file_id() != .Some(scope.identity) ||
+        std.sys.Fs.resolve(scope.directory)? != scope.directory { fail Failure.Lost }
+}
+
+priv fn reserve_scope(job: Job) -> ColdScope needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let path = cold_path(job)?
+    let .Ok(parent) = try std.path.parent(path) else { fail Failure.Lost }
+    let info = std.sys.Fs.lstat(parent)?
+    if !(info.kind is .Dir) || info.mode & 0o022u16 != 0 || std.sys.Fs.resolve(parent)? != parent ||
+        std.sys.Fs.resolve(job.checkout)? != job.checkout || path == job.checkout { fail Failure.Lost }
+    // Exclusive creation. A stale lease or collision is a refusal, never a
+    // cache to use or a directory this call may adopt and delete.
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    let .Some(identity) = std.sys.Fs.lstat(path)?.file_id() else { fail Failure.Lost }
+    ColdScope { directory: move path, identity }
+}
+
+priv fn retire_scope(scope: ColdScope) needs { std.sys.Fs } fails { Failure } {
+    try {
+        check_scope(scope)?
+        std.sys.Fs.remove_tree(scope.directory)?
+    } catch { std.sys.IoError { .. } => fail Failure.Unavailable, _ => ? }
+}
+
+/// Installed engines call this with the complete pinned environment.
+/// Warm jobs retain the input unchanged. No ambient environment is read.
+pub fn engine_environment(job: Job, base: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    if job.cache {
+        if job.cold_scope.is_some() { fail Failure.Lost }
+        return base.clone()
+    }
+    let .Some(scope) = job.cold_scope else { fail Failure.Lost }
+    if cold_path(job)? != scope.directory { fail Failure.Lost }
+    try { check_scope(scope)? } catch { std.sys.IoError { .. } => fail Failure.Lost, _ => ? }
+    try { ci.adapters.build.cold_environment(base, scope.directory)? } catch { _ => fail Failure.Evidence }
+}
+
+priv fn run_isolated(job: Job, request: ci.adapters.build.SynthesizedRequest) -> Run
+    needs { Engine, std.sys.Fs } fails { Failure } {
+    let scope = try { reserve_scope(job)? } catch { std.sys.IoError { .. } => fail Failure.Unavailable, _ => ? }
+    defer retire_scope(scope)?
+    let scoped = job.clone()
+    scoped.cold_scope = .Some(scope.clone())
+    let _ = engine_environment(scoped, [])?
+    Engine.run_with_evidence(scoped, request)?
+}

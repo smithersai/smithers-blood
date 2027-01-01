@@ -28,6 +28,14 @@ The runner reconstructs the requested revision's graph from its own tree, frozen
 
 The [optional comparison engine](../explicit/README.md) runs one approved native file comparison on a trusted host. Other engines must provide their own bundle compiler, execution policy and isolation. A matching digest alone cannot authenticate an engine.
 
+## Cold execution
+
+Discovery runs before a lease is created. For each cache-disabled request the [runner](src/cold.blood) exclusively creates a mode-0700 sibling of the private checkout under its host-controlled, non-writable-by-others parent. Use `engine_environment(job, pinned_environment)?` in the installed engine and pass the returned list as the complete subprocess environment. Warm calls preserve the supplied list. Cold calls replace the Go build and module caches, Cargo target directory, uv, pip, Bun and npm cache paths with per-tool paths under the lease. The runner reads no ambient variables.
+
+A pre-existing directory blocks dispatch. Cache state from a failed or interrupted attempt cannot be adopted. On normal return or an engine error the runner checks directory identity, permissions and canonical path before removing that tree. Loss of ownership or failed cleanup prevents delivery. A hard process termination can leave a directory behind. Inspect it through the host's recovery policy before authorizing another attempt.
+
+Use `run_synthesized(job)?` for standalone trusted engine dispatch. It provides the same discovery, cache isolation and evidence checks without issuing proofs or committing a journal step. The host must enforce confinement and ensure every tool honors the scoped environment. The read count covers the engine result store. It cannot prove an arbitrary child process made no external reads. A cold result must explicitly report zero reads and contain neither reused targets nor hit or miss rows.
+
 ## Recording and recovery
 
 `LookupSink.record(batch)` is mandatory, even for red runs and empty lookup lists. It receives the request, full execution evidence, quarantine generation and ordered lookup records. The supplied journal sink opens another writer, checks the exact pending request and quarantine state, and writes the private batch to the journal's content-addressed blob store. It recomputes each record from the pending commit's obligations and the captured engine evidence. Substituting a different key, decision, obligation, signal, output digest or generation stops the batch before triage. It publishes the `measurement:<digest>` fact, cache records and resulting triage requests in one conditional journal step. A final barrier checks for intervening quarantines before the proof returns.

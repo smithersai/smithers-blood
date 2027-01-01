@@ -1,0 +1,145 @@
+namespace ci.adapters.build;
+
+@derive(Copy, Eq)
+pub enum Lookup { Hit, Miss, Bypassed, NotCacheable, Fenced }
+
+pub struct Planned {
+    pub key_preview: Option<str> = .None, pub dependencies: Vec<str> = [], pub cacheable: bool = true,
+}
+
+/// Digests only. The trusted host decodes and authenticates any witness
+/// before passing it to the tap. The execution ledger never stores payloads.
+pub struct TapOutput { priv digest: str, priv witness: Option<str> }
+
+pub fn tap_output<T: std.Json>(output: T, witness: Option<str> = .None)
+    -> TapOutput fails { ci.chain.EncodingError } {
+    if !optional_digest(witness) { fail ci.chain.EncodingError.Invalid }
+    TapOutput { digest: digest_of(output)?, witness: witness.clone() }
+}
+
+pub struct TargetEvidence {
+    pub planned_key: str, pub dependencies: Vec<str>, pub lookup: Option<Lookup>,
+    pub key: Option<str> = .None, pub publication_fenced: bool = false,
+    pub output_digest: Option<str> = .None, pub witness_digest: Option<str> = .None,
+    pub attempts: Option<Vec<TargetAttempt>> = .None,
+}
+
+pub struct TargetReport {
+    pub label: str, pub target: str, pub key: str, pub status: RunStatus, pub duration_ms: f64,
+    pub not_reused: Option<str> = .None, pub not_stored: Option<str> = .None,
+    pub evidence: Option<TargetEvidence> = .None,
+}
+
+priv struct Trace {
+    lookup: Option<Lookup> = .None, lookup_key: Option<str> = .None,
+    replayed: Option<TapOutput> = .None, stored: Option<TapOutput> = .None,
+    publication_key: Option<str> = .None, fenced: bool = false,
+    earlier: Vec<TargetAttempt> = [], exit_code: Option<i64> = .None,
+}
+
+pub struct ExecutionTap { priv index: Map<str, u64>, priv traces: Vec<Trace> }
+
+/// One empty tap per engine execution. Targets may be interleaved.
+pub fn execution_tap() -> ExecutionTap {
+    ExecutionTap { index: Map.new<str, u64>(), traces: [] }
+}
+
+priv fn trace_index(mut tap: ExecutionTap, label: str) -> u64 {
+    if tap.index.get_cloned_str(label) is .Some(i) { return i }
+    let i = tap.traces.len()
+    tap.index.insert(label.clone(), i)
+    tap.traces.push(Trace {})
+    i
+}
+
+pub fn ExecutionTap.looked_up(mut tap: ExecutionTap, label: str, lookup: Lookup, key: str,
+    output: Option<TapOutput> = .None) {
+    let i = trace_index(mut tap, label)
+    tap.traces[i].lookup = .Some(lookup)
+    tap.traces[i].lookup_key = .Some(key.clone())
+    tap.traces[i].replayed = if lookup == .Hit { output.clone() } else { .None }
+}
+
+pub fn ExecutionTap.stored(mut tap: ExecutionTap, label: str, key: str, output: TapOutput) {
+    let i = trace_index(mut tap, label)
+    tap.traces[i].publication_key = .Some(key.clone())
+    tap.traces[i].stored = .Some(output.clone())
+    tap.traces[i].fenced = false
+}
+
+pub fn ExecutionTap.publication_fenced(mut tap: ExecutionTap, label: str, key: str) {
+    let i = trace_index(mut tap, label)
+    tap.traces[i].publication_key = .Some(key.clone())
+    tap.traces[i].stored = .None
+    tap.traces[i].fenced = true
+}
+
+@derive(Copy, Eq)
+pub enum Discard { Failed, Cancelled }
+
+pub fn ExecutionTap.discarded(mut tap: ExecutionTap, label: str, status: Discard,
+    exit_code: Option<i64>, duration_ms: f64) {
+    let i = trace_index(mut tap, label)
+    let attempt = tap.traces[i].earlier.len() + 1
+    tap.traces[i].earlier.push(TargetAttempt {
+        attempt, status: if status == .Failed { .Failed } else { .Cancelled },
+        exit_code: ExitCode { value: exit_code }, duration_ms,
+    })
+}
+
+/// A later non-process failure carries no new exit. Keep a concrete exit
+/// already reported for this target.
+pub fn ExecutionTap.exited(mut tap: ExecutionTap, label: str, code: Option<i64>) {
+    let i = trace_index(mut tap, label)
+    if code.is_some() { tap.traces[i].exit_code = code }
+}
+
+pub fn exit_code_of(failure: std.json.Value) -> Option<i64> {
+    let .Some(field) = failure.get_view("exitCode") else { return .None }
+    if !(field is .Number { .. }) { return .None }
+    let .Some(n) = field.as_f64() else { return .None }
+    if !std.f64.is_finite(n) || n == 0.0 || std.f64.abs(n) > 9007199254740991.0 ||
+        n.floor() != n { return .None }
+    .Some(n.to_i64())
+}
+
+priv fn history_of(trace: Trace, report: TargetReport) -> Vec<TargetAttempt> {
+    let history = trace.earlier.clone()
+    let spent = 0.0
+    for item in history { spent += item.duration_ms }
+    let remaining = report.duration_ms - spent
+    let exit: Option<i64> = match report.status {
+        .Ran => .Some(0), .Failed => trace.exit_code, _ => .None,
+    }
+    let number = history.len() + 1
+    history.push(TargetAttempt {
+        attempt: number, status: status_of(report.status), exit_code: ExitCode { value: exit },
+        duration_ms: if remaining < 0.0 { 0.0 } else { remaining },
+    })
+    move history
+}
+
+/// Snapshot without consuming the trace. A fenced publication replaces
+/// stale output and still identifies the resolved key used by the run.
+pub fn ExecutionTap.of(tap: ExecutionTap, report: TargetReport, planned: Option<Planned> = .None) -> TargetEvidence {
+    let trace = if tap.index.get_cloned_str(report.label) is .Some(i) { tap.traces[i].clone() } else { Trace {} }
+    let plan = planned.clone() ?? Planned {}
+    let evidence = TargetEvidence {
+        planned_key: plan.key_preview.clone() ?? report.key.clone(), dependencies: plan.dependencies.clone(),
+        lookup: if plan.cacheable { trace.lookup } else { .Some(.NotCacheable) },
+        publication_fenced: report.status == .Ran && trace.fenced,
+        attempts: .Some(history_of(trace, report)),
+    }
+    let used = if report.status == .Ran && trace.publication_key.is_some() {
+        trace.publication_key.clone()
+    } else { trace.lookup_key.clone() }
+    if used is .Some(key) && key != report.key { evidence.key = .Some(key.clone()) }
+    let output: Option<TapOutput> = match report.status {
+        .Hit => trace.replayed.clone(), .Ran => trace.stored.clone(), _ => .None,
+    }
+    if output is .Some(value) {
+        evidence.output_digest = .Some(value.digest.clone())
+        evidence.witness_digest = value.witness.clone()
+    }
+    move evidence
+}

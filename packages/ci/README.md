@@ -6,6 +6,8 @@ For a local Git branch, start with [the factory CLI](local/CLI.md). It inspects 
 
 To see the CLI actually measure a commit, run the [trusted comparison demo](../../examples/ci/comparison/README.md). Its [Blood runner](local/CHECK.md) accepts two known fixture commits. The demo exercises a real pass, a real failure and recovery after two interrupted writes.
 
+For an isolated recheck, the [runner](execution/runner/README.md) allocates private cache directories. The [execution ledger](adapters/README.md) checks the original attempts and measured cache reads before accepting a cold result. [Explicit receipts](execution/explicit/README.md) record that evidence in version 2 and preserve historical version 1 reads.
+
 ## Follow one check
 
 The [real comparison test](execution/explicit/src/engine_tests.blood) creates two commits in a private fixture. A native tool compares two files at the first commit. The verifier accepts the proof. The next commit changes one file. Its failure opens an incident and leaves the safe head on the original commit. The [speculative test](execution/explicit/src/audit_tests.blood) exercises the same tools without moving a head or starting a repair. The [measurement view](local/README.md#show-actual-attempts) keeps the audit result separate from the proof that established the safe head.
