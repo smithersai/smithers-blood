@@ -15,12 +15,14 @@ priv fn accept(mut state: State, n: u64) fails { Refusal } {
     resume(mut state, need.frame, Answer { key: need.key.clone(), issuer: "native", value: "plan$n" })?
 }
 
-priv fn verified(n: u64) -> targets.proof.Attestation {
+priv fn verified(tip: Tip) -> targets.proof.Attestation {
+    let n = tip.seq
     let row = targets.proof.Row { unit: "test", key: "k$n", status: "passed_fresh", attempt: "a$n",
         tries: ["pass"], exit: 0, outputs: "out", witness: "w$n" }
-    let proof = targets.proof.Proof { subject: point(n), id: "id$n", required: ["all"], rows: [row],
+    let proof = targets.proof.Proof { subject: tip.subject.clone(), id: "", required: ["all"], rows: [row],
         receipt: "receipt$n", coverage: "coverage", recorder: "recorder", fresh: true, process_exit: 0,
         complete: true, issuer: "verifier", issued_seq: n }
+    proof.id = verification_id(tip, proof)
     let unit = targets.proof.Unit { unit: "test", obligations: ["all"], key: "k$n", inputs: "inputs",
         observed_inputs: "inputs", outputs: "out", witness: "w$n", tainted: false, reuse_allowed: false }
     targets.proof.Attestation { proof, required: ["all"], units: [unit], terminal_count: 1, receipt_ok: true,
@@ -54,42 +56,259 @@ test "join keys bind analyzer, before state, generation, epoch, parent and analy
 
 test "one verifier leapfrogs intervening scores, revoked anchors fall back and partial proofs never advance" {
     let state = initial()?
-    let recorder = targets.proof.Authority { issuers: ["verifier"], records: [verified(1), verified(3)] }
     accept(mut state, 1)?
-    assert start_verification(mut state)?.seq == 1
+    let first = start_verification(mut state)?
+    assert first.seq == 1
+    let one = verified(first)
+    let recorder = targets.proof.Authority { issuers: ["verifier"], records: [one.clone()] }
     accept(mut state, 2)?
     accept(mut state, 3)?
     assert heads(state).pending == .Some("c3") && heads(state).verifying == .Some("c1")
     assert (try start_verification(mut state)).is_err()
-    let partial = verified(1).proof
-    partial.complete = false
-    assert (try reduce(mut state, .Verified(partial), recorder)).is_err()
-    assert (try reduce(mut state, .Verified(verified(3).proof), recorder)).is_err()
+    let partial = verified(first)
+    partial.proof.complete = false
+    partial.proof.id = verification_id(first, partial.proof)
+    recorder.records.push(partial.clone())
+    assert (try reduce(mut state, .Verified(partial.proof), recorder)) is .Err(Refusal.Incomplete)
+    let future = one.proof.clone()
+    future.subject = point(3)
+    assert (try reduce(mut state, .Verified(future), recorder)) is .Err(Refusal.Stale)
     assert heads(state).safe_head.is_none()
-    reduce(mut state, .Verified(verified(1).proof), recorder)?
+    reduce(mut state, .Verified(one.proof.clone()), recorder)?
     assert heads(state).safe_head == .Some("c1")
-    assert start_verification(mut state)?.seq == 3
-    reduce(mut state, .Verified(verified(3).proof), recorder)?
+    let third = start_verification(mut state)?
+    assert third.seq == 3
+    let three = verified(third)
+    recorder.records.push(three.clone())
+    reduce(mut state, .Verified(three.proof.clone()), recorder)?
     assert heads(state).safe_head == .Some("c3")
-    recorder.revoked.push("id3")
+    recorder.revoked.push(three.proof.id.clone())
     reduce(mut state, .Invalidated, recorder)?
     assert heads(state).safe_head == .Some("c1")
-    recorder.revoked.push("id1")
+    recorder.revoked.push(one.proof.id.clone())
     reduce(mut state, .Invalidated, recorder)?
     assert heads(state).safe_head.is_none() && heads(state).unsafe_head == .Some("c3")
 }
 
 test "repair fences a suspended decision and prevents promotion during an incident" {
     let state = initial()?
-    let recorder = targets.proof.Authority { issuers: ["verifier"], records: [verified(1)] }
     accept(mut state, 1)?
-    let _ = start_verification(mut state)?
+    let one = verified(start_verification(mut state)?)
+    let recorder = targets.proof.Authority { issuers: ["verifier"], records: [one.clone()] }
     let need = derive(state, point(2), "a")?
     reduce(mut state, .Block, recorder)?
-    assert (try reduce(mut state, .Verified(verified(1).proof), recorder)).is_err()
+    assert (try reduce(mut state, .Verified(one.proof.clone()), recorder)) is .Err(Refusal.Blocked)
     assert (try start_verification(mut state)).is_err()
     reduce(mut state, .Release, recorder)?
     let late = Answer { key: need.key.clone(), issuer: "native", value: "plan2" }
     assert (try resume(mut state, need.frame, late)).is_err()
     assert start_verification(mut state)?.seq == 1
+}
+
+test "a merged parent cannot reappear as its own descendant" {
+    let state = initial()?
+    let merge = point(1)
+    merge.parents.push("side")
+    let need = derive(state, merge, "a")?
+    resume(mut state, need.frame, Answer { key: need.key.clone(), issuer: "native", value: "plan1" })?
+    let before = heads(state)
+    let cycle = point(2)
+    cycle.oid = "side"
+    assert (try derive(state, cycle, "b")) is .Err(Refusal.Stale)
+    assert heads(state) == before
+    // Distinct merges can share parents. Parent order still matters.
+    let next = point(2)
+    next.parents.push("side")
+    next.parents.push("c0")
+    let valid = derive(state, next, "b")?
+    resume(mut state, valid.frame, Answer { key: valid.key.clone(), issuer: "native", value: "plan2" })?
+    assert heads(state).unsafe_head == .Some("c2")
+}
+
+test "a duplicate parent is malformed even when the first parent is current" {
+    let state = initial()?
+    let merge = point(1)
+    merge.parents.push("side")
+    merge.parents.push("side")
+    assert (try derive(state, merge, "a")) is .Err(Refusal.Malformed)
+}
+
+test "a canceled verification cannot promote after reissuing the same subject" {
+    let state = initial()?
+    accept(mut state, 1)?
+    let first = start_verification(mut state)?
+    let delayed = verified(first)
+    let recorder = targets.proof.Authority { issuers: ["verifier"], records: [delayed.clone()] }
+    reduce(mut state, .Block, recorder)?
+    reduce(mut state, .Release, recorder)?
+    let current = start_verification(mut state)?
+    assert current.subject == first.subject && current.seq == first.seq && current.key != first.key
+    let before = heads(state)
+    assert (try reduce(mut state, .Verified(delayed.proof.clone()), recorder)) is .Err(Refusal.Stale)
+    // A caller can recompute the join but cannot change the signed record.
+    let substituted = delayed.proof.clone()
+    substituted.id = verification_id(current, substituted)
+    assert (try reduce(mut state, .Verified(substituted), recorder)) is .Err(Refusal.Incomplete)
+    assert heads(state) == before
+    let fresh = verified(current)
+    recorder.records.push(fresh.clone())
+    reduce(mut state, .Verified(fresh.proof.clone()), recorder)?
+    assert heads(state).safe_head == .Some("c1")
+    assert (try reduce(mut state, .Verified(fresh.proof.clone()), recorder)) is .Err(Refusal.Idle)
+}
+
+test "transported frames reject unknown fields and substitutions without consuming the request" {
+    let state = initial()?
+    let subject = point(1)
+    subject.parents.push("side1")
+    subject.parents.push("side2")
+    let need = derive(state, subject, "attempt-1")?
+    let encoded = std.json.encode(need.frame)
+    let transported = std.json.decode<Frame>(encoded)?
+    let unknown = "{\"phase\":\"verify\",${encoded[1..encoded.len()]}"
+    assert (try std.json.decode<Frame>(unknown)).is_err()
+    let baseline = heads(state)
+    let response = Answer { key: need.key.clone(), issuer: "native", value: "plan1" }
+    for i in 0..8 {
+        let frame = transported.clone()
+        match i {
+            0 => frame.subject.parents = ["c0", "side2", "side1"],
+            1 => frame.subject.graph = "changed",
+            2 => frame.subject.env = "changed",
+            3 => frame.subject.trust = "changed",
+            4 => frame.subject.obligations = "changed",
+            5 => frame.subject.plan = "changed",
+            6 => frame.attempt = "attempt-2",
+            _ => frame.before = "another-history",
+        }
+        assert (try resume(mut state, frame, response)) is .Err(.Stale)
+        assert heads(state) == baseline
+    }
+    resume(mut state, transported, response)?
+    let tip = start_verification(mut state)?
+    assert tip.subject == subject
+}
+
+test "verification replay preserves keys while a different line or generation rejects the same evidence" {
+    let state = initial()?
+    accept(mut state, 1)?
+    let ticket = start_verification(mut state)?
+    let proof = verified(ticket)
+    let authority = targets.proof.Authority { issuers: ["verifier"], records: [proof.clone()] }
+    let serialized = std.json.encode(ticket)
+    let restored = std.json.decode<Tip>(serialized)?
+    assert restored == ticket
+    assert verification_id(restored, proof.proof) == proof.proof.id
+    reduce(mut state, .Verified(proof.proof.clone()), authority)?
+    for i in 0..5 {
+        let line = Line { tenant: "team", repo: "repo", lineage: "main", epoch: 4, generation: "model", analyzer: "native" }
+        if i == 1 { line.tenant = "other" }
+        if i == 2 { line.repo = "other" }
+        if i == 3 { line.generation = "other" }
+        let replay = begin(line, .Some("c0"))?
+        let attempt = if i == 4 { "other" } else { "a" }
+        let need = derive(replay, point(1), attempt)?
+        resume(mut replay, need.frame, Answer { key: need.key.clone(), issuer: "native", value: "plan1" })?
+        let current = start_verification(mut replay)?
+        if i == 0 {
+            assert current == restored
+            reduce(mut replay, .Verified(proof.proof.clone()), authority)?
+            assert heads(replay) == heads(state)
+        } else {
+            assert current.key != restored.key
+            let before = heads(replay)
+            assert (try reduce(mut replay, .Verified(proof.proof.clone()), authority)) is .Err(.Stale)
+            assert heads(replay) == before
+        }
+    }
+}
+
+// The model knows only commit numbers. Pending is inferred from progress,
+// independently of the implementation's queue, digests and anchor storage.
+@derive(Copy)
+priv enum Command { Commit, Dispatch, Reply, Block, Release }
+
+@derive(Copy)
+priv struct Progress {
+    latest: u64 = 1,
+    active: u64 = 1,
+    safe: u64 = 0,
+    blocked: bool = false,
+}
+
+priv fn pending(m: Progress) -> u64 {
+    if m.latest > m.safe && m.latest > m.active { m.latest } else { 0 }
+}
+
+priv fn predict(mut m: Progress, command: Command) -> Option<Refusal> {
+    if m.blocked && !(command is .Release) { return .Some(.Blocked) }
+    match command {
+        .Commit => m.latest += 1,
+        .Dispatch => {
+            if m.active != 0 { return .Some(.Busy) }
+            if pending(m) == 0 { return .Some(.Idle) }
+            m.active = m.latest
+        },
+        .Reply => {
+            if m.active == 0 { return .Some(.Idle) }
+            m.safe = m.active
+            m.active = 0
+        },
+        .Block => { m.blocked = true; m.active = 0 },
+        .Release => {
+            if !m.blocked { return .Some(.Stale) }
+            m.blocked = false
+        },
+    }
+    .None
+}
+
+priv fn apply_command(mut state: State, mut reply: targets.proof.Attestation, command: Command, next: u64)
+    fails { Refusal } {
+    let recorder = targets.proof.Authority { issuers: ["verifier"], records: [reply.clone()] }
+    match command {
+        .Commit => accept(mut state, next)?,
+        .Dispatch => reply = verified(start_verification(mut state)?),
+        .Reply => reduce(mut state, .Verified(reply.proof.clone()), recorder)?,
+        .Block => reduce(mut state, .Block, recorder)?,
+        .Release => reduce(mut state, .Release, recorder)?,
+    }
+}
+
+priv fn expected_oid(n: u64) -> Option<str> {
+    if n == 0 { .None } else { .Some("c$n") }
+}
+
+test "every four-command continuation of an active verifier agrees with the progress model" {
+    let prefix = initial()?
+    accept(mut prefix, 1)?
+    let first = verified(start_verification(mut prefix)?)
+    let actions: Vec<Command> = [.Commit, .Dispatch, .Reply, .Block, .Release]
+    // All 5^4 schedules include retries, idle replies, leapfrogging, nested
+    // blocks, and reissuing a canceled verifier with or without a newer tip.
+    for trace in 0..625 {
+        let model = Progress {}
+        let state = prefix.clone()
+        let reply = first.clone()
+        let rest = trace
+        for _ in 0..4 {
+            let command = actions[rest % 5]
+            rest /= 5
+            let before = heads(state)
+            let next = model.latest + 1
+            let expected = predict(mut model, command)
+            let actual: Option<Refusal> = try {
+                apply_command(mut state, mut reply, command, next)?
+                .None
+            } catch { reason => .Some(reason) }
+            assert actual == expected
+            let after = heads(state)
+            if actual.is_some() { assert after == before }
+            assert after.blocked == model.blocked && after.seq == model.latest
+            assert after.unsafe_head == expected_oid(model.latest)
+            assert after.safe_head == expected_oid(model.safe)
+            assert after.pending == expected_oid(pending(model))
+            assert after.verifying == expected_oid(model.active)
+        }
+    }
 }

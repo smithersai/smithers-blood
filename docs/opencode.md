@@ -19,6 +19,8 @@ The reference is the [Smithers file command at 6f2a69c](https://github.com/smith
 
 The original portable wrapper never imported `@smthrs/flows` directly. The Blood runner uses the [flows](../packages/flows) package for the two execution phases. Jest, offline model training, web artifact restoration and the historical job simulator are separate from this Bun command.
 
+The [scanner](../packages/ci/src/graph_lexer.blood) reads JavaScript and TypeScript without evaluating source. It decodes escapes in literal module paths, skips comments, distinguishes common type-only imports, and follows calls inside template expressions. The [fixtures](../packages/ci/src/graph_lexer_tests.blood) exercise regexes, Unicode line boundaries, incomplete edits and cache reuse. Scanner changes invalidate older syntax indexes automatically. Computed paths, shadowed loader names and complex type contexts can still produce missing or extra edges. Run an audit before relying on a skip.
+
 ## Independent cache experiment
 
 The [deterministic utility build](../packages/build-cli) runs one isolated Bun process per uncached pair. The four original source snapshots produced these receipts. A failed execution never populated the cache.

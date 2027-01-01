@@ -13,20 +13,19 @@ priv fn named(text: str, tokens: [Token], i: u64, name: str) -> bool {
 priv fn quoted(c: u8) -> bool { c == '"' || c == '\'' }
 
 // Dynamic imports, require() and module-relative references must have a
-// complete literal argument. Ignore substitution, escapes and concatenation.
+// complete literal argument. No substitutions, concatenations or evaluation.
 priv fn literal(text: str, tokens: [Token], i: u64) -> Option<str> {
     let c = tag(tokens, i)
     if !quoted(c) && c != '`' { return .None }
     if tag(tokens, i + 1) != ')' && tag(tokens, i + 1) != ',' { return .None }
-    let t = tokens[i]
-    let body = text[t.start + 1..t.end - 1]
-    if body.contains("\\") { .None } else { .Some(body.clone()) }
+    path_value(text, tokens[i])
 }
 
 priv fn declaration(text: str, tokens: [Token], start: u64, exporting: bool) -> Option<str> {
     let i = start
     if exporting && named(text, tokens, i, "declare") { i += 1 }
-    if named(text, tokens, i, "type") && !named(text, tokens, i + 1, "from") { return .None }
+    if named(text, tokens, i, "type") && tag(tokens, i + 1) != ',' &&
+        !named(text, tokens, i + 1, "from") { return .None }
     if exporting || !quoted(tag(tokens, i)) {
         let has_default = false
         if !exporting && tag(tokens, i) == word && !named(text, tokens, i, "from") {
@@ -58,17 +57,7 @@ priv fn declaration(text: str, tokens: [Token], start: u64, exporting: bool) -> 
         i += 1
     }
     if !quoted(tag(tokens, i)) { return .None }
-    let t = tokens[i]
-    let body = text[t.start + 1..t.end - 1]
-    if !body.contains("\\") { return .Some(body.clone()) }
-    let plain = std.bytes.Bytes.new()
-    let p = 0u64
-    while p < body.len() {
-        if body.byte(p) == '\\' && p + 1 < body.len() { p += 1 }
-        plain.push_byte(body.byte(p))
-        p += 1
-    }
-    .Some(std.text.from_utf8_lossy(plain.view_of()))
+    path_value(text, tokens[i])
 }
 
 priv fn meta(text: str, tokens: [Token], i: u64) -> bool {
@@ -82,6 +71,9 @@ priv fn relative_ref(text: str, tokens: [Token], i: u64) -> Option<str> {
     if named(text, tokens, i, "URL") {
         if i == 0 || !named(text, tokens, i - 1, "new") || !meta(text, tokens, at + 2) ||
             !named(text, tokens, at + 6, "url") { return .None }
+        if tag(tokens, at + 7) != ')' && !(tag(tokens, at + 7) == ',' && tag(tokens, at + 8) == ')') {
+            return .None
+        }
         let .Some(path) = literal(text, tokens, at) else { return .None }
         if path.is_empty() || path.starts_with("/") || path.contains(":") || path.contains("%") ||
             path.contains("?") || path.contains("#") { return .None }
@@ -114,10 +106,10 @@ priv fn file_reader(name: str) -> bool {
 // those that appear before their import declaration in the file.
 priv fn reader_aliases(text: str, tokens: [Token]) -> Set<str> {
     let aliases = Set.new<str>()
-    if !text.contains("fs") { return move aliases }
+    if !text.contains("fs") && !text.contains("\\") { return move aliases }
     for i in 0..tokens.len() {
         if i < 4 || !quoted(tokens[i].tag) || tag(tokens, i - 2) != '}' || !named(text, tokens, i - 1, "from") { continue }
-        let module = text[tokens[i].start + 1..tokens[i].end - 1]
+        let .Some(module) = path_value(text, tokens[i]) else { continue }
         if module != "fs" && module != "node:fs" && module != "fs/promises" && module != "node:fs/promises" { continue }
         let open = i - 2
         while open > 0 && tag(tokens, open) != '{' { open -= 1 }
@@ -144,6 +136,19 @@ priv fn read_reference(text: str, tokens: [Token], at: u64) -> Option<str> {
     .Some(move clean)
 }
 
+// A property named import or require on an unrelated object is not a
+// loader. Keep Node's module.require and Bun's import.meta.require forms.
+priv fn loader(text: str, tokens: [Token], i: u64) -> bool {
+    // Simple type aliases and import type assignments disappear at runtime.
+    let rhs = if i > 0 && named(text, tokens, i - 1, "typeof") { i - 1 } else { i }
+    if rhs >= 3 && tag(tokens, rhs - 1) == '=' && tag(tokens, rhs - 2) == word &&
+        named(text, tokens, rhs - 3, "type") { return false }
+    if i == 0 || tag(tokens, i - 1) != '.' { return true }
+    if !named(text, tokens, i, "require") { return false }
+    if i >= 4 && meta(text, tokens, i - 4) { return true }
+    i >= 2 && named(text, tokens, i - 2, "module") && (i == 2 || tag(tokens, i - 3) != '.')
+}
+
 priv fn imports(text: str) -> Vec<str> {
     let tokens = tokenize(text)
     let aliases = reader_aliases(text, tokens)
@@ -161,7 +166,7 @@ priv fn imports(text: str) -> Vec<str> {
         }
         if quoted(t.tag) && i > 0 && tag(tokens, i - 1) == '[' && tag(tokens, i + 1) == ']' &&
             tag(tokens, i + 2) == '(' {
-            let reader = text[t.start + 1..t.end - 1]
+            let .Some(reader) = path_value(text, t) else { continue }
             if (file_reader(reader) || aliases.contains(reader)) && read_reference(text, tokens, i + 3) is .Some(path) {
                 result.push(move path)
             }
@@ -170,8 +175,8 @@ priv fn imports(text: str) -> Vec<str> {
         let name = text[t.start..t.end]
         if tag(tokens, i + 1) == '(' {
             let resolving = name == "resolve" && i >= 2 && tag(tokens, i - 1) == '.' &&
-                (named(text, tokens, i - 2, "require") || (i >= 4 && meta(text, tokens, i - 4)))
-            if name == "import" || name == "require" || resolving {
+                ((named(text, tokens, i - 2, "require") && loader(text, tokens, i - 2)) || (i >= 4 && meta(text, tokens, i - 4)))
+            if ((name == "import" || name == "require") && loader(text, tokens, i)) || resolving {
                 if literal(text, tokens, i + 2) is .Some(path) { result.push(move path) }
             } else if name == "URL" || name == "join" || name == "resolve" {
                 if relative_ref(text, tokens, i) is .Some(path) { result.push(move path) }

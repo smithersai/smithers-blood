@@ -105,34 +105,48 @@ priv fn blank_ndjson(text: str) -> bool {
     true
 }
 
+// Delimiters and SSE field names are ASCII. Keep incomplete payloads in
+// wire bytes, including malformed sequences. Decode exactly once on dispatch.
 priv fn emit_line(mut decoder: FrameDecoder, mut frames: Vec<str>) {
-    let line = std.text.from_utf8_lossy(decoder.line.view_of())
-    decoder.line.clear()
+    let raw = decoder.line.view_of()
+    let start = 0u64
     if decoder.first_line {
         decoder.first_line = false
-        if line.starts_with("\u{feff}") { line = line[3..].clone() }
-        if decoder.format is .Sse && line.starts_with("\u{feff}") { line = line[3..].clone() }
+        // TextDecoder consumes a BOM, then the upstream SSE parser may
+        // consume a second one. Neither applies to subsequent lines.
+        let bom = std.bytes.of_str("\u{feff}")
+        if std.bytes.starts_with(raw, bom) { start = bom.len() }
+        if decoder.format is .Sse && std.bytes.starts_with(raw[start..], bom) { start += bom.len() }
     }
+    let line = raw[start..]
     if decoder.format is .Ndjson {
-        if !blank_ndjson(line) { frames.push(move line) }
-        return
+        let text = std.text.from_utf8_lossy(line)
+        if !blank_ndjson(text) { frames.push(move text) }
+    } else if line.len() == 0 {
+        if decoder.event.len() > 0 {
+            let payload = decoder.event.view_range(0, decoder.event.len() - 1)
+            if payload.len() > 0 {
+                decoder.received = true
+                if payload == b"[DONE]" { decoder.phase = .Done }
+                else { frames.push(std.text.from_utf8_lossy(payload)) }
+            }
+            decoder.event.clear()
+        }
+    } else if line == b"data" || std.bytes.starts_with(line, b"data:") {
+        let value = std.num.min(5u64, line.len())
+        if value < line.len() && line[value] == ' ' { value += 1 }
+        decoder.event.push_bytes(line[value..])
+        decoder.event.push_byte(10)
     }
-    if line.is_empty() {
-        if decoder.event.len() == 0 { return }
-        let data = std.text.from_utf8_lossy(decoder.event.view_range(0, decoder.event.len() - 1))
-        decoder.event.clear()
-        if data.is_empty() { return }
-        decoder.received = true
-        if data == "[DONE]" { decoder.phase = .Done }
-        else { frames.push(move data) }
-        return
-    }
-    let field_end = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
-    if line[..field_end] != "data" { return }
-    let value_start = std.num.min(field_end + 1, line.len())
-    if value_start < line.len() && line.byte(value_start) == 32 { value_start += 1 }
-    decoder.event.push_str(line[value_start..])
-    decoder.event.push_byte(10)
+    decoder.line.clear()
+}
+
+// Terminal decoders cannot emit pending fragments. Drop the allocations
+// even when the caller retains the decoder to inspect its terminal state.
+priv fn terminate(mut decoder: FrameDecoder, phase: Phase) {
+    decoder.phase = phase
+    decoder.line = std.bytes.Bytes.new()
+    decoder.event = std.bytes.Bytes.new()
 }
 
 pub fn FrameDecoder.feed(mut decoder: FrameDecoder, bytes: [u8]) -> Vec<str> fails { ModelError } {
@@ -142,7 +156,7 @@ pub fn FrameDecoder.feed(mut decoder: FrameDecoder, bytes: [u8]) -> Vec<str> fai
         .Reading => (),
     }
     try { charge_chunk(mut decoder.budget, decoder.format, decoder.limits, bytes)? } catch {
-        error => { decoder.phase = .Failed; fail error },
+        error => { terminate(mut decoder, .Failed); fail error },
     }
 
     let frames: Vec<str> = []
@@ -158,7 +172,7 @@ pub fn FrameDecoder.feed(mut decoder: FrameDecoder, bytes: [u8]) -> Vec<str> fai
         if !line_delimiter(byte) { continue }
         decoder.line.push_bytes(bytes[start..index])
         emit_line(mut decoder, mut frames)
-        if decoder.phase is .Done { return move frames }
+        if decoder.phase is .Done { terminate(mut decoder, .Done); return move frames }
         start = index + 1
     }
     decoder.line.push_bytes(bytes[start..])
@@ -169,14 +183,12 @@ pub fn FrameDecoder.finish(mut decoder: FrameDecoder) -> Vec<str> fails { ModelE
     if decoder.phase is .Failed { fail ModelError.InvalidProviderOutput }
     if decoder.phase is .Done { return [] }
     if decoder.format is .Sse && decoder.require_frame && !decoder.received {
-        decoder.phase = .Failed
+        terminate(mut decoder, .Failed)
         fail ModelError.InvalidProviderOutput
     }
     let frames: Vec<str> = []
     if decoder.format is .Ndjson && decoder.line.len() > 0 { emit_line(mut decoder, mut frames) }
-    decoder.line.clear()
-    decoder.event.clear()
-    decoder.phase = .Done
+    terminate(mut decoder, .Done)
     move frames
 }
 

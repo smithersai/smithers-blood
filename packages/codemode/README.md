@@ -11,9 +11,10 @@ runtime="$(mktemp -d)"
 cp packages/codemode/provider/{provider.mjs,package.json,bun.lock} "$runtime/"
 (cd "$runtime" && bun install --frozen-lockfile --ignore-scripts)
 python3 packages/codemode/check-provider.py /absolute/path/to/smithers-ci "$runtime"
+python3 packages/codemode/check-boundary.py /absolute/path/to/smithers-ci
 ```
 
-The smoke test prints `Code Mode passed 6 provider checks`. It uses a temporary two-test report and checks explicit failure when the provider is missing. No dependencies are installed by the CLI. Run the same test with the combined Smithers Blood binary if using that entry point.
+The boundary test uses a temporary transport that treats the program as data. It checks exact byte limits, invalid Unicode, projection and error exits. The provider smoke test prints `Code Mode passed 6 provider checks`. It uses a temporary two-test report and checks explicit failure when the provider is missing. No dependencies are installed by the CLI. Run the same test with the combined Smithers Blood binary if using that entry point.
 
 ## Query a plan
 
@@ -29,10 +30,12 @@ smithers-ci codemode --runtime "$runtime" --report plan.json \
 
 `summary` returns the commit, base, total test count and selected count. `selected` returns only selected rows with file, project, distance, score and reason. The offset starts at zero and the limit defaults to 50, with a maximum of 100. The guest receives neither the report path nor the skipped rows. It has no filesystem, network, shell or CI mutation tool.
 
-The report must be a regular UTF-8 file up to 16 MiB, with unique test file names and consistent counts. The program limit is 64 KiB. The default runtime allows two seconds of guest execution, 32 tool calls and 64 KiB of retained output. The host sets a ten-second process deadline and rejects result documents larger than 256 KiB. These limits do not impose an OS memory quota.
+The report must be a regular UTF-8 file up to 16 MiB, with unique test file names and consistent counts. File names are relative paths inside the declared project. Keep Unicode, whitespace and line breaks in names as supplied by Git. Repeated plan or decision keys, unpaired surrogates, NUL in paths and inconsistent decisions are rejected before the provider runs. Only edited tests have distance zero. Edited, mandatory and flagged rows must run. Predicted skips must have `run: false`.
+
+The program limit is 64 KiB. The default runtime allows two seconds of guest execution, 32 tool calls and 64 KiB of retained output. The host sets a ten-second process deadline and rejects result documents larger than 256 KiB. These limits do not impose an OS memory quota.
 
 Success writes the Code Mode JSON result and exits 0. Guest failures write the diagnostic JSON and exit 1. Bad input, a missing dependency, failed transport or invalid response exits 2. Check the installed versions and repeat the locked install in a fresh directory if the provider cannot start. For upgrades, switch the trusted directory only after the smoke test passes. Remove the temporary provider directory when finished. No database migration is involved.
 
 ## Supply another provider
 
-Implement the Blood `codemode.Runtime` service in a layer and provide it around `codemode.query(report_json, source)`. Its `execute(request)` receives typed `code` and `report` fields. Return a single JSON document with a boolean `ok`, `toolCalls` array and either `value` or a diagnostic `error` containing `kind`. Return a typed transport failure if the provider is unavailable. The CLI never switches providers on error. See the injected layer in `src/runtime_tests.blood` for a provider that requires no host effects.
+Implement the Blood `codemode.Runtime` service in a layer and provide it around `codemode.query(report_json, source)`. Its `execute(request)` receives typed `code` and `report` fields. Return a single JSON document with a boolean `ok`, `toolCalls` array and either `value` or a diagnostic `error` containing `kind`. A successful `value` may be JSON null. Tool calls need a nonempty `name`. Optional `logs` and diagnostic `suggestions` contain strings. Each warning is a diagnostic. `truncated` is a boolean. Send valid UTF-8 and unique keys on the envelope, calls, diagnostics and locations. The CLI preserves the original result bytes, including provider extensions, and adds a final newline. Return a typed transport failure if the provider is unavailable. The CLI never switches providers on error. See the injected layer in `src/runtime_tests.blood` for a provider that requires no host effects.

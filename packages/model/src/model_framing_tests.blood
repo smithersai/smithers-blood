@@ -1,0 +1,97 @@
+namespace smithers.model;
+
+// This is a wire-byte limit. Invalid UTF-8 expands to three bytes per
+// replacement only when a complete event is dispatched.
+test "SSE pending event stays within its wire budget before replacement decoding" {
+    let decoder = FrameDecoder.new(.Sse, FramingLimits { max_record_bytes: 70 }, true)?
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("data:")
+    for _ in 0..64 { wire.push_byte(255) }
+    wire.push_byte(13)
+    assert decoder.feed(wire.view_of())?.is_empty()
+    assert decoder.event.len() <= 70
+    let frames = decoder.feed(b"\n\r\n")?
+    assert frames.len() == 1 && frames[0] == std.text.repeat("\u{fffd}", 64)
+}
+
+test "rejected and incomplete streams discard still-buffered provider bytes" {
+    let decoder = FrameDecoder.new(.Sse, FramingLimits { max_record_bytes: 20 }, true)?
+    assert decoder.feed(b"data: x\ndata: part")?.is_empty()
+    assert (try decoder.feed(b"ial")) is .Err(.InvalidProviderOutput)
+    assert decoder.line.len() == 0 && decoder.event.len() == 0
+    assert (try decoder.finish()) is .Err(.InvalidProviderOutput)
+    let truncated = FrameDecoder.new(.Sse, FramingLimits {}, true)?
+    assert truncated.feed(b"data: x\ndata: part")?.is_empty()
+    assert (try truncated.finish()) is .Err(.InvalidProviderOutput)
+    assert truncated.line.len() == 0 && truncated.event.len() == 0
+}
+
+test "SSE dispatch and EOF are invariant at every byte cut and repeated empty feed" {
+    let wire = std.bytes.of_str("\u{feff}\u{feff}: note\r\ndata: 雪🚀\r\ndata:  next\rdata\r\n\r\ndata: [DONE]\n\ndata: ignored\n\n")
+    for cut in 0..wire.len() + 1 {
+        let decoder = FrameDecoder.new(.Sse, FramingLimits {}, true)?
+        let frames = decoder.feed(wire[..cut])?
+        assert decoder.feed(b"")?.is_empty()
+        for frame in decoder.feed(wire[cut..])? { frames.push(frame.clone()) }
+        assert frames.len() == 1 && frames[0] == "雪🚀\n next\n"
+        assert decoder.finished()
+        assert decoder.feed(b"data: late\n\n")?.is_empty()
+        assert decoder.finish()?.is_empty()
+    }
+}
+
+test "SSE counts CRLF once per nonempty line and all response bytes across cuts" {
+    let wire = std.bytes.of_str("data: 雪\r\ndata: x\r\n\r\n")
+    let record = "data: 雪\ndata: x\n".len()
+    for cut in 0..wire.len() + 1 {
+        for mode in 0..3 {
+            let limits = FramingLimits {
+                max_record_bytes: if mode == 1 { record - 1 } else { record },
+                max_response_bytes: if mode == 2 { wire.len() - 1 } else { wire.len() },
+            }
+            let decoder = FrameDecoder.new(.Sse, limits, true)?
+            let frames = try {
+                let first = decoder.feed(wire[..cut])?
+                for next in decoder.feed(wire[cut..])? { first.push(next.clone()) }
+                move first
+            }
+            if mode == 0 {
+                assert frames is .Ok(rows) && rows.len() == 1 && rows[0] == "雪\nx"
+                assert decoder.finish()?.is_empty()
+            } else {
+                assert frames is .Err(.InvalidProviderOutput)
+                assert (try decoder.finish()) is .Err(.InvalidProviderOutput)
+            }
+        }
+    }
+}
+
+priv layer FrameTransport.InterruptedRead: FrameTransport {
+    fn read(mut _buffer: std.bytes.Bytes, _maximum: u64) -> u64 fails { ModelError } {
+        fail ModelError.Transport
+    }
+    fn emit(_frame: str) fails { ModelError } { assert false }
+}
+
+priv layer FrameTransport.InterruptedWrite: FrameTransport {
+    fn read(mut buffer: std.bytes.Bytes, _maximum: u64) -> u64 fails { ModelError } {
+        buffer.push_str("data: first\n\ndata: second\n\ndata: [DONE]\n\n")
+        buffer.len()
+    }
+    fn emit(frame: str) fails { ModelError } {
+        assert frame == "first"
+        fail ModelError.Transport
+    }
+}
+
+test "transport interruption never flushes partial NDJSON or emits later buffered SSE frames" {
+    let decoder = FrameDecoder.new(.Ndjson, FramingLimits {}, false)?
+    assert decoder.feed(b"{\"partial\":1}")?.is_empty()
+    provide { FrameTransport.InterruptedRead } {
+        assert (try frame_stream(move decoder, 64)) is .Err(.Transport)
+    }
+    let stream = FrameDecoder.new(.Sse, FramingLimits {}, true)?
+    provide { FrameTransport.InterruptedWrite } {
+        assert (try frame_stream(move stream, 64)) is .Err(.Transport)
+    }
+}

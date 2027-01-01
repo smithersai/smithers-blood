@@ -19,6 +19,7 @@ pub fn digest(data: str) -> str {
 }
 
 @derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
 pub struct Frame {
     pub before: str, pub subject: targets.proof.Subject, pub attempt: str,
 }
@@ -26,8 +27,11 @@ pub struct Frame {
 pub struct Need { pub key: str, pub frame: Frame }
 pub struct Answer { pub key: str, pub issuer: str, pub value: str }
 
-@derive(Eq)
-pub struct Tip { pub seq: u64, pub subject: targets.proof.Subject }
+/// Immutable work request. The verifier must use this key when issuing its
+/// proof, even when a later request names the same commit and subject.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Tip { pub seq: u64, pub subject: targets.proof.Subject, pub key: str }
 priv struct Anchor { tip: Tip, proof: targets.proof.Proof }
 
 pub struct State {
@@ -35,8 +39,10 @@ pub struct State {
     priv cursor: Option<str>,
     priv chain: str,
     priv seq: u64 = 0,
+    // Includes all known parents, including sides of merges.
     priv seen: Map<str, bool> = Map.new(),
-    priv pending: Option<Tip> = .None,
+    // Pending is always the most recently accepted subject.
+    priv pending: Option<targets.proof.Subject> = .None,
     priv active: Option<Tip> = .None,
     priv anchors: Vec<Anchor> = [],
     priv blocked: bool = false,
@@ -64,17 +70,14 @@ pub fn begin(line: Line, parent: Option<str>) -> State fails { Refusal } {
     State { line: line.clone(), cursor: parent.clone(), chain, seen: move seen }
 }
 
-priv fn oid(tip: Option<Tip>) -> Option<str> {
-    if tip is .Some(t) { return .Some(t.subject.oid.clone()) }
-    .None
-}
-
 pub fn heads(state: State) -> Heads {
     let last = state.anchors.len()
     let safe_head: Option<str> = if last == 0 { .None } else { .Some(state.anchors[last-1].tip.subject.oid.clone()) }
     Heads { seq: state.seq, chain: state.chain.clone(),
         unsafe_head: if state.seq == 0 { .None } else { state.cursor.clone() },
-        safe_head, pending: oid(state.pending), verifying: oid(state.active), blocked: state.blocked }
+        safe_head, blocked: state.blocked,
+        pending: if state.pending is .Some(subject) { .Some(subject.oid.clone()) } else { .None },
+        verifying: if state.active is .Some(tip) { .Some(tip.subject.oid.clone()) } else { .None } }
 }
 
 /// Phase one binds the integrated commit, complete subject, previous chain,
@@ -84,8 +87,12 @@ pub fn derive(state: State, subject: targets.proof.Subject, attempt: str) -> Nee
     if !valid(subject.oid) || !valid(subject.tree) || !valid(subject.plan) || !valid(attempt) ||
         !valid(subject.obligations) || !valid(subject.graph) || !valid(subject.inputs) ||
         !valid(subject.platform) || !valid(subject.env) || !valid(subject.tools) ||
-        !valid(subject.trust) || !valid(subject.rules) ||
-        (subject.parents.any { p => p == subject.oid || !valid(p) }) { fail Refusal.Malformed }
+        !valid(subject.trust) || !valid(subject.rules) { fail Refusal.Malformed }
+    let parents = Map.new<str, bool>()
+    for parent in subject.parents {
+        if parent == subject.oid || !valid(parent) || parents.contains_str(parent) { fail Refusal.Malformed }
+        parents.insert(parent.clone(), true)
+    }
     if subject.epoch != state.line.epoch || subject.lineage != state.line.lineage ||
         state.seen.contains_str(subject.oid) { fail Refusal.Stale }
     if state.cursor is .Some(parent) {
@@ -108,17 +115,30 @@ pub fn resume(mut state: State, frame: Frame, answer: Answer) fails { Refusal } 
     state.chain = digest("decision.v1\n${answer.key}\n${answer.value}")
     state.cursor = .Some(frame.subject.oid.clone())
     state.seen.insert(frame.subject.oid.clone(), true)
-    state.pending = .Some(Tip { seq: state.seq, subject: frame.subject.clone() })
+    for parent in frame.subject.parents { state.seen.insert(parent.clone(), true) }
+    state.pending = .Some(frame.subject.clone())
 }
 
 pub fn start_verification(mut state: State) -> Tip fails { Refusal } {
     if state.blocked { fail Refusal.Blocked }
     if state.active.is_some() { fail Refusal.Busy }
-    let .Some(tip) = state.pending else { fail Refusal.Idle }
-    let snapshot = tip.clone()
+    let .Some(subject) = state.pending else { fail Refusal.Idle }
+    // The chain commits to the line, generation, accepted subject and
+    // analysis attempt. Block and release both advance it before reissue.
+    let key = digest("verify.v1\n${state.chain}\n${state.seq}")
+    let snapshot = Tip { seq: state.seq, subject: subject.clone(), key }
     state.active = .Some(snapshot.clone())
     state.pending = .None
     move snapshot
+}
+
+/// The verifier sets proof.id using the original work request before the
+/// recorder authenticates the proof. The id field is blanked to avoid a
+/// self-reference. The host must never reissue a receipt for a delayed reply.
+pub fn verification_id(tip: Tip, proof: targets.proof.Proof) -> str {
+    let body = proof.clone()
+    body.id = ""
+    digest("verified.v1\n${tip.key}\n${std.json.encode(body)}")
 }
 
 pub enum CoreEvent {
@@ -137,6 +157,7 @@ pub fn reduce(mut state: State, event: CoreEvent, authority: targets.proof.Autho
             let .Some(tip) = state.active else { fail Refusal.Idle }
             let n = state.anchors.len()
             if proof.subject != tip.subject || (n > 0 && state.anchors[n-1].tip.seq >= tip.seq) { fail Refusal.Stale }
+            if proof.id != verification_id(tip, proof) { fail Refusal.Stale }
             if !targets.proof.complete(proof, tip.subject, authority) { fail Refusal.Incomplete }
             state.anchors.push(Anchor { tip: tip.clone(), proof: proof.clone() })
             state.active = .None
@@ -154,7 +175,7 @@ pub fn reduce(mut state: State, event: CoreEvent, authority: targets.proof.Autho
             if state.blocked { fail Refusal.Blocked }
             state.blocked = true
             state.chain = digest("block.v1\n${state.chain}")
-            if state.pending.is_none() { state.pending = state.active.clone() }
+            if state.pending.is_none() && state.active is .Some(tip) { state.pending = .Some(tip.subject.clone()) }
             state.active = .None
         },
         .Release => {
