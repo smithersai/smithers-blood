@@ -50,6 +50,13 @@ try {
     await click("#missing")
     assert.equal(Number(await text("#count")),unmatched)
     assert.equal(await page.locator("pre").count(),0)
+    if (!unmatched) {
+      assert.ok(await page.locator("#empty").isVisible())
+      assert.match(await text("#empty"), /Every Smithers package/)
+      assert.equal(await page.locator("#detail button, #head a").count(),0)
+    } else {
+      assert.ok(await page.locator("#detail").isVisible())
+    }
     await size(width)
     await click("#reset")
   }
@@ -85,7 +92,10 @@ try {
   }
   await fill("<div>no such symbol")
   assert.ok(await page.locator("#empty").isVisible())
+  assert.equal(await page.locator("#detail pre, #detail button, #head a").count(),0)
+  assert.match(await text("#empty"), /No packages found/)
   await click("#empty button")
+  assert.equal(await text("#head h2"),"flows")
   await fill("search pages partition every visible match")
   assert.equal(await text("#head h2"),"ci.search")
   assert.equal(await page.locator("#tabs [aria-pressed=true]").getAttribute("data-tab"),"Tests")
