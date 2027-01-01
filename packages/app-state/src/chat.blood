@@ -1,0 +1,143 @@
+namespace smithers.app_state;
+
+pub fn empty_chat() -> Chat { Chat {} }
+
+pub fn chat_refusals() -> Vec<Refusal> {
+    [.MessageConflict, .MessageMissing, .TerminalStatus, .TerminalMetadata, .BodyQuestion, .BodyAuthor, .TerminalBody, .BodyConflict]
+}
+
+pub fn origin_of(message: Message) -> MessageOrigin { message.origin.clone() }
+pub fn run_of(message: Message) -> MessageRun { message.metadata.run.clone() }
+pub fn metadata_of(message: Message) -> MessageMetadata { message.metadata.clone() }
+
+pub fn question_owner(question_id: str) -> str { "person:question:$question_id" }
+pub fn answer_owner(answer_id: str) -> str { "answer:$answer_id" }
+
+pub fn is_bridged(message: Message) -> bool {
+    message.author == question_owner(message.id) || message.author == answer_owner(message.id)
+}
+
+pub fn place_of(origin: MessageOrigin) -> Option<u64> {
+    if origin.position is .Some(n) && n <= max_admitted_position { .Some(n) } else { .None }
+}
+
+/// Resolve explicit positions before pairing unplaced answers. An answer
+/// may arrive before its question, and other authors cannot reserve slots.
+pub fn places_of(messages: [Message]) -> Vec<i64> {
+    let anchors: Vec<i64> = []
+    let questions: Map<str, Option<u64>> = Map.new()
+    let floor = 0i64
+    for message in messages {
+        let question = message.author == question_owner(message.id)
+        let place: Option<u64> = if is_bridged(message) { place_of(message.origin) } else { .None }
+        let anchor = if place is .Some(n) { n.to_i64() } else { std.num.max(message.hub_seq, floor) }
+        if question && questions.get_view_str(message.id).is_none() { questions.insert(message.id.clone(), place) }
+        let width = if question && place.is_some() { 2i64 } else { 1i64 }
+        floor = std.num.max(floor, anchor + width)
+        anchors.push(anchor)
+    }
+    for i in 0..messages.len() {
+        let answer = messages[i]
+        if answer.author != answer_owner(answer.id) || place_of(answer.origin).is_some() { continue }
+        if answer.origin.question_id is .Some(id) && questions.get_cloned_str(id) is .Some(.Some(position)) {
+            anchors[i] = position.to_i64() + 1
+        }
+    }
+    move anchors
+}
+
+pub fn find_message(chat: Chat, id: str) -> Option<Message> {
+    for message in chat.messages { if message.id == id { return .Some(message.clone()) } }
+    .None
+}
+
+pub fn is_terminal(status: MessageStatus) -> bool { status == .Complete || status == .Failed }
+
+/// Absence means leave the field unchanged, including a previously set
+/// version. Empty arrays, empty strings and zero counters are real updates.
+priv fn patch_metadata(mut target: MessageMetadata, patch: MessageMetadata) {
+    if patch.run.parts.is_some() { target.run.parts = patch.run.parts.clone() }
+    if patch.run.failure.is_some() { target.run.failure = patch.run.failure }
+    if patch.run.model_id.is_some() { target.run.model_id = patch.run.model_id.clone() }
+    if patch.run.stop_reason.is_some() { target.run.stop_reason = patch.run.stop_reason.clone() }
+    if patch.run.input_tokens.is_some() { target.run.input_tokens = patch.run.input_tokens }
+    if patch.run.output_tokens.is_some() { target.run.output_tokens = patch.run.output_tokens }
+    if patch.notes.summary.is_some() { target.notes.summary = patch.notes.summary.clone() }
+    if patch.notes.summary_revision.is_some() { target.notes.summary_revision = patch.notes.summary_revision.clone() }
+    if patch.notes.phase.is_some() { target.notes.phase = patch.notes.phase.clone() }
+    if patch.notes.arc.is_some() { target.notes.arc = patch.notes.arc.clone() }
+    if patch.notes.updated_at.is_some() { target.notes.updated_at = patch.notes.updated_at.clone() }
+    if patch.notes.note_version.is_some() { target.notes.note_version = patch.notes.note_version }
+}
+
+pub fn decide_chat(chat: Chat, command: ChatCommand) -> Decision<ChatEvent, Refusal> {
+    match command {
+        .PostMessage { message_id, author, body, origin, metadata } => {
+            let .Some(existing) = find_message(chat, message_id) else {
+                return accepted([.MessagePosted { id: message_id.clone(), author: author.clone(),
+                    body: body.clone(), origin: origin.clone(), metadata: metadata.clone() }])
+            }
+            let merged = existing.metadata.clone()
+            patch_metadata(mut merged, metadata)
+            if existing.author == author && existing.body == body && existing.origin == origin && existing.metadata == merged {
+                return accepted([])
+            }
+            refused(.MessageConflict)
+        },
+        .UpdateMessageStatus { message_id, status } => {
+            let .Some(existing) = find_message(chat, message_id) else { return refused(.MessageMissing) }
+            if existing.status == status { return accepted([]) }
+            if is_terminal(existing.status) { return refused(.TerminalStatus) }
+            accepted([.MessageStatusUpdated { id: message_id.clone(), status }])
+        },
+        .UpdateMessageMetadata { message_id, metadata } => {
+            let .Some(existing) = find_message(chat, message_id) else { return refused(.MessageMissing) }
+            let merged = existing.metadata.clone()
+            patch_metadata(mut merged, metadata)
+            if existing.metadata == merged { return accepted([]) }
+            if is_terminal(existing.status) && existing.metadata.run != merged.run { return refused(.TerminalMetadata) }
+            if existing.metadata.notes.note_version is .Some(previous) &&
+                metadata.notes.note_version is .Some(incoming) && incoming <= previous { return accepted([]) }
+            accepted([.MessageMetadataUpdated { id: message_id.clone(), metadata: metadata.clone() }])
+        },
+        .UpdateMessageBody { message_id, author, body } => {
+            let .Some(existing) = find_message(chat, message_id) else { return refused(.MessageMissing) }
+            if existing.origin.role == .Some(.User) { return refused(.BodyQuestion) }
+            if existing.author != author { return refused(.BodyAuthor) }
+            if existing.body.starts_with(body) { return accepted([]) }
+            if is_terminal(existing.status) { return refused(.TerminalBody) }
+            if !body.starts_with(existing.body) { return refused(.BodyConflict) }
+            accepted([.MessageBodyUpdated { id: message_id.clone(), body: body.clone() }])
+        },
+    }
+}
+
+priv fn replay_chat(mut chat: Chat, hub_seq: i64, event: ChatEvent) {
+    match event {
+        .MessagePosted { id, author, body, origin, metadata } => {
+            chat.messages.push(Message { id: id.clone(), author: author.clone(), body: body.clone(), status: .Posted, hub_seq,
+                origin: origin.clone(), metadata: metadata.clone() })
+        },
+        .MessageStatusUpdated { id, status } => {
+            for i in 0..chat.messages.len() {
+                if chat.messages[i].id == id { chat.messages[i].status = status }
+            }
+        },
+        .MessageMetadataUpdated { id, metadata } => {
+            for i in 0..chat.messages.len() {
+                if chat.messages[i].id == id { patch_metadata(mut chat.messages[i].metadata, metadata) }
+            }
+        },
+        .MessageBodyUpdated { id, body } => {
+            for i in 0..chat.messages.len() {
+                if chat.messages[i].id == id { chat.messages[i].body = body.clone() }
+            }
+        },
+    }
+}
+
+pub fn evolve_chat(chat: Chat, hub_seq: i64, event: ChatEvent) -> Chat {
+    let next = chat.clone()
+    replay_chat(mut next, hub_seq, event)
+    move next
+}

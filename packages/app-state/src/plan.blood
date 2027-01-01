@@ -1,0 +1,179 @@
+namespace smithers.app_state;
+
+pub fn empty_plan_tree() -> PlanTree { PlanTree {} }
+
+pub fn find_node(tree: PlanTree, id: str) -> Option<PlanNodeState> { tree.nodes.get_cloned_str(id) }
+
+/// Some(true) reaches target, Some(false) reaches a root. Missing ancestors
+/// and exhausted walks are indeterminate, so a move through them is refused.
+pub fn walk(tree: PlanTree, target: str, fuel: u64, start: str) -> Option<bool> {
+    let current = start.clone()
+    let remaining = fuel
+    while remaining > 0 {
+        if current == target { return .Some(true) }
+        let .Some(node) = tree.nodes.get_view_str(current) else { return .None }
+        let .Some(parent) = node.parent else { return .Some(false) }
+        current = parent.clone()
+        remaining -= 1
+    }
+    .None
+}
+
+priv fn expected_revision(command: PlanCommand) -> Option<i64> {
+    match command {
+        .UpsertPlanNode { expected_revision, .. } => expected_revision,
+        .MovePlanNode { expected_revision, .. } => expected_revision,
+        .ToggleAssumption { expected_revision, .. } => expected_revision,
+        .SetNodeStatus { expected_revision, .. } => expected_revision,
+        .AttachArtifact { expected_revision, .. } => expected_revision,
+    }
+}
+
+pub fn decide_plan(tree: PlanTree, command: PlanCommand) -> Decision<PlanEvent, Refusal> {
+    if expected_revision(command) is .Some(expected) && tree.revision != expected { return refused(.RevisionMismatch) }
+    match command {
+        .UpsertPlanNode { id, parent, title, milestone, sources, assumptions, dod_fast, order, .. } => {
+            if tree.nodes.get_view_str(id) is .Some(existing) {
+                if existing.parent != parent { return refused(.ParentMismatch) }
+                return accepted([.PlanNodeUpdated {
+                    id: id.clone(), title: title.clone(), milestone, sources: sources.clone(),
+                    assumptions: assumptions.clone(), dod_fast: dod_fast.clone(),
+                }])
+            }
+            if parent is .Some(key) && tree.nodes.get_view_str(key).is_none() { return refused(.ParentMissing) }
+            accepted([.PlanNodeCreated {
+                id: id.clone(), parent: parent.clone(), title: title.clone(), milestone, sources: sources.clone(),
+                assumptions: assumptions.clone(), dod_fast: dod_fast.clone(), order,
+            }])
+        },
+        .MovePlanNode { id, new_parent, order, .. } => {
+            if tree.nodes.get_view_str(id).is_none() { return refused(.NodeMissing) }
+            if new_parent is .Some(parent) {
+                if tree.nodes.get_view_str(parent).is_none() { return refused(.ParentMissing) }
+                let met = walk(tree, id, tree.nodes.len() + 1, parent)
+                if met == .Some(true) { return refused(.Cycle) }
+                if met.is_none() { return refused(.Unrooted) }
+            }
+            accepted([.PlanNodeMoved { id: id.clone(), parent: new_parent.clone(), order }])
+        },
+        .ToggleAssumption { node_id, index, .. } => {
+            let .Some(node) = tree.nodes.get_view_str(node_id) else { return refused(.NodeMissing) }
+            if index < 0 || index.to_u64() >= node.assumptions.len() { return refused(.AssumptionMissing) }
+            accepted([.AssumptionToggled { id: node_id.clone(), index }])
+        },
+        .SetNodeStatus { node_id, status, .. } => {
+            if tree.nodes.get_view_str(node_id).is_none() { return refused(.NodeMissing) }
+            accepted([.NodeStatusSet { id: node_id.clone(), status }])
+        },
+        .AttachArtifact { node_id, artifact_id, .. } => {
+            let .Some(node) = tree.nodes.get_view_str(node_id) else { return refused(.NodeMissing) }
+            if node.artifact_ids.contains(artifact_id) { return accepted([]) }
+            accepted([.ArtifactAttached { id: node_id.clone(), artifact_id: artifact_id.clone() }])
+        },
+    }
+}
+
+priv fn merge_assumptions(old: [Assumption], texts: [str]) -> Vec<Assumption> {
+    let merged: Vec<Assumption> = []
+    for i in 0..texts.len() {
+        let verified = i < old.len() && old[i].verified && old[i].text == texts[i]
+        merged.push(Assumption { text: texts[i].clone(), verified })
+    }
+    move merged
+}
+
+// Replay an authoritative event verbatim. Even a malformed historical
+// update to a missing node advances the revision in the reference reducer.
+priv fn replay_plan(mut tree: PlanTree, event: PlanEvent) {
+    tree.revision += 1
+    match event {
+        .PlanNodeCreated { id, parent, title, milestone, sources, assumptions, dod_fast, order } => {
+            tree.nodes.insert(id.clone(), PlanNodeState {
+                id: id.clone(), parent: parent.clone(), title: title.clone(), milestone, status: .Pending,
+                sources: sources.clone(), assumptions: merge_assumptions([], assumptions), dod_fast: dod_fast.clone(),
+                artifact_ids: [], order,
+            })
+        },
+        .PlanNodeUpdated { id, title, milestone, sources, assumptions, dod_fast } => {
+            let .Some(node) = tree.nodes.remove(id) else { return }
+            node.title = title.clone()
+            node.milestone = milestone
+            node.sources = sources.clone()
+            node.assumptions = merge_assumptions(node.assumptions, assumptions)
+            node.dod_fast = dod_fast.clone()
+            tree.nodes.insert(id.clone(), move node)
+        },
+        .PlanNodeMoved { id, parent, order } => {
+            let .Some(node) = tree.nodes.remove(id) else { return }
+            node.parent = parent.clone()
+            node.order = order
+            tree.nodes.insert(id.clone(), move node)
+        },
+        .AssumptionToggled { id, index } => {
+            let .Some(node) = tree.nodes.remove(id) else { return }
+            if index >= 0 && index.to_u64() < node.assumptions.len() {
+                let i = index.to_u64()
+                node.assumptions[i].verified = !node.assumptions[i].verified
+            }
+            tree.nodes.insert(id.clone(), move node)
+        },
+        .NodeStatusSet { id, status } => {
+            let .Some(node) = tree.nodes.remove(id) else { return }
+            node.status = status
+            tree.nodes.insert(id.clone(), move node)
+        },
+        .ArtifactAttached { id, artifact_id } => {
+            let .Some(node) = tree.nodes.remove(id) else { return }
+            node.artifact_ids.push(artifact_id.clone())
+            tree.nodes.insert(id.clone(), move node)
+        },
+    }
+}
+
+pub fn evolve_plan(tree: PlanTree, event: PlanEvent) -> PlanTree {
+    let next = tree.clone()
+    replay_plan(mut next, event)
+    move next
+}
+
+priv struct Sibling { id: str, order: u64 }
+
+priv fn ordered(move siblings: Vec<Sibling>) -> Vec<str> {
+    siblings.sort_by { left, right =>
+        if left.order == right.order { compare_ids(left.id, right.id) }
+        else if left.order < right.order { .Less } else { .Greater }
+    }
+    siblings.map { item => item.id.clone() }
+}
+
+pub fn children_of(tree: PlanTree, parent: Option<str>) -> Vec<str> {
+    let siblings: Vec<Sibling> = []
+    for node in tree.nodes.values_view() {
+        if node.parent == parent { siblings.push(Sibling { id: node.id.clone(), order: node.order }) }
+    }
+    ordered(move siblings)
+}
+
+pub fn to_plan_nodes(tree: PlanTree) -> Vec<PlanNodeView> {
+    let groups: Map<str, Vec<Sibling>> = Map.new()
+    for node in tree.nodes.values_view() {
+        if node.parent is .Some(parent) {
+            let siblings = groups.remove(parent) ?? []
+            siblings.push(Sibling { id: node.id.clone(), order: node.order })
+            groups.insert(parent.clone(), move siblings)
+        }
+    }
+    let keys = tree.nodes.keys()
+    keys.sort_by { a, b => compare_ids(a, b) }
+    let out: Vec<PlanNodeView> = []
+    for key in keys {
+        let .Some(node) = tree.nodes.get_view_str(key) else { continue }
+        let children = ordered(groups.get_cloned_str(node.id) ?? [])
+        out.push(PlanNodeView {
+            id: node.id.clone(), title: node.title.clone(), parent: node.parent.clone(), children: move children,
+            milestone: node.milestone, status: node.status, sources: node.sources.clone(), assumptions: node.assumptions.clone(),
+            dod_commands: DodCommands { fast: node.dod_fast.clone() }, artifact_ids: node.artifact_ids.clone(),
+        })
+    }
+    move out
+}

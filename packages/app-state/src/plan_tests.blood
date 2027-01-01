@@ -1,0 +1,85 @@
+namespace smithers.app_state;
+
+priv fn upsert(id: str, parent: Option<str> = .None, order: u64 = 0) -> PlanCommand {
+    .UpsertPlanNode { id: id.clone(), parent: parent.clone(), title: "title $id", milestone: .M1, sources: ["doc"],
+        assumptions: ["fast", "stable"], dod_fast: "check", order }
+}
+
+priv fn on_tree(tree: PlanTree, command: PlanCommand) -> PlanTree {
+    let decision = decide_plan(tree, command)
+    let .Accepted { events } = decision else { assert false; return tree.clone() }
+    let next = tree.clone()
+    for event in events { next = evolve_plan(next, event) }
+    move next
+}
+
+test "creation sets sibling order, upsert preserves it and only an explicit move can change parent" {
+    let tree = on_tree(empty_plan_tree(), upsert("first"))
+    let tree2 = on_tree(tree, upsert("second", .None, 1))
+    let updated = on_tree(tree2, upsert("first", .None, 8))
+    assert children_of(updated, .None) == ["first", "second"] && updated.revision == 3
+    assert decide_plan(updated, upsert("first", .Some("second"))) == .Refused { reason: .ParentMismatch }
+    let child = on_tree(updated, .MovePlanNode { id: "first", order: 2, new_parent: .Some("second"), expected_revision: .Some(3) })
+    assert children_of(child, .Some("second")) == ["first"]
+    assert decide_plan(child, .MovePlanNode { id: "second", new_parent: .Some("first"), order: 0 }) == .Refused { reason: .Cycle }
+    assert decide_plan(child, .MovePlanNode { id: "second", new_parent: .Some("second"), order: 0 }) == .Refused { reason: .Cycle }
+    assert decide_plan(child, .MovePlanNode { id: "absent", new_parent: .None, order: 0,
+        expected_revision: .Some(0) }) == .Refused { reason: .RevisionMismatch }
+    assert decide_plan(child, upsert("another", .Some("ghost"))) == .Refused { reason: .ParentMissing }
+    assert walk(child, "second", 1, "first").is_none()
+    assert walk(child, "second", 2, "first") == .Some(true)
+    assert walk(child, "first", 1, "second") == .Some(false)
+    assert children_of(tree, .None) == ["first"]
+}
+
+test "untrusted ancestor chains terminate, replay advances even when the event node is missing" {
+    let root = on_tree(empty_plan_tree(), upsert("a"))
+    let tree = on_tree(root, upsert("b"))
+    let absent = evolve_plan(tree, .NodeStatusSet { id: "absent", status: .Failed })
+    assert absent.revision == 3 && absent.nodes == tree.nodes
+    for parent in ["b", "ghost"] {
+        let broken = evolve_plan(absent, .PlanNodeMoved { id: "b", parent: .Some(parent.clone()), order: 0 })
+        assert walk(broken, "target", 8, "b").is_none()
+        assert decide_plan(broken, .MovePlanNode { id: "a", new_parent: .Some("b"), order: 1 }) == .Refused { reason: .Unrooted }
+    }
+}
+
+test "only unchanged assumptions at their old index stay verified across updates" {
+    let tree = on_tree(empty_plan_tree(), upsert("root"))
+    for i in 0..2 { tree = on_tree(tree, .ToggleAssumption { node_id: "root", index: i.to_i64() }) }
+    tree = on_tree(tree, .SetNodeStatus { node_id: "root", status: .BlockedOnWill })
+    tree = on_tree(tree, .AttachArtifact { node_id: "root", artifact_id: "report" })
+    let next = on_tree(tree, .UpsertPlanNode { id: "root", parent: .None, order: 9, milestone: .M2, sources: ["new"],
+        title: "new", assumptions: ["fast", "fast", "stable"], dod_fast: "new check" })
+    let .Some(node) = find_node(next, "root") else { assert false; return }
+    assert node.assumptions.map { item => item.verified } == [true, false, false]
+    assert node.status == .BlockedOnWill && node.order == 0 && node.artifact_ids == ["report"]
+    assert decide_plan(next, .AttachArtifact { node_id: "root", artifact_id: "report" }) == .Accepted { events: [] }
+    assert decide_plan(next, .ToggleAssumption { node_id: "root", index: -1 }) == .Refused { reason: .AssumptionMissing }
+    assert to_plan_nodes(next)[0].dod_commands.fast == "new check"
+}
+
+test "prototype names, numeric keys and UTF-16 siblings match ECMAScript ordering" {
+    let tree = on_tree(empty_plan_tree(), upsert("__proto__"))
+    for key in ["𐀀", "ﬀ", "constructor", "toString", "2", "10", ""] {
+        tree = on_tree(tree, upsert(key, .Some("__proto__")))
+    }
+    let expected: Vec<str> = ["", "10", "2", "constructor", "toString", "𐀀", "ﬀ"]
+    assert children_of(tree, .Some("__proto__")) == expected
+    let views = to_plan_nodes(tree)
+    assert views[3].id == "__proto__" && views[3].children == expected
+    assert views[7].id == "ﬀ"
+    let restored = decode<PlanTree>(canonical_json(tree)?)?
+    assert to_plan_nodes(restored) == views
+    assert find_node(restored, "hasOwnProperty").is_none()
+}
+
+test "plan parent cycles are refused for any generated chain length" (seed: u64, mut tape: std.Tape) {
+    let depth = tape.pick(18) + 1
+    let tree = on_tree(empty_plan_tree(), upsert("0"))
+    for i in 1..depth { tree = on_tree(tree, upsert("$i", .Some("${i - 1}"))) }
+    let id = tape.pick(depth)
+    let current = "${depth - 1}"
+    assert walk(tree, "$id", depth, current) == .Some(true)
+    assert decide_plan(tree, .MovePlanNode { id: "$id", new_parent: .Some(current.clone()), order: 0 }) == .Refused { reason: .Cycle }
+}

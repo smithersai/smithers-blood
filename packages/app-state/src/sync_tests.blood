@@ -1,0 +1,107 @@
+namespace smithers.app_state;
+
+priv fn post(id: str, body: str) -> Command {
+    .Chat(.PostMessage { message_id: id.clone(), author: "writer", body: body.clone(), origin: MessageOrigin {},
+        metadata: MessageMetadata { run: MessageRun {}, notes: MessageNotes {} } })
+}
+
+priv fn status(id: str, next: MessageStatus) -> Command {
+    .Chat(.UpdateMessageStatus { message_id: id.clone(), status: next })
+}
+
+priv fn envelope(id: str, move command: Command, epoch: i64 = 0, origin: str = "client") -> Envelope {
+    Envelope { epoch, origin: origin.clone(), command_id: id.clone(), command: move command }
+}
+
+// Finite instance of sync retry after history, including the transition at
+// each possible epoch boundary. A refused or replayed attempt is a self-loop.
+priv fn histories(shard: ShardState, phase: Option<MessageStatus>, recorded: Vec<Receipt>) -> u64 {
+    let total = 1u64
+    let head = if phase.is_none() { 0i64 } else if phase == .Some(.Posted) { 1i64 } else { 2i64 }
+    assert shard.head_seq == head && shard.log.len() == head.to_u64()
+    if phase is .Some(expected) { assert shard.state.chat.messages[0].status == expected }
+    else { assert shard.state.chat.messages.is_empty() }
+    assert shard.receipts.len() == recorded.len()
+    if shard.epoch == 0 { total += histories(bump_epoch(shard), phase, recorded) }
+    let commands: Vec<Command> = [post("m", "hello"), status("m", .Posted), status("m", .Complete)]
+    for key in 0..3 {
+        let origin = if key == 2 { "b" } else { "a" }
+        let id = if key == 1 { "y" } else { "x" }
+        let prior: Option<Receipt> = .None
+        for receipt in recorded {
+            assert shard.receipts.get_cloned_str(receipt_key(receipt.origin, receipt.command_id)) == .Some(receipt.clone())
+            if receipt.origin == origin && receipt.command_id == id { prior = .Some(receipt.clone()) }
+        }
+        for i in 0..commands.len() {
+            let fenced = submit(shard, envelope(id, commands[i].clone(), 1 - shard.epoch, origin))
+            assert fenced.state == shard && fenced.result == .EpochMismatch { current: shard.epoch }
+            let applied = submit(shard, envelope(id, commands[i].clone(), shard.epoch, origin))
+            if prior is .Some(receipt) {
+                assert applied.state == shard
+                if receipt.command == commands[i] {
+                    assert applied.result == .Duplicate { first_seq: receipt.first_seq, count: receipt.count }
+                } else { assert applied.result == .Refused { reason: .IdempotencyConflict } }
+                continue
+            }
+            if i != 0 && (phase.is_none() || (i == 1 && phase == .Some(.Complete))) {
+                let reason: Refusal = if phase.is_none() { .MessageMissing } else { .TerminalStatus }
+                assert applied.state == shard && applied.result == .Refused { reason }
+                continue
+            }
+            let next: Option<MessageStatus> = if i == 2 { .Some(.Complete) } else { .Some(phase ?? .Posted) }
+            let first_seq = head + 1
+            let count = if next == phase { 0i64 } else { 1i64 }
+            assert applied.result == .Accepted { first_seq, count }
+            if count == 0 { assert applied.state.log == shard.log && applied.state.state == shard.state }
+            let list = recorded.clone()
+            list.push(Receipt { origin: origin.clone(), command_id: id.clone(), command: commands[i].clone(), first_seq, count })
+            total += histories(applied.state, next, list)
+        }
+    }
+    total
+}
+
+test "retry receipts across all 323 histories of the upstream finite state space" {
+    assert histories(initial_shard_state(), .None, []) == 323
+}
+
+test "gap and epoch precedence, ordered recovery and snapshot fencing" {
+    let shard = initial_shard_state()
+    assert submit_in_place(mut shard, envelope("a", post("m", "v"))) == .Accepted { first_seq: 1, count: 1 }
+    assert submit_in_place(mut shard, envelope("b", status("m", .Complete))) == .Accepted { first_seq: 2, count: 1 }
+    let start = initial_replica()
+    assert apply_commit(start, shard.log[1]).result == .Gap
+    let result = apply_all(start, [shard.log[1].clone(), shard.log[0].clone()])
+    assert result.cursor == 1 && result.confirmed.chat.messages[0].status == .Posted
+    assert apply_commit(result, shard.log[0]).result == .Duplicate
+    assert install_snapshot(result, 0, 2, shard.state) == result
+    let replaced = install_snapshot(result, 1, 2, shard.state)
+    assert replaced.epoch == 1 && replaced.confirmed == shard.state
+    assert apply_commit(replaced, shard.log[0]).result == .StaleEpoch
+    let ahead = shard.log[0].clone()
+    ahead.epoch = 2
+    assert apply_commit(replaced, ahead).result == .EpochAhead
+    assert apply_all(start, shard.log).confirmed == shard.state
+    let recovered = decode<ShardState>(canonical_json(shard)?)?
+    assert recovered == shard && decode<Replica>(canonical_json(replaced)?)? == replaced
+    assert submit(recovered, envelope("a", post("m", "v"))).result == .Duplicate { first_seq: 1, count: 1 }
+}
+
+test "optimistic replay retains refused decisions without mutating confirmed state" {
+    let model = reference_machine()
+    let commands: Vec<Command> = [status("m", .Complete), post("m", "v"), post("m", "v"), status("m", .Complete)]
+    let pending = rebase_pending(model.initial, commands)
+    assert pending.decisions.len() == 4
+    assert pending.decisions[0] == .Refused { reason: .MessageMissing }
+    assert pending.decisions[2] == .Accepted { events: [] }
+    assert pending.state.chat.messages[0].hub_seq == 0 && pending.state.chat.messages[0].status == .Complete
+    assert model.initial == initial_app_state()
+    let decision = model.decide(model.initial, commands[1])
+    let .Accepted { events } = decision else { assert false; return }
+    assert apply_optimistic(model.initial, events).chat.messages[0].hub_seq == 0
+    let committed = model.evolve(model.initial, Commit { hub_seq: 9, epoch: 3, origin: "", command_id: "x", event: events[0].clone() })
+    assert committed.chat.messages[0].hub_seq == 9
+    assert model.canonical_hash(committed)? == canonical_hash(committed)?
+    assert receipt_key("a:b", "c") != receipt_key("a", "b:c")
+    assert receipt_key("a\"b", "\n") == r#"["a\"b","\n"]"#
+}

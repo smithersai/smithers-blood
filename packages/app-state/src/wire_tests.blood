@@ -1,0 +1,99 @@
+namespace smithers.app_state;
+
+test "flat chat fields distinguish omission, empty parts, zero and the empty string" {
+    let post = r#"{"_tag":"PostMessage","messageId":"a","author":"me","body":"x","position":0,"parts":[],"inputTokens":0,"phase":"","noteVersion":0}"#
+    let expected = ChatCommand.PostMessage { message_id: "a", author: "me", body: "x",
+        origin: MessageOrigin { position: .Some(0) },
+        metadata: MessageMetadata { run: MessageRun { parts: .Some([]), input_tokens: .Some(0) },
+            notes: MessageNotes { phase: .Some(""), note_version: .Some(0) } } }
+    assert std.json.decode<ChatCommand>(post)? == expected
+    assert std.json.decode<Command>(post)? == .Chat(expected.clone())
+    assert std.json.encode(expected) == post
+    let legacy = r#"{"_tag":"PostMessage","messageId":"a","author":"me","body":"x"}"#
+    assert std.json.encode(std.json.decode<Command>(legacy)?) == legacy
+    let create = r#"{"_tag":"MovePlanNode","id":"a","newParent":null,"order":3,"expectedRevision":null}"#
+    let plan = std.json.decode<Command>(create)?
+    assert std.json.encode(plan) == create
+    let decision: Decision<Command, Refusal> = accepted([move plan])
+    assert std.json.encode(decision) == "{\"_tag\":\"Accepted\",\"events\":[$create]}"
+}
+
+priv fn repeated(text: str, n: u64) -> str {
+    let value = ""
+    for _ in 0..n { value.push(text) }
+    move value
+}
+
+test "checked input rejects ambiguous envelope keys, wrong shapes and missing nullable fields" {
+    let moved = r#"{"_tag":"MovePlanNode","id":"a","newParent":null,"order":3,"expectedRevision":null}"#
+    let decoded = decode<Command>(moved)?
+    assert std.json.encode(decoded) == moved
+    assert decode<Command>(moved.replace(":3", ":3.0e0"))? == decoded
+    assert (try decode<PlanCommand>(moved.replace(",\"newParent\":null", ""))) is .Err(.Invalid)
+    assert (try decode<PlanCommand>(moved.replace(",\"expectedRevision\":null", ""))) is .Err(.Invalid)
+    for n in ["-1", "1.5", "9007199254740992", "null", "false"] {
+        assert (try decode<Command>(moved.replace(":3", ":$n"))) is .Err(.Invalid)
+    }
+    assert (try decode<Command>(moved.replace(":3", ":3,\"\\u006frder\":4"))) is .Err(.Ambiguous)
+    assert (try decode<Command>("{}")) is .Err(.Invalid)
+    assert (try decode<Command>("[")) is .Err(.Malformed)
+    let raw = "{\"epoch\":2,\"commandId\":\"c\",\"origin\":\"u\",\"command\":$moved}"
+    assert decode<Envelope>(raw)?.command == decoded
+    assert (try decode<Envelope>(raw.replace(":2", ":9007199254740992"))) is .Err(.Invalid)
+    assert (try decode<ShardState>("{}")) is .Err(.Invalid)
+    assert decode<ShardState>(std.json.encode(initial_shard_state()))? == initial_shard_state()
+}
+
+test "checked post drops extra fields, rejects explicit optional nulls and measures UTF-16" {
+    let legacy = r#"{"_tag":"PostMessage","messageId":"a","author":"me","body":"x"}"#
+    let draft = r#"{"_tag":"PostMessage","messageId":"a","author":"me","body":"x","status":"complete","hubSeq":9}"#
+    assert std.json.encode(decode<Command>(draft)?) == legacy
+    let prefix = legacy[..legacy.len() - 1]
+    for bad in [r#""summary":null"#, r#""source":null"#, r#""parts":null"#, r#""noteVersion":-1"#,
+        r#""position":1.5"#, r#""inputTokens":9007199254740992"#, r#""role":null"#, r#""data":"\ud800""#,
+        r#""parts":[{"id":"t","flow":"f","status":"running"}]"#] {
+        assert (try decode<ChatCommand>("$prefix,$bad}")) is .Err(_)
+    }
+    let staged = repeated("🦊", 48)
+    let metadata = decode<MessageMetadata>("{\"summary\":\"$staged\",\"noteVersion\":0}")?
+    assert metadata.notes.summary == .Some(staged.clone()) && metadata.notes.note_version == .Some(0)
+    assert (try decode<MessageNotes>("{\"summary\":\"$staged!\"}")) is .Err(.Invalid)
+    let body = repeated("🦊", 16000)
+    assert (try decode<ChatCommand>(legacy.replace("\"x\"", "\"$body\""))) is .Ok(_)
+    assert (try decode<ChatCommand>(legacy.replace("\"x\"", "\"$body!\""))) is .Err(.Invalid)
+    let historic = "{\"_tag\":\"MessagePosted\",\"id\":\"m\",\"author\":\"a\",\"body\":\"$body!\"}"
+    assert (try decode<DomainEvent>(historic)) is .Ok(_)
+    assert (try decode<DomainEvent>(historic.replace("MessagePosted", "MessageBodyUpdated"))) is .Err(.Invalid)
+}
+
+test "canonical JSON uses ECMAScript numbers, UTF-16 key order and SHA-256" {
+    let source = r#"{"ﬀ":3,"2":2,"𐀀":1000000000000000000000,"10":-0,"a":[0.000001,1e-7,null,true]}"#
+    let expected = r#"{"10":0,"2":2,"a":[0.000001,1e-7,null,true],"𐀀":1e+21,"ﬀ":3}"#
+    let value = std.json.Value.parse(source)?
+    assert canonical_json(value)? == expected && canonical_hash(value)? == sha256_hex(expected)
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert canonical_json(initial_app_state())? == r#"{"chat":{"messages":[]},"plan":{"nodes":{},"revision":0}}"#
+}
+
+test "canonical serialization refuses nonfinite JSON numbers" {
+    let .Ok(huge) = try std.json.Value.parse("1e999") else { assert false; return }
+    assert (try canonical_json(huge)) is .Err(_)
+    let infinity = std.f64.from_bits(0x7ff0000000000000)
+    assert (try canonical_json(infinity)) is .Err(.NonFinite)
+    let values: Vec<f64> = [1.0, infinity]
+    assert (try canonical_json(values)) is .Err(.NonFinite)
+    let value: Option<str> = .None
+    assert canonical_json(value)? == "null"
+}
+
+test "single-field schema exports accept the same literals and nonnegative safe integers" {
+    assert decode<PlanNodeStatus>("\"blocked_on_will\"")? == .BlockedOnWill
+    assert decode<Milestone>("\"M3\"")? == .M3
+    assert decode<Assumption>(r#"{"text":"","verified":true}"#)?.verified
+    assert decode<MessageStatus>("\"posted\"")? == .Posted
+    assert decode<MessageRole>("\"assistant\"")? == .Assistant
+    assert decode<MessageFailure>("\"rate_limited\"")? == .RateLimited
+    assert decode<u64>("9007199254740991")? == 9007199254740991
+    assert (try decode<u64>("9007199254740992")) is .Err(.Invalid)
+    assert (try decode<u64>("-1")) is .Err(.Invalid)
+}

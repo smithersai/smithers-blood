@@ -1,0 +1,138 @@
+namespace smithers.app_state;
+
+pub fn initial_app_state() -> AppState { AppState {} }
+pub fn initial_shard_state() -> ShardState { ShardState {} }
+pub fn initial_replica() -> Replica { Replica {} }
+
+pub fn decide(state: AppState, command: Command) -> Decision<DomainEvent, Refusal> {
+    match command {
+        .Plan(plan) => match decide_plan(state.plan, plan) {
+            .Accepted { events } => accepted(events.map { event => DomainEvent.Plan(event.clone()) }),
+            .Refused { reason } => refused(reason),
+        },
+        .Chat(chat) => match decide_chat(state.chat, chat) {
+            .Accepted { events } => accepted(events.map { event => DomainEvent.Chat(event.clone()) }),
+            .Refused { reason } => refused(reason),
+        },
+    }
+}
+
+priv fn replay(mut state: AppState, seq: i64, event: DomainEvent) {
+    match event {
+        .Plan(plan) => replay_plan(mut state.plan, plan),
+        .Chat(chat) => replay_chat(mut state.chat, seq, chat),
+    }
+}
+
+pub fn evolve(state: AppState, commit: Commit) -> AppState {
+    let next = state.clone()
+    replay(mut next, commit.hub_seq, commit.event)
+    move next
+}
+
+pub fn apply_optimistic(state: AppState, events: [DomainEvent]) -> AppState {
+    let next = state.clone()
+    for event in events { replay(mut next, 0, event) }
+    move next
+}
+
+pub fn rebase_pending(confirmed: AppState, pending: [Command]) -> Rebased {
+    let state = confirmed.clone()
+    let decisions: Vec<Decision<DomainEvent, Refusal>> = []
+    for command in pending {
+        let decision = decide(state, command)
+        if decision is .Accepted { events } {
+            for event in events { replay(mut state, 0, event) }
+        }
+        decisions.push(move decision)
+    }
+    Rebased { state: move state, decisions: move decisions }
+}
+
+pub fn receipt_key(origin: str, command_id: str) -> str {
+    std.json.encode((origin.clone(), command_id.clone()))
+}
+
+/// A no-op acceptance still reserves an idempotency receipt at head + 1.
+/// Check the epoch even on an exact retry. Structural equality of the typed
+/// command preserves omitted metadata, order of array fields and nulls.
+pub fn submit_in_place(mut shard: ShardState, envelope: Envelope) -> SubmitResult {
+    if envelope.epoch != shard.epoch { return .EpochMismatch { current: shard.epoch } }
+    let key = receipt_key(envelope.origin, envelope.command_id)
+    if shard.receipts.get_view_str(key) is .Some(receipt) {
+        if receipt.command != envelope.command { return .Refused { reason: .IdempotencyConflict } }
+        return .Duplicate { first_seq: receipt.first_seq, count: receipt.count }
+    }
+    let decision = decide(shard.state, envelope.command)
+    if decision is .Refused { reason } { return .Refused { reason } }
+    let first_seq = shard.head_seq + 1
+    let count = 0i64
+    if decision is .Accepted { events } {
+        for event in events {
+            shard.head_seq += 1
+            count += 1
+            replay(mut shard.state, shard.head_seq, event)
+            shard.log.push(Commit { hub_seq: shard.head_seq, epoch: shard.epoch, origin: envelope.origin.clone(),
+                command_id: envelope.command_id.clone(), event: event.clone() })
+        }
+    }
+    shard.receipts.insert(move key, Receipt { origin: envelope.origin.clone(), command_id: envelope.command_id.clone(),
+        command: envelope.command.clone(), first_seq, count })
+    .Accepted { first_seq, count }
+}
+
+pub fn submit(shard: ShardState, envelope: Envelope) -> Submitted {
+    let state = shard.clone()
+    let result = submit_in_place(mut state, envelope)
+    Submitted { state: move state, result }
+}
+
+pub fn bump_epoch(shard: ShardState) -> ShardState {
+    let state = shard.clone()
+    state.epoch += 1
+    move state
+}
+
+pub fn apply_in_place(mut replica: Replica, commit: Commit) -> ApplyResult {
+    if commit.epoch < replica.epoch { return .StaleEpoch }
+    if commit.epoch > replica.epoch { return .EpochAhead }
+    if commit.hub_seq <= replica.cursor { return .Duplicate }
+    if commit.hub_seq != replica.cursor + 1 { return .Gap }
+    replay(mut replica.confirmed, commit.hub_seq, commit.event)
+    replica.cursor = commit.hub_seq
+    .Applied
+}
+
+pub fn apply_commit(replica: Replica, commit: Commit) -> Applied {
+    let next = replica.clone()
+    let result = apply_in_place(mut next, commit)
+    Applied { replica: move next, result }
+}
+
+/// Visit each entry once in the supplied order. A gap does not buffer the
+/// missing suffix or prevent a later entry from advancing the same cursor.
+pub fn apply_all(replica: Replica, commits: [Commit]) -> Replica {
+    let next = replica.clone()
+    for commit in commits { let _ = apply_in_place(mut next, commit) }
+    move next
+}
+
+pub fn install_snapshot(replica: Replica, epoch: i64, seq: i64, state: AppState) -> Replica {
+    if replica.epoch < epoch { Replica { epoch, cursor: seq, confirmed: state.clone() } }
+    else { replica.clone() }
+}
+
+pub struct ReferenceMachine { pub initial: AppState = AppState {} }
+pub fn reference_machine() -> ReferenceMachine { ReferenceMachine {} }
+
+pub fn ReferenceMachine.decide(machine: ReferenceMachine, state: AppState, command: Command) -> Decision<DomainEvent, Refusal> {
+    decide(state, command)
+}
+
+pub fn ReferenceMachine.evolve(machine: ReferenceMachine, state: AppState, commit: Commit) -> AppState {
+    evolve(state, commit)
+}
+
+pub fn ReferenceMachine.canonical_hash(machine: ReferenceMachine, state: AppState) -> str fails { smithers.canonical.CanonicalError } {
+    canonical_hash(state)?
+}

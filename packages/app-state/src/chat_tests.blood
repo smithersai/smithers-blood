@@ -1,0 +1,101 @@
+namespace smithers.app_state;
+
+priv fn example_message(id: str, author: str, origin: MessageOrigin, seq: i64) -> Message {
+    Message { id: id.clone(), author: author.clone(), body: "hi", status: .Posted, hub_seq: seq, origin: origin.clone(),
+        metadata: MessageMetadata { run: MessageRun {}, notes: MessageNotes {} } }
+}
+
+priv fn notes(summary: str, version: Option<u64>, tokens: Option<u64> = .None) -> ChatCommand {
+    .UpdateMessageMetadata { message_id: "a",
+        metadata: MessageMetadata { run: MessageRun { input_tokens: tokens },
+            notes: MessageNotes { summary: .Some(summary.clone()), note_version: version } } }
+}
+
+priv fn body(text: str, author: str = "writer") -> ChatCommand {
+    .UpdateMessageBody { message_id: "a", author: author.clone(), body: text.clone() }
+}
+
+priv fn message(status: MessageStatus = .Posted, role: MessageRole = .Assistant) -> Chat {
+    let item = example_message("a", "writer", MessageOrigin { role: .Some(role) }, 42)
+    item.status = status
+    item.metadata.run.model_id = .Some("large")
+    item.metadata.notes.note_version = .Some(7)
+    Chat { messages: [move item] }
+}
+
+test "post retries compare the whole immutable origin and only the metadata actually supplied" {
+    let chat = message()
+    let origin = origin_of(chat.messages[0])
+    let metadata = MessageMetadata { run: MessageRun {}, notes: MessageNotes {} }
+    let command = ChatCommand.PostMessage { message_id: "a", author: "writer", body: "hi", origin: origin.clone(), metadata: metadata.clone() }
+    assert decide_chat(chat, command) == .Accepted { events: [] }
+    let renamed = ChatCommand.PostMessage { message_id: "a", author: "writer", body: "hi", origin: MessageOrigin {}, metadata: metadata.clone() }
+    assert decide_chat(chat, renamed) == .Refused { reason: .MessageConflict }
+    metadata.run.model_id = .Some("small")
+    let amended = ChatCommand.PostMessage { message_id: "a", author: "writer", body: "hi", origin: move origin, metadata: move metadata }
+    assert decide_chat(chat, amended) == .Refused { reason: .MessageConflict }
+    assert run_of(chat.messages[0]).model_id == .Some("large")
+}
+
+test "only the author can extend an answer and terminal messages still accept old prefixes" {
+    let chat = message(.Streaming)
+    assert decide_chat(empty_chat(), body("hi")) == .Refused { reason: .MessageMissing }
+    assert decide_chat(message(.Posted, .User), body("hi", "other")) == .Refused { reason: .BodyQuestion }
+    assert decide_chat(chat, body("h", "other")) == .Refused { reason: .BodyAuthor }
+    assert decide_chat(chat, body("hi?")) == .Accepted { events: [.MessageBodyUpdated { id: "a", body: "hi?" }] }
+    assert decide_chat(chat, body("hello")) == .Refused { reason: .BodyConflict }
+    assert decide_chat(chat, body("h")) == .Accepted { events: [] }
+    for done in [MessageStatus.Complete, MessageStatus.Failed] {
+        let frozen = message(done)
+        assert is_terminal(done)
+        assert decide_chat(frozen, body("")) == .Accepted { events: [] }
+        assert decide_chat(frozen, body("hello")) == .Refused { reason: .TerminalBody }
+        assert decide_chat(frozen, .UpdateMessageStatus { message_id: "a", status: done }) == .Accepted { events: [] }
+        assert decide_chat(frozen, .UpdateMessageStatus { message_id: "a", status: .Streaming }) == .Refused { reason: .TerminalStatus }
+    }
+}
+
+test "terminal run metadata freezes before stale-note suppression and unversioned notes preserve the version" {
+    let chat = message(.Complete)
+    assert decide_chat(chat, notes("old", .Some(6), .Some(1))) == .Refused { reason: .TerminalMetadata }
+    assert decide_chat(chat, notes("old", .Some(7))) == .Accepted { events: [] }
+    let .Accepted { events } = decide_chat(chat, notes("new", .None)) else { assert false; return }
+    let next = evolve_chat(chat, 99, events[0])
+    let metadata = metadata_of(next.messages[0])
+    assert metadata.notes.note_version == .Some(7)
+    assert metadata.notes.summary == .Some("new") && metadata.run.model_id == .Some("large")
+    assert next.messages[0].hub_seq == 42 && chat.messages[0].metadata.notes.summary.is_none()
+    assert decide_chat(next, notes("old", .Some(6))) == .Accepted { events: [] }
+    assert decide_chat(next, notes("new", .Some(8))) is .Accepted { events: newer } && newer.len() == 1
+}
+
+test "answers can precede questions, foreign positions are ignored, and anchored questions reserve two slots" {
+    let rows: Vec<Message> = [
+        example_message("a", answer_owner("a"), MessageOrigin { question_id: .Some("q") }, 1),
+        example_message("q", question_owner("q"), MessageOrigin { position: .Some(14) }, 2),
+        example_message("b", "foreign", MessageOrigin { position: .Some(100) }, 3),
+        example_message("c", answer_owner("c"), MessageOrigin { position: .Some(4), question_id: .Some("q") }, 4),
+        example_message("d", question_owner("d"), MessageOrigin { position: .Some(max_admitted_position + 1) }, 5),
+        example_message("e", question_owner("e"), MessageOrigin { position: .Some(max_admitted_position) }, 6),
+        example_message("f", "user", MessageOrigin {}, 7),
+    ]
+    assert places_of(rows) == [15i64, 14i64, 16i64, 4i64, 17i64, 1125899906842624i64, 1125899906842626i64]
+    assert is_bridged(rows[0]) && !is_bridged(rows[2])
+    assert place_of(rows[4].origin).is_none()
+    assert place_of(rows[5].origin) == .Some(max_admitted_position)
+}
+
+test "a posted event and receipt cannot alias caller-owned parts" {
+    let source = r#"{"_tag":"PostMessage","messageId":"a","author":"writer","body":"","parts":[{"id":"p","kind":"step","flow":"build","status":"running"}]}"#
+    let request = envelope("c", decode<Command>(source)?)
+    let original = submit(initial_shard_state(), request)
+    request.command = post("a", "different")
+    let .Some(item) = find_message(original.state.state.chat, "a") else { assert false; return }
+    let .Some(parts) = item.metadata.run.parts else { assert false; return }
+    parts[0].status = .Done
+    let reread = decode<Command>(source)?
+    assert submit(original.state, envelope("c", move reread)).result == .Duplicate { first_seq: 1, count: 1 }
+    assert submit(original.state, request).result == .Refused { reason: .IdempotencyConflict }
+    assert canonical_json(original.state.state.chat)?.contains("\"status\":\"running\"")
+    assert parts[0].status == .Done
+}

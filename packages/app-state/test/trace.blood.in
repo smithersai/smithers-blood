@@ -1,0 +1,203 @@
+namespace app_oracle;
+
+// Stdin-only consumer of the pinned differential simulator's operations.
+// Keep this outside the application package and its zero-capability API.
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "camelCase")
+priv enum Op {
+    Submit { @std.Json(flatten) envelope: smithers.app_state.Envelope },
+    BumpEpoch,
+    Deliver { replica: u64, @std.Json(rename: "from") start: u64, count: u64 },
+    Resync { replica: u64 },
+    Rebase { replica: u64, pending: Vec<smithers.app_state.Command> },
+}
+
+@derive(std.Json)
+priv struct Trace { seed: u64, replicas: u64, ops: Vec<Op> }
+
+@derive(std.Json)
+priv struct Hub {
+    @std.Json(flatten) state: smithers.app_state.ShardState,
+    places: Vec<i64>,
+}
+
+@derive(std.Json)
+priv struct Replica {
+    @std.Json(flatten) replica: smithers.app_state.Replica,
+    places: Vec<i64>,
+}
+
+@derive(std.Json)
+priv struct World { hub: Hub, replicas: Vec<Replica> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Report {
+    seed: u64, ops: u64, digest: u64, input_fnv: u64, final_fnv: u64, final_hash: str, results: Vec<str>, state_hashes: Vec<str>,
+}
+
+priv fn hub_view(shard: smithers.app_state.ShardState) -> Hub {
+    Hub { state: shard.clone(), places: smithers.app_state.places_of(shard.state.chat.messages) }
+}
+
+priv fn replica_view(replica: smithers.app_state.Replica) -> Replica {
+    Replica { replica: replica.clone(), places: smithers.app_state.places_of(replica.confirmed.chat.messages) }
+}
+
+priv const initial: u64 = 2166136261
+
+priv fn fnv(seed: u64, text: str) -> u64 {
+    let hash = seed
+    for byte in std.bytes.of_str(text) { hash = ((hash ^ byte.to_u64()) * 16777619) % 4294967296 }
+    hash
+}
+
+priv fn reason(refusal: smithers.app_state.Refusal) -> str { std.json.encode(refusal).trim_matches("\"") }
+
+priv fn simulate(line: str) -> Report fails { std.json.Bad, smithers.canonical.CanonicalError } {
+    let trace = std.json.decode<Trace>(line)?
+    let hub = smithers.app_state.initial_shard_state()
+    let replicas = Vec.filled<smithers.app_state.Replica>(trace.replicas, smithers.app_state.initial_replica())
+    let digest = initial
+    let results: Vec<str> = []
+    let hashes: Vec<str> = []
+    for op in trace.ops {
+        let (code, touched) = match op {
+            .Submit { envelope } => {
+                let submitted = smithers.app_state.submit_in_place(mut hub, envelope)
+                let code = match submitted {
+                    .Accepted { first_seq, count } => "A:$first_seq:$count",
+                    .Duplicate { first_seq, count } => "D:$first_seq:$count",
+                    .Refused { reason: why } => "R:${reason(why)}",
+                    .EpochMismatch { current } => "E:$current",
+                }
+                (move code, smithers.app_state.canonical_json(hub_view(hub))?)
+            },
+            .BumpEpoch => {
+                hub = smithers.app_state.bump_epoch(hub)
+                ("B:${hub.epoch}", smithers.app_state.canonical_json(hub_view(hub))?)
+            },
+            .Deliver { replica, start, count } => {
+                let code = "V:"
+                for i in start..std.num.min(start + count, hub.log.len()) {
+                    let result = smithers.app_state.apply_in_place(mut replicas[replica], hub.log[i])
+                    code.push(match result {
+                        .Applied => "a", .Duplicate => "d", .Gap => "g", .StaleEpoch => "s", .EpochAhead => "h",
+                    })
+                }
+                (move code, smithers.app_state.canonical_json(replica_view(replicas[replica]))?)
+            },
+            .Resync { replica } => {
+                replicas[replica] = smithers.app_state.install_snapshot(replicas[replica], hub.epoch, hub.head_seq, hub.state)
+                let next = replicas[replica]
+                ("S:${next.epoch}:${next.cursor}", smithers.app_state.canonical_json(replica_view(next))?)
+            },
+            .Rebase { replica, pending } => {
+                let result = smithers.app_state.rebase_pending(replicas[replica].confirmed, pending)
+                let codes: Vec<str> = []
+                for decision in result.decisions {
+                    codes.push(match decision {
+                        .Accepted { events } => "a${events.len()}",
+                        .Refused { reason: why } => "r:${reason(why)}",
+                    })
+                }
+                ("P:${std.text.join(codes, ",")}", smithers.app_state.canonical_json(result.state)?)
+            },
+        }
+        digest = fnv(fnv(digest, code), touched)
+        results.push(move code)
+        hashes.push(smithers.app_state.sha256_hex(touched))
+    }
+    let world = World { hub: hub_view(hub), replicas: replicas.map { item => replica_view(item) } }
+    let final_text = smithers.app_state.canonical_json(world)?
+    Report { seed: trace.seed, ops: results.len(), digest, input_fnv: fnv(initial, "$line\n"),
+        final_fnv: fnv(initial, final_text), final_hash: smithers.app_state.sha256_hex(final_text),
+        results: move results, state_hashes: move hashes }
+}
+
+@derive(std.Json)
+priv struct Request { schema: str, raw: str }
+
+priv fn check_wire<T: std.Json + smithers.app_state.Wire>(raw: str) -> Option<str> fails { smithers.canonical.CanonicalError } {
+    let .Ok(value) = try smithers.app_state.decode<T>(raw) else { return .None }
+    .Some(smithers.app_state.canonical_json(value)?)
+}
+
+@derive(std.Json)
+priv struct PinCall { command: smithers.app_state.PinCommand, expected: Option<str> }
+
+@derive(std.Json)
+priv struct PinResult {
+    decision: smithers.app_state.Decision<smithers.app_state.PinEvent, smithers.app_state.Refusal>,
+    state: smithers.app_state.Pins,
+}
+
+priv fn pin_flow(raw: str) -> str fails { smithers.canonical.CanonicalError } {
+    let .Ok(calls) = try std.json.decode<Vec<PinCall>>(raw) else { assert false; return "" }
+    let state = smithers.app_state.empty_pins()
+    let rows: Vec<PinResult> = []
+    let seq = 0u64
+    for call in calls {
+        let decision = smithers.app_state.decide_pin(state, call.command, call.expected)
+        if decision is .Accepted { events } {
+            for event in events {
+                seq += 1
+                state = smithers.app_state.evolve_pin(state, event, seq)
+            }
+        }
+        rows.push(PinResult { decision: move decision, state: state.clone() })
+    }
+    smithers.app_state.canonical_hash(rows)?
+}
+
+priv fn wire_result(request: Request) -> Option<str> fails { smithers.canonical.CanonicalError } {
+    match request.schema {
+        "PinFlow" => .Some(pin_flow(request.raw)?),
+        "Command" => check_wire<smithers.app_state.Command>(request.raw)?,
+        "ChatCommand" => check_wire<smithers.app_state.ChatCommand>(request.raw)?,
+        "DomainEvent" => check_wire<smithers.app_state.DomainEvent>(request.raw)?,
+        "Message" => check_wire<smithers.app_state.Message>(request.raw)?,
+        "ChatEvent" => check_wire<smithers.app_state.ChatEvent>(request.raw)?,
+        "MessageRun" => check_wire<smithers.app_state.MessageRun>(request.raw)?,
+        "MessageOrigin" => check_wire<smithers.app_state.MessageOrigin>(request.raw)?,
+        "MessageMetadata" => check_wire<smithers.app_state.MessageMetadata>(request.raw)?,
+        "Chat" => check_wire<smithers.app_state.Chat>(request.raw)?,
+        "Envelope" => check_wire<smithers.app_state.Envelope>(request.raw)?,
+        "PlanCommand" => check_wire<smithers.app_state.PlanCommand>(request.raw)?,
+        "Receipt" => check_wire<smithers.app_state.Receipt>(request.raw)?,
+        "PinCommand" => check_wire<smithers.app_state.PinCommand>(request.raw)?,
+        "PinEvent" => check_wire<smithers.app_state.PinEvent>(request.raw)?,
+        "Pins" => check_wire<smithers.app_state.Pins>(request.raw)?,
+        "Commit" => check_wire<smithers.app_state.Commit>(request.raw)?,
+        "Replica" => check_wire<smithers.app_state.Replica>(request.raw)?,
+        "PlanTree" => check_wire<smithers.app_state.PlanTree>(request.raw)?,
+        "ShardState" => check_wire<smithers.app_state.ShardState>(request.raw)?,
+        "PinEntry" => check_wire<smithers.app_state.PinEntry>(request.raw)?,
+        "AppState" => check_wire<smithers.app_state.AppState>(request.raw)?,
+        "PlanEvent" => check_wire<smithers.app_state.PlanEvent>(request.raw)?,
+        "MessageNotes" => check_wire<smithers.app_state.MessageNotes>(request.raw)?,
+        "MessagePart" => check_wire<smithers.app_state.MessagePart>(request.raw)?,
+        "MessageSource" => check_wire<smithers.app_state.MessageSource>(request.raw)?,
+        _ => { assert false; .None },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.sys.Stdio.read_all_bytes(8388608)?.to_str()?
+        for line in input.split("\n") {
+            if line.is_empty() { continue }
+            if line.starts_with("{\"schema\":") {
+                let value = wire_result(std.json.decode<Request>(line)?)?
+                std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
+                continue
+            }
+            let result = simulate(line)?
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+        }
+        0
+    } catch {
+        std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("Decode at $at, expected $expected"); 2 },
+        _ => { std.sys.Stdio.eprintln("Trace read, canonicalization or output failed"); 2 },
+    }
+}
