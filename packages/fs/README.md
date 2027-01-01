@@ -27,8 +27,8 @@ priv layer Echo: smithers.fs.FlowInvoker {
 }
 
 pub fn demo() -> bool fails { smithers.fs.FsError } {
-    let path = "/flows/demo/echo/flow.ts"
-    let source = "inert fixture"
+    let path = "/flows/demo/echo/flow.blood"
+    let source = "namespace example; pub fn echo(n: i64) -> i64 { n }"
     let declaration = smithers.registry.FlowDescriptor {
         name: "demo/echo", description: "Echo a number", path: path.clone(),
         body: .Module { path: path.clone(), content_digest: .Some(smithers.registry.digest(source)) },
@@ -82,7 +82,7 @@ A router needs only `fs`, `registry`, `plan` and `canonical` from this workspace
 | `CommandSurface.make(routes)` | Lists only model-visible modules. `parse` needs `Modules`. `execute` and `call` also need `FlowInvoker`. A hidden or missing command never invokes the handler. |
 | `create_cli(name, routes)` | Provides the local Incur grouping and selection rules. `paths()` projects registered positional paths. `select(argv, complete)` returns a selection or `.None` for discovery and unknown routes. `selection.execute()` runs the supplied handler. |
 
-A directory entry wins in registry order, starting with `flow.ts`, then
+Put a native command in `<root>/<command>/flow.blood`. Compile the handler with your application, bind its declaration to a trusted digest of the source and register the path. Discovery never executes a file. Missing or stale metadata prevents that route from appearing. In a mixed directory `flow.blood` wins, followed by `flow.ts`,
 `flow.vibe`, `flow.mdx` and `SKILL.md`. Markdown and skills remain visible in
 scan results. Only modules can reach a command. A group with its own command
 advertises that command under `self`. A child claiming that segment causes
