@@ -1,0 +1,159 @@
+namespace ci.adapters.observation;
+
+priv fn root_sample() -> Map<str, str> {
+    let tree = Map.new<str, str>()
+    tree.insert("Cargo.toml", "[package]\nname = \"core\"\n")
+    tree.insert("build.zig", "const std = @import(\"std\");\n")
+    tree.insert("go.mod", "module example.com/app\n")
+    tree.insert("pyproject.toml", "[project]\nname = \"p\"\n[tool.pytest.ini_options]\n")
+    move tree
+}
+
+test "UR-11 root commands interleave with nested package scripts in path order" {
+    let files = root_sample()
+    files.insert("docs/package.json", r#"{"scripts":{"test":"vitest"}}"#)
+    let checks = checks_of(files)
+    let ids = ["Cargo.toml#test", "build.zig#test", "docs/package.json#test", "go.mod#test", "pyproject.toml#test"]
+    let runs = ["cargo test", "zig build test", "vitest", "go test ./...", "pytest"]
+    assert checks.len() == ids.len()
+    for i in 0..checks.len() {
+        assert checks[i].id == ids[i] && checks[i].run == runs[i] && is_runnable(checks[i])
+        assert checks[i].job == "test" && checks[i].step == "test" && checks[i].machine == "local"
+        assert checks[i].cwd == (if i == 2 { "docs" } else { "." })
+    }
+    let go = Map.new<str, str>()
+    go.insert("go.mod", "module example.com/app\n")
+    let view = strict_inspection_of(go, "linux-x64")?
+    assert view.workflows.len() == 1 && view.units.len() == 1
+    assert view.declarations == [("go-workspace_", "(cd '.' && go test ./...)")]
+}
+
+test "UR-11 only proven exclusions defer to root manifests" {
+    let files = Map.new<str, str>()
+    files.insert("go.mod", "module example.com/app\n")
+    let path = ".github/workflows/ci.yml"
+    files.insert(path.clone(), "on: release\njobs: {publish: {runs-on: linux, steps: [{run: npm publish}]}}\n")
+    let dormant = checks_of(files)
+    assert dormant.len() == 2 && dormant[0].condition == .No && dormant[1].id == "go.mod#test"
+    files.insert(path.clone(), r#"on: push
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    env:
+      T: ${{ secrets.T }}
+    steps:
+      - run: go test ./...
+"#)
+    let blocked_job = checks_of(files)
+    assert blocked_job.len() == 1 && blocked_job[0].blocker == .Some("secret:T")
+    files.insert(path.clone(), "jobs: [unclosed")
+    let malformed = checks_of(files)
+    assert malformed.len() == 1 && malformed[0].blocker == .Some("malformed_workflow")
+}
+
+test "UR-11 a root package script is authoritative while a placeholder is not" {
+    let files = root_sample()
+    files.insert("package.json", r#"{"scripts":{"test":"node --test"}}"#)
+    let js = checks_of(files)
+    assert js.len() == 1 && js[0].id == "package.json#test" && js[0].run == "node --test"
+    files.insert("package.json", r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#)
+    assert checks_of(files).len() == 4
+    let nested = Map.new<str, str>()
+    nested.insert("rust/Cargo.toml", "")
+    nested.insert("go/go.mod", "")
+    assert checks_of(nested).is_empty()
+}
+
+test "UR-11 pytest requires an ASCII word in pyproject or a root tests directory" {
+    let tree = Map.new<str, str>()
+    tree.insert("src/tests/a.py", "blob:abc")
+    for text in ["[project]", "Pytest", "pytest2", "pytest_extra", "mypytest"] {
+        tree.insert("pyproject.toml", text.clone())
+        assert checks_of(tree).is_empty()
+    }
+    tree.insert("tests/test_app.py", "blob:abc")
+    let tests = checks_of(tree)
+    assert tests.len() == 1 && tests[0].run == "pytest"
+    let config = Map.new<str, str>()
+    for text in ["pytest", "[tool.pytest.ini_options]", "pytest-cov", "épytest®"] {
+        config.insert("pyproject.toml", text.clone())
+        assert checks_of(config).len() == 1
+    }
+}
+
+test "UR-11 a supplied host omitting tools blocks their commands without hiding their obligations" {
+    let tree = root_sample()
+    let tools = Map.new<str, str>()
+    tools.insert("node", "22.0.0")
+    let rows = checks_of(tree, .Some(tools.clone()))
+    let commands = ["cargo", "zig", "go", "pytest"]
+    assert rows.len() == commands.len()
+    for i in 0..rows.len() {
+        assert rows[i].blocker == .Some("missing_tool:${commands[i]}") && !is_runnable(rows[i])
+    }
+    let blocked_view = strict_inspection_of(tree, "linux-x64", .Some(tools.clone()))?
+    assert blocked_view.workflows.len() == 4 && blocked_view.units.is_empty() && blocked_view.declarations.is_empty()
+    assert inventory_of(tree, .Some(tools.clone())).commands.is_empty()
+    assert inventory_of(tree).commands.len() == 4
+    for (key, version) in [("go", "1.22.0"), ("rust", "1.80.0"), ("zig", "0.13.0"), ("python", "3.12.0")] {
+        tools.insert(key.clone(), version.clone())
+    }
+    let ready = checks_of(tree, .Some(tools.clone()))
+    assert ready.len() == 4
+    for check in ready { assert is_runnable(check) }
+    assert inspection_of(tree, "linux-x64", .Some(tools))?.workflows.len() == 4
+}
+
+// Smithers 766c75b6 Workflows.ts checksOf. For each declared input, vary the
+// four manifest bits, Python evidence, and host. Hash the entire ordered checks
+// array per case and then the array of those hashes.
+test "UR-11 all 1536 combinations of manifests, declarations and hosts match the reference" {
+    let path = ".github/workflows/ci.yml"
+    let declarations = [
+        ("", ""),
+        ("docs/package.json", r#"{"scripts":{"test":"vitest"}}"#),
+        ("package.json", r#"{"scripts":{"test":"node --test"}}"#),
+        ("package.json", r#"{"scripts":{"test":"no test specified"}}"#),
+        (path.clone(), "on: release\njobs: {publish: {runs-on: linux, steps: [{run: npm publish}]}}\n"),
+        (path.clone(), "on: push\njobs: {test: {runs-on: linux, steps: [{run: go test}]}}\n"),
+        (path.clone(), "jobs: [unclosed"), ("package.json", "[unclosed"),
+    ]
+    let first = Map.new<str, str>()
+    first.insert("go", "1.22.0")
+    first.insert("python", "3.12.0")
+    let second = Map.new<str, str>()
+    second.insert("rust", "1.80.0")
+    second.insert("zig", "0.13.0")
+    let hosts: Vec<Option<Map<str, str>>> = [.None, .Some(Map.new<str, str>()), .Some(move first), .Some(move second)]
+    let manifests: Vec<str> = ["Cargo.toml", "build.zig", "go.mod", "pyproject.toml"]
+    let cases: Vec<str> = []
+    let count = 0u64
+    let blocked_count = 0u64
+    let implied = 0u64
+    for (name, data) in declarations {
+        for mask in 0u64..16 {
+            for mode in 0u64..3 {
+                let tree = Map.new<str, str>()
+                if !name.is_empty() { tree.insert(name.clone(), data.clone()) }
+                for i in 0..manifests.len() {
+                    if mask & (1u64 << i) != 0 {
+                        let text = if i == 3 && mode == 1 { "[tool.pytest.ini_options]" } else { "" }
+                        tree.insert(manifests[i].clone(), text)
+                    }
+                }
+                if mode == 2 { tree.insert("tests/test.py", "blob:abc") }
+                for host in hosts {
+                    let checks = checks_of(tree, host)
+                    count += checks.len()
+                    for check in checks {
+                        if check.blocker.is_some() { blocked_count += 1 }
+                        if manifests.contains(check.source) { implied += 1 }
+                    }
+                    cases.push(ci.chain.canonical_digest(checks)?)
+                }
+            }
+        }
+    }
+    assert cases.len() == 1536 && count == 2560 && implied == 1408 && blocked_count == 1088
+    assert ci.chain.canonical_digest(cases)? == "09143cc7eddf360067b943af1cd3754ff57b8a06381f34d93cc375e952a9f8f4"
+}
