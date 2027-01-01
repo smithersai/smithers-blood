@@ -1,8 +1,8 @@
-"""Exercise the http.Client profile on two files from a pinned OpenCode checkout.
+"""Exercise the http.Client profiles with metadata from a pinned OpenCode checkout.
 
 Pass smithers-ci, packages/ai-blood and the directory populated by blood pkg fetch.
-Only the package manifest and dependency lock are read. The tests create their
-own Git history and never depend on a provider, API credentials or network.
+The optional --catalog directory adds the committed OpenCode #78044 fixture.
+The tests create their own Git history without a provider, credentials or network.
 """
 import argparse
 import hashlib
@@ -14,18 +14,25 @@ from tempfile import TemporaryDirectory
 
 
 MANIFEST = "0c81909526bfa9bec1c3336444d1f98179d0367de27922a56c4ee2e024aa77b0"
+CODEC_MANIFEST = "a49ce22aa7f176789081e159c94609a01c602a3f39be2fd26ad88f80e773277f"
 LOCK = "ab253e69ea55ec036bb5900c016f012894f4764ba5114604784887af91ec0f95"
 
 
-def pinned(path, expected):
+def pinned(path, *expected):
     data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise ValueError("Expected the ai package from OpenCode #78038")
+    if hashlib.sha256(data).hexdigest() not in expected:
+        raise ValueError("Expected pinned metadata from OpenCode #78032, #78038 or #78044")
     return data
 
 
-def exercise(binary, package, cache, root):
-    manifest = pinned(package / "package.blood", MANIFEST)
+def exercise(binary, package, cache, root, catalog):
+    manifest = pinned(package / "package.blood", MANIFEST, CODEC_MANIFEST)
+    # The reviewed manifests differ only in the opening documentation line.
+    # Test both profiles regardless of which checkout supplied the metadata.
+    manifest = manifest.replace(b"AI package", b"AI SDK", 1)
+    codec = manifest.replace(b"AI SDK", b"AI package", 1)
+    assert hashlib.sha256(manifest).hexdigest() == MANIFEST
+    assert hashlib.sha256(codec).hexdigest() == CODEC_MANIFEST
     lock = pinned(package / "package.lock", LOCK)
     repo = root / "project"
     ai = repo / "packages/ai-blood"
@@ -98,6 +105,63 @@ def exercise(binary, package, cache, root):
         project.pop("packageLockSha256")
         invoke("render", data=json.dumps(report).encode(), expected=2)
     assert git("status", "--porcelain") == before and pin.read_text() == "dirty sentinel"
+    pin.write_bytes(lock)
+    meta.write_bytes(codec)
+    commit("Request the shared catalog")
+    assert b"--http-cache" in invoke(expected=2)
+    env.update(BLOOD_AI_CATALOG_DIR="sentinel", BLOOD_AI_CATALOG_COUNT="400")
+    for flags in ([], ["--run"]):
+        assert b"catalog" in invoke(*opts, *flags, expected=2).lower()
+    if catalog is not None:
+        # Make the catalog input observable. The CLI must pass both variables
+        # to the native process and ignore inherited values and dirty files.
+        shared = repo / "packages/ai/src/providers/catalog"
+        shared.mkdir(parents=True)
+        files = sorted(catalog.iterdir())
+        assert len(files) == 33
+        for f in files:
+            assert f.suffix == ".json" and f.is_file() and not f.is_symlink()
+            (shared / f.name).write_bytes(f.read_bytes())
+        meta.write_bytes(manifest)
+        (src / "fixture.blood").write_text(
+            'namespace ai;\n'
+            'test "reads the pinned catalogs" {\n'
+            '    provide { std.sys.SystemFs, std.sys.SystemEnv } {\n'
+            '        let dir = std.sys.Env.var("BLOOD_AI_CATALOG_DIR") ?? ""\n'
+            '        assert dir.starts_with("/")\n'
+            '        assert std.sys.Env.var("BLOOD_AI_CATALOG_COUNT") == .Some("33")\n'
+            '        assert std.sys.Fs.list(dir)?.len() == 33u64\n'
+            '        assert std.sys.Fs.read_text("$dir/alibaba.json")?.starts_with("{")\n'
+            '    }\n'
+            '}\n')
+        commit("Shared provider catalog")
+        assert git("rev-parse", "HEAD:packages/ai/src/providers/catalog") == "594732136c2a7a89596a5ce18931db15b20454be"
+        meta.write_bytes(codec)
+        commit("Use codec manifest")
+        sample = shared / "alibaba.json"
+        sample.write_text("dirty sentinel")
+        for flags in ([], ["--run"]):
+            raw = invoke(*opts, "--base", "HEAD^1", *flags)
+            report = json.loads(raw)
+            assert report["evidence"]["change"]["files"] == ["package.blood"]
+            view = report["opencode"]
+            assert view["packageLockSha256"] == LOCK and view["sourceFiles"] == 1
+            assert view["safeHead"] is None and report["decisions"][0]["mandatory"]
+            assert view["native"] == (dict(executed=1, passed=1, failed=0, failures=[]) if flags else None)
+            assert invoke("render", data=raw).startswith(b"<!doctype html>")
+            assert sample.read_text() == "dirty sentinel"
+        sample.write_bytes((catalog / sample.name).read_bytes() + b"\n")
+        commit("Different bytes at the same count")
+        assert b"catalog" in invoke(*opts, "--run", expected=2).lower()
+        sample.unlink()
+        sample.symlink_to(files[-1].name)
+        commit("Symbolic catalog entry")
+        assert b"catalog" in invoke(*opts, expected=2).lower()
+        print("Verified committed 33-file catalog, child environment and catalog refusals")
+    meta.write_bytes(manifest.replace(b"AI SDK", b"AI library", 1))
+    commit("Unreviewed documentation edit")
+    assert b"manifest" in invoke(*opts, "--run", expected=2)
+    meta.write_bytes(manifest)
     pin.write_bytes(lock + b"\n")
     commit("Different lock")
     assert b"package.lock" in invoke(*opts, "--run", expected=2)
@@ -117,6 +181,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "package", "cache"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--catalog", type=Path, help="OpenCode #78044 packages/ai/src/providers/catalog")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="http-fixture-") as tmp:
-        exercise(args.binary.resolve(strict=True), args.package, args.cache.resolve(strict=True), Path(tmp))
+        exercise(args.binary.resolve(strict=True), args.package, args.cache.resolve(strict=True), Path(tmp), args.catalog)

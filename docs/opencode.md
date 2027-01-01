@@ -141,7 +141,7 @@ To exercise the CLI with a small local fixture, run `python3 -B test/opencode_ai
 
 ### Check the http.Client library
 
-OpenCode [#78032](https://github.com/anomalyco/opencode/pull/78032) moved the library to Blood 0.0.30 with a first-party HTTP client. [#78038](https://github.com/anomalyco/opencode/pull/78038) uses the same package manifest and lock. Both revisions require an explicit cache. The original zero-dependency profile still works without one.
+OpenCode [#78032](https://github.com/anomalyco/opencode/pull/78032) moved the library to Blood 0.0.30 with a first-party HTTP client. [#78038](https://github.com/anomalyco/opencode/pull/78038) uses the same package manifest and lock. [#78044](https://github.com/anomalyco/opencode/pull/78044) introduces the public `ai.codec` interface. Its package manifest changes only the first documentation line from “AI SDK” to “AI package”. The profile pins both manifest digests and the same dependency lock. All three revisions require an explicit cache. The original zero-dependency profile still works without one.
 
 Use a trusted checkout and the matching Blood toolchain. The following preparation step downloads the five locked first-party dependencies. Use a separate cache outside the checkout. The preview and run then use `--frozen`, `BLOOD_OFFLINE=1` and the specified cache. The adapter ignores any inherited package cache and never invokes a package fetch.
 
@@ -158,10 +158,13 @@ Use `--pr 78038` only when labeling that revision. Keep the prepared cache for l
 
 The JSON includes `opencode.packageLockSha256`. A lock change forces conservative selection and appears in the changed paths. The source count excludes both metadata files. A run on [486ea721](https://github.com/anomalyco/opencode/commit/486ea721375b81f136a256a185ee8fe2016a62ed) covered 67 source files and executed all 483 tests. Of these, 23 were in edited files, 31 were reachable by one or two edges, and 429 were retained. This is a library test, independent of the upstream benchmark, replay and recording checks.
 
-Run the [installed CLI test](../test/opencode_http_e2e.py) from the Bloody Smithers root. It reads only the two pinned metadata files from the supplied directory. Its temporary repository checks an offline preview, a lock-only change, a full guarded run, both renders and rejection of inconsistent inputs.
+The [codec revision](https://github.com/anomalyco/opencode/tree/46f7fb1a706ba86e903ca3c10aed586a84cacb59/packages/ai-blood) adds a native test for the 33 JSON files in the [shared provider catalog](https://github.com/anomalyco/opencode/tree/46f7fb1a706ba86e903ca3c10aed586a84cacb59/packages/ai/src/providers/catalog). For this manifest the profile reads the committed catalog from the same HEAD, verifies its Git tree ID, file count, byte length and SHA-256 content digest, then stages the files in its private directory. It supplies `BLOOD_AI_CATALOG_DIR` and `BLOOD_AI_CATALOG_COUNT` to the test. A missing or different catalog stops planning. The JSON source count and changed paths still refer to the Blood library. The catalog is a fixed test input. The older profiles run without it. At this revision the library contained 69 source files. With the shared catalogs, all 511 native tests passed. The initial run without the catalogs failed the shared provider catalog test.
+
+Run the [installed CLI test](../test/opencode_http_e2e.py) from the Bloody Smithers root. The temporary repository checks a lock-only change, an offline preview, a full guarded run, both renders and refusal of unreviewed edits. With the #78044 checkout, pass the shared catalog to also verify the codec profile, including an ignored local edit and refusal of a changed committed file.
 
 ```sh
-python3 -B test/opencode_http_e2e.py dist/smithers-ci "$OPENCODE/packages/ai-blood" "$cache"
+python3 -B test/opencode_http_e2e.py dist/smithers-ci "$OPENCODE/packages/ai-blood" "$cache" \
+  --catalog "$OPENCODE/packages/ai/src/providers/catalog"
 ```
 
 ### Reproduce the change against the parent
