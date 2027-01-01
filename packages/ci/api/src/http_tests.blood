@@ -1,0 +1,165 @@
+namespace ci.api.http;
+
+priv const root: str = "/api/ci/v1/repos/orchard-press/lines/main"
+
+priv layer Restricted: Host {
+    fn request_id() -> str { "attempt" }
+    fn authenticate(request: Request, body: [u8]) -> Option<str> {
+        assert request.target != "/outside"
+        if header(request.headers, "Authorization").is_some() { .Some("reader") } else { .None }
+    }
+    fn call(target: Target, name: str, input: std.json.Value) -> Reply {
+        assert target.principal == "reader" && target.request == "attempt" && name == "status"
+        if target.line != "main" { return .Missing }
+        .Failure { error: ErrorBody {
+            code: "denied", message: "Read access required.", remedy: "Ask for the grant.", request: target.request.clone(),
+        } }
+    }
+}
+
+test "HTTP authenticates only known line paths and passes an opaque identity to the authorizing host" {
+    provide { Restricted } {
+        assert handle(Request { method: "GET", target: "/outside" }).status == 404
+        let request = Request { method: "GET", target: "$root/unknown" }
+        let anonymous = handle(request)
+        assert anonymous.status == 401 && anonymous.body == r#"{"code":"unauthenticated","message":"Sign in first.","remedy":"Send a valid token.","retryable":false,"request":"attempt","currentRev":null}"#
+        request.headers.push(Header { name: "authorization", value: "transport-only" })
+        assert handle(request).status == 404
+        request.target = "$root/status"
+        let denied = handle(request)
+        assert denied.status == 403 && !denied.body.contains("transport-only") && !denied.body.contains("reader")
+        request.target = "/api/ci/v1/repos/orchard-press/lines/private/status"
+        assert handle(request).status == 404
+        request.target = "$root/repairs/%FF"
+        assert handle(request).status == 400
+    }
+}
+
+test "HTTP maps every public error code and preserves stale revision and retry policy" {
+    let statuses = [400u64, 401, 403, 404, 409, 412, 410, 422, 423, 429, 503, 422, 422, 503]
+    let codes = ci.api.error_codes()
+    assert codes.len() == statuses.len()
+    let request = Request { method: "GET", target: "$root/status" }
+    let .Dispatch(call) = route(request, "req", .Some("reader")) else { fail std.NotFound {} }
+    let transcript = ""
+    for i in 0..codes.len() {
+        let error = ErrorBody {
+            code: codes[i].clone(), message: "message", remedy: "remedy", request: "req",
+            current_rev: if codes[i] == "stale" { .Some(8) } else { .None }, retryable: codes[i] == "unavailable",
+        }
+        let response = finish(call, .Failure { error: error.clone() })
+        transcript.push(snapshot(response))
+        assert response.status == statuses[i] && response.body == std.json.encode(error)
+        assert header(response.headers, "Cache-Control") == .Some("no-store")
+        assert header(response.headers, "ETag").is_none() && header(response.headers, "Location").is_none()
+    }
+    assert hash(transcript) == "5e4cd220e56108e05fd26b322867f7743fcec8b018c98cff92816efeba96a91f"
+    assert error_status("unrecognized") == 503
+}
+
+test "HTTP streaming prefers explicit after, frames one page and preserves reconnect controls" {
+    let request = Request { method: "GET", target: "$root/events", headers: [
+        Header { name: "accept", value: "application/json, text/event-stream" },
+        Header { name: "last-event-id", value: "001" },
+    ] }
+    let .Dispatch(call) = route(request, "stream", .Some("reader")) else { fail std.NotFound {} }
+    assert call.input.encode() == r#"{"after":1}"#
+    let first = r#"{"seq":2,"type":"operation.changed","data":{"note":"a\nb"}}"#
+    let second = r#"{"seq":3,"type":"sync.progress","data":{"done":1}}"#
+    let value = std.json.Value.parse("{\"items\":[$first,$second],\"next\":3,\"more\":false}")?
+    let response = finish(call, .Success { value: value.clone(), rev: 31 })
+    assert response.status == 200 && header(response.headers, "Content-Type") == .Some("text/event-stream")
+    assert header(response.headers, "Cache-Control") == .Some("no-store") && header(response.headers, "ETag").is_none()
+    assert response.body == "retry: 15000\n\nid: 2\nevent: operation.changed\ndata: $first\n\nid: 3\nevent: sync.progress\ndata: $second\n\n"
+    let blank_page = std.json.Value.parse(r#"{"items":[],"next":3,"more":false}"#)?
+    let empty = finish(call, .Success { value: move blank_page, rev: 31 })
+    let transcript = snapshot(response)
+    transcript.push(snapshot(empty))
+    assert hash(transcript) == "c6c4f58b8560e5de0f7fee9b0fe32507b710ff32f975c8f72bc3ae57a343738b"
+    assert sse_heartbeat == ": heartbeat\n\n"
+    request.target = "$root/events?after=0"
+    request.headers = [Header { name: "Last-Event-ID", value: "4" }]
+    let .Dispatch(page) = route(request, "page", .Some("reader")) else { fail std.NotFound {} }
+    assert page.input.encode() == r#"{"after":0}"#
+    let normal = finish(page, .Success { value: value.clone(), rev: 31 })
+    assert normal.body == value.encode() && header(normal.headers, "ETag") == .Some("\"31\"")
+    let expired = finish(call, .Failure { error: ErrorBody {
+        code: "expired", message: "Expired.", remedy: "Refresh status.", request: "stream",
+    } })
+    assert expired.status == 410 && header(expired.headers, "Content-Type") == .Some("application/json")
+}
+
+test "HTTP enforces the body limit in bytes before decoding, including whitespace and multibyte text" {
+    let request = Request { method: "POST", target: "$root/hint" }
+    let content = std.text.repeat("🩸", (max_body_bytes - 8) / 4)
+    request.body = "{\"v\":\"$content\"}"
+    assert request.body.len() == max_body_bytes
+    let transcript = capture("/hint", "POST", request.body)
+    assert route(request, "req", .Some("owner")) is .Dispatch(_)
+    request.body.push(" ")
+    transcript.push(capture("/hint", "POST", request.body))
+    let .Respond(large) = route(request, "req", .Some("owner")) else { fail std.NotFound {} }
+    assert large.status == 400 && large.body.contains("The body is too large.")
+    request.body = std.text.repeat(" ", max_body_bytes)
+    transcript.push(capture("/hint", "POST", request.body))
+    assert hash(transcript) == "2b0e58f500cabea86a53dd6e3898acd6ca3de290fb2875ff3c974442190bb68e"
+    let .Dispatch(empty) = route(request, "req", .Some("owner")) else { fail std.NotFound {} }
+    assert empty.input.encode() == r#"{"key":"","rev":-1}"#
+    request.body = ""
+    let invalid: Vec<u8> = [123, 34, 118, 34, 58, 34, 255, 34, 125]
+    let .Respond(bad) = route_bytes(request, invalid.view_of(), "req", .Some("owner")) else { fail std.NotFound {} }
+    assert bad.status == 400 && bad.body.contains("The body is not JSON.")
+    request.body = r#"{"nested":{"key":1,"\u006bey":2}}"#
+    assert route(request, "req", .Some("owner")) is .Respond(response) && response.status == 400
+}
+
+test "HTTP refuses unsafe operation and SSE control fields even from a faulty host" {
+    let request = Request { method: "POST", target: "$root/sync" }
+    let .Dispatch(write) = route(request, "req", .Some("owner")) else { fail std.NotFound {} }
+    let operation = std.json.Value.parse(r#"{"id":"op_1\r\nBad: injected"}"#)?
+    let answer = finish(write, .Success { value: move operation, rev: 1 })
+    assert answer.status == 503 && header(answer.headers, "Location").is_none()
+    for raw in [r#"{"seq":1,"type":"a\nid: 9"}"#, r#"{"seq":1.5,"type":"sync.progress"}"#,
+        r#"{"seq":-1,"type":"sync.progress"}"#] {
+        assert sse_frame(std.json.Value.parse(raw)?).is_none()
+    }
+}
+
+test "HTTP path components round trip without treating plus as form space" (seed: u64, mut tape: std.Tape) {
+    let parts = ["A", "ö", " ", "+", "/", "%2F", "🩸", "?", "!", "#", ".", "=", "'", "&", "~"]
+    let repo = "r"
+    for _ in 0..tape.pick(18) { repo.push(parts[tape.pick(parts.len())]) }
+    let encoded = encode_part(repo)
+    assert !encoded.contains("/") && !encoded.contains("+") && !encoded.contains("?")
+    let request = Request { method: "GET", target: "/api/ci/v1/repos/$encoded/lines/main/operations/$encoded" }
+    let .Dispatch(call) = route(request, "req", .Some("owner")) else { fail std.NotFound {} }
+    assert call.target.repo == repo && call.input.get_view("id") is .Some(id) && id.as_str() == .Some(repo.clone())
+}
+
+priv layer BodyAware: Host {
+    fn request_id() -> str { "body" }
+    fn authenticate(request: Request, body: [u8]) -> Option<str> {
+        let .Ok(raw) = try std.text.from_utf8_slice(body) else { return .None }
+        if raw == r#"{"history":7}"# { .Some("writer") } else { .None }
+    }
+    fn call(target: Target, name: str, input: std.json.Value) -> Reply {
+        assert target.principal == "writer" && name == "attach"
+        let .Ok(history) = try input.get("history") else { return .Missing }
+        assert history.encode() == "7"
+        .Failure { error: ErrorBody { code: "locked", message: "Locked.", remedy: "Retry.", request: "body" } }
+    }
+}
+
+test "authentication receives the dispatched bytes and dual body sources are refused" {
+    let request = Request { method: "POST", target: "$root/attach" }
+    let raw = std.bytes.of_str(r#"{"history":7}"#)
+    provide { BodyAware } {
+        assert handle_bytes(request, raw).status == 423
+        assert handle_bytes(request, std.bytes.of_str("{}")).status == 401
+        request.body = r#"{"history":7}"#
+        assert handle(request).status == 423
+        assert handle_bytes(request, std.bytes.of_str("{}")).status == 400
+        assert route_bytes(request, raw, "body", .Some("owner")) is .Respond(r) && r.status == 400
+        assert route(request, "body", .Some("")) is .Respond(r) && r.status == 401
+    }
+}

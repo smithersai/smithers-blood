@@ -1,0 +1,89 @@
+namespace ci.api.http;
+
+/// Unknown host codes fail closed with the same status as "unknown".
+pub fn error_status(code: str) -> u64 {
+    match code {
+        "invalid" => 400, "unauthenticated" => 401, "denied" => 403, "missing" => 404,
+        "conflict" => 409, "expired" => 410, "stale" => 412, "locked" => 423, "limited" => 429,
+        "unsupported" | "incomplete" | "failed" => 422,
+        _ => 503,
+    }
+}
+
+priv fn common_headers(content_type: str) -> Vec<Header> {
+    [
+        Header { name: "Content-Type", value: content_type.clone() },
+        Header { name: "Cache-Control", value: "no-store" },
+    ]
+}
+
+priv fn failure(error: ErrorBody) -> Response {
+    Response { status: error_status(error.code), headers: common_headers("application/json"), body: std.json.encode(error) }
+}
+
+priv fn missing(id: str) -> Response {
+    failure(ErrorBody { code: "missing", message: "Not found.", remedy: "Check the address.", request: id.clone() })
+}
+
+priv fn invalid_path(id: str) -> ErrorBody {
+    ErrorBody { code: "invalid", message: "Invalid path encoding.", remedy: "Check the address.", request: id.clone() }
+}
+
+priv fn invalid_reply(id: str) -> Response {
+    failure(ErrorBody {
+        code: "unknown", message: "Invalid host response.", remedy: "Refresh status and retry.",
+        request: id.clone(), retryable: true,
+    })
+}
+
+/// Only an integer sequence and a declared event name can occupy SSE
+/// control lines. The entire event is compact JSON on one data line.
+pub fn sse_frame(event: std.json.Value) -> Option<str> {
+    let .Some(sequence) = event.get_view("seq") else { return .None }
+    let .Some(n) = sequence.as_f64() else { return .None }
+    if !std.f64.is_finite(n) || n < 0.0 || n > 9007199254740991.0 || n.floor() != n { return .None }
+    let .Some(kind) = event.get_view("type") else { return .None }
+    let .Some(name) = kind.as_str() else { return .None }
+    if !ci.api.event_types().contains(name) { return .None }
+    let seq = n.to_u64()
+    .Some("id: $seq\nevent: $name\ndata: ${event.encode()}\n\n")
+}
+
+priv fn stream(value: std.json.Value, id: str) -> Response {
+    let .Some(.List(items)) = value.get_view("items") else { return invalid_reply(id) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("retry: $heartbeat_ms\n\n")
+    for i in 0..items.len() {
+        let .Some(frame) = sse_frame(items[i]) else { return invalid_reply(id) }
+        out.push_str(frame)
+    }
+    Response { status: 200, headers: common_headers("text/event-stream"), body: out.into_str_lossy() }
+}
+
+priv fn operation_location(target: Target, value: std.json.Value) -> Option<str> {
+    let .Some(field) = value.get_view("id") else { return .None }
+    let .Some(op) = field.as_str() else { return .None }
+    if op.is_empty() || !std.text.is_ascii_alnum(op.byte(0)) { return .None }
+    for b in std.bytes.of_str(op) {
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return .None }
+    }
+    .Some("/api/ci/v1/repos/${encode_part(target.repo)}/lines/${encode_part(target.line)}/operations/$op")
+}
+
+pub fn finish(call: Call, reply: Reply) -> Response {
+    let id = call.target.request
+    match reply {
+        .Missing => missing(id),
+        .Failure { error } => failure(error),
+        .Success { value, rev } => {
+            if call.stream { return stream(value, id) }
+            let headers = common_headers("application/json")
+            headers.push(Header { name: "ETag", value: "\"$rev\"" })
+            if call.writing {
+                let .Some(path) = operation_location(call.target, value) else { return invalid_reply(id) }
+                headers.push(Header { name: "Location", value: path.clone() })
+            }
+            Response { status: if call.writing { 202 } else { 200 }, headers: move headers, body: value.encode() }
+        },
+    }
+}

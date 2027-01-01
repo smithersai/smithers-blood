@@ -1,0 +1,106 @@
+namespace ci.local;
+
+// Private test transport. Map an opaque identity to server-owned grants.
+// The same transaction that executes the command supplies its ETag.
+priv const http_line: str = "/api/ci/v1/repos/opencode/lines/main"
+
+priv fn http_exchange(db: smithers.sqlite.Connection, request: ci.api.http.Request, now: i64,
+    identity: str = "owner") -> ci.api.http.Response
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { Error, smithers.sqlite.Error } {
+    let parsed = ci.api.http.route(request, "attempt_$now", .Some(identity.clone()))
+    let .Dispatch(call) = move parsed else { fail Error.Invalid }
+    let grants: Vec<str> = if call.target.principal == "owner" { ["read", "manage", "attach"] } else { ["read"] }
+    let local = Call {
+        principal: ci.factory.commands.Principal { id: call.target.principal.clone(), scopes: move grants },
+        method: call.name.clone(), input: call.input.encode(), request: call.target.request.clone(),
+    }
+    let reply = update<ci.api.http.Reply>(db, call.target.repo, call.target.line, now) { row =>
+        let changed = exchange(row, local_view()?, local, now)?
+        let outcome = changed.result.outcome
+        let rev = if changed.record is .Some(next) { next.rev } else { row.rev }
+        let reply: ci.api.http.Reply = if outcome.error is .Some(problem) {
+            .Failure { error: decode<ci.api.http.ErrorBody>(std.json.encode(problem))? }
+        } else if outcome.value is .Some(value) {
+            .Success { value: value.clone(), rev }
+        } else { fail Error.Invalid }
+        Change { record: move changed.record, result: move reply }
+    }?
+    ci.api.http.finish(call, reply)
+}
+
+priv fn http_patch(key: str, revision: u64, hours: u64) -> ci.api.http.Request {
+    ci.api.http.Request {
+        method: "PATCH", target: "$http_line/settings", body: "{\"coldHours\":$hours}", headers: [
+            ci.api.http.Header { name: "Idempotency-Key", value: key.clone() },
+            ci.api.http.Header { name: "If-Match", value: "W/\"$revision\"" },
+            ci.api.http.Header { name: "Authorization", value: "not-a-principal" },
+        ],
+    }
+}
+
+test "HTTP replays before revision checks across SQLite restart and isolates idempotency by principal" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "http-replay", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            let patch = http_patch("settings1", 0, 6)
+            let first = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                initialize(db)?
+                let _ = send(db, local_request("attach", r#"{"key":"attach","rev":0}"#, "attach1"), 1)?
+                let accepted = http_exchange(db, patch, 2)?
+                assert accepted.status == 202 && ci.api.http.header(accepted.headers, "ETag") == .Some("\"1\"")
+                assert ci.api.http.header(accepted.headers, "Location") == .Some("$http_line/operations/op_2")
+                assert http_exchange(db, http_patch("settings2", 1, 7), 3)?.status == 202
+                move accepted
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db)?
+            let replay = http_exchange(db, patch, 4)?
+            assert replay.status == 202 && replay.body == first.body
+            assert ci.api.http.header(replay.headers, "ETag") == .Some("\"2\"")
+            assert http_exchange(db, http_patch("settings1", 0, 8), 5)?.status == 409
+            let stale = http_exchange(db, http_patch("settings3", 1, 8), 6)?
+            assert stale.status == 412 && stale.body == r#"{"code":"stale","message":"The line advanced to revision 2.","remedy":"Refresh status and retry with a new key.","retryable":false,"request":"attempt_6","currentRev":2}"#
+            assert http_exchange(db, patch, 7, "reader")?.status == 403
+            let missing = ci.api.http.Request { method: "POST", target: "$http_line/sync" }
+            assert http_exchange(db, missing, 8)?.status == 400
+            let row = read(db, "opencode", "main", 9)?
+            assert row.rev == 2 && row.preferences.cold_hours == 7 && row.requests.len() == 3
+            for record in row.requests {
+                assert record.principal == "owner" && record.body.len() == 64 && !record.body.contains("coldHours")
+            }
+        })?
+    }
+}
+
+test "HTTP event reconnection resumes after the supplied cursor and reports an expired cursor as JSON" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "http-events", |dir| {
+            let path = "$dir/l2.sqlite"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db)?
+            let _ = send(db, local_request("attach", r#"{"key":"attach","rev":0}"#, "attach1"), 1)?
+            let _ = http_exchange(db, http_patch("settings1", 0, 6), 2)?
+            let request = ci.api.http.Request { method: "GET", target: "$http_line/events", headers: [
+                ci.api.http.Header { name: "Accept", value: "text/event-stream" },
+                ci.api.http.Header { name: "Last-Event-ID", value: "1" },
+            ] }
+            let page = http_exchange(db, request, 3, "reader")?
+            assert page.status == 200 && page.body.starts_with("retry: 15000\n\nid: 2\nevent: settings.changed\n")
+            assert page.body.contains("\n\nid: 3\nevent: operation.changed\n") && !page.body.contains("\n\nid: 1\n")
+            request.target = "$http_line/events?after=2"
+            let tail = http_exchange(db, request, 4, "reader")?
+            assert tail.body.starts_with("retry: 15000\n\nid: 3\n") && !tail.body.contains("\n\nid: 2\n")
+            let later = ci.factory.events.retention_ms + 10
+            let _ = http_exchange(db, http_patch("fresh", 1, 7), later)?
+            let expired = http_exchange(db, request, later+1, "reader")?
+            assert expired.status == 410 && expired.body.contains("\"code\":\"expired\"")
+            assert ci.api.http.header(expired.headers, "Content-Type") == .Some("application/json")
+        })?
+    }
+}
