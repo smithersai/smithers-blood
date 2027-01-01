@@ -38,3 +38,9 @@ Stage 6 open incidents always include `withdrawn`, even when the list is empty. 
 The journal checks withdrawal membership and canonical order against the captured spine. It also reconstructs a pending probe from its role, bracket, candidate, tree plan and attempt. A mismatched predicate or request key makes a stored checkpoint corrupt. Supplying a different probe tree under the same identity at commit fails before publication. These consistency checks go beyond decoding the reference wire.
 
 The outbox retains counterfactual plans in their original apply and revert order and skips malformed demands, including an explicit null plan. Historical pending rows can outlive an incident. Before execution compare the full row with `ci.chain.reconcile.pending_probe(state)` from the loaded line. Treat a missing or mismatched authorization as stale. An unresolved claim still requires reconciliation with the interpreter. [Replay cases](src/probe_replay_tests.blood) check the TypeScript checkpoint, interrupted claim and next decision after restart.
+
+## Checkpoint compatibility
+
+New lines start with an empty `cache.fixes` array. Earlier journals omitted the field and incorporated accepted fixes into the toolset itself. The reader preserves their exact bytes and treats that earlier toolset as an opaque base. It cannot reconstruct which targets earlier corrections touched. After the first new correction the ordered list records only new fixes.
+
+The journal rejects empty or duplicate correction identities and contradictions with retained case validation. A correction survives retirement of its original investigation. [Restart cases](src/cache_fixes_tests.blood) verify the original digest and a subsequent write on the same line.

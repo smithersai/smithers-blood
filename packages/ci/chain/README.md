@@ -72,3 +72,9 @@ A successful cold probe fences earlier work by advancing the epoch and generatio
 A failed audit withdraws the proved suffix above the independent base, including proofs issued after the audited commit, and rolls back the affected classifier labels. A missing, equal or later base provides no independent lower bound. The reducer withdraws trust from the audited commit onward and blocks without assigning blame. A proposed commit absent from the line cannot revoke evidence.
 
 For both cache sources a new distinct commit replaces an outstanding recurrence judgment with a request over all observed commits. A reply to the earlier key cannot install a silence. [Regression cases](src/derive_v4_safety_tests.blood) exercise both revision directions, label rollback, cold proof admission and delayed judgments against the refreshed TypeScript reducers.
+
+## Cache fixes and tool identity
+
+A successful correction appends its case, target and fix to the line in acceptance order. The configured toolset stays stable. [`tools_of`](src/derive_v4_triage.blood) combines the base and every accepted fix for the next analysis key, request and proof subject. Only proposed fixes with structural, perturbed-input and cold-parity checks plus a positive measured reuse gain qualify.
+
+For a cache investigation use `toolset_scope_of(state, target)`. It includes the target and all its strict dependencies, even when an assumption omits an edge from the execution plan. A change to a shared library reopens investigations of its consumers. It leaves a disconnected project's silence valid. A target absent from the graph still includes its own fixes. [Reference cases](src/derive_v4_toolset_tests.blood) exercise cyclic edges and acceptance order.
