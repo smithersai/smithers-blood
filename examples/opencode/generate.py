@@ -15,12 +15,33 @@ MERGE = "025b02e3367c01a4de32f6bcf8242af75e1123e2"
 BASE = "89dabb2182e3c1d0c6db460d43a7e27b9a978121"
 
 
+def validate_snapshot(plan):
+    if plan.get("commit") != MERGE or plan.get("base") != BASE:
+        raise ValueError("Expected the OpenCode #77775 merge snapshot")
+    if plan.get("changed") != [
+        "packages/core/src/plugin/warming.ts",
+        "packages/core/test/plugin/warming.test.ts",
+        "packages/schema/src/config/warming.ts",
+    ]:
+        raise ValueError("Changed paths differ from the OpenCode #77775 merge")
+    if type(plan.get("scoredAtMs")) is not int or plan["scoredAtMs"] != 1798784243054:
+        raise ValueError("Expected the reference scoring time (--at-ms 1798784243054)")
+
+
+def score_fingerprint(decisions):
+    # The native viewer simulates other cutoffs using every score, including skips.
+    # Allow platform math drift within the same 12-decimal rounding bin. Hash one
+    # fixed-point ASCII value per decision in original order, without a trailing LF.
+    scores = "\n".join(format(d["score"], ".12f") for d in decisions)
+    return hashlib.sha256(scores.encode("ascii")).hexdigest()
+
+
 def validate(plan):
     def check(ok, message):
         if not ok:
             raise ValueError(message)
 
-    check(plan["commit"] == MERGE and plan["base"] == BASE, "Expected the OpenCode #77775 merge snapshot")
+    validate_snapshot(plan)
     check(plan["runner"] == "Bun" and not plan["disabled"], "Expected an enabled Bun selection")
     check(not plan.get("audit") and plan["exitCode"] == 0 and not plan["result"]["failed"],
           "Expected a successful selection without an audit")
@@ -46,13 +67,18 @@ def validate(plan):
         seen.extend(str(Path(batch["project"]) / f) for f in batch["files"])
     check(sorted(chosen) == sorted(seen), "The executed files differ from the selection")
     # Ordered projection of the portable Smithers selector on merge #77775.
-    # Probabilities depend on the evaluation timestamp, decisions must agree.
     rows = [[d[k] for k in ("file", "project", "distance", "reason", "run")] for d in decisions]
     encoded = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode()
     check(hashlib.sha256(encoded).hexdigest() == "0938c0ebda624c63a087f24af3b443e8dad34abbf254aac629f6bacc611a36ae",
           "Decisions differ from the Smithers reference run")
     check(plan["classifier"] == "208279e5412587ee746132a3d333c858caaf29f47d2c2570f0141b9cdb418cd8" and plan["threshold"] == 0.009109759700355323,
           "Expected the pinned classifier and reference cutoff")
+    check(score_fingerprint(decisions) == "a65675756287240af1e1b9d258e74cd1c298ea7ad792e2a4dbc248a6fd171d5d",
+          "Scores differ from the native #77775 reference run")
+    # Each of the 1,270 pinned rounding bins held exactly one raw value.
+    # Splitting a tie would add a new attainable cutoff in the viewer.
+    check(len({d["score"] for d in decisions}) == 1270,
+          "Score ties differ from the native #77775 reference run")
     heads = plan["factory"]["heads"]
     check(plan["factory"]["status"] == "speculative" and heads["safeHead"] is None and
           heads["unsafeHead"] == MERGE, "Expected a local speculative analysis")
@@ -103,8 +129,12 @@ def fingerprint(value):
 def unique_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON field in inspection evidence")
+        raise ValueError("Duplicate JSON field in evidence")
     return result
+
+
+def parse_plan(text):
+    return validate(json.loads(text, object_pairs_hook=unique_object))
 
 
 def enrich(view, path, expected):
@@ -254,7 +284,7 @@ def main():
     if args.inventory and not args.factory:
         parser.error("--inventory requires --factory")
     factory = parse_factory(args.factory, args.inventory) if args.factory else None
-    plan = validate(json.loads(args.input.read_text()))
+    plan = parse_plan(args.input.read_text())
     log_path = args.log or args.input.with_suffix(".log")
     log = parse_log(log_path)
     def asset(name):

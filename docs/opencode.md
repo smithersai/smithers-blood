@@ -269,6 +269,14 @@ Run this command in the Bloody Smithers checkout. Use the JSON and matching stde
 python3 examples/opencode/generate.py /path/to/opencode-report.json dist/OpenCode-77775.html
 ```
 
+The cutoff simulator also needs scores for the 1,315 skipped files. The generator compares the exact three changed paths, the scoring time and every score, including those below the cutoff, with the pinned native run. Scores are rounded to 12 decimal places for the digest. A separate check ensures the 1,270 distinct scores retain their tie groups. Duplicate JSON fields are refused. Timing and syntax cache hits can vary.
+
+Run the [replay tests](../examples/opencode/test/test_generate.py) against that same file to verify these checks. Without a report the command runs the fixture-independent cases only.
+
+```sh
+SMITHERS_OPENCODE_REPORT=/path/to/opencode-report.json python3 -B -m unittest discover -s examples/opencode/test
+```
+
 ## Configure and recover
 
 Edit the trusted Blood sources linked above and rebuild the binary. The `.config.blood` suffix distinguishes these files from Blood's own package and workspace manifests on case-insensitive disks. A checkout's package scripts supply the test flags. Explicit `--targets` takes the directories left after Turbo filtering. Omit the step when Turbo has no remaining packages.
