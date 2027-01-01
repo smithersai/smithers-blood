@@ -1,0 +1,137 @@
+namespace ci.execution.verify;
+
+pub const default_max_runs: u64 = 64
+
+priv fn outcome_of(facts: Vec<str>) -> Outcome {
+    if (facts.any { fact => fact.starts_with("promoted:") }) { return .Verified }
+    if (facts.any { fact => fact.starts_with("incident:") }) { return .Diverged }
+    if (facts.any { fact => fact.starts_with("stale_reply:") }) { return .Stale }
+    .Denied
+}
+
+priv fn record_of(entry: ci.chain.core.SpineEntry, proof: ci.chain.proof.Proof) -> ci.chain.classifier.VerificationRecord {
+    let outcomes: Vec<ci.chain.classifier.Outcome> = []
+    for row in proof.rows {
+        outcomes.push(ci.chain.classifier.Outcome { unit: row.unit.clone(), status: row.status, tries: row.tries.clone() })
+    }
+    ci.chain.classifier.VerificationRecord {
+        decision_id: entry.decision.clone(), oid: entry.oid.clone(), outcomes: move outcomes,
+    }
+}
+
+// An attested test failure can teach. An ambiguous binding, untrusted
+// issuer, duplicate unit, revoked proof or invalid receipt cannot.
+priv fn attributable(proof: ci.chain.proof.Proof, denials: Vec<ci.chain.proof.Denial>) -> bool {
+    if denials.is_empty() { return true }
+    if proof.receipt.ok || proof.process_exit == 0 || !(proof.rows.any { row => row.status == .Failed }) {
+        return false
+    }
+    for row in proof.rows {
+        if (row.status == .Failed) != (row.exit != 0) { return false }
+    }
+    denials.all { item => item.condition is .ReceiptOkExitZero | .AdmissibleRows | .FreshMeansFresh }
+}
+
+priv struct Fold { transition: ci.chain.core.Transition, result: Verification }
+
+// Pure reduction permits an atomic publish of the answer, its labels,
+// the next tip or incident request, and the acknowledgement of this key.
+priv fn fold(state: ci.chain.core.State, reply: ci.chain.core.Answer, proof: ci.chain.proof.Proof)
+    -> Fold fails { ci.chain.EncodingError } {
+    let .Some(v) = state.verifying else { fail ci.chain.EncodingError.Invalid }
+    let .Some(current) = ci.chain.heads.current_for(state, v.oid) else { fail ci.chain.EncodingError.Invalid }
+    let mismatch = ci.chain.heads.request_mismatch(state, v, proof)?
+    let step = ci.chain.derive.reduce(state, .Observed { reply: reply.clone() })?
+    let outcome: Outcome = if mismatch.is_empty() { outcome_of(step.facts) } else { .Denied }
+    let complete = false
+    if mismatch.is_empty() && (outcome == .Verified || outcome == .Diverged) {
+        let denials = ci.chain.proof.denials(proof, current)?
+        complete = denials.is_empty()
+        if outcome == .Verified && !complete { fail ci.chain.EncodingError.Invalid }
+        if attributable(proof, denials) {
+            let index = ci.chain.commit.spine_index(state, v.oid)
+            if index < 0 { fail ci.chain.EncodingError.Invalid }
+            let record = record_of(state.spine[index.to_u64()], proof)
+            let learned = ci.chain.derive.reduce(step.state, .Verified { record: move record })?
+            step.state = move learned.state
+            step.requests.append_cloned(learned.requests)
+            step.facts.append_cloned(learned.facts)
+        }
+    }
+    let result = Verification {
+        outcome, oid: ci.chain.graph.Nullable { value: .Some(v.oid.clone()) }, complete, facts: step.facts.clone(),
+    }
+    Fold { transition: move step, result: move result }
+}
+
+priv fn admission(state: ci.chain.core.State, reply: ci.chain.core.Answer)
+    -> ci.chain.evidence.Admission fails { ci.execution.line.LineError } {
+    let .Some(v) = state.verifying else { fail refused(state) }
+    let expected = ci.chain.evidence.Expected { key: v.key.clone(), subject: v.subject.clone(), capability: .Measure }
+    try { ci.chain.evidence.admit(state, expected, reply)? }
+        catch { _ => fail ci.execution.line.port(state.lineage, "runner:invalid_evidence") }
+}
+
+/// Load a settled reply or claim the measurement before crossing the
+/// host boundary. A crash after claiming needs explicit reconciliation.
+priv fn measure(db: smithers.sqlite.Connection, state: ci.chain.core.State, request: ci.chain.core.Requested)
+    -> ci.chain.core.Answer needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Runner }
+    fails { ci.execution.line.LineError } {
+    let lineage = state.lineage
+    let key = request.key
+    let status = ci.execution.line.claim(db, lineage, key)?
+    let raw = match status {
+        .Unknown => fail ci.execution.line.port(lineage, "runner:unknown"),
+        .Settled { result } => result.clone(),
+        .New => {
+            let reply = Runner.measure(state, request)?
+            // Never freeze a different request's answer under this key.
+            let .Accepted { body } = admission(state, reply)? else { return move reply }
+            if (try ci.chain.proof.decode_proof(body)) is .Err(_) { return move reply }
+            ci.execution.line.settle(db, lineage, key, std.json.encode(reply))?
+        },
+    }
+    try { ci.chain.evidence.decode_answer(raw)? }
+        catch { _ => fail ci.execution.line.port(lineage, "runner:corrupt_settlement") }
+}
+
+/// Measure one requested revision. No transaction spans the runner.
+/// Recheck the join against the latest line even for a recorded result.
+pub fn verify_once(db: smithers.sqlite.Connection, directory: str, lineage: str) -> Verification
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner }
+    fails { ci.execution.line.LineError } {
+    let initial = ci.execution.line.load_line(db, directory, lineage)?
+    let state = schedule(db, directory, move initial)?
+    let .Some(v) = state.verifying else { return idle() }
+    let request = pending_request(db, state)?
+    let reply = measure(db, state, request)?
+    let latest = ci.execution.line.load_line(db, directory, lineage)?
+    if latest.verifying != state.verifying { return stop(v.oid, .Stale, "stale_reply:unknown_key") }
+    if pending_request(db, latest)? != request { fail refused(latest) }
+    let accepted = admission(latest, reply)?
+    if accepted is .Rejected { reason } { return stop(v.oid, .Stale, "stale_reply:$reason") }
+    let .Accepted { body } = accepted else { fail refused(latest) }
+    let .Ok(proof) = try ci.chain.proof.decode_proof(body) else {
+        return stop(v.oid, .Denied, "invalid_reply:measure")
+    }
+    let applied = try { fold(latest, reply, proof)? }
+        catch { _ => fail ci.execution.line.port(lineage, "verifier:invalid_transition") }
+    ci.execution.line.commit_ack(db, directory, latest, applied.transition, request.key)?
+    move applied.result
+}
+
+/// A promotion may schedule a new tip. Skip intermediate arrivals and
+/// return non-idle outcomes, stopping on the first failure or refusal.
+pub fn leapfrog(db: smithers.sqlite.Connection, directory: str, lineage: str, max_runs: u64) -> Vec<Verification>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner }
+    fails { ci.execution.line.LineError } {
+    let runs: Vec<Verification> = []
+    while runs.len() < max_runs {
+        let run = verify_once(db, directory, lineage)?
+        if run.outcome == .Idle { break }
+        let more = run.outcome == .Verified
+        runs.push(move run)
+        if !more { break }
+    }
+    move runs
+}

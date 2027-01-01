@@ -1,0 +1,225 @@
+namespace ci.execution.verify;
+
+test "a malformed or stale answer cannot promote, teach or acknowledge the outstanding measurement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        for scenario in [Scenario.Invalid, Scenario.WrongKey] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "stale", |dir| {
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let state = fixture_line(1)?
+                seed(db, dir, state, [])?
+                provide { Fixture(scenario, dir.clone()) } {
+                    let runs = leapfrog(db, dir, state.lineage, 3)?
+                    assert runs.len() == 1 && !runs[0].complete && runs[0].oid.value == .Some("c1")
+                    if scenario == .Invalid {
+                        assert runs[0].outcome == .Denied && runs[0].facts == ["invalid_reply:measure"]
+                    } else { assert runs[0].outcome == .Stale && runs[0].facts == ["stale_reply:wrong_key"] }
+                }
+                let latest = ci.execution.line.load_line(db, dir, state.lineage)?
+                assert latest.verifying.is_some() && latest.safe_head.is_none() && latest.classifier.labels.is_empty()
+                let pending = pending_request(db, latest)?
+                assert ci.execution.line.claim(db, state.lineage, pending.key)? == .Unknown
+            })?
+        }
+    }
+}
+
+test "wrong revision and unauthorized proof denials consume only the active request and never teach" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        for scenario in [Scenario.WrongOid, Scenario.Untrusted] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "denied", |dir| {
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let state = fixture_line(1)?
+                seed(db, dir, state, [])?
+                provide { Fixture(scenario, dir.clone()) } {
+                    let run = verify_once(db, dir, state.lineage)?
+                    assert run.outcome == .Denied && !run.complete && run.oid.value == .Some("c1")
+                    if scenario == .WrongOid { assert run.facts.contains("denied:request_mismatch:oid") }
+                    else { assert run.facts.contains("denied:issuer_authenticated:other") }
+                }
+                let latest = ci.execution.line.load_line(db, dir, state.lineage)?
+                assert latest.verifying.is_none() && latest.safe_head.is_none() && latest.classifier.labels.is_empty()
+                assert latest.proofs.is_empty() && ci.journal.strict_outbox(db, state.lineage)?.is_empty()
+                // A consumed deterministic key must not create a new
+                // verifier with no deliverable request on the same tip.
+                provide { Fixture(.Never, dir.clone()) } {
+                    assert (try verify_once(db, dir, state.lineage)) is .Err(e) && e.reason == .Conflict &&
+                        e.detail == "journal:reload_or_new_measurement"
+                }
+                let retried = ci.execution.line.load_line(db, dir, state.lineage)?
+                assert retried.verifying.is_none() && ci.journal.strict_outbox(db, state.lineage)?.is_empty()
+                // A later accepted tip produces a genuinely new join.
+                let next = retried.clone()
+                arrive(mut next, 2)
+                ci.execution.line.commit_step(db, dir, retried, ci.chain.core.Transition {
+                    state: move next, requests: [], facts: ["accepted:c2"],
+                })?
+                provide { Fixture(.Green, dir.clone()) } {
+                    let run = verify_once(db, dir, state.lineage)?
+                    assert run.complete && run.oid.value == .Some("c2")
+                }
+                let recovered = ci.execution.line.load_line(db, dir, state.lineage)?
+                assert recovered.classifier.labels.len() == 1 && recovered.classifier.labels[0].oid == "c2"
+            })?
+        }
+    }
+}
+
+test "an attributable red result preserves the safe head, opens reconciliation and publishes its probe" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "red", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let state = fixture_line(0)?
+            let lineage = state.lineage
+            seed(db, dir, state, [])?
+            provide { Fixture(.Green, dir.clone()) } { assert verify_once(db, dir, lineage)?.complete }
+            let before = ci.execution.line.load_line(db, dir, lineage)?
+            let next = before.clone()
+            arrive(mut next, 1)
+            arrive(mut next, 2)
+            ci.execution.line.commit_step(db, dir, before, ci.chain.core.Transition {
+                state: move next, requests: [], facts: ["accepted:c1", "accepted:c2"],
+            })?
+            provide { Fixture(.Red, dir.clone()) } {
+                let runs = leapfrog(db, dir, lineage, 5)?
+                assert runs.len() == 1 && runs[0].outcome == .Diverged && !runs[0].complete
+                assert runs[0].facts.contains("learned:d2")
+                assert verify_once(db, dir, lineage)? == idle()
+            }
+            let latest = ci.execution.line.load_line(db, dir, lineage)?
+            assert latest.safe_head == before.safe_head && latest.classifier.positives == 1
+            assert latest.incident is .Some(incident) && incident.trigger == .Failure
+            let pending = ci.journal.strict_outbox(db, lineage)?
+            assert pending.len() == 1 && pending[0].demand is .Probe { .. }
+            assert ci.chain.reconcile.pending_probe(latest)? == .Some(pending[0].clone())
+        })?
+    }
+}
+
+priv fn cold_repair() -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let state = fixture_line(1)?
+    let opened = ci.chain.reconcile.open(state, .Guard, .None, "c1", .None)?
+    let request = opened.requests[0]
+    let .Probe { bracket, .. } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    let payload = ci.chain.decode_wire<std.json.Value>(r#"{"outcome":"pass","fingerprint":null}"#)?
+    let answer = ci.chain.evidence.answer(request.key, bracket, "host", payload)?
+    ci.chain.reconcile.observe_probe(opened.state, answer)?
+}
+
+test "only a frozen fresh measurement of the captured revision can reverify the same oid" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cold", |dir| {
+            let step = cold_repair()?
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, step.state, step.requests)?
+            let request = pending_request(db, step.state)?
+            assert request.demand is .Measure { fresh: true, .. }
+            provide { Fixture(.Cold, dir.clone()) } {
+                let result = verify_once(db, dir, step.state.lineage)?
+                assert result.complete && result.outcome == .Verified
+                assert result.facts.contains("repaired_same_oid:c1")
+            }
+            let latest = ci.execution.line.load_line(db, dir, step.state.lineage)?
+            assert latest.safe_head is .Some(safe) && safe.epoch == 1 && safe.oid == "c1"
+            assert latest.incident.is_none() && ci.journal.strict_outbox(db, latest.lineage)?.is_empty()
+        })?
+    }
+}
+
+test "tampered or absent pending repairs are refused before any runner call or effect claim" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let step = cold_repair()?
+        let original = step.requests[0]
+        let .Measure { subject, .. } = original.demand else { fail ci.chain.EncodingError.Invalid }
+        for i in 0..7 {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "request", |dir| {
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let state = step.state.clone()
+                let rows = step.requests.clone()
+                match i {
+                    0 => rows[0].demand = .Measure { subject: subject.clone(), units: ["u"], fresh: false },
+                    1 => rows[0].demand = .Measure { subject: subject.clone(), units: ["v"], fresh: true },
+                    2 => rows[0].demand = .Measure { subject: "other", units: ["u"], fresh: true },
+                    3 => rows[0].key = "other",
+                    4 => rows.clear(),
+                    5 => {
+                        rows[0].key = "other"
+                        state.verifying = .Some(ci.chain.core.Verifying { key: "other", subject: subject.clone(), oid: "c1" })
+                    },
+                    _ => state.verifying = .Some(ci.chain.core.Verifying { key: original.key.clone(), subject: "other", oid: "c1" }),
+                }
+                seed(db, dir, state, rows)?
+                provide { Fixture(.Never, dir.clone()) } {
+                    assert (try verify_once(db, dir, state.lineage)) is .Err(e) && e.detail == "verifier:pending_mismatch"
+                }
+                assert ci.execution.line.claim(db, state.lineage, original.key)? == .New
+                assert ci.journal.strict_outbox(db, state.lineage)? == rows
+            })?
+        }
+    }
+}
+
+test "the scheduling attempt survives a rollback followed by a later arrival" {
+    let state = fixture_line(1)?
+    state.seq = 5
+    state.epoch = 1
+    let scheduled = ci.chain.heads.schedule(state)?
+    assert expected_request(scheduled.state)? == scheduled.requests[0]
+    arrive(mut scheduled.state, 2)
+    arrive(mut scheduled.state, 3)
+    assert scheduled.state.seq == 7 && expected_request(scheduled.state)? == scheduled.requests[0]
+    let .Some(v) = scheduled.state.verifying else { fail ci.chain.EncodingError.Invalid }
+    scheduled.state.verifying = .Some(ci.chain.core.Verifying { key: "changed", oid: v.oid.clone(), subject: v.subject.clone() })
+    assert (try expected_request(scheduled.state)) is .Err(_)
+}
+
+test "an outstanding quarantine blocks both runner dispatch and publication of an in-flight proof" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        for during in [false, true] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "barrier", |dir| {
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let asked = ci.chain.heads.schedule(fixture_line(1)?)?
+                let lineage = asked.state.lineage
+                if !during { asked.requests.push(quarantine()) }
+                seed(db, dir, asked.state, asked.requests)?
+                let first: Scenario = if during { .Quarantine } else { .Never }
+                provide { Fixture(first, dir.clone()) } {
+                    assert (try verify_once(db, dir, lineage)) is .Err(e) && e.detail == "verifier:quarantine_pending"
+                }
+                let latest = ci.execution.line.load_line(db, dir, lineage)?
+                assert latest.verifying == asked.state.verifying && latest.safe_head.is_none()
+                assert latest.proofs.is_empty() && latest.classifier.labels.is_empty()
+                assert ci.journal.strict_outbox(db, lineage)?.len() == 2
+                // Simulate an independent trusted quarantine consumer.
+                ci.execution.line.acknowledge(db, lineage, quarantine().key)?
+                let second: Scenario = if during { .Never } else { .Green }
+                provide { Fixture(second, dir.clone()) } {
+                    assert verify_once(db, dir, lineage)?.complete
+                }
+                assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+            })?
+        }
+    }
+}
+
+test "a malformed outbox row cannot hide a required quarantine" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "corrupt", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let asked = ci.chain.heads.schedule(fixture_line(1)?)?
+            asked.requests.push(quarantine())
+            seed(db, dir, asked.state, asked.requests)?
+            smithers.sqlite.execute(db, "UPDATE l1_outbox SET demand = '{}' WHERE key = 'barrier'")?
+            provide { Fixture(.Never, dir.clone()) } {
+                assert (try verify_once(db, dir, asked.state.lineage)) is .Err(e) && e.detail == "journal:corrupt"
+            }
+            assert ci.execution.line.claim(db, asked.state.lineage, asked.requests[0].key)? == .New
+        })?
+    }
+}

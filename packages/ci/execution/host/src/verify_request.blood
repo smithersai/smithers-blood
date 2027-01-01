@@ -1,0 +1,93 @@
+namespace ci.execution.verify;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Idle, Verified, Diverged, Denied, Stale }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Verification {
+    pub outcome: Outcome, pub oid: ci.chain.graph.Nullable, pub complete: bool, pub facts: Vec<str>,
+}
+
+/// A host authenticates both the engine and the returned evidence. It
+/// must associate the response with this exact key and executed checkout,
+/// persist lookup records and use the requested cold mode when fresh.
+/// No default implementation, process launch or promotion is provided.
+pub service Runner {
+    fn measure(state: ci.chain.core.State, request: ci.chain.core.Requested)
+        -> ci.chain.core.Answer fails { ci.execution.line.LineError };
+}
+
+priv fn idle() -> Verification {
+    Verification { outcome: .Idle, oid: ci.chain.graph.Nullable { value: .None }, complete: false, facts: [] }
+}
+
+priv fn stop(oid: str, outcome: Outcome, move fact: str) -> Verification {
+    Verification { outcome, oid: ci.chain.graph.Nullable { value: .Some(oid.clone()) }, complete: false, facts: [move fact] }
+}
+
+priv fn refused(state: ci.chain.core.State) -> ci.execution.line.LineError {
+    ci.execution.line.port(state.lineage, "verifier:pending_mismatch")
+}
+
+/// Recover the authorization from the accepted spine, including the
+/// phase and attempt used for the request key. An arrival during an
+/// ordinary measurement advances state.seq but not the scheduled entry.
+pub fn expected_request(state: ci.chain.core.State) -> ci.chain.core.Requested fails { ci.execution.line.LineError } {
+    let .Some(v) = state.verifying else { fail refused(state) }
+    if state.head_lock.is_some() { fail refused(state) }
+    let index = ci.chain.commit.spine_index(state, v.oid)
+    if index < 0 { fail refused(state) }
+    let entry = state.spine[index.to_u64()]
+    if entry.subject.oid != v.oid || entry.subject.tree != entry.tree || entry.units.is_empty() { fail refused(state) }
+    if state.incident.is_some() {
+        let repair = try { ci.chain.reconcile.pending_reverification(state)? } catch { _ => fail refused(state) }
+        let .Some(request) = move repair else { fail refused(state) }
+        if !ci.chain.core.valid_demand(request.demand) { fail refused(state) }
+        return move request
+    }
+    // A rollback can retain an old tip with entry.seq below state.seq.
+    // After an intervening arrival, its first successor records the
+    // original scheduling sequence plus one.
+    let i = index.to_u64()
+    let attempt = state.seq
+    if i + 1 < state.spine.len() {
+        let next = state.spine[i + 1].seq
+        if next == 0 || next > state.seq { fail refused(state) }
+        attempt = next - 1
+    }
+    if attempt < entry.seq { fail refused(state) }
+    let request = try { ci.chain.heads.measurement_request(state, entry, false, "$attempt")? }
+        catch { _ => fail refused(state) }
+    let .Measure { subject, .. } = request.demand else { fail refused(state) }
+    if request.key != v.key || subject != v.subject || !ci.chain.core.valid_demand(request.demand) { fail refused(state) }
+    move request
+}
+
+/// A request in the outbox is necessary but never sufficient authority.
+/// Missing or undecodable rows must not silently turn a cold repair warm.
+pub fn pending_request(db: smithers.sqlite.Connection, state: ci.chain.core.State) -> ci.chain.core.Requested
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { ci.execution.line.LineError } {
+    let expected = expected_request(state)?
+    let pending = ci.execution.line.pending_of(db, state.lineage, [.Measure, .QuarantineCache])?
+    if (pending.any { row => row.demand is .QuarantineCache { .. } }) {
+        fail ci.execution.line.port(state.lineage, "verifier:quarantine_pending")
+    }
+    for row in pending { if row == expected { return move expected } }
+    fail refused(state)
+}
+
+priv fn schedule(db: smithers.sqlite.Connection, directory: str, move state: ci.chain.core.State)
+    -> ci.chain.core.State needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.execution.line.LineError } {
+    if state.verifying.is_some() { return move state }
+    let scheduled = try { ci.chain.heads.schedule(state)? }
+        catch { _ => fail ci.execution.line.port(state.lineage, "verifier:schedule") }
+    if scheduled.requests.is_empty() { return move state }
+    let step = ci.chain.core.Transition {
+        state: move scheduled.state, requests: move scheduled.requests, facts: ["scheduled"],
+    }
+    ci.execution.line.commit_step(db, directory, state, step)?
+    move step.state
+}

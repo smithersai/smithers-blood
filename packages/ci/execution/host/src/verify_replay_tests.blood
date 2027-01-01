@@ -1,0 +1,132 @@
+namespace ci.execution.verify;
+
+test "a committed runner answer survives a failed fold and replays once after reopen without a second measurement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "settled", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let state = fixture_line(1)?
+            let lineage = state.lineage
+            let asked = ci.chain.heads.schedule(state)?
+            let key = asked.requests[0].key
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, asked.state, asked.requests)?
+                smithers.sqlite.execute(db, "CREATE TEMP TRIGGER abort_projection BEFORE INSERT ON l1_proof
+                    BEGIN SELECT RAISE(ABORT, 'injected after answer'); END")?
+                provide { Fixture(.Green, dir.clone()) } {
+                    assert (try verify_once(db, dir, lineage)) is .Err(e) && e.detail == "journal:database"
+                }
+                assert ci.execution.line.claim(db, lineage, key)? is .Settled { .. }
+                assert ci.journal.outbox(db, lineage)? == asked.requests
+                let unchanged = ci.execution.line.load_line(db, dir, lineage)?
+                assert ci.chain.core.state_digest(unchanged)? == ci.chain.core.state_digest(asked.state)?
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            provide { Fixture(.Never, dir.clone()) } {
+                let result = verify_once(db, dir, lineage)?
+                assert result.outcome == .Verified && result.complete && result.facts == ["promoted:c1", "learned:d1"]
+                assert verify_once(db, dir, lineage)? == idle()
+            }
+            let latest = ci.execution.line.load_line(db, dir, lineage)?
+            assert latest.proofs.len() == 1 && latest.classifier.labels.len() == 1
+            assert ci.journal.outbox(db, lineage)?.is_empty()
+        })?
+    }
+}
+
+test "a claimed effect survives process loss and cannot run until the host reconciles its authenticated answer" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "interrupted", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let asked = ci.chain.heads.schedule(fixture_line(1)?)?
+            let lineage = asked.state.lineage
+            let request = asked.requests[0]
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, asked.state, asked.requests)?
+                assert ci.execution.line.claim(db, lineage, request.key)? == .New
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            provide { Fixture(.Never, dir.clone()) } {
+                assert (try verify_once(db, dir, lineage)) is .Err(e) && e.detail == "runner:unknown"
+                assert ci.journal.outbox(db, lineage)? == asked.requests
+                let recovered = response(asked.state, request, .Green)?
+                let raw = std.json.encode(recovered)
+                assert ci.execution.line.settle(db, lineage, request.key, raw)? == raw
+                assert ci.execution.line.settle(db, lineage, request.key, "different")? == raw
+                assert verify_once(db, dir, lineage)?.outcome == .Verified
+                assert ci.journal.outbox(db, lineage)?.is_empty()
+            }
+        })?
+    }
+}
+
+test "the same durable verification round replays byte for byte after another arrival and a restart" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "verify-round", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let state = fixture_line(1)?
+            let lineage = state.lineage
+            let first = ""
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, state, [])?
+                provide { Fixture(.Green, dir.clone()) } {
+                    let runs = verify_round(db, dir, lineage, 7)?
+                    assert runs.len() == 1 && runs[0].oid.value == .Some("c1")
+                    first = std.json.encode(runs)
+                }
+                let latest = ci.execution.line.load_line(db, dir, lineage)?
+                let next = latest.clone()
+                arrive(mut next, 2)
+                ci.execution.line.commit_step(db, dir, latest, ci.chain.core.Transition {
+                    state: move next, requests: [], facts: ["accepted:c2"],
+                })?
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            provide { Fixture(.Never, dir.clone()) } {
+                assert std.json.encode(verify_round(db, dir, lineage, 7)?) == first
+            }
+            assert ci.execution.line.load_line(db, dir, lineage)?.proofs.len() == 1
+            provide { Fixture(.Green, dir.clone()) } {
+                let runs = verify_round(db, dir, lineage, 8)?
+                assert runs.len() == 1 && runs[0].oid.value == .Some("c2")
+            }
+        })?
+    }
+}
+
+test "one owner coalesces repeat kicks, releases on errors and permits another line" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "kick", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let state = fixture_line(0)?
+            let lineage = state.lineage
+            seed(db, dir, state, [])?
+            let owner = make_verifier()
+            defer close(move owner)
+            assert enter(owner, lineage)
+            provide { Fixture(.Never, dir.clone()) } {
+                assert owner.kick(db, dir, lineage)?.is_empty()
+                assert owner.kick(db, dir, lineage)?.is_empty()
+                assert (try owner.kick(db, dir, "unknown")) is .Err(e) && e.reason == .UnknownLine
+                assert !owner.active("unknown") && owner.active(lineage)
+            }
+            assert again(owner, lineage) && !again(owner, lineage) && !owner.active(lineage)
+            provide { Fixture(.Green, dir.clone()) } {
+                let runs = owner.kick(db, dir, lineage)?
+                assert runs.len() == 1 && runs[0].complete && !owner.active(lineage)
+            }
+        })?
+    }
+}

@@ -48,3 +48,11 @@ The journal rejects empty or duplicate correction identities and contradictions 
 ## Resume an interrupted drain
 
 Persist each held arrival's disposition in its own step. Include the decision on acceptance or the refusal in the step facts. A restart loads the remaining queue from the line checkpoint. [The restart test](src/held_tests.blood) replays a disposition, rejects a stale update, and reopens the database to verify the pending suffix.
+
+## Consuming durable requests
+
+Use `strict_outbox(db, lineage)` for execution and for safety barriers. It rejects the entire pending snapshot if any key is empty or a demand cannot be decoded. The existing `outbox` reader continues to skip malformed demands for inspection.
+
+Use `commit_ack(db, directory, step, key)` to acknowledge a pending request and publish its consequences in a single write transaction. The caller must first compare the pending demand with the reducer's authorization. Missing or already consumed keys conflict on a new transition. A projection failure leaves the original request pending. An exact retry of a committed transition to the current head with its acknowledgement already recorded has no effect. The journal uses the existing before and after digests for replay. It does not store an independent causal link from an acknowledgement to a step.
+
+A new measurement can coalesce with an identical pending key and canonical demand. Reissuing a consumed key or changing its demand conflicts and rolls back the entire step. This prevents creating a verifier with no request to deliver. Existing duplicate handling for other demand kinds is unchanged. See [verification recovery](../execution/VERIFY.md#restart-and-retry) for obtaining new measurement authority and [outbox tests](src/outbox_tests.blood) for rollback and replay cases.

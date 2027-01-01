@@ -29,6 +29,7 @@ test "all eleven demand variants round trip in join order and bad rows are never
             let requests = sample_requests()
             commit(db, dir, Committed { before: "initial", state: fresh_state()?, requests: requests.clone() })?
             assert outbox(db, lineage_id)? == requests
+            assert strict_outbox(db, lineage_id)? == requests
             let bad = [
                 r#"{"kind":"nope"}"#,
                 r#"{"kind":"release","intent":"a","intent":"b"}"#,
@@ -50,8 +51,88 @@ test "all eleven demand variants round trip in join order and bad rows are never
                     [.Text(lineage_id), .Text("bad-$i"), .Natural(i), .Text(bad[i].clone())])?
             }
             assert outbox(db, lineage_id)? == requests
+            assert try { let _ = strict_outbox(db, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
             for item in requests { acknowledge(db, lineage_id, item.key)? }
             assert outbox(db, lineage_id)?.is_empty()
+        })?
+    }
+}
+
+test "an outbox acknowledgement and the next state survive together or both roll back" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal-ack", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let step = Committed { before: initial_digest, state: fresh_state()?, requests: [pending("next")] }
+            step.state.seq = 1
+            assert try { commit_ack(db, dir, step, "next")?; false } catch { Error.Conflict => true, _ => ? }
+            smithers.sqlite.execute(db, "CREATE TEMP TRIGGER abort_step BEFORE INSERT ON l1_step
+                BEGIN SELECT RAISE(ABORT, 'injected failure after ack'); END")?
+            assert try { commit_ack(db, dir, step, "a")?; false } catch { smithers.sqlite.Error { .. } => true, _ => ? }
+            assert outbox(db, lineage_id)? == [pending("a")]
+            assert load(db, dir, lineage_id)? is .Some(original) && original.seq == 0
+            smithers.sqlite.execute(db, "DROP TRIGGER abort_step")?
+            commit_ack(db, dir, step, "a")?
+            commit_ack(db, dir, step, "a")?
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 2
+            assert outbox(db, lineage_id)? == [pending("next")]
+            assert load(db, dir, lineage_id)? is .Some(updated) && updated.seq == 1
+            assert try { commit_ack(db, dir, step, "next")?; false } catch { Error.Conflict => true, _ => ? }
+            assert outbox(db, lineage_id)? == [pending("next")]
+        })?
+    }
+}
+
+test "measurement retries coalesce pending identical demands but cannot silently reuse a consumed key" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "measure-ack", |dir| {
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let request = ci.chain.core.Requested {
+                key: "measure", demand: .Measure { subject: "subject", units: ["u"], fresh: true },
+            }
+            let step = Committed { before: "initial", state: fresh_state()?, requests: [request.clone(), request.clone()] }
+            commit(db, dir, step)?
+            commit(db, dir, step)?
+            assert strict_outbox(db, lineage_id)? == [request.clone()]
+            let second = Committed { before: initial_digest, state: fresh_state()?, requests: [request.clone()] }
+            second.state.seq = 1
+            second.requests[0].demand = .Measure { subject: "subject", units: ["u"], fresh: false }
+            assert try { commit(db, dir, second)?; false } catch { Error.Conflict => true, _ => ? }
+            assert strict_outbox(db, lineage_id)? == [request.clone()]
+            second.requests.clear()
+            commit_ack(db, dir, second, request.key)?
+            commit_ack(db, dir, second, request.key)?
+            let third = Committed {
+                before: ci.chain.core.state_digest(second.state)?, state: fresh_state()?, requests: [request.clone()],
+            }
+            third.state.seq = 2
+            assert try { commit(db, dir, third)?; false } catch { Error.Conflict => true, _ => ? }
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 2
+            assert load(db, dir, lineage_id)? is .Some(latest) && latest.seq == 1
+            assert strict_outbox(db, lineage_id)?.is_empty()
+        })?
+    }
+}
+
+test "an exact committed step retry does not revive an already acknowledged measurement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "measure-replay", |dir| {
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let request = ci.chain.core.Requested {
+                key: "completed", demand: .Measure { subject: "subject", units: ["u"], fresh: false },
+            }
+            let step = Committed { before: "initial", state: fresh_state()?, requests: [request.clone()] }
+            commit(db, dir, step)?
+            acknowledge(db, lineage_id, request.key)?
+            commit(db, dir, step)?
+            assert strict_outbox(db, lineage_id)?.is_empty()
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 1
         })?
     }
 }

@@ -1,0 +1,152 @@
+namespace ci.execution.verify;
+
+// Test-only authority with independently supplied unit input "input".
+// No repository, execution engine or provider is contacted.
+priv fn fixture_line(tip: u64) -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    let state = ci.chain.core.initial_state(ci.chain.core.LineInit {
+        tenant: "tenant", repo: "repo", line: "main",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Measure, .Proof, .Probe] }],
+    })?
+    for i in 0..(tip + 1) { arrive(mut state, i) }
+    move state
+}
+
+priv fn arrive(mut state: ci.chain.core.State, index: u64) {
+    let oid = "c$index"
+    let tree = "t$index"
+    let decision = "d$index"
+    let parents: Vec<str> = []
+    if state.cursor is .Some(parent) { parents.push(parent.clone()) }
+    let obligation = ci.chain.graph.Obligation {
+        id: "required", origin: ci.chain.graph.Origin {
+            source: "ci.yml", job: "check", event: "push", matrix_typed: "{}", step: "run", machine: "linux",
+            required_by: ["main"],
+        },
+        condition: .Yes, condition_proof: ci.chain.graph.Nullable { value: .None }, units: ["u"],
+        equivalence: ci.chain.graph.Nullable { value: .None }, blocker: ci.chain.graph.Nullable { value: .None },
+    }
+    let subject = ci.chain.proof.Subject {
+        lineage: state.lineage.clone(), epoch: state.epoch, oid: oid.clone(), tree: tree.clone(), parents: parents.clone(),
+        obligations: "o", graph: "g", plan: "plan", inputs: "inputs", tools: "tools", platform: "platform",
+        env: "env", rules: state.rules.clone(), trust: state.trust.clone(),
+    }
+    state.seq += 1
+    state.generation += 1
+    state.cursor = .Some(oid.clone())
+    state.unsafe_head = .Some(oid.clone())
+    state.order = .Some(index)
+    state.spine.push(ci.chain.core.SpineEntry {
+        oid: oid.clone(), tree: move tree, parents: move parents, order: index, seq: state.seq, subject: move subject,
+        obligations: [move obligation], units: [ci.chain.proof.PlannedUnit { id: "u", inputs: "input", outputs: "out" }],
+        decision: decision.clone(),
+    })
+    state.classifier.pending.push(ci.chain.classifier.Pending {
+        decision_id: move decision, oid: move oid, unit: "u", values: Vec.filled(ci.chain.classifier.feature_count, .None),
+    })
+}
+
+@derive(Copy, Eq)
+priv enum Scenario { Green, Red, Arrivals, Quarantine, Never, WrongOid, WrongKey, Invalid, Untrusted, Cold }
+
+priv fn response(state: ci.chain.core.State, request: ci.chain.core.Requested, mode: Scenario)
+    -> ci.chain.core.Answer fails { ci.chain.EncodingError } {
+    let .Some(v) = state.verifying else { fail ci.chain.EncodingError.Invalid }
+    let .Measure { subject, fresh, units } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    assert fresh == (mode == .Cold) && units == ["u"]
+    if mode == .Invalid { return ci.chain.evidence.answer(request.key, subject, "host", .Null)? }
+    let index = ci.chain.commit.spine_index(state, v.oid)
+    let entry = if mode == .WrongOid { state.spine[0] } else { state.spine[index.to_u64()] }
+    let red = mode == .Red
+    let rows: Vec<ci.chain.proof.Result> = [ci.chain.proof.Result {
+        unit: "u", key: ci.chain.digest("engine-key"), status: if red { .Failed } else { .PassedFresh },
+        attempt: "fixture", tries: if red { [.Fail] } else { [.Pass] }, exit: if red { 1 } else { 0 },
+        outputs: ci.chain.digest("output"), inputs: "input", witness: "w",
+        source_proof: ci.chain.graph.Nullable { value: .None }, failure: ci.chain.graph.Nullable { value: .None },
+    }]
+    let proof = ci.chain.proof.Proof {
+        subject: ci.chain.heads.subject_at(state, entry), id: "", required: ["required"],
+        coverage: ci.chain.proof.coverage_of(rows)?, rows: move rows,
+        receipt: ci.chain.proof.Receipt { digest: "receipt", ok: !red, units: 1 },
+        recorder: "recorder", fresh, process_exit: if red { 1 } else { 0 },
+        issuer: if mode == .Untrusted { "other" } else { "host" }, issued_seq: state.seq,
+    }
+    proof.id = ci.chain.proof.proof_id(proof)?
+    let payload = ci.chain.decode_wire<std.json.Value>(std.json.encode(proof))?
+    let key = if mode == .WrongKey { "other" } else { request.key.clone() }
+    ci.chain.evidence.answer(key, subject, "host", payload)?
+}
+
+priv fn quarantine() -> ci.chain.core.Requested {
+    ci.chain.core.Requested { key: "barrier", demand: .QuarantineCache { keys: ["quarantined"], trust_scope: "trust" } }
+}
+
+// A second connection simulates a writer making progress while the
+// measurement is running. It observes the already committed claim.
+priv fn during_run(directory: str, state: ci.chain.core.State, key: str, barrier: bool)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.journal.Error, smithers.sqlite.Error, std.sys.IoError, ci.execution.line.LineError } {
+    let db = smithers.sqlite.open(ci.journal.ready_database(directory)?, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    ci.journal.initialize(db, directory)?
+    assert ci.execution.line.claim(db, state.lineage, key)? == .Unknown
+    let next = state.clone()
+    if barrier {
+        next.generation += 1
+        ci.execution.line.commit_step(db, directory, state, ci.chain.core.Transition {
+            state: move next, requests: [quarantine()], facts: ["quarantine_pending"],
+        })?
+        return
+    }
+    arrive(mut next, 2)
+    arrive(mut next, 3)
+    ci.execution.line.commit_step(db, directory, state, ci.chain.core.Transition {
+        state: move next, requests: [], facts: ["accepted:c2", "accepted:c3"],
+    })?
+}
+
+priv layer Fixture(mode: Scenario, move directory: str): Runner
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn measure(state: ci.chain.core.State, request: ci.chain.core.Requested)
+        -> ci.chain.core.Answer fails { ci.execution.line.LineError } {
+        assert mode != .Never
+        if mode == .Quarantine || (mode == .Arrivals && state.verifying is .Some(v) && v.oid == "c1") {
+            try { during_run(directory, state, request.key, mode == .Quarantine)? }
+                catch { _ => fail ci.execution.line.port(state.lineage, "fixture:arrivals") }
+        }
+        try { response(state, request, mode)? }
+            catch { _ => fail ci.execution.line.port(state.lineage, "fixture:proof") }
+    }
+}
+
+priv fn seed(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State, requests: Vec<ci.chain.core.Requested>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.journal.Error, smithers.sqlite.Error, std.sys.IoError } {
+    ci.journal.initialize(db, directory)?
+    ci.journal.commit(db, directory, ci.journal.Committed { before: "initial", state: state.clone(), requests: requests.clone() })?
+}
+
+test "a running verifier skips intervening arrivals and labels each actually measured tip once" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "leapfrog", |dir| {
+            let state = fixture_line(1)?
+            let lineage = state.lineage
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, state, [])?
+            provide { Fixture(.Arrivals, dir.clone()) } {
+                assert leapfrog(db, dir, lineage, 0)?.is_empty()
+                let runs = leapfrog(db, dir, lineage, default_max_runs)?
+                assert runs.len() == 2
+                assert runs[0].oid.value == .Some("c1") && runs[0].facts == ["promoted:c1", "learned:d1"]
+                assert runs[1].oid.value == .Some("c3") && runs[1].facts == ["promoted:c3", "learned:d3"]
+                assert runs.all { run => run.complete && run.outcome == .Verified }
+                assert verify_once(db, dir, lineage)? == idle()
+            }
+            let latest = ci.execution.line.load_line(db, dir, lineage)?
+            assert latest.safe_head is .Some(head) && head.oid == "c3"
+            assert latest.proofs.len() == 2 && latest.classifier.labels.len() == 2
+            assert latest.classifier.labels[0].oid == "c1" && latest.classifier.labels[1].oid == "c3"
+            assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+        })?
+    }
+}

@@ -1,0 +1,137 @@
+namespace ci.execution.line;
+
+// A host opens and initializes a private journal. An interpreter borrows
+// the connection and never holds a transaction across a call to a runner.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Reason { UnknownLine, Port, Conflict }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct LineError { pub reason: Reason, pub lineage: str, pub detail: str }
+
+pub fn port(lineage: str, detail: str) -> LineError {
+    LineError { reason: .Port, lineage: lineage.clone(), detail: detail.clone() }
+}
+
+pub fn from_journal(lineage: str, error: ci.journal.Error) -> LineError {
+    let reason: Reason = if error == .Conflict { .Conflict } else { .Port }
+    let detail = match error {
+        .Conflict => "journal:conflict", .Corrupt => "journal:corrupt", .CorruptWrite => "journal:corrupt_write",
+        .Invalid => "journal:invalid", .Limit => "journal:limit", .NotWal => "journal:not_wal",
+        .UnsafePath => "journal:unsafe_path",
+    }
+    LineError { reason, lineage: lineage.clone(), detail: move detail }
+}
+
+pub fn load_line(db: smithers.sqlite.Connection, directory: str, lineage: str) -> ci.chain.core.State
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { LineError } {
+    let loaded = try { ci.journal.load(db, directory, lineage)? } catch {
+        std.sys.IoError { .. } => fail port(lineage, "journal:io"),
+        smithers.sqlite.Error { .. } => fail port(lineage, "journal:database"),
+        error => fail from_journal(lineage, error),
+    }
+    let .Some(state) = move loaded else {
+        fail LineError { reason: .UnknownLine, lineage: lineage.clone(), detail: "no committed state" }
+    }
+    move state
+}
+
+/// A step, its new outbox rows and all facts share one compare-and-set.
+/// The before digest belongs to the state supplied to the reducer.
+pub fn commit_step(db: smithers.sqlite.Connection, directory: str, before: ci.chain.core.State, step: ci.chain.core.Transition)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { LineError } {
+    publish(db, directory, before, step, .None)?
+}
+
+pub fn commit_ack(db: smithers.sqlite.Connection, directory: str, before: ci.chain.core.State,
+    step: ci.chain.core.Transition, key: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { LineError } {
+    publish(db, directory, before, step, .Some(key.clone()))?
+}
+
+priv fn publish(db: smithers.sqlite.Connection, directory: str, before: ci.chain.core.State,
+    step: ci.chain.core.Transition, ack: Option<str>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { LineError } {
+    let lineage = before.lineage
+    if lineage != step.state.lineage { fail port(lineage, "journal:wrong_line") }
+    let digest = try { ci.chain.core.state_digest(before)? } catch { _ => fail port(lineage, "journal:encoding") }
+    let item = ci.journal.Committed {
+        before: move digest, state: step.state.clone(), requests: step.requests.clone(), facts: step.facts.clone(),
+    }
+    try {
+        if ack is .Some(key) { ci.journal.commit_ack(db, directory, item, key)? }
+        else { ci.journal.commit(db, directory, item)? }
+    } catch {
+        ci.journal.Error.Conflict => {
+            if (item.requests.any { row => row.demand is .Measure { .. } }) {
+                fail LineError { reason: .Conflict, lineage: lineage.clone(), detail: "journal:reload_or_new_measurement" }
+            }
+            fail from_journal(lineage, .Conflict)
+        },
+        std.sys.IoError { .. } => fail port(lineage, "journal:io"),
+        smithers.sqlite.Error { .. } => fail port(lineage, "journal:database"),
+        error => fail from_journal(lineage, error),
+    }
+}
+
+pub fn apply_event(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State, event: ci.chain.core.CoreEvent)
+    -> ci.chain.core.Transition needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { LineError } {
+    let step = try { ci.chain.derive.reduce(state, event)? } catch { _ => fail port(state.lineage, "reducer:encoding") }
+    commit_step(db, directory, state, step)?
+    move step
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Inspect, ProposeTools, Analyze, Measure, Probe, QuarantineCache, ProposeCacheFix,
+    JudgeBenignRecurrence, Acquire, Replace, Release,
+}
+
+pub fn kind_of(demand: ci.chain.core.Demand) -> Kind {
+    match demand {
+        .Inspect { .. } => .Inspect, .ProposeTools { .. } => .ProposeTools, .Analyze { .. } => .Analyze,
+        .Measure { .. } => .Measure, .Probe { .. } => .Probe, .QuarantineCache { .. } => .QuarantineCache,
+        .ProposeCacheFix { .. } => .ProposeCacheFix, .JudgeBenignRecurrence { .. } => .JudgeBenignRecurrence,
+        .Acquire { .. } => .Acquire, .Replace { .. } => .Replace, .Release { .. } => .Release,
+    }
+}
+
+pub fn pending_of(db: smithers.sqlite.Connection, lineage: str, kinds: Vec<Kind>) -> Vec<ci.chain.core.Requested>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { LineError } {
+    let rows = try { ci.journal.strict_outbox(db, lineage)? } catch {
+        smithers.sqlite.Error { .. } => fail port(lineage, "journal:database"),
+        error => fail from_journal(lineage, error),
+    }
+    let selected: Vec<ci.chain.core.Requested> = []
+    for row in rows { if kinds.contains(kind_of(row.demand)) { selected.push(row.clone()) } }
+    move selected
+}
+
+pub fn acknowledge(db: smithers.sqlite.Connection, lineage: str, key: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { LineError } {
+    try { ci.journal.acknowledge(db, lineage, key)? } catch {
+        smithers.sqlite.Error { .. } => fail port(lineage, "journal:database"),
+        error => fail from_journal(lineage, error),
+    }
+}
+
+pub fn claim(db: smithers.sqlite.Connection, lineage: str, key: str) -> ci.journal.EffectStatus
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { LineError } {
+    try { ci.journal.claim_effect(db, lineage, key)? } catch {
+        smithers.sqlite.Error { .. } => fail port(lineage, "journal:database"),
+        error => fail from_journal(lineage, error),
+    }
+}
+
+/// Read back the winning settlement. An interpreter must never apply a
+/// local answer if the journal already holds a different result.
+pub fn settle(db: smithers.sqlite.Connection, lineage: str, key: str, result: str) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { LineError } {
+    try { ci.journal.settle_effect(db, lineage, key, result)? } catch {
+        smithers.sqlite.Error { .. } => fail port(lineage, "journal:database"),
+        error => fail from_journal(lineage, error),
+    }
+    let .Settled { result: stored } = claim(db, lineage, key)? else { fail port(lineage, "journal:unsettled") }
+    stored.clone()
+}

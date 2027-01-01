@@ -1,0 +1,94 @@
+namespace ci.execution.verify;
+
+// A caller can share one coordinator between verifier kicks. The lock
+// covers only ownership of the loop. The journal fences actual effects
+// across processes and restarts.
+pub linear struct Verifier { priv running: std.sync.Mutex<Map<str, bool>> }
+
+pub fn make_verifier() -> Verifier {
+    Verifier { running: std.sync.Mutex.new<Map<str, bool>>(Map.new()) }
+}
+
+pub fn close(move verifier: Verifier) {
+    let Verifier { running } = move verifier
+    let _ = std.sync.Mutex.into_inner(move running)
+}
+
+pub fn Verifier.active(verifier: Verifier, lineage: str) -> bool {
+    verifier.running.with { mut lines => lines.contains_str(lineage) }
+}
+
+// An existing owner receives one more turn, however many kicks arrive.
+priv fn enter(verifier: Verifier, lineage: str) -> bool {
+    verifier.running.with { mut lines =>
+        let active = lines.contains_str(lineage)
+        lines.insert(lineage.clone(), active)
+        !active
+    }
+}
+
+// Release and check for pending work under the same lock.
+priv fn again(verifier: Verifier, lineage: str) -> bool {
+    verifier.running.with { mut lines =>
+        let pending = lines.get_cloned_str(lineage) ?? false
+        if pending { lines.insert(lineage.clone(), false) }
+        else { let _ = lines.remove(lineage) }
+        pending
+    }
+}
+
+pub fn Verifier.kick(verifier: Verifier, db: smithers.sqlite.Connection, directory: str, lineage: str)
+    -> Vec<Verification> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner }
+    fails { ci.execution.line.LineError } {
+    if !enter(verifier, lineage) { return [] }
+    let owns = true
+    defer {
+        if owns { verifier.running.with { mut lines => let _ = lines.remove(lineage) } }
+    }
+    let runs: Vec<Verification> = []
+    while owns {
+        runs.append_cloned(leapfrog(db, directory, lineage, default_max_runs)?)
+        owns = again(verifier, lineage)
+    }
+    move runs
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Recorded { lineage: str, run: u64, results: Vec<Verification> }
+
+priv fn replay(raw: str, lineage: str, run: u64) -> Vec<Verification> fails { ci.execution.line.LineError } {
+    let bad = ci.execution.line.port(lineage, "verifier:corrupt_round")
+    let .Ok(record) = try ci.chain.decode_wire<Recorded>(raw) else { fail bad.clone() }
+    if record.lineage != lineage || record.run != run || record.results.len() > default_max_runs { fail bad.clone() }
+    for i in 0..record.results.len() {
+        let item = record.results[i]
+        let .Some(oid) = item.oid.value else { fail bad.clone() }
+        if oid.is_empty() || item.outcome == .Idle || item.outcome != outcome_of(item.facts) ||
+            item.complete != (item.outcome == .Verified) ||
+            (item.complete && !item.facts.contains("promoted:$oid")) ||
+            (!item.complete && i + 1 != record.results.len()) { fail bad.clone() }
+    }
+    move record.results
+}
+
+/// The durable action identity is distinct from a measurement request.
+/// Replaying a settled round returns its original result, even if the
+/// line has moved on. An interrupted round needs host reconciliation.
+pub fn verify_round(db: smithers.sqlite.Connection, directory: str, lineage: str, run: u64) -> Vec<Verification>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner }
+    fails { ci.execution.line.LineError } {
+    if lineage.is_empty() || run > 9007199254740991 { fail ci.execution.line.port(lineage, "verifier:invalid_round") }
+    let key = try { ci.chain.canonical_digest(("ci/l1/verify", lineage.clone(), run))? }
+        catch { _ => fail ci.execution.line.port(lineage, "verifier:invalid_round") }
+    let raw = match ci.execution.line.claim(db, lineage, key)? {
+        .Unknown => fail ci.execution.line.port(lineage, "verifier:unknown_round"),
+        .Settled { result } => result.clone(),
+        .New => {
+            let results = leapfrog(db, directory, lineage, default_max_runs)?
+            let record = Recorded { lineage: lineage.clone(), run, results: move results }
+            ci.execution.line.settle(db, lineage, key, std.json.encode(record))?
+        },
+    }
+    replay(raw, lineage, run)?
+}
