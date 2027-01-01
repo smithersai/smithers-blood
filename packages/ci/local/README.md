@@ -53,15 +53,19 @@ Build [ViewInput](src/view_model.blood) from one committed snapshot, its recorde
 
 ### Show actual attempts
 
-Supply measurements oldest first in `ViewInput.measurements` or `Snapshot.measurements`. A host can build each entry from the [audit](../execution/runner/README.md#audit-one-revision) result after authentication.
+After authenticating an [audit](../execution/runner/README.md#audit-one-revision), the host can save a measurement on the line's SQLite writer. A measurement records an observation. It has no authority to move a head.
 
 ```blood
 let observed = ci.local.view.Observation { complete: result.complete, at: now_ms, cold: call.cold }
 let item = ci.local.view.measurement_of(result.proof, observed)?
-snapshot.measurements.push(move item)
+ci.local.measured(db, repo, line, item)?
 ```
 
-The host owns durable retention and the completeness decision. The projection checks content identity, time, per-unit uniqueness and counts. It never promotes a revision. The newest measurement in the active epoch determines the revision card. A failed rerun supersedes a previous success. The line status separately retains the exact proof that advanced the safe head, even across an epoch change, until that proof is revoked.
+`initialize` creates the [LocalStore measurement table](https://github.com/smithersai/smithers/blob/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/ci/src/api/LocalStore.ts#L126-L134) alongside the portable schema. The first write wins for each repository, line and proof ID. A write participates in the caller's transaction. `read` loads measurements in the same snapshot as the line, ordered by time and then by insertion. Rows survive request expiry and process restarts. The [storage tests](src/measurement_store_tests.blood) cover duplicate IDs, timestamp ties, rollback, line isolation and damaged rows.
+
+The host decides completeness and authenticates the full proof before storage. The reduced records retain enough information to check the time, indexes, per-unit uniqueness and counts. They cannot reauthenticate the original proof. For an in-memory projection supply oldest-first observations in `ViewInput.measurements` or `Snapshot.measurements`. Supplying a history that disagrees with a nonempty stored history raises a conflict.
+
+The projection checks the current epoch and revocations. It never promotes a revision. The newest measurement in the active epoch determines the revision card. A failed rerun supersedes a previous success. The line status separately retains the exact proof that advanced the safe head, even across an epoch change, until that proof is revoked.
 
 Check attempts follow the proof's row order and are limited to 32 per check. Missing rows leave a check pending or blocked. A fresh result without a passing try displays as reused. Failure messages are clipped at 512 UTF-16 units and remain valid UTF-8. The [reference cases](src/measurements_tests.blood) cover all 25 pairs of unit statuses across five retry histories. To regenerate the digest, run `bun --no-install packages/ci/local/test/measurements_reference.ts /path/to/smithers/packages/ci` against `ab9230be`.
 

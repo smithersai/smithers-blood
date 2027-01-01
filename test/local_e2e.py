@@ -132,6 +132,31 @@ with tempfile.TemporaryDirectory(prefix="bloody-smithers-") as temp:
             assert connection.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
     assert git('status', '--porcelain') == ''
 
+    # Reopen local storage with the row shape emitted by LocalStore.measured.
+    # A failed observation is visible even though this host has no verifier.
+    db = state / 'l2.sqlite'
+    assert db.is_file()
+    now = cli('inspect')
+    proof = dict(id='fixture', oid=new, epoch=now['epoch'], plan='a' * 64,
+                 verifiedAt='1970-01-01T00:00:00.001Z', cold=True,
+                 counts=dict(required=1, passedFresh=0, reused=0, failed=1, incomplete=0))
+    failed = dict(oid=new, proof=proof, complete=False, at=1, rows=[
+        dict(unit=now['checks']['items'][0]['unit'], status='failed', attempt='a', tries=['fail'], failure='mismatch'),
+    ])
+    with sqlite3.connect(db) as connection:
+        scope = connection.execute('SELECT repo,line FROM l2_factory_line').fetchone()
+        connection.execute('INSERT INTO l2_factory_measurement VALUES (?,?,?,?,?,?)',
+                           (*scope, proof['id'], new, 1, json.dumps(failed)))
+    result = cli('inspect')
+    assert result['verification'] == 'failed' and result['proof'] is None
+    check = result['checks']['items'][0]
+    assert check['status'] == 'failed' and check['attempts'][0]['status'] == 'fail'
+    assert result['counts'] == proof['counts'] and cli('status')['safeHead'] is None
+    with sqlite3.connect(db) as connection:
+        connection.execute('UPDATE l2_factory_measurement SET oid=?', (base,))
+    assert b'Invalid factory state' in cli('inspect', code=4, machine=False).stderr
+    assert git('status', '--porcelain') == '' and not (repo / 'test-ran').exists()
+
     # The reference local host reports line and revision issues separately.
     # Keep this checkout independent of the earlier package test obligation.
     repo = root / 'workflows'

@@ -1,0 +1,88 @@
+namespace ci.local.view;
+
+priv fn report_at(id: str, time: i64) -> Measurement fails { std.NotFound, ci.factory.time.RangeError } {
+    let result = passing()?
+    result.proof.id = id.clone()
+    result.proof.verified_at = ci.factory.time.iso_time(time)?
+    result.at = time
+    move result
+}
+
+test "measurement storage preserves the first proof and stable timestamp ties across restart and rollback" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "measurements", |dir| {
+            let file = "$dir/local.db"
+            std.sys.Fs.write(file, [])?
+            let first = report_at("z", 10)?
+            let second = report_at("a", 10)?
+            let prior = report_at("b", 1)?
+            {
+                let db = smithers.sqlite.open(file, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.local.initialize(db)?
+                ci.local.measured(db, "repo", "main", first)?
+                ci.local.measured(db, "repo", "main", second)?
+                ci.local.measured(db, "repo", "main", prior)?
+                ci.local.measured(db, "repo", "main", report_at("z", 72)?)?
+                ci.local.measured(db, "repo", "side", report_at("z", 37)?)?
+                ci.local.measured(db, "other", "main", report_at("z", 42)?)?
+                smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+                ci.local.measured(db, "repo", "main", report_at("t", 73)?)?
+                smithers.sqlite.execute(db, "ROLLBACK")?
+                let invalid = report_at("q", 75)?
+                invalid.rows[0].status = .Failed
+                let refused = try { ci.local.measured(db, "repo", "main", invalid)?; false }
+                    catch { ci.local.Error.Invalid => true, _ => ? }
+                assert refused
+            }
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            let row = ci.local.read(db, "repo", "main", 90)?
+            assert row.measurements.len() == 3 && row.measurements[0] == prior
+            assert row.measurements[1] == first && row.measurements[2] == second
+            assert ci.local.measurements(db, "repo", "side")?[0].at == 37
+            assert ci.local.measurements(db, "other", "main")?[0].at == 42
+            let input = example_input()
+            let layer = ci.local.Snapshot { state: input.state.clone() }
+            layer.decisions.insert(target.clone(), example_decision().decision.clone())
+            let view = ci.local.current(row, layer, 90)?
+            assert view.revisions[0].get("proof")?.get("id")?.as_str() == .Some("a")
+            layer.measurements = [prior.clone()]
+            assert (try ci.local.current(row, layer, 90)) is .Err(.Conflict)
+        })?
+    }
+}
+
+test "measurement store rejects contradictory SQL indexes or malformed proof bodies on read" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "mixed", |dir| {
+            std.sys.Fs.write("$dir/local.db", [])?
+            let db = smithers.sqlite.open("$dir/local.db", .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            ci.local.measured(db, "repo", "main", passing()?)?
+            for column in ["proof_id='other'", "oid='different'", "at=23", "body='{}'", "body='oops'"] {
+                smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+                smithers.sqlite.execute(db, "UPDATE l2_factory_measurement SET $column")?
+                let refused = try { let _ = ci.local.measurements(db, "repo", "main")?; false }
+                    catch { ci.local.Error.Invalid => true, _ => ? }
+                assert refused
+                smithers.sqlite.execute(db, "ROLLBACK")?
+                assert ci.local.measurements(db, "repo", "main")?.len() == 1
+            }
+        })?
+    }
+}
+
+test "failed observations keep metadata validation but cannot satisfy a public proof" {
+    let item = observed_rows(.PassedFresh, .Failed, [.Fail])
+    let summary = std.json.encode(item.proof)
+    assert ci.api.validate_observation_summary(summary).is_empty()
+    assert !ci.api.validate_body("Proof", summary).is_empty()
+    item.proof.plan = "bad-plan"
+    assert !ci.api.validate_observation_summary(std.json.encode(item.proof)).is_empty()
+    item.proof = example_proof()
+    item.proof.id = "bad id"
+    assert !ci.api.validate_observation_summary(std.json.encode(item.proof)).is_empty()
+}

@@ -15,6 +15,8 @@ The local host reads **committed** Git objects. It stores receipts under a priva
 
 `check --unsafe` updates the first-parent history and displays a speculative decision. This command has no speculative executor and returns **3** for an inspection without an execution receipt, even when the sync succeeded. A known verification failure or a line under repair returns **1**. The JSON response still contains `status` and `revision` after a successful inspection. Use `sync` followed by `inspect` if you need an inspection-only success code.
 
+If a trusted host has already stored a measurement, `inspect` shows the result after restart. A failed observation has no public proof. A damaged row stops the read with exit 4. The local state directory is a trusted input.
+
 The local classifier leaves unmeasured inputs missing. An abstention keeps all required checks in scope. A synced line can be `live` while its unsafe revision still contains blocked checks and has no safe head. `status` reports line-level issues such as `no_checks`. Use `inspect` for the required checks, including platform, matrix and workflow blockers. The revision summarizes at most 100 blockers. Page through `checks.next` to see every check and its reason.
 
 `opencode --base HEAD^1 --run` is a separate, opt-in test selection. Its success cannot issue a factory proof. `verify --wait` returns `build_unavailable` until a trusted measurement runner is connected. There is no promotion or external status write. A checkout containing arbitrary scripts is never a verification authority.

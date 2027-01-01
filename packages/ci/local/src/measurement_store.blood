@@ -1,0 +1,63 @@
+namespace ci.local;
+
+// Exact schema and insertion order of api/LocalStore.ts at ab9230be.
+// A proof is a persistent observation, independent of request expiry.
+priv const measurement_ddl: str = "CREATE TABLE IF NOT EXISTS l2_factory_measurement (
+  repo TEXT NOT NULL,
+  line TEXT NOT NULL,
+  proof_id TEXT NOT NULL,
+  oid TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  PRIMARY KEY (repo, line, proof_id)
+)"
+
+priv fn require_measurement(scope: str, line: str, item: ci.local.view.Measurement) fails { Error } {
+    if scope.is_empty() || line.is_empty() || scope.len() > text_limit || line.len() > text_limit ||
+        scope.contains("\0") || line.contains("\0") || !safe_time(item.at) { fail Error.Invalid }
+    let summary = std.json.encode(item.proof)
+    let issues = if item.complete { ci.api.validate_body("Proof", summary) }
+        else { ci.api.validate_observation_summary(summary) }
+    if !issues.is_empty() { fail Error.Invalid }
+    try { ci.local.view.validate_measurement(item)? } catch { _ => fail Error.Invalid }
+}
+
+/// Store an authenticated observation. On duplicate proof identity the
+/// original row wins. One SQL statement joins any open writer transaction.
+pub fn measured(db: smithers.sqlite.Connection, repo: str, line: str, item: ci.local.view.Measurement)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    require_measurement(repo, line, item)?
+    let body = std.json.encode(item)
+    if body.len() > 8 * 1024 * 1024 { fail Error.Invalid }
+    let stmt = smithers.sqlite.prepare(db,
+        "INSERT INTO main.l2_factory_measurement (repo,line,proof_id,oid,at,body)
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT (repo,line,proof_id) DO NOTHING")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    bind_text(stmt, 3, item.proof.id)?
+    bind_text(stmt, 4, item.oid)?
+    smithers.sqlite.bind_integer(stmt, 5, item.at)?
+    bind_text(stmt, 6, body)?
+    complete(stmt)?
+}
+
+/// Match the reference tie break when several checks finish in one
+/// millisecond. Metadata from a different row cannot authorize a result.
+pub fn measurements(db: smithers.sqlite.Connection, repo: str, line: str) -> Vec<ci.local.view.Measurement>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT proof_id,oid,at,body FROM main.l2_factory_measurement WHERE repo=?1 AND line=?2 ORDER BY at,rowid")?
+    defer smithers.sqlite.finalize(move stmt)?
+    bind_scope(stmt, repo, line)?
+    let rows: Vec<ci.local.view.Measurement> = []
+    while smithers.sqlite.next(stmt)? {
+        let raw = text(stmt, 3)?
+        let .Ok(item) = try ci.chain.decode_wire<ci.local.view.Measurement>(raw) else { fail Error.Invalid }
+        require_measurement(repo, line, item)?
+        if item.proof.id != text(stmt, 0)? || item.oid != text(stmt, 1)? || item.at.to_u64() != natural(stmt, 2)? {
+            fail Error.Invalid
+        }
+        rows.push(move item)
+    }
+    move rows
+}
