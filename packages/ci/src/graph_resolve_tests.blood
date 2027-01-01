@@ -1,0 +1,149 @@
+namespace ci.graph;
+
+// Comparative fixtures use BunGraph.ts with jsonc-parser 3.3.1, including
+// its nearest-config policy. No host files or setup modules are executed.
+test "Bun resolver accepts BOM and JSONC CR lines and keeps Unicode separators inside comments" {
+    let files = Map.new<str, str>()
+    files.insert("a.test.ts", "import 'alias'")
+    files.insert("b.test.ts", "import 'pkg'")
+    files.insert("lib/file.ts", "")
+    files.insert("pkg/file.ts", "")
+    for ending in ["\r", "\n", "\r\n"] {
+        let head = ""
+        std.text.push_scalar(mut head, 0xfeff)
+        head.push("{// comment")
+        head.push(ending)
+        let opts = r#" "compilerOptions":{"paths":{"alias":["./lib//file",],},},}"#
+        let pkg = r#" "name":"pkg","exports":{"bun":null,"import":"./file",},}"#
+        files.insert("tsconfig.json", "$head$opts")
+        files.insert("pkg/package.json", "$head$pkg")
+        let result = discover(files, ["lib/file.ts", "pkg/file.ts"])
+        assert result.len() == 2 && result[0].distance == 1 && result[1].distance == 1
+    }
+    let comment = "{// still a comment"
+    std.text.push_scalar(mut comment, 0x2028)
+    comment.push(r#" "compilerOptions":{"paths":{"alias":["./lib/file"]}} "#)
+    comment.push("\n}")
+    files.insert("tsconfig.json", move comment)
+    assert discover(files, ["lib/file.ts"])[0].distance == -1
+    files.insert("tsconfig.json", r#"{"compilerOptions":{"paths":{"alias":["./lib/file"]}}}/*"#)
+    assert discover(files, ["lib/file.ts"])[0].distance == 1
+}
+
+test "Bun resolver uses the last repeated key and allows a final null export to shadow a wildcard" {
+    let files = Map.new<str, str>()
+    files.insert("a.test.ts", "import 'alias'")
+    files.insert("b.test.ts", "import 'pkg/blocked'")
+    files.insert("c.test.ts", "import 'pkg/ok'")
+    files.insert("tsconfig.json", r#"{"compilerOptions":{"paths":{"alias":["old"],"alias":["new"]}}}"#)
+    files.insert("package.json", r#"{"name":"pkg","exports":{
+        "./*":"./old","./blocked":"./old","./blocked":null,"./ok":"./old","./ok":"./new"
+    }}"#)
+    files.insert("old.ts", "")
+    files.insert("new.ts", "")
+    let current = discover(files, ["new.ts"])
+    assert current[0].distance == 1 && current[1].distance == -1 && current[2].distance == 1
+    for row in discover(files, ["old.ts"]) { assert row.distance == -1 }
+}
+
+test "Bun resolver wildcard capture follows the pinned empty-slice rule for overlapping anchors" {
+    let files = Map.new<str, str>()
+    files.insert("pkg/package.json", r##"{"name":"pkg",
+        "imports":{"#k*":"./old","#ke*ey":"./new*"},
+        "exports":{"./k*":"./old","./ke*ey":"./new*"}
+    }"##)
+    files.insert("pkg/tsconfig.json", r#"{"compilerOptions":{"paths":{"k*":["old"],"ke*ey":["new*"]}}}"#)
+    files.insert("pkg/old.ts", "")
+    files.insert("pkg/new.ts", "")
+    files.insert("pkg/a.test.ts", "import 'key'")
+    files.insert("pkg/b.test.ts", "import '#key'")
+    files.insert("c.test.ts", "import 'pkg/key'")
+    for row in discover(files, ["pkg/new.ts"]) { assert row.distance == 1 }
+    for row in discover(files, ["pkg/old.ts"]) { assert row.distance == -1 }
+}
+
+test "Bun resolver generated wildcard priority matches an independent segment rank" (seed: u64, mut tape: std.Tape) {
+    // Prefix and suffix are selected independently at scalar boundaries.
+    // Rank by matching segment counts. Equal ranks are duplicate JSON keys.
+    let key = "appK🚀𐐷x"
+    let cuts: [u64; 6] = [0, 3, 6, 10, 14, 15]
+    let aliases = Aliases { file: "tsconfig.json" }
+    let top = 0u64
+    let expected = ""
+    for i in 0..tape.pick(12) + 1 {
+        let left = tape.pick(6)
+        let right = tape.pick(6)
+        let pattern = "${key[..cuts[left]]}*${key[cuts[right]..]}"
+        aliases.rules.push(Rule { pattern: move pattern, paths: ["$i/*/*"] })
+        let rank = 6 * left + (5 - right)
+        if rank < top { continue }
+        top = rank
+        let value = if left >= right { "" } else { key[cuts[left]..cuts[right]].clone() }
+        expected = "$i/$value/$value"
+    }
+    let paths = mapped(aliases, key)
+    assert paths.len() == 1 && paths[0] == expected
+}
+
+test "Bun resolver hides an empty JS stem while preserving sibling and index fallback order" {
+    let files = Map.new<str, str>()
+    files.insert("one.test.ts", "import './.js?query'; import './.mjs'; import './.cjs'")
+    files.insert("two.test.ts", "import './mod.mjs'; import './lib/'")
+    for name in [".ts", ".mts", ".cts", "mod.mts", "mod.mtsx", "mod.vibe", "lib.ts", "lib/index.ts"] {
+        files.insert(name.clone(), "")
+    }
+    assert discover(files, [".ts", ".mts", ".cts"])[0].distance == -1
+    assert discover(files, ["mod.mts"])[1].distance == 1
+    assert discover(files, ["lib.ts"])[1].distance == 1
+    assert discover(files, ["mod.mtsx", "mod.vibe", "lib/index.ts"])[1].distance == -1
+}
+
+test "Bun resolver nearest tsconfig shadows parents before baseUrl and scoped export fallback" {
+    let files = Map.new<str, str>()
+    files.insert("app/test/a.test.ts", "import '@scope/pkg'")
+    files.insert("app/test/b.test.ts", "import '#mapped'")
+    files.insert("tsconfig.json", r#"{"compilerOptions":{"paths":{"@scope/pkg":["parent"]}}}"#)
+    files.insert("app/package.json", r##"{"imports":{"#mapped":["missing"]}}"##)
+    files.insert("dep/package.json", r#"{"name":"@scope/pkg","exports":{"bun":{"node":"./active","default":"./other"}}}"#)
+    for path in ["parent.ts", "app/src/@scope/pkg.ts", "app/src/alias.ts", "app/src/bad.ts", "dep/active.ts", "dep/other.ts"] {
+        files.insert(path.clone(), "")
+    }
+    assert discover(files, ["parent.ts"])[0].distance == 1
+    files.insert("app/tsconfig.json", r#"{"extends":"../tsconfig.json"}"#)
+    assert discover(files, ["dep/active.ts"])[0].distance == 1
+    files.insert("app/tsconfig.json", r##"{"compilerOptions":{"baseUrl":"src","paths":{
+        "@scope/pkg":["missing","alias"],"#mapped":["bad"]}}}"##)
+    assert discover(files, ["app/src/alias.ts"])[0].distance == 1
+    assert discover(files, ["app/src/bad.ts"])[1].distance == -1
+    let _ = files.remove("app/src/alias.ts")
+    assert discover(files, ["app/src/@scope/pkg.ts"])[0].distance == 1
+    let _ = files.remove("app/src/@scope/pkg.ts")
+    assert discover(files, ["dep/active.ts"])[0].distance == 1
+}
+
+test "Bun resolver finds complete preload declarations across line forms and rejects truncated arrays" {
+    let expected: Vec<str> = ["./one"]
+    for point in [10u32, 13, 0x2028, 0x2029] {
+        let config = "[test]"
+        std.text.push_scalar(mut config, point)
+        config.push("preload")
+        std.text.push_scalar(mut config, 0xa0)
+        config.push("=")
+        std.text.push_scalar(mut config, point)
+        config.push(" './one'")
+        assert preloads(config) == expected
+    }
+    assert preloads("[test]\npreload = ['./one', 'unterminated").is_empty()
+}
+
+// Intentional difference from the upstream regex. Bun.TOML.parse ignores
+// quoted paths and ']' inside a comment. A following live item still loads.
+test "Bun resolver preload comments cannot invent or truncate setup edges" {
+    let files = Map.new<str, str>()
+    files.insert("app/bunfig.toml", "[test]\npreload = [ # './ghost', ]\n './one', # './other'\n './two' ]")
+    files.insert("app/a.test.ts", "")
+    for item in ["one", "two", "ghost", "other"] { files.insert("app/$item.ts", "") }
+    assert discover(files, ["app/one.ts"])[0].distance == 1
+    assert discover(files, ["app/two.ts"])[0].distance == 1
+    assert discover(files, ["app/ghost.ts", "app/other.ts"])[0].distance == -1
+}

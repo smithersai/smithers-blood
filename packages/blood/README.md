@@ -23,7 +23,15 @@ export BLOODY_CI="$PWD/dist/smithers-ci"
 Expect "Blood evidence and cold-start scores verified". The fixture changes
 a function with an ensures clause. Only one of two sibling tests reaches it,
 through a helper that mutates an argument. The fixture also checks that a real
-assertion failure exits 1 and keeps its trace.
+assertion failure exits 1 and keeps its trace. It replays the compiler's JSON
+for a Unicode test name and a long trace, rejects mismatched observations and
+verifies that a one-run profile leaves the scores unchanged.
+
+Blood 0.0.30 requires native execution for allocator checks and the VM for
+`--trace`. Run the two passes separately. Keep `BLOOD_RT_SCRUB=1` on native
+tests and use `env -u BLOOD_RT_SCRUB` before collecting VM traces. If both
+are requested, the CLI reports the conflict on stderr and exits 2 without
+producing a plan. It never disables allocator checks on behalf of the caller.
 
 ## Use in a Blood workspace
 
@@ -81,12 +89,23 @@ from per-test scores.
   observations never establish coverage. Mixed snapshots fail validation.
 - Symbol overlap is the fraction of distinct previously called definitions
   in changed files among those still identifiable by unique name and file.
-  Repeated calls count once. Current outcomes, current VM events and machine
+  Repeated calls count once. Repeated change paths keep their first position.
+  Current outcomes, current VM events and machine
   profiles are excluded from the current score.
 - The trace keeps ordered steps, calls, returns and branch destinations.
   Other event kinds are labeled Other. A block of -1 means no destination
-  was reported. The VM may return only the last 256 events. Check truncated
-  before interpreting counts. Definitions include complexity, fan-in, fan-out
+  was reported. Blood 0.0.30 retains the last 256 events. The importer checks
+  that the retained length agrees with the count, that steps stay in order,
+  and that the VM stop and pass/fail counters agree. A failed assertion can
+  report zero total steps and still have an event history.
+- For a complete trace the first call must identify the listed test. A
+  truncated trace may have lost that call, so its attribution relies on the
+  outer test identity and compiler snapshot. Neither case authenticates a
+  supplied report. Use trusted sources for prior evidence.
+- Calls and branch destinations are observations from one executed case.
+  Static reachability describes possible dependencies. Neither supplies
+  a percentage of lines or branches covered. A missing call in a truncated
+  trace is inconclusive. Definitions include complexity, fan-in, fan-out
   and signature markers. These markers describe declarations. They cannot establish
   runtime effects or identify a particular change.
 - Reports include paths, test names, symbols and revision identifiers. Store

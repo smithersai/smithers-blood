@@ -18,6 +18,8 @@ pub struct Plan {
     pub pattern: str = "//...",
     pub roots: Vec<str>,
     pub targets: Vec<PlannedTarget>,
+    @std.Json(rename: "cacheDisabledReason", omit_empty: true)
+    pub cache_disabled_reason: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -48,6 +50,7 @@ pub struct Receipt {
     pub elapsed_ms: f64 = 0.0,
     pub dirty: bool,
     pub cache_enabled: bool,
+    @std.Json(omit_empty) pub cache_disabled_reason: Option<str> = .None,
     pub ok: bool = false,
     pub stale: bool = false,
     @std.Json(omit_empty) pub first_failure_ms: Option<f64> = .None,
@@ -80,7 +83,8 @@ priv struct Snapshot {
 
 @derive(std.Json)
 priv struct Material {
-    pub schema: str = "smithers-blood/bun-test/v1",
+    // v1 could publish executions that resolved undeclared parent modules.
+    pub schema: str = "smithers-blood/bun-test/v2",
     pub workspace: targets.bun.Workspace,
     pub runtime: Runtime,
     pub target: targets.bun.Test,
@@ -122,14 +126,19 @@ priv fn snapshot(session: Session, tests: Vec<targets.bun.Test>) -> Vec<Snapshot
     move snapshots
 }
 
+priv fn disabled_reason(session: Session) -> Option<str> needs { std.sys.Fs } {
+    if session.cache.is_none() { .None } else { ambient_input(session.temp) }
+}
+
 /// A plan is descriptive only. run() always reads its own inputs.
 pub fn Session.plan(session: Session, tests: Vec<targets.bun.Test>) -> Plan
     needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
     let rows = snapshot(session, tests)?
-    let plan = Plan { roots: [], targets: [] }
+    let plan = Plan { roots: [], targets: [], cache_disabled_reason: disabled_reason(session) }
+    let cacheable = session.cache.is_some() && plan.cache_disabled_reason.is_none()
     for row in rows {
         plan.roots.push(row.target.label.clone())
-        plan.targets.push(PlannedTarget { label: row.target.label.clone(), key: row.key.clone(), cacheable: session.cache.is_some() })
+        plan.targets.push(PlannedTarget { label: row.target.label.clone(), key: row.key.clone(), cacheable })
     }
     move plan
 }
@@ -167,9 +176,13 @@ pub fn Session.run(session: Session, tests: Vec<targets.bun.Test>) -> Receipt
     let rows = snapshot(session, tests)?
     let revision = identify(session, rows)?
     if revision.runtime != session.binary_stat { fail Refused { message: "Bun changed after opening the build session." } }
-    let cache: Option<str> = if session.cache is .Some(path) { .Some(cache_store(session.root, path)?) } else { .None }
+    let reason = disabled_reason(session)
+    let cache: Option<str> = if reason.is_none() && session.cache is .Some(path) {
+        .Some(cache_store(session.root, path)?)
+    } else { .None }
     let receipt = Receipt {
-        revision: revision.id.clone(), dirty: revision.dirty, cache_enabled: session.cache.is_some(),
+        revision: revision.id.clone(), dirty: revision.dirty, cache_enabled: cache.is_some(),
+        cache_disabled_reason: move reason,
     }
     for row in rows {
         let began = std.sys.Clock.now()
@@ -197,6 +210,12 @@ pub fn Session.run(session: Session, tests: Vec<targets.bun.Test>) -> Receipt
         after.runtime != revision.runtime
     for i in 0..rows.len() {
         if rows[i].key != current[i].key { receipt.stale = true }
+    }
+    // A resolver input appearing during execution can invalidate earlier
+    // hits as well as fresh results. Do not publish any part of this run.
+    if cache.is_some() && ambient_input(session.temp) is .Some(reason) {
+        receipt.cache_disabled_reason = .Some(reason.clone())
+        receipt.stale = true
     }
     if !receipt.stale && cache is .Some(dir) {
         for i in 0..rows.len() {

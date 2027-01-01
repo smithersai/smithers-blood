@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -34,9 +35,10 @@ def read_source(name, suffix, after):
     return content
 
 
-def command(*options, code=0):
+def command(*options, code=0, temp=None):
     result = subprocess.run([binary, "check", "--json", "--jobs", "1", *options],
-                            capture_output=True, cwd=repo, timeout=60, text=True)
+                            capture_output=True, cwd=repo, timeout=60, text=True,
+                            env=None if temp is None else {**os.environ, "TMPDIR": str(temp)})
     assert result.returncode == code, (result.returncode, options, result.stdout, result.stderr)
     if code == 2:
         assert not result.stdout and result.stderr
@@ -101,3 +103,53 @@ with TemporaryDirectory(prefix="smithers-bun-proof-") as sandbox:
     source.symlink_to(outside)
     command("--run", *flags, code=2)
     print("Rejected predicted evidence, in-tree cache and symlinked input.")
+
+    # Bun follows node_modules up from the staged file, even with auto-install
+    # disabled. Change only that external module between otherwise equal runs.
+    source.unlink()
+    outside.rename(source)
+    ambient = Path(sandbox) / "ambient"
+    staging = ambient / "tmp"
+    staging.mkdir(parents=True)
+    module = ambient / "node_modules" / "fixture-util"
+    module.mkdir(parents=True)
+    (module / "package.json").write_text('{"name":"fixture-util","version":"1.0.0","main":"index.js"}')
+    program = ('import { expect, test } from "bun:test"\n'
+               'import { value } from "fixture-util"\n'
+               'test("external value", () => expect(value).toBe(1))\n')
+    (src / "binary.test.ts").write_text(program)
+    (staging / "control.test.ts").write_text(program)
+    entries = {p: p.read_bytes() for p in cache.glob("*/*.json")}
+    for value in (1, 2):
+        (module / "index.js").write_text(f"exports.value = {value}\n")
+        control = subprocess.run(["bun", "--no-install", "--no-env-file", "test", "./control.test.ts"],
+                                 cwd=staging, capture_output=True, timeout=30,
+                                 env={"PATH": os.environ["PATH"], "HOME": str(staging), "TMPDIR": str(staging)})
+        assert control.returncode == value - 1, control.stderr
+        receipt = command("--run", *flags, temp=staging, code=control.returncode)
+        assert not receipt["cacheEnabled"] and "node_modules" in receipt["cacheDisabledReason"]
+        assert receipt["counts"]["hit"] == 0 and receipt["counts"]["failed"] == value - 1
+        assert receipt["counts"]["ran"] == len(NAMES) - control.returncode
+    assert {p: p.read_bytes() for p in cache.glob("*/*.json")} == entries
+    assert command("--run", "--no-cache", temp=staging, code=1)["counts"]["failed"] == 1
+    preview = command(*flags, temp=staging)
+    assert "node_modules" in preview["cacheDisabledReason"]
+    assert not any(row["cacheable"] for row in preview["targets"])
+    print("Untracked ancestor dependency matched direct Bun before and after mutation, without cache reads or writes.")
+
+    # A new lookup file can appear after cache admission. The test runs in a
+    # fresh sandbox whose parent is the dedicated staging directory below.
+    late = Path(sandbox) / "late"
+    late.mkdir()
+    (src / "binary.test.ts").write_text(
+        'import {test} from "bun:test"\n'
+        'import {writeFileSync} from "node:fs"\n'
+        'test("late config", () => writeFileSync("../tsconfig.json", "{}"))\n'
+    )
+    stale = command("--run", *flags, temp=late, code=1)
+    assert (late / "tsconfig.json").exists()
+    assert stale["stale"] and not stale["ok"] and stale["counts"]["failed"] == 0
+    assert stale["counts"]["hit"] == 7 and stale["counts"]["ran"] == 1
+    assert "tsconfig.json" in stale["cacheDisabledReason"]
+    assert {p: p.read_bytes() for p in cache.glob("*/*.json")} == entries
+    print("Rejected publication after an ancestor configuration appeared during a test.")

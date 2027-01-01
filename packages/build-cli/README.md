@@ -26,7 +26,11 @@ The CLI writes a single JSON object to stdout and sends Bun output to stderr. Ex
 
 ## Inputs and cache
 
-Each miss runs `bun test --only-failures ./packages/util/src/<name>.test.ts` in a new private directory containing the declared pair. The runner does not load repository build scripts, manifests, dependencies or preloads. It rejects symlinks and reads at most 4 MiB of UTF-8 per file. Tests still have the host user's OS permissions. Run only trusted code with a trusted Bun executable.
+Each miss runs `bun --no-install test --only-failures ./packages/util/src/<name>.test.ts` in a new private directory containing the declared pair. The runner skips repository build scripts, manifests, dependencies and preloads. It rejects symlinks and reads at most 4 MiB of UTF-8 per file. Tests still have the host user's OS permissions. Use trusted test code, a trusted Bun executable and a trusted temporary directory.
+
+Bun can resolve modules above the test directory even with auto-install disabled. If `TMPDIR` or one of its ancestors contains `node_modules`, `package.json`, `tsconfig.json` or `jsconfig.json`, or the runner cannot check those paths, the plan marks targets as uncacheable. An explicit run still executes the tests, bypassing cache reads and writes. Both the plan and receipt explain why in `cacheDisabledReason`. Choose a clean `TMPDIR` outside the checkout to restore caching.
+
+The receipt’s `cacheEnabled` records whether the run began with caching. If a resolver file appears during a cached run, the final check marks the receipt stale and prevents publication, including when individual tests passed. The version 2 target key ignores older records that might depend on ambient modules.
 
 The SHA-256 key covers the ordered input content digests, target paths and argv, workspace configuration, platform, and Bun executable path, digest and revision. The cache defaults to a per-checkout directory under `$HOME/.cache/smithers-blood`. Choose a trusted external parent with `--cache-dir DIR`. Keep it private to the user running the checks. A cache record is local execution state, with no external attestation or authority to promote a commit.
 
@@ -34,7 +38,7 @@ Every request reads the current inputs. Only a successful target execution can w
 
 ## Reproduce the cache check
 
-The integration test uses temporary directories. From the Blood repository root, run the synthetic fixture first. For the historical replay, supply a trusted local OpenCode Git checkout that contains both commits. Python 3 reads the Git blobs and checks each object ID without changing the checkout.
+The integration test uses temporary directories. It also changes a module in an ancestor of the staging directory and compares both runs with a direct Bun invocation. A final test introduces a TypeScript configuration file during execution and checks that no new receipt enters the cache. From the Blood repository root, run the synthetic fixture first. For the historical replay, supply a trusted local OpenCode Git checkout that contains both commits. Python 3 reads the Git blobs and checks each object ID without changing the checkout.
 
 ```sh
 python3 packages/build-cli/test/cache_e2e.py dist/smithers-build

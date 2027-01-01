@@ -1,18 +1,23 @@
 """Exercise a two-hop change, an unaffected sibling and a real VM assertion."""
+from copy import deepcopy
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 cli = Path(sys.argv[1]).resolve()
+# Blood 0.0.30 requires native execution for allocator checks and the VM
+# for traces. Exercise both behaviors without changing the parent process.
+trace_environment = {k: v for k, v in os.environ.items() if k != "BLOOD_RT_SCRUB"}
 
 
-def run(root, *args, status=0):
+def run(root, *args, status=0, request=None):
     result = subprocess.run(
         [cli, "predict", "blood", *args], cwd=root, capture_output=True,
-        text=True, timeout=180,
+        text=True, timeout=180, env=trace_environment, input=None if request is None else json.dumps(request),
     )
     assert result.returncode == status, (result.returncode, result.stderr)
     if status == 2:
@@ -22,6 +27,79 @@ def run(root, *args, status=0):
     assert report["classifier"] == "structural-prior"
     assert all(row["decision"] == "run" for row in report["decisions"])
     return report
+
+
+def compiler(root, *args):
+    raw = subprocess.run(["blood", *args, "--json"], cwd=root, capture_output=True, timeout=120, env=trace_environment, check=True)
+    return json.loads(raw.stdout)
+
+
+def verify_replay(root):
+    # Obtain independent JSON reports from the actual pinned compiler. Only
+    # the explicit negative probes below modify these in-memory records.
+    name = "observer 雪🚀 # long"
+    (root / "src" / "probe.blood").write_text(
+        'pub fn probe() -> u8 { 0 }\n'
+        f'test "{name}" {{\n'
+        '    let n = 0u64\n'
+        '    while n < 100 { n += 1 }\n'
+        '    assert n == 100\n'
+        '}\n'
+        'test "probe sibling" { assert true }\n', encoding="utf-8",
+    )
+    report = {
+        "commit": "replay", "at": 100, "changed": ["src/limit.blood"],
+        "check": compiler(root, "check"),
+        "map": compiler(root, "map", "--outline", "--sig", "--all"),
+        "listing": compiler(root, "test", "--list"),
+        "reaching": compiler(root, "test", "--list", "--all-reaching", "src/limit.blood"),
+        "traces": [compiler(root, "test", "--trace", test) for test in ("unrelated", name)],
+    }
+    plain = run(root, "analyze", request=report)
+    short, long = plain["evidence"]["traces"]
+    assert short["passed"] and not short["truncated"]
+    assert long["target"] == f"src/probe.blood#{name}" and long["truncated"]
+    source = report["traces"][1]["choices"][0]["observation"]
+    assert long["events"] == source["events"] > len(long["history"]) == 256
+    assert [(e["step"], e["symbol"]) for e in long["history"]] == [
+        (e["step"], e["symbol"]) for e in source["history"]
+    ]
+    duplicate = deepcopy(report)
+    duplicate["changed"] *= 3
+    repeated = run(root, "analyze", request=duplicate)
+    assert repeated["decisions"] == plain["decisions"] and repeated["evidence"] == plain["evidence"]
+
+    # Use a real one-run profile of this workspace. Entry costs cannot
+    # supply a per-test observation or change any test's score.
+    profiled = deepcopy(report)
+    profiled["profile"] = compiler(root, "profile", "probe", "--runs", "1", "--warmup", "0")
+    observed = run(root, "analyze", request=profiled)
+    assert observed["decisions"] == plain["decisions"]
+    assert observed["evidence"]["profile"]["summary"]["runs"] == 1
+    profiled["profile"]["summary"]["runs"] = 0
+    run(root, "analyze", request=profiled, status=2)
+
+    sibling = compiler(root, "test", "--trace", "probe sibling")["choices"][0]
+    for fault in ("swapped", "missing", "reordered", "outcome", "counts", "listing", "truncated"):
+        bad = deepcopy(report)
+        trace = bad["traces"][0]
+        choice = trace["choices"][0]
+        obs = choice["observation"]
+        if fault == "swapped":
+            choice["observation"] = sibling["observation"]
+        elif fault == "missing":
+            obs["history"].pop()
+        elif fault == "reordered":
+            obs["history"].reverse()
+        elif fault == "outcome":
+            obs["stop"] = "Failed"
+        elif fault == "counts":
+            trace.update(passed=0, failed=1)
+        elif fault == "listing":
+            bad["listing"]["choices"][0]["observation"] = obs
+        else:
+            bad["traces"][1]["choices"][0]["observation"]["history"].pop()
+        run(root, "analyze", request=bad, status=2)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -48,6 +126,13 @@ with tempfile.TemporaryDirectory() as tmp:
         "}\n"
         'test "unrelated" { assert(6u64 * 7 == 42) }\n'
     )
+    incompatible = subprocess.run(
+        [cli, "predict", "blood", "collect", "demo", "100", "--trace", "clamped", "--", "src/limit.blood"],
+        cwd=root, capture_output=True, text=True, timeout=120,
+        env={**trace_environment, "BLOOD_RT_SCRUB": "1"},
+    )
+    assert incompatible.returncode == 2 and not incompatible.stdout
+    assert "--trace requires the VM" in incompatible.stderr and "BLOOD_RT_SCRUB" in incompatible.stderr
     first = run(root, "collect", "demo", "100", "--trace", "clamped", "--", "src/limit.blood")
     evidence = first["evidence"]
     assert evidence["schema"] == "smithers.blood.v1"
@@ -65,7 +150,8 @@ with tempfile.TemporaryDirectory() as tmp:
     at = str(first["completedAt"] + 1)
     prior = ("--baseline", "prior.json", "--", "src/limit.blood")
     run(root, "collect", "demo", at, *prior, status=2)
-    second = run(root, "collect", "next", at, *prior)
+    second = run(root, "collect", "next", at, *prior, "src/limit.blood")
+    assert second["evidence"]["change"]["files"] == ["src/limit.blood"]
     assert second["evidence"]["traces"] == []
     assert second["evidence"]["change"]["candidates"][0]["impact"]["symbolOverlapRatio"] == 0.5
     assert math.isclose(second["decisions"][0]["probability"], 0.9502319704543605, abs_tol=1e-12)
@@ -78,4 +164,5 @@ with tempfile.TemporaryDirectory() as tmp:
     failed = run(root, "collect", "red", at, "--trace", "clamped", "--", "src/tests.blood", status=1)
     assert not failed["evidence"]["traces"][0]["passed"]
     assert "assert(" not in json.dumps(failed)
+    verify_replay(root)
     print("Blood evidence and cold-start scores verified")
