@@ -127,6 +127,19 @@ pub fn open_withdrawn(state: ci.chain.core.State, trigger: ci.chain.core.Trigger
     if !valid_withdrawals(trigger, spine, withdrawn) {
         return ci.chain.core.fact(state, "reconcile_refused:$name:withdrawn")
     }
+    let incident = incident_of(state, trigger, move spine, hi, fingerprint, withdrawn)?
+    let id = incident.id
+    let opened = state.clone()
+    opened.verifying = .None
+    let step = if same_oid { probe(opened, incident, incident.hi, .Cold, hi)? }
+        else if incident.phase == .AwaitingLock { request_lock(opened, incident, [])? }
+        else { advance(opened, incident)? }
+    ci.chain.core.prepend(move step, ["incident:$name:$id"])
+}
+
+priv fn incident_of(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, move spine: Vec<str>,
+    hi: str, fingerprint: Option<str>, withdrawn: Vec<str>) -> ci.chain.core.Incident fails { ci.chain.EncodingError } {
+    let name = ci.chain.core.wire_label(trigger)?
     let body = std.json.Writer.new()
     body.begin_array()
     body.str("incident")
@@ -140,19 +153,51 @@ pub fn open_withdrawn(state: ci.chain.core.State, trigger: ci.chain.core.Trigger
     body.end_array()
     let id = ci.chain.digest(body.finish())
     let lock_first = trigger == .Sync || trigger == .Queue
-    let incident = ci.chain.core.Incident {
-        id: id.clone(), trigger, phase: if lock_first { .AwaitingLock } else { .Probing }, lo: 0,
+    ci.chain.core.Incident {
+        id: move id, trigger, phase: if lock_first { .AwaitingLock } else { .Probing }, lo: 0,
         hi: spine.len() - 1, spine: move spine, fingerprint: fingerprint.clone(), candidate: .None,
         probes: [], awaiting: .None, captured: hi.clone(), holding: false, blamed: [],
         withdrawn: ci.chain.sorted_unique(withdrawn), blocked: [],
         outcome: .None, intent: .None,
     }
-    let opened = state.clone()
-    opened.verifying = .None
-    let step = if same_oid { probe(opened, incident, incident.hi, .Cold, hi)? }
-        else if lock_first { request_lock(opened, incident, [])? }
-        else { advance(opened, incident)? }
-    ci.chain.core.prepend(move step, ["incident:$name:$id"])
+}
+
+/// Without an independent lower bound a failed audit cannot assign blame.
+/// Fence off outstanding work and hold the line for manual resolution.
+pub fn block(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, hi: str)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let name = ci.chain.core.wire_label(trigger)?
+    if state.incident.is_some() { return ci.chain.core.fact(state, "incident_open:$name") }
+    let incident = incident_of(state, trigger, [hi.clone()], hi, .None, [])?
+    incident.phase = .Blocked
+    let id = incident.id.clone()
+    let next = state.clone()
+    next.verifying = .None
+    next.incident = .Some(move incident)
+    ci.chain.core.Transition { state: move next, requests: [], facts: [
+        "incident:$name:$id", "reconcile_blocked:no_anchor",
+    ] }
+}
+
+pub fn reverifying(incident: ci.chain.core.Incident) -> bool {
+    incident.phase == .Probing && (incident.probes.any { probe => probe.role == .Cold && probe.outcome == .Pass })
+}
+
+priv fn reverify(state: ci.chain.core.State, incident: ci.chain.core.Incident)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if state.epoch >= 9007199254740991 || state.generation >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    let tip = incident.captured
+    let index = ci.chain.commit.spine_index(state, tip)
+    if index < 0 { fail ci.chain.EncodingError.Invalid }
+    let fenced = state.clone()
+    fenced.epoch += 1
+    fenced.generation += 1
+    fenced.open_traps.clear()
+    fenced.incident = .Some(incident.clone())
+    let scheduled = ci.chain.heads.measure(fenced, state.spine[index.to_u64()], true, incident.id)?
+    ci.chain.core.Transition {
+        state: move scheduled.state, requests: move scheduled.requests, facts: ["reverify:$tip"],
+    }
 }
 
 priv fn decisive(probe: ci.chain.core.Probe) -> bool { probe.outcome == .Pass || probe.outcome == .Fail }
@@ -190,15 +235,7 @@ pub fn observe_probe(state: ci.chain.core.State, reply: ci.chain.core.Answer)
     }
     if result.outcome == .Fail && next.fingerprint.is_none() { next.fingerprint = result.fingerprint.value.clone() }
     if waiting.role == .Cold {
-        if result.outcome == .Pass {
-            if state.epoch >= 9007199254740991 || state.generation >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
-            let repaired = close(state, next, .RepairedSameOid)
-            repaired.epoch += 1
-            repaired.generation += 1
-            repaired.open_traps.clear()
-            let tip = next.captured
-            return ci.chain.core.Transition { state: move repaired, requests: [], facts: ["repaired_same_oid:$tip"] }
-        }
+        if result.outcome == .Pass { return reverify(state, next)? }
         if next.hi == 0 {
             next.phase = .Blocked
             next.outcome = .None

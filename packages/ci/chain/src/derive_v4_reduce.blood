@@ -20,17 +20,24 @@ priv fn measured(state: ci.chain.core.State, verifying: ci.chain.core.Verifying,
         ci.chain.EncodingError.Invalid => return ci.chain.core.fact(state, "invalid_reply:measure"),
         ci.chain.EncodingError.ResourceLimit => fail ci.chain.EncodingError.ResourceLimit,
     }
-    // An authenticated envelope can contain a different, independently
-    // valid proof. Never clear the scheduled verifier or promote that oid.
+    // Only a decoded, authenticated reply settles a measurement. Check
+    // its exact subject before considering promotion or failure evidence.
     let oid = proof.subject.oid
-    if oid != verifying.oid { return ci.chain.core.fact(state, "invalid_reply:measure") }
     let cleared = state.clone()
     cleared.verifying = .None
+    let mismatch: Vec<str> = []
+    for field in ci.chain.heads.request_mismatch(state, verifying, proof)? {
+        mismatch.push("denied:request_mismatch:$field")
+    }
+    if state.incident is .Some(incident) && ci.chain.reconcile.reverifying(incident) {
+        if !mismatch.is_empty() { return unrepaired(cleared, incident, move mismatch) }
+        return reverified(cleared, incident, proof)?
+    }
+    if !mismatch.is_empty() {
+        return ci.chain.core.Transition { state: move cleared, requests: [], facts: move mismatch }
+    }
     let promoted = ci.chain.heads.promote(cleared, proof)?
     if promoted.refused.is_empty() {
-        if ci.chain.proof.subject_digest(proof.subject)? != verifying.subject {
-            return ci.chain.core.fact(state, "invalid_reply:measure")
-        }
         let next = ci.chain.heads.schedule(promoted.state)?
         return ci.chain.core.Transition {
             state: move next.state, requests: move next.requests, facts: ["promoted:$oid"],
@@ -51,7 +58,7 @@ priv fn measured(state: ci.chain.core.State, verifying: ci.chain.core.Verifying,
         let untrusted = denials.any { item =>
             item.condition == .IssuerAuthenticated || item.condition == .SubjectMatches || item.condition == .ContentAddressed
         }
-        if !untrusted && ci.chain.proof.subject_digest(proof.subject)? == verifying.subject {
+        if !untrusted {
             let row = proof.rows[index]
             let fingerprint = if row.failure.value is .Some(id) { id.clone() }
                 else { failure_fingerprint(failed)? }
@@ -61,6 +68,36 @@ priv fn measured(state: ci.chain.core.State, verifying: ci.chain.core.Verifying,
         }
     }
     ci.chain.core.Transition { state: move cleared, requests: [], facts: move facts }
+}
+
+priv fn unrepaired(state: ci.chain.core.State, incident: ci.chain.core.Incident, move facts: Vec<str>)
+    -> ci.chain.core.Transition {
+    let conflict = incident.clone()
+    conflict.phase = .Conflict
+    conflict.outcome = .Some(.Conflict)
+    let next = state.clone()
+    next.incident = .Some(move conflict)
+    facts.push("conflict:reverify")
+    ci.chain.core.Transition { state: move next, requests: [], facts: move facts }
+}
+
+// The provisional close is private to the compare-and-set. On any denial
+// retain the original incident and never expose a repaired head or history.
+priv fn reverified(state: ci.chain.core.State, incident: ci.chain.core.Incident, proof: ci.chain.proof.Proof)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    if !proof.fresh { return unrepaired(state, incident, ["denied:fresh_required"]) }
+    let closed = ci.chain.reconcile.close(state, incident, .RepairedSameOid)
+    let promoted = ci.chain.heads.promote(closed, proof)?
+    if !promoted.refused.is_empty() {
+        let facts: Vec<str> = []
+        for reason in promoted.refused { facts.push("denied:$reason") }
+        return unrepaired(state, incident, move facts)
+    }
+    let next = ci.chain.heads.schedule(promoted.state)?
+    let oid = incident.captured
+    ci.chain.core.Transition {
+        state: move next.state, requests: move next.requests, facts: ["repaired_same_oid:$oid", "promoted:$oid"],
+    }
 }
 
 priv fn observed(state: ci.chain.core.State, reply: ci.chain.core.Answer)
@@ -128,22 +165,34 @@ priv fn diverged(state: ci.chain.core.State, trigger: ci.chain.core.Trigger, bas
         let drop = if withdrawn is .Some(ids) { ids.clone() } else { [] }
         return ci.chain.reconcile.open_withdrawn(state, trigger, .Some(base.clone()), tip, .None, drop)?
     }
-    let lo = ci.chain.commit.spine_index(state, base)
     let hi = ci.chain.commit.spine_index(state, tip)
+    if hi < 0 { return ci.chain.reconcile.open(state, .Audit, .Some(base.clone()), tip, .None)? }
+    let lo = ci.chain.commit.spine_index(state, base)
+    let anchored = lo >= 0 && lo < hi
+    // The contradiction invalidates the whole suffix, including later
+    // independently measured proofs. A missing or equal base is no anchor.
+    let floor = if anchored { lo } else { hi - 1 }
     let affected = Set.new<str>()
     for i in 0..state.spine.len() {
-        if i.to_i64() > lo && i.to_i64() <= hi { let _ = affected.insert(state.spine[i].oid.clone()) }
+        if i.to_i64() > floor { let _ = affected.insert(state.spine[i].oid.clone()) }
     }
     let roots: Vec<str> = []
-    let facts: Vec<str> = []
     for proof in state.proofs {
-        if !affected.contains_str(proof.oid) { continue }
-        let id = proof.id
-        roots.push(id.clone())
-        facts.push("revoked:$id")
+        if affected.contains_str(proof.oid) { roots.push(proof.id.clone()) }
     }
     let revoked = ci.chain.heads.revoke(state, roots, [])
-    let step = ci.chain.reconcile.open(revoked.state, .Audit, .Some(base.clone()), tip, .None)?
+    let labels = ci.chain.heads.revoked_oids(revoked.state, revoked.revoked)
+    let _ = labels.insert(tip.clone())
+    let next = move revoked.state
+    next.classifier = ci.chain.classifier.revoke_labels(state.classifier, labels)?
+    let step = if anchored { ci.chain.reconcile.open(next, .Audit, .Some(base.clone()), tip, .None)? }
+        else { ci.chain.reconcile.block(next, .Audit, tip)? }
+    let facts: Vec<str> = []
+    let old = Set.new<str>()
+    for id in state.revoked { let _ = old.insert(id.clone()) }
+    for id in revoked.revoked {
+        if !old.contains_str(id) { facts.push("revoked:$id") }
+    }
     ci.chain.core.prepend(move step, move facts)
 }
 
