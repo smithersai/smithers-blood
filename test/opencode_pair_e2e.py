@@ -111,9 +111,15 @@ def check():
     for changes in [dict(failures=["a"]), dict(failed=1), dict(exitCode=256), dict(passed=-1), dict(passed=1.5),
                     dict(errors=1), dict(elapsedMs=604800001), dict(log=secret)]:
         invoke(dict(clean, batches=[dict(one, merge=dict(one["merge"], **changes))]), code=2)
+    log = process()["log"].replace("1 skip", "2 filtered out\n 1 todo")
+    counted = invoke(dict(input_doc, batches=[batch("mixed", dict(process(), log=log), process(), "selected")]), "capture")
+    total = invoke(counted)["parent"]
+    assert total["todo"] == 1 and total["filteredOut"] == 2 and total["skipped"] == 0
+    html = invoke(counted, "render")
+    assert "Todo" in html and "Filtered out" in html
     for log in [" 1 pass", " 1 pass\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1s]",
                 process()["log"] * 2, process()["log"].replace("1 file", "2 files"),
-                process()["log"].replace("2 tests", "3 tests"), process()["log"].replace("1 skip", "1 todo"),
+                process()["log"].replace("2 tests", "3 tests"), process()["log"].replace("1 skip", "1 filtered out"),
                 process(title)["log"].replace("(fail)", "(error)"), process()["log"] + "extra\n"]:
         invoke(dict(input_doc, batches=[batch("bad", dict(process(), log=log), process())]), "capture", code=2)
     print(f"OpenCode pair comparison passed {calls} CLI invocations")

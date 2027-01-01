@@ -74,6 +74,8 @@ Only the explicit `run` form executes Bun. Use an isolated host. The runner chec
 
 For large packages, add `--batch-files 64` to both planning and execution to limit the number of files per Bun process. Splitting a batch changes the process boundaries. Always compare the two revisions under the same schedule.
 
+Bun comparison totals keep skipped tests, todos and filtered cases separate. A missing package is identified without storing its checkout path. The importer refuses unrecognized counts and incomplete summaries.
+
 For an existing pair of recorded logs, use the [comparison guide](../packages/ci/report/PAIR.md) to run the same batch list on both revisions and import the two Bun logs per batch. A passing selection can hide a failed audit. A failure shared with the parent still blocks the merge comparison. The report keeps duplicate failure titles by digest and counts load diagnostics separately.
 
 ```sh
