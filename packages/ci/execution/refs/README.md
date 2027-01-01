@@ -24,6 +24,10 @@ The caller also provides the repair probe service, filesystem, process, wall clo
 
 ## Recovery and retries
 
+If replay stops before recording an intent, a retry under the same live grant looks for a fresh sibling directory. It skips occupied checkout names and corresponding Git registrations, including dangling links. It checks at most 32 names per lease and returns `Unavailable` on exhaustion. Only the checkout created by that invocation is eligible for cleanup. Inspect interrupted worktrees and their registrations separately before removing them. A lease name alone does not establish ownership.
+
+`advance` is a strict compare-and-swap operation. A lost reply can leave the managed ref at `next`, but a replay with the old `expected` value still returns `ExpectedMismatch`. A matching destination cannot establish which caller published it. Re-read the managed ref and reconcile the current line before deciding whether another advance is needed. Only a replacement has a durable intent and a replayable receipt.
+
 The authority uses the three original `l1_ref_*` tables plus `l1_ref_grant`, which binds the lease, captured companion and full replacement response to a fence. Initialization adds the generation column on earlier databases. Older grants with no binding cannot authorize a write or provide a safe receipt replay. Reconcile such leases separately before resuming with a new fence.
 
 The intent is first committed as `written`. A second immediate transaction checks the active lease again and serializes the Git update with settlement. Git and SQLite have separate durability boundaries. After interruption, `recover(a)?` returns intents newly confirmed as applied. A matching companion, generation, recovery pin, tip and stored grant establish publication. An unlanded intent is marked aborted. Inconsistent evidence remains unresolved and fails closed. Preserve the database and all private refs for inspection. Repeating a recorded replacement returns the original receipt only for the bound lock and exact dropped list. A duplicate release has no effect on any subsequent lease.
