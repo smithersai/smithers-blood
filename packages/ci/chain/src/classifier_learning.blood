@@ -1,0 +1,117 @@
+namespace ci.chain.classifier;
+
+priv const learning_rate: f64 = 0.05
+
+/// Fresh truth requires a nonempty and unanimous sequence of actual attempts.
+pub fn attributable(outcome: Outcome) -> bool {
+    if outcome.tries.is_empty() { return false }
+    let expected: Try = match outcome.status {
+        .PassedFresh => .Pass,
+        .Failed => .Fail,
+        _ => return false,
+    }
+    for attempt in outcome.tries {
+        if attempt != expected { return false }
+    }
+    true
+}
+
+priv fn step(mut online: Weights, base: Weights, label: Label) fails { ci.chain.EncodingError } {
+    if label.values.len() != feature_count { fail ci.chain.EncodingError.Invalid }
+    let margin = sum_terms(base, online, label.values)?.margin
+    let truth: f64 = if label.failed { 1.0 } else { 0.0 }
+    let gradient = learning_rate * (truth - ci.chain.sigmoid(margin))
+    for i in 0..feature_count {
+        if label.values[i] is .Some(value) { online.weights[i] += gradient * value }
+        else { online.missing_weights[i] += gradient }
+    }
+    online.bias += gradient
+}
+
+priv fn increment(value: u64) -> u64 fails { ci.chain.EncodingError } {
+    if value >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+    value + 1
+}
+
+priv fn update_generation(mut model: ClassifierState) fails { ci.chain.EncodingError } {
+    model.generation = generation_of(model.base, model.online, model.labels,
+        increment(model.generation.version)?, model.generation.training_cut)?
+}
+
+/// Late reports are keyed by the original decision, revision and unit.
+/// Read the pending set as it was before the record, and train in report order.
+pub fn learn(classifier: ClassifierState, record: VerificationRecord, order: u64) -> ClassifierState
+    fails { ci.chain.EncodingError } {
+    let index = Map.new<str, u64>()
+    for i in 0..classifier.pending.len() {
+        let item = classifier.pending[i]
+        if item.decision_id == record.decision_id && item.oid == record.oid && index.get_view(item.unit).is_none() {
+            index.insert(item.unit.clone(), i)
+        }
+    }
+    let next = classifier.clone()
+    let consumed = Set.new<str>()
+    for outcome in record.outcomes {
+        let .Some(index_of) = index.get_cloned_str(outcome.unit) else { continue }
+        if !attributable(outcome) { continue }
+        let pending = classifier.pending[index_of]
+        let label = Label {
+            decision_id: pending.decision_id.clone(), oid: pending.oid.clone(), unit: pending.unit.clone(),
+            failed: outcome.status == .Failed, values: pending.values.clone(),
+        }
+        step(mut next.online, classifier.base, label)?
+        if label.failed { next.positives = increment(next.positives)? }
+        else { next.negatives = increment(next.negatives)? }
+        next.labels.push(move label)
+        let _ = consumed.insert(outcome.unit.clone())
+    }
+    if consumed.is_empty() { return move next }
+    next.trained_at_order = std.num.max(classifier.trained_at_order, order)
+    next.pending.retain { item => item.decision_id != record.decision_id || !consumed.contains(item.unit) }
+    update_generation(mut next)?
+    move next
+}
+
+/// Replay surviving labels in their original order. Counts inherited from an
+/// injected generation are preserved when its subsequent labels are revoked.
+pub fn revoke_labels(classifier: ClassifierState, oids: Set<str>) -> ClassifierState fails { ci.chain.EncodingError } {
+    let next = classifier.clone()
+    for label in classifier.labels {
+        if !oids.contains(label.oid) { continue }
+        if label.failed {
+            if next.positives == 0 { fail ci.chain.EncodingError.Invalid }
+            next.positives -= 1
+        } else {
+            if next.negatives == 0 { fail ci.chain.EncodingError.Invalid }
+            next.negatives -= 1
+        }
+    }
+    if next.positives == classifier.positives && next.negatives == classifier.negatives { return move next }
+    next.labels.retain { label => !oids.contains(label.oid) }
+    next.online = zero_weights()
+    for label in next.labels { step(mut next.online, classifier.base, label)? }
+    update_generation(mut next)?
+    move next
+}
+
+priv fn finite(values: Vec<f64>) -> bool {
+    for value in values { if !std.f64.is_finite(value) { return false } }
+    true
+}
+
+/// Installing a trained base resets the calibration window and online updates.
+/// Existing pending vectors can still receive late truth.
+pub fn install(classifier: ClassifierState, trained: TrainedGeneration) -> Option<ClassifierState>
+    fails { ci.chain.EncodingError } {
+    if trained.weights.len() != feature_count || trained.missing_weights.len() != feature_count ||
+        trained.baseline.len() != 10 || trained.generation.features != feature_set_digest()? ||
+        !finite(trained.weights) || !finite(trained.missing_weights) || !finite(trained.baseline) ||
+        !std.f64.is_finite(trained.bias) { return .None }
+    .Some(ClassifierState {
+        generation: trained.generation.clone(),
+        base: Weights { weights: trained.weights.clone(), missing_weights: trained.missing_weights.clone(), bias: trained.bias },
+        online: zero_weights(), external: true, trained_at_order: trained.trained_at_order,
+        positives: trained.positives, negatives: trained.negatives, baseline: trained.baseline.clone(),
+        recent: [], pending: classifier.pending.clone(), labels: [],
+    })
+}

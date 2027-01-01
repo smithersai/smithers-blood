@@ -1,0 +1,180 @@
+namespace ci.chain.classifier;
+
+pub const drift_psi_limit: f64 = 0.25
+pub const drift_min_scores: u64 = 20
+pub const stale_after_orders: u64 = 1000
+pub const min_positive_support: u64 = 30
+priv const recent_window: u64 = 200
+priv const pending_window: u64 = 4096
+
+priv fn sum_terms(base: Weights, online: Weights, values: Vec<Option<f64>>) -> Contributions
+    fails { ci.chain.EncodingError } {
+    if base.weights.len() != feature_count || base.missing_weights.len() != feature_count ||
+        online.weights.len() != feature_count || online.missing_weights.len() != feature_count {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let terms: Vec<f64> = Vec.with_capacity(feature_count)
+    let sum = 0.0
+    for i in 0..feature_count {
+        let term = if i < values.len() && values[i] is .Some(value) {
+            (base.weights[i] + online.weights[i]) * value
+        } else { base.missing_weights[i] + online.missing_weights[i] }
+        terms.push(term)
+        sum += term
+    }
+    // Match the reference's reduction order before adding the bias.
+    let margin = base.bias + online.bias + sum
+    if !std.f64.is_finite(margin) { fail ci.chain.EncodingError.Invalid }
+    Contributions { margin, contributions: move terms }
+}
+
+pub fn contributions_of(classifier: ClassifierState, values: Vec<Option<f64>>) -> Contributions
+    fails { ci.chain.EncodingError } {
+    sum_terms(classifier.base, classifier.online, values)?
+}
+
+/// Abstaining preserves the complete prioritized order for the host to run.
+pub fn abstain_reason(classifier: ClassifierState, input: AbstainInput) -> Option<str> {
+    if !input.diff_known { return .Some("missing_diff") }
+    if input.malformed { return .Some("malformed_signals") }
+    if input.protected_change { return .Some("protected_change") }
+    if classifier.external && input.order > classifier.trained_at_order &&
+        input.order - classifier.trained_at_order > stale_after_orders { return .Some("stale") }
+    if classifier.external && classifier.recent.len() >= drift_min_scores {
+        let recent: Vec<f64> = []
+        for ppm in classifier.recent { recent.push(ppm.to_f64() / 1000000.0) }
+        let actual = ci.chain.score_histogram(recent)
+        if ci.chain.population_stability_index(classifier.baseline, actual) > drift_psi_limit { return .Some("drift") }
+    }
+    if classifier.positives < min_positive_support { return .Some("low_support") }
+    .None
+}
+
+priv fn stronger(terms: Vec<f64>, left: u64, right: u64) -> bool {
+    let a = std.f64.abs(terms[left])
+    let b = std.f64.abs(terms[right])
+    a > b || (a == b && ci.chain.compare_text(feature_names[left], feature_names[right]) == .Less)
+}
+
+// Keep the strongest three contributions. Ties are ordered by signal name.
+priv fn explain(mut reasons: Vec<Reason>, unit: str, terms: Vec<f64>) {
+    let best: Vec<u64> = []
+    for i in 0..terms.len() {
+        best.insert_top_k(i, 3) { a, b => stronger(terms, a, b) }
+    }
+    for i in best {
+        reasons.push(Reason { unit: unit.clone(), signal: feature_names[i].clone(), contribution: terms[i] })
+    }
+}
+
+priv struct Ranked { unit: str, density: f64 }
+
+priv fn rank_units(mut scores: Vec<Score>, move ranked: Vec<Ranked>) fails { ci.chain.EncodingError } {
+    ranked.sort_by { a, b =>
+        if a.density > b.density { .Less }
+        else if a.density < b.density { .Greater }
+        else { ci.chain.compare_text(a.unit, b.unit) }
+    }
+    let ranks = Map.new<str, u64>()
+    for i in 0..ranked.len() { ranks.insert(ranked[i].unit.clone(), i) }
+    for i in 0..scores.len() {
+        let .Some(rank) = ranks.get_cloned_str(scores[i].unit) else { fail ci.chain.EncodingError.Invalid }
+        scores[i].rank = rank
+    }
+}
+
+priv fn remember(mut classifier: ClassifierState, decision: Decision, move vectors: Vec<(str, Vec<Option<f64>>)>) {
+    for (unit, values) in move vectors {
+        classifier.pending.push(Pending { decision_id: decision.id.clone(), oid: decision.oid.clone(),
+            unit: move unit, values: move values })
+    }
+    for score in decision.scores { classifier.recent.push(score.risk_ppm) }
+    let pending = classifier.pending.len()
+    let recent = classifier.recent.len()
+    if pending > pending_window { classifier.pending.drop_front(pending - pending_window) }
+    if recent > recent_window { classifier.recent.drop_front(recent - recent_window) }
+}
+
+/// Score each requested unit once. Malformed or absent rows supply an
+/// all-missing host vector, preserving explanations and the fallback order.
+pub fn decide(input: ScoreInput) -> Scored fails { ci.chain.EncodingError } {
+    let model = input.classifier
+    let usable = usable_enrichment(input.enrichment, input.commit.order)
+    let file_hit = critical_file(usable.user_hints, input.analysis.changed_files)
+    let context = !usable.external_context.is_empty()
+    let by_unit = Map.new<str, u64>()
+    for i in 0..input.analysis.units.len() { by_unit.insert(input.analysis.units[i].unit.clone(), i) }
+    let units = input.units.clone()
+    units.sort_by { a, b => ci.chain.compare_text(a, b) }
+    // Encode each numeric vector once. Only arrays and strings surround
+    // these canonical fragments, so the feature digest needs no second
+    // traversal of a graph-sized JSON tree.
+    let features = std.json.Writer.new()
+    features.begin_array()
+    features.str(feature_set)
+    features.begin_array()
+    let vectors: Vec<(str, Vec<Option<f64>>)> = []
+    let ranked: Vec<Ranked> = []
+    let scores: Vec<Score> = []
+    let reasons: Vec<Reason> = []
+    let missing: Vec<str> = []
+    let seen = Set.new<str>()
+    let support = model.positives.to_f64() + model.negatives.to_f64()
+    let malformed = false
+    let protected_change = false
+    for unit in units {
+        let duration = 0u64
+        let values: Vec<Option<f64>> = []
+        if by_unit.get_cloned_str(unit) is .Some(index) {
+            let entry = input.analysis.units[index]
+            duration = entry.duration_ms
+            if entry.values.len() == host_feature_count { values = entry.values.clone() }
+        }
+        if values.len() != host_feature_count {
+            malformed = true
+            values = Vec.filled(host_feature_count, .None)
+        }
+        let critical = file_hit || critical_target(usable.user_hints, unit)
+        if critical { protected_change = true }
+        values.push(.Some(if critical { 1.0 } else { 0.0 }))
+        values.push(.Some(if context { 1.0 } else { 0.0 }))
+        for i in 0..host_feature_count {
+            if values[i].is_none() {
+                let signal = feature_names[i]
+                let name = "$unit:$signal"
+                if seen.insert(name.clone()) { missing.push(move name) }
+            }
+        }
+        let terms = contributions_of(model, values)?
+        let p = ci.chain.sigmoid(terms.margin)
+        let spread = 1.6448536269514722 * std.f64.sqrt(p * (1.0 - p) / (support + 1.0))
+        let upper = std.f64.min(1.0, p + spread + 1.0 / (support + 2.0))
+        explain(mut reasons, unit, terms.contributions)
+        ranked.push(Ranked { unit: unit.clone(), density: ci.chain.risk_density_of(p, duration, 0.5) })
+        let signals = ci.chain.canonical_json(values)?
+        features.begin_array()
+        features.str(unit)
+        try { features.raw(signals)? } catch { _ => fail ci.chain.EncodingError.Invalid }
+        features.end_array()
+        scores.push(Score { unit: unit.clone(), risk_ppm: ci.chain.to_ppm(p), upper_risk_ppm: ci.chain.to_ppm(upper),
+            duration_ms: duration, signals: ci.chain.digest(signals), rank: 0 })
+        vectors.push((unit.clone(), move values))
+    }
+    features.end_array()
+    features.end_array()
+    rank_units(mut scores, move ranked)?
+    let abstain = abstain_reason(model, AbstainInput {
+        diff_known: input.analysis.diff_known && input.commit.diff.is_some(),
+        malformed, protected_change, order: input.commit.order,
+    })
+    let decision = Decision {
+        id: "", step_id: input.step_id.clone(), oid: input.commit.oid.clone(), epoch: input.epoch,
+        graph: input.graph.clone(), generation: ci.chain.canonical_digest(model.generation)?,
+        features: ci.chain.digest(features.finish()), scores: move scores, abstain: move abstain,
+        assumptions: input.assumptions.clone(), missing: move missing, reasons: move reasons,
+    }
+    decision.id = ci.chain.canonical_digest(decision)?
+    let next = model.clone()
+    remember(mut next, decision, move vectors)
+    Scored { decision: move decision, classifier: move next }
+}

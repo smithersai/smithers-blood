@@ -1,0 +1,111 @@
+namespace ci.chain.classifier;
+
+test "commit order gates both channels, with critical files protecting all units" {
+    let input = sample(supported()?, 5)
+    input.enrichment.user_hints = [
+        UserHint { id: "h", text: "t", as_of_order: 5, critical_file_globs: .Some(["src/**"]) },
+    ]
+    input.enrichment.external_context = [ExternalContext { as_of_order: 6, source_id: "s", data_digest: "d" }]
+    input.commit.order = 4
+    let future = decide(input)?
+    assert future.decision.id == "ade82fd048beb557d5ba246737d7a6a6a48a0b72a29f02640cbbed33a84622e7"
+    assert future.decision.abstain.is_none()
+    input.commit.order = 5
+    let current = decide(input)?
+    assert current.decision.id == "0ed5a8b1f9661c2d317ff74986c180ee9ebb30de5fb4ced2c5cfa1094584ff17"
+    assert current.decision.abstain == .Some("protected_change")
+    input.commit.order = 6
+    let both = decide(input)?
+    assert both.decision.id == "f8a05a6f0fe2f709dd53b6e6ec96f6444fbd9554741f46fa716d91b9c563fcf9"
+    for i in 0..input.units.len() {
+        assert current.decision.scores[i].risk_ppm > future.decision.scores[i].risk_ppm
+        assert both.decision.scores[i].risk_ppm > current.decision.scores[i].risk_ppm
+    }
+}
+
+test "abstention thresholds and competing refusals match the reference priority" {
+    let gates = AbstainInput { diff_known: true, malformed: false, protected_change: false, order: 1 }
+    let model = supported()?
+    assert abstain_reason(initial_classifier()?, gates) == .Some("low_support")
+    assert abstain_reason(model, gates).is_none()
+    model.positives = 29
+    assert abstain_reason(model, gates) == .Some("low_support")
+    model.positives = 30
+    assert abstain_reason(model, gates).is_none()
+    gates.order = 1000
+    assert abstain_reason(model, gates).is_none()
+    gates.order = 1001
+    assert abstain_reason(model, gates) == .Some("stale")
+    gates.order = 1
+    model.recent = Vec.filled(19, 100000)
+    assert abstain_reason(model, gates).is_none()
+    model.recent.push(100000)
+    assert abstain_reason(model, gates) == .Some("drift")
+    model.baseline = ci.chain.score_histogram([0.1])
+    assert abstain_reason(model, gates).is_none()
+    model.baseline = ci.chain.score_histogram([])
+    gates.order = 1001
+    assert abstain_reason(model, gates) == .Some("stale")
+    gates.protected_change = true
+    assert abstain_reason(model, gates) == .Some("protected_change")
+    gates.malformed = true
+    assert abstain_reason(model, gates) == .Some("malformed_signals")
+    gates.diff_known = false
+    assert abstain_reason(model, gates) == .Some("missing_diff")
+}
+
+test "generation install rejects malformed or v3 inputs and preserves outstanding truth" {
+    let prior = initial_classifier()?
+    let trained = training(prior)
+    trained.weights = [1.0]
+    assert install(prior, trained)?.is_none()
+    trained = training(prior)
+    trained.missing_weights = []
+    assert install(prior, trained)?.is_none()
+    trained = training(prior)
+    trained.baseline = [1.0]
+    assert install(prior, trained)?.is_none()
+    trained = training(prior)
+    trained.generation.features = "v3"
+    assert install(prior, trained)?.is_none()
+    let bad = r#"{"features":"f","weights":"w","trainingCut":"t","labels":"l","calibration":"c","pluginSet":"p","version":2,"settings":{}}"#
+    assert (try std.json.decode<Generation>(bad)) is .Err(_)
+    let input = decide(sample(prior, 0))?
+    let .Some(next) = install(input.classifier, training(prior))? else { assert false; return }
+    assert next.external && next.pending.len() == 3 && next.recent.is_empty() && next.labels.is_empty()
+    let learned = learn(next, VerificationRecord { decision_id: input.decision.id.clone(), oid: "c0",
+        outcomes: [Outcome { unit: "b", status: .Failed, tries: [.Fail] }] }, 3)?
+    assert learned.positives == 41 && learned.negatives == 400 && learned.pending.len() == 2
+}
+
+test "only unanimous fresh outcomes tied to a pending decision and revision train the model" {
+    let statuses: Vec<ResultStatus> = [.PassedFresh, .Reused, .Failed, .Skipped, .Cancelled]
+    let attempts: Vec<Vec<Try>> = [[], [.Pass], [.Fail], [.Infra], [.Pass, .Pass], [.Fail, .Fail], [.Pass, .Fail], [.Fail, .Pass]]
+    for status in statuses {
+        for i in 0..attempts.len() {
+            let expected = (status == .PassedFresh && (i == 1 || i == 4)) || (status == .Failed && (i == 2 || i == 5))
+            assert attributable(Outcome { unit: "u", status, tries: attempts[i].clone() }) == expected
+        }
+    }
+    let result = decide(sample(supported()?, 5))?
+    let wrong = VerificationRecord { decision_id: result.decision.id.clone(), oid: "old", outcomes: [
+        Outcome { unit: "a", status: .Failed, tries: [.Fail] },
+    ] }
+    let before = std.json.encode(result.classifier)
+    assert std.json.encode(learn(result.classifier, wrong, 9)?) == before
+    wrong.oid = result.decision.oid.clone()
+    wrong.decision_id = "other"
+    assert std.json.encode(learn(result.classifier, wrong, 9)?) == before
+}
+
+test "bounded recent scores and pending vectors evict only the oldest entries" {
+    let model = supported()?
+    model.recent = Vec.filled(200, 12)
+    model.pending = Vec.filled(4096, Pending { decision_id: "old", oid: "old", unit: "old", values: [] })
+    model.pending[3].unit = "oldest-retained"
+    let updated = decide(sample(model, 5))?
+    assert updated.classifier.recent.len() == 200 && updated.classifier.recent[196] == 12
+    assert updated.classifier.recent[197] == updated.decision.scores[0].risk_ppm
+    assert updated.classifier.pending.len() == 4096 && updated.classifier.pending[0].unit == "oldest-retained"
+    assert updated.classifier.pending[4095].unit == "z"
+}

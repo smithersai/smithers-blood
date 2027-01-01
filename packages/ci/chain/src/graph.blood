@@ -1,0 +1,151 @@
+namespace ci.chain.graph;
+
+/// Normalize dependency lists and declaration order. The caller supplies the
+/// entire frozen universe in its committed order, including conditional work.
+pub fn make_graph(inspection: Inspection, obligations: Vec<Obligation>, rules: str)
+    -> Graph fails { ci.chain.EncodingError } {
+    if !valid_inspection(inspection) || rules.is_empty() ||
+        (obligations.any { item => !valid_obligation(item) }) { fail ci.chain.EncodingError.Invalid }
+    let units = inspection.units.clone()
+    units.sort_by { left, right => ci.chain.compare_text(left.id, right.id) }
+    let edges: Vec<(str, str)> = []
+    for i in 0u64..units.len() {
+        units[i].deps = ci.chain.sorted_unique(units[i].deps)
+        for dep in units[i].deps { edges.push((units[i].id.clone(), dep.clone())) }
+    }
+    let declarations = inspection.declarations.clone()
+    declarations.sort_by { a, b => ci.chain.compare_text(a.0, b.0) }
+    Graph { inventory: inspection.inventory.clone(), rules_version: rules.clone(), units: move units,
+        required: obligations.clone(), labels: inspection.labels.clone(), declarations: move declarations,
+        deterministic_edges: ci.chain.canonical_digest(edges)? }
+}
+
+pub fn graph_digest(graph: Graph) -> str fails { ci.chain.EncodingError } {
+    if !valid_graph(graph) { fail ci.chain.EncodingError.Invalid }
+    ci.chain.canonical_digest(graph)?
+}
+
+priv fn deps_of(graph: Graph) -> Map<str, Vec<str>> {
+    let deps = Map.new<str, Vec<str>>()
+    for unit in graph.units { deps.insert(unit.id.clone(), unit.deps.clone()) }
+    move deps
+}
+
+/// Only arm complete subsets of the strict edges. An invalid omission
+/// invalidates the whole assumption, including its otherwise valid edges.
+pub fn arm_assumptions(graph: Graph, proposed: Vec<Assumption>) -> Vec<Assumption> {
+    let strict = deps_of(graph)
+    let armed: Vec<Assumption> = []
+    for proposal in proposed {
+        if proposal.status != .Proposed && proposal.status != .Armed { continue }
+        if proposal.omits.is_empty() || !valid_assumption(proposal) { continue }
+        let .Some(deps) = strict.get_cloned_str(proposal.site) else { continue }
+        if (proposal.omits.any { dep => !deps.contains(dep) }) { continue }
+        let current = proposal.clone()
+        current.status = .Armed
+        armed.push(move current)
+    }
+    armed.sort_by { a, b => ci.chain.compare_text(a.id, b.id) }
+    move armed
+}
+
+// Keys stay private to this index. Length-prefix the first component so
+// every pair stays distinct, including text that contains a NUL byte.
+priv fn edge_key(site: str, dep: str) -> str { "${site.len()}:$site$dep" }
+
+pub fn effective_deps(graph: Graph, assumptions: Vec<Assumption>) -> Map<str, Vec<str>> {
+    let omitted = Set.new<str>()
+    for assumption in assumptions {
+        if assumption.status != .Armed { continue }
+        for dep in assumption.omits { let _ = omitted.insert(edge_key(assumption.site, dep)) }
+    }
+    let result = Map.new<str, Vec<str>>()
+    for unit in graph.units {
+        let remaining: Vec<str> = []
+        for dep in unit.deps {
+            if !omitted.contains_str(edge_key(unit.id, dep)) { remaining.push(dep.clone()) }
+        }
+        result.insert(unit.id.clone(), move remaining)
+    }
+    move result
+}
+
+pub fn widen(assumptions: Vec<Assumption>, ids: Set<str>, status: Violation) -> Vec<Assumption> {
+    let next: AssumptionStatus = match status {
+        .ViolatedStatic => .ViolatedStatic,
+        .ViolatedRuntime => .ViolatedRuntime,
+    }
+    let changed = assumptions.clone()
+    for i in 0u64..changed.len() {
+        if ids.contains_str(changed[i].id) { changed[i].status = next }
+    }
+    move changed
+}
+
+// Iterative traversal accommodates deep or cyclic graphs. Forward reachability
+// stops at undeclared units. Reverse reachability includes all supplied roots.
+priv fn reachable(edges: Map<str, Vec<str>>, roots: Vec<str>, declared_only: bool) -> Vec<str> {
+    let seen = Set.new<str>()
+    let reached: Vec<str> = []
+    let pending = roots.clone()
+    let i = 0u64
+    while i < pending.len() {
+        let id = pending[i].clone()
+        i += 1
+        if !seen.insert(id.clone()) { continue }
+        if declared_only && !edges.contains_str(id) { continue }
+        if edges.get_cloned_str(id) is .Some(adjacent) {
+            for dep in adjacent { pending.push(dep.clone()) }
+        }
+        reached.push(move id)
+    }
+    reached.sort_by { a, b => ci.chain.compare_text(a, b) }
+    move reached
+}
+
+pub fn closure(graph: Graph, unit: str) -> Vec<str> {
+    reachable(deps_of(graph), [unit.clone()], true)
+}
+
+pub fn dependents(graph: Graph, units: Vec<str>) -> Vec<str> {
+    let reverse = Map.new<str, Vec<str>>()
+    for unit in graph.units {
+        for dep in unit.deps {
+            let index = reverse.ensure(dep.clone(), [])
+            let entries = reverse.values_view_mut()
+            entries[index].push(unit.id.clone())
+        }
+    }
+    reachable(reverse, units, false)
+}
+
+priv fn absent(unit: str) -> str fails { ci.chain.EncodingError } {
+    ci.chain.canonical_digest(("absent", unit.clone()))?
+}
+
+/// Scope binds each strict closure member's rule, attributes, inputs,
+/// capabilities and edges, in graph order. Outputs and unrelated units are
+/// deliberately outside this target's cache-silence identity.
+pub fn obligation_scope(graph: Option<Graph>, unit: str) -> str fails { ci.chain.EncodingError } {
+    let .Some(value) = graph else { return absent(unit)? }
+    let members = Set.new<str>()
+    for id in closure(value, unit) { let _ = members.insert(id.clone()) }
+    if !members.contains_str(unit) { return absent(unit)? }
+    let rows: Vec<Vec<std.json.Value>> = []
+    for item in value.units {
+        if !members.contains_str(item.id) { continue }
+        let deps = std.buf.new<std.json.Value>()
+        for dep in item.deps { std.buf.push(mut deps, std.json.Value.Str { value: dep.clone() }) }
+        rows.push([
+            .Str { value: item.id.clone() }, .Str { value: item.rule.clone() },
+            .Str { value: item.attrs.clone() }, .Str { value: item.inputs.clone() },
+            .Str { value: item.capabilities.clone() }, .List { items: move deps },
+        ])
+    }
+    ci.chain.canonical_digest(rows)?
+}
+
+pub fn scope_digest_of(obligation: str, toolset: str, model: str, trust: str) -> str fails { ci.chain.EncodingError } {
+    let parts: Vec<str> = ["scope", obligation.clone(), toolset.clone(), model.clone(), trust.clone()]
+    ci.chain.canonical_digest(parts)?
+}
