@@ -22,10 +22,16 @@ The [workflow tests](src/observation_tests.blood), [tree tests](src/observation_
 
 ## Convert authenticated measurement evidence
 
-The [build adapter](src/build.blood) accepts a private synthesized workspace only when the engine explicitly confirms isolated discovery and returns no repository package files. Validate the engine's evidence with [decode_evidence](src/build_evidence.blood). Use [measurement](src/build_replies.blood) with the outstanding demand and the issuing host's identity to construct a reply. Preserve the lookup records for subsequent invalidation.
+The [build adapter](src/build.blood) accepts a private synthesized workspace only when the engine explicitly confirms isolated discovery and returns no repository package files. Validate the engine's evidence with [decode_evidence](src/build_evidence.blood). Keep the private checkout under the host's control through dispatch.
+
+1. Call [observe_checkout](src/build_checkout.blood) with the private repository, the detached checkout created by `git.materialize` and the full requested commit ID. The adapter verifies the linked worktree, clean index, working files and commit before reading effective inputs from the tree. A dirty or unrelated checkout stops measurement.
+2. Run the measured action through an authenticated engine. Pass the observation and decoded result to `measure_checkout`. A stale graph, tree, commit or epoch returns `Error.Lost`. Save the returned lookup records before delivering the answer.
+3. Pass the proof to the independent chain checker. A reused row must name the newest unrevoked producer available in the same trust scope for the exact unit, key and output digest. A failed run and a reconciliation probe identify the same sorted set of failing units.
+
+Hosts providing their own trusted observations may call [measure_observed](src/build_replies.blood). Without an observation, `measurement` preserves the engine's input digest. It never copies a planned input into the evidence. Missing outputs and missing witnesses have distinct constant digests. `lookup_records` is a pure projection and no longer declares an encoding failure.
 
 The [recorder](src/recorder.blood) interprets a transcript from a trusted sensor. Supply a real VM guard result separately. Relative trace paths require an absolute POSIX working directory. Unknown, incomplete and out-of-scope observations cannot establish confinement.
 
-A result binding detects a change to the represented plan, action key or outputs. It cannot independently establish that the action key and outputs describe real execution. Only an authenticated runner can supply those facts and the original proof identity for a warm hit. These adapters do not launch a sensor, trust self-reported measurements or turn on CLI promotion.
+The host must authenticate the evidence and supply the authoritative line state. The adapters do not launch a sensor or turn on CLI promotion. [Proof migration](../journal/README.md) explains how to handle older stored proofs.
 
-See [proof and lookup tests](src/build_tests.blood), [evidence validation](src/build_validation_tests.blood) and [recorder fixtures](src/recorder_tests.blood). The tests cover both complete and mixed evidence, invalid cache receipts and unobserved reads.
+See [private checkouts](src/git_checkout_tests.blood), [reuse and input provenance](src/build_provenance_tests.blood), [proof and lookup tests](src/build_tests.blood), [evidence validation](src/build_validation_tests.blood) and [recorder fixtures](src/recorder_tests.blood). The tests cover both complete and mixed evidence, invalid cache receipts and unobserved reads.

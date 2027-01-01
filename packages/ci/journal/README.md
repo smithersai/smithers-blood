@@ -24,3 +24,9 @@ The caller provides `std.sys.Fs`, `std.Unsafe`, `smithers.sqlite.Native` and `st
 The shared schema consists of the twelve `l1_tables` definitions under WAL. It never reads a factory table. Run `blood test --guard --engine native packages/ci/journal/src/` for restart, concurrent connections, projection rollback, byte integrity and schema fixtures.
 
 The [large-checkpoint regression](src/checkpoint_tests.blood) checks a 2,099,832-byte trusted state against the reference digest, commits it, reopens it and checks the digest again. The same state is too large for a generic canonical record.
+
+## Proof history compatibility
+
+The Stage 6 proof record adds `trust`, `basis` and `proved`. Its `keys` now includes every fresh and reused result. A checkpoint with no proofs retains its original canonical bytes. The existing SQL schema is unchanged. The journal checks the correspondence between the per-unit rows and the key index before a commit and on load. A mismatched index fails before projection.
+
+Older proof-bearing checkpoints omit evidence needed to authorize reuse. `load` returns `Error.Corrupt` for these checkpoints even when their blob digest is correct. `recover` preserves intact bytes and cannot reconstruct the missing observations. Preserve the original journal, reconcile any outstanding effects and rebuild from trusted history with fresh verification in a separate private directory. Never infer the missing records from reused keys or promote a historical head solely from the SQL projection. The [migration test](src/projection_tests.blood) pins the previous checkpoint digest and checks that loading it leaves the original outbox intact.

@@ -1,0 +1,135 @@
+namespace ci.adapters.build;
+
+test "an engine input that disagrees with the plan cannot independently prove the plan" {
+    let state = line_state()?
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    let subject = ci.chain.proof.subject_digest(current.subject)?
+    let demand = ci.chain.core.Demand.Measure { subject: move subject, fresh: true, units: ["u"] }
+    let run = example_run()
+    assert run.targets[0].inputs != current.units[0].inputs
+    let result = measurement(state, "key", demand, "host", run)?
+    let proof = ci.chain.proof.decode_proof(std.json.encode(result.answer.payload))?
+    assert result.answer.value == "a0f5a10b32ccc48ae1295f94d4b201a72a5a0bf251a42734f40e66ee807ebc49"
+    assert proof.rows[0].inputs == run.targets[0].inputs
+    assert !ci.chain.proof.complete(proof, current)?
+}
+
+priv fn measurement_demand(state: ci.chain.core.State, fresh: bool)
+    -> ci.chain.core.Demand fails { ci.chain.EncodingError } {
+    let subject = ci.chain.heads.subject_at(state, state.spine[0])
+    ci.chain.core.Demand.Measure { subject: ci.chain.proof.subject_digest(subject)?, fresh, units: ["u"] }
+}
+
+priv fn measured(state: ci.chain.core.State, run: ExecutionEvidence, fresh: bool)
+    -> ci.chain.proof.Proof fails { ci.chain.EncodingError, Error } {
+    let reply = measure_observed(state, "key", measurement_demand(state, fresh)?, "host", run, seen_inputs())?
+    ci.chain.proof.decode_proof(std.json.encode(reply.answer.payload))?
+}
+
+priv fn replay() -> ExecutionEvidence {
+    let run = example_run()
+    run.cold = false
+    run.targets[0].fresh = false
+    run.targets[0].status = .Reused
+    run.targets[0].run_status = .Hit
+    run.lookups[0].cause.kind = .ExpectedHit
+    run.lookups[0].outcome = .Hit
+    move run
+}
+
+test "observations must come from the executed checkout and latest graph" {
+    let state = line_state()?
+    let demand = measurement_demand(state, true)?
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    let unrelated = Map.new<str, str>()
+    unrelated.insert("u", "other")
+    let result = measure_observed(state, "key", demand, "host", example_run(), unrelated)?
+    let proof = ci.chain.proof.decode_proof(std.json.encode(result.answer.payload))?
+    assert proof.rows[0].inputs == "other" && !ci.chain.proof.complete(proof, current)?
+    let .Some(graph) = state.graph.clone() else { fail Error.Lost }
+    graph.units[0].attrs = "changed"
+    state.graph = .Some(move graph)
+    assert try { let _ = measured(state, example_run(), true)?; false } catch { Error.Lost => true, _ => ? }
+    state.graph = .None
+    assert try { let _ = measured(state, example_run(), true)?; false } catch { Error.Lost => true, _ => ? }
+}
+
+test "reuse chooses the latest matching producer and excludes revoked proofs" {
+    let state = line_state()?
+    let first = measured(state, example_run(), true)?
+    state.proofs.push(ci.chain.proof.record_of(first)?)
+    let hit = measured(state, replay(), false)?
+    assert hit.id == "bafb31e49fae95f5a5a1a3155c6e22a531490c3fc65426948d0e267d4acbc616"
+    assert hit.rows[0].source_proof.value == .Some(first.id.clone())
+    let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    assert ci.chain.proof.complete(hit, current)?
+    assert !ci.chain.proof.complete(measured(state, replay(), true)?, current)?
+    let second_run = example_run()
+    second_run.receipt = hex_id("9")
+    let next = measured(state, second_run, true)?
+    assert next.id != first.id && next.rows[0].source_proof.value.is_none()
+    state.proofs.push(ci.chain.proof.record_of(next)?)
+    assert measured(state, replay(), false)?.rows[0].source_proof.value == .Some(next.id.clone())
+    state.revoked.push(next.id.clone())
+    assert measured(state, replay(), false)?.rows[0].source_proof.value == .Some(first.id.clone())
+    state.revoked.push(first.id.clone())
+    let stale = measured(state, replay(), false)?
+    assert stale.rows[0].source_proof.value.is_none()
+    let .Some(updated) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+    assert !ci.chain.proof.complete(stale, updated)?
+}
+
+test "a hit requires a producer of this exact unit, key, outputs and trust" {
+    let state = line_state()?
+    let proof = measured(state, example_run(), true)?
+    for index in 0..4 {
+        let source = ci.chain.proof.record_of(proof)?
+        match index {
+            0 => source.trust = "other",
+            1 => source.proved[0].unit = "other",
+            2 => { source.proved[0].key = hex_id("e"); source.keys[0] = hex_id("e") },
+            _ => source.proved[0].outputs = hex_id("e"),
+        }
+        state.proofs = [move source]
+        let hit = measured(state, replay(), false)?
+        assert hit.rows[0].source_proof.value.is_none()
+        let .Some(current) = ci.chain.heads.current_for(state, "c1") else { fail Error.Lost }
+        assert !ci.chain.proof.complete(hit, current)?
+    }
+}
+
+test "a checkout observation can answer only its commit and tree at the current epoch" {
+    let state = line_state()?
+    let demand = measurement_demand(state, true)?
+    let checkout = Observation { oid: "c1", tree: "t1", inputs: seen_inputs() }
+    let result = measure_checkout(state, "key", demand, "host", example_run(), checkout)?
+    assert result.answer.value == "97baa3c8ab95666e47917de71351471eaaf4867af84925e1b0b45553e2958657"
+    for index in 0..4 {
+        let line = state.clone()
+        match index {
+            0 => line.spine[0].oid = "c2",
+            1 => line.spine[0].tree = "t2",
+            2 => line.spine[0].subject.tree = "t2",
+            _ => line.epoch += 1,
+        }
+        assert try {
+            let _ = measure_checkout(line, "key", demand, "host", example_run(), checkout)?
+            false
+        } catch { Error.Lost => true, _ => ? }
+    }
+}
+
+test "probe blame and proof blame agree across repeated failure labels" {
+    let run = mixed_run()
+    run.targets[1].label = "//first:zzz"
+    run.lookups[1].label = "//first:zzz"
+    run.targets[5].label = "//other:zzz"
+    run.lookups[5].label = "//other:zzz"
+    let failed = probe_reply("key", "bracket", "host", .Some(run.clone()))?
+    let fingerprint = ci.chain.derive.failure_fingerprint(["zzz"])?
+    let proof = measured(line_state()?, run, true)?
+    assert proof.rows[1].failure.value == .Some(fingerprint.clone())
+    assert proof.rows[5].failure.value == .Some(fingerprint.clone())
+    let result = ci.chain.decode_wire<ProbeReply>(std.json.encode(failed.payload))?
+    assert result.outcome == .Fail && result.fingerprint == .Some(fingerprint.clone())
+}

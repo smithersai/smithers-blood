@@ -25,9 +25,11 @@ The [reference cases](src/classifier_differential_tests.blood) check decision id
 
 Use [decode_proof](src/proof_model.blood) on the original wire text. It rejects duplicate object members even when their spellings differ by a JSON escape. Supply [complete](src/proof.blood) with an independently constructed `Current` from the active subject, plan, issuer policy, clock and admissible earlier proofs. A candidate cannot supply its own trust context.
 
-For each result, `binding_of` binds the planned unit ID, inputs and expected outputs to the observed key and outputs. Resealing a changed result alone fails the comparison. Use `denials` to report all failed predicates in order. Store `record_of` for accepted proofs so [revoke_transitive](src/proof_revocation.blood) can follow reuse across generations when a source or key is withdrawn.
+The host attests the effective `inputs` observed on the checkout, resolved action `key` and actual `outputs` digest for every unit. Keys and outputs are 64 lowercase hexadecimal characters. An execution with no stored outputs reports `proof.empty_outputs`. Only a fresh execution can pass with that value. A repeated action key across distinct units, different inputs from the plan, or key drift from a previously proved execution on the same [basis](src/proof.blood) prevents promotion. The basis covers tree, planned inputs, graph, plan, tools, platform, environment, rules and trust. The host remains responsible for observing the real checkout and authenticating the execution.
 
-[Reference cases](src/proof_tests.blood) cover a twelve-unit proof, every subject field and 24 revocation closures. [Independent mutations](src/proof_mutation_tests.blood) exercise refusals even when other parts of the candidate are internally consistent.
+Use `denials` for ordered explanations. A hit needs a clean attempt history and an unrevoked source record under the same trust that proved the same unit, key and outputs. [heads.current_for](src/heads_v4.blood) builds the authority from accepted records. After admission, `record_of` retains the passing rows and every fresh or reused key. [revoke_transitive](src/proof_revocation.blood) follows source references when a key or proof is withdrawn, including the run that originally produced the key.
+
+[Reference cases](src/proof_tests.blood) pin the twelve-unit proof and both fresh and reused records against TypeScript. The [provenance cases](src/proof_provenance_tests.blood) rotate each result to its neighbor, recompute coverage and the proof ID, and compare all 72 ordered denials to Stage 6 `Proof.ts`. [Journal migration](../journal/README.md#proof-history-compatibility) describes the older wire format.
 
 ## Move a line between commits
 
@@ -43,7 +45,7 @@ Create the [v4 state](src/model_state.blood) from a trusted `core.LineInit`. The
 
 ## Reduce verification and cache events
 
-Drive [reduce](src/derive_v4_reduce.blood) from trusted typed events or [reduce_wire](src/derive_v4_reduce_wire.blood) from a bounded wire value. Persist the transition's state, requests and facts together. A measurement must match the outstanding key, subject **and** commit. An otherwise valid proof for a different commit cannot consume the pending request. During replacement the reducer excludes revoked anchors from the retained prefix.
+Drive [reduce](src/derive_v4_reduce.blood) from trusted typed events or [reduce_wire](src/derive_v4_reduce_wire.blood) from a bounded wire value. Persist the transition's state, requests and facts together. A measurement must match the outstanding key, subject **and** commit. An otherwise valid proof for a different commit cannot consume the pending request. When the first failing unit in canonical order supplies no failure ID, `derive.failure_fingerprint` groups the sorted set of all failing units. During replacement the reducer excludes revoked anchors from the retained prefix.
 
 [Reconciliation cases](src/derive_v4_reconcile_tests.blood) exercise fencing, probes, repair and cold recovery. [Cache cases](src/derive_v4_triage_tests.blood) cover suppression, independent validation and revocation. [Reduction cases](src/derive_v4_reduce_tests.blood) include late training, mismatched commits and malformed event data.
 

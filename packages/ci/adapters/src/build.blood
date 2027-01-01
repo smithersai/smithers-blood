@@ -16,11 +16,12 @@ pub fn synthesized_request(workspace_file: str, targets: Vec<str>, cache: bool,
     }
 }
 
-@derive(std.Json)
-@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+/// The runner supplies observations independently of the plan. The plan
+/// remains available to the checker, never as a source of measured values.
 pub struct ProofContext {
     pub subject: ci.chain.proof.Subject, pub units: Vec<ci.chain.proof.PlannedUnit>, pub required: Vec<str>,
-    pub issuer: str, pub issued_seq: u64, pub fresh: bool,
+    pub issuer: str, pub issued_seq: u64, pub fresh: bool, pub observed: Map<str, str>,
+    pub proofs: Vec<ci.chain.proof.ProofRecord>,
 }
 
 @derive(std.Json)
@@ -31,44 +32,65 @@ priv fn unit_of(label: str) -> str {
     if (try std.text.rfind(label, ":")) is .Ok(index) { label[index+1..].clone() } else { label.clone() }
 }
 
-priv fn observed(value: ci.chain.graph.Nullable, absent: str, key: str) -> str fails { ci.chain.EncodingError } {
-    if value.value is .Some(id) { return id.clone() }
-    ci.chain.canonical_digest((absent.clone(), key.clone()))?
+/// canonicalDigest(["witness", "none"]) in the TypeScript build adapter.
+pub const no_witness: str = "db866efe3ae3befaf13e97fda452008b65a21dae9f9a151005b141c57d594f0a"
+
+/// Look backwards through the already filtered authority. A hit names
+/// the newest matching producer, not simply the newest successful proof.
+pub fn source_of(proofs: Vec<ci.chain.proof.ProofRecord>, trust: str, target: ci.chain.proof.Result)
+    -> Option<str> {
+    let i = proofs.len()
+    while i > 0 {
+        i -= 1
+        let record = proofs[i]
+        if record.trust != trust { continue }
+        for row in record.proved {
+            if row.unit == target.unit && row.key == target.key && row.outputs == target.outputs {
+                return .Some(record.id.clone())
+            }
+        }
+    }
+    .None
 }
 
-priv fn proof_row(target: TargetExecutionEvidence, session: str, planned: Map<str, u64>,
-    units: Vec<ci.chain.proof.PlannedUnit>) -> ci.chain.proof.Result fails { ci.chain.EncodingError } {
-    let unit = unit_of(target.label)
-    let outputs = observed(target.outputs, "no-outputs", target.key)?
-    let binding = if (try planned.get_str(unit)) is .Ok(index) {
-        ci.chain.proof.binding_of(units[index], target.key, outputs)?
-    } else {
-        ci.chain.canonical_digest(("unplanned", target.label.clone(), target.key.clone()))?
+priv fn run_failure(evidence: ExecutionEvidence) -> str fails { ci.chain.EncodingError } {
+    let units: Vec<str> = []
+    for target in evidence.targets {
+        if target.status == .Failed { units.push(unit_of(target.label)) }
     }
+    ci.chain.derive.failure_fingerprint(units)?
+}
+
+priv fn proof_row(target: TargetExecutionEvidence, session: str, context: ProofContext, fingerprint: str)
+    -> ci.chain.proof.Result {
+    let unit = unit_of(target.label)
+    let inputs = context.observed.get_cloned_str(unit) ?? target.inputs.clone()
+    let outputs = target.outputs.value.clone() ?? ci.chain.proof.empty_outputs
     let tries: Vec<ci.chain.classifier.Try> = match target.status {
         .PassedFresh | .Reused => [.Pass],
         .Failed => [.Fail],
         .Skipped | .Cancelled => [],
     }
-    let failure: Option<str> = if target.status == .Failed {
-        .Some(ci.chain.canonical_digest(("failed", target.label.clone(), target.key.clone()))?)
-    } else { .None }
-    ci.chain.proof.Result {
-        unit: move unit, key: target.key.clone(), status: target.status, attempt: session.clone(), tries: move tries,
-        exit: if target.status == .Failed { 1 } else { 0 }, outputs: move outputs, binding: move binding,
-        witness: observed(target.witness, "no-witness", target.key)?,
+    let failure: Option<str> = if target.status == .Failed { .Some(fingerprint.clone()) } else { .None }
+    let row = ci.chain.proof.Result {
+        unit: move unit, inputs: move inputs, key: target.key.clone(), status: target.status,
+        attempt: session.clone(), tries: move tries, exit: if target.status == .Failed { 1 } else { 0 },
+        outputs: move outputs, witness: target.witness.value.clone() ?? no_witness,
         source_proof: ci.chain.graph.Nullable { value: .None }, failure: ci.chain.graph.Nullable { value: move failure },
     }
+    if row.status == .Reused {
+        row.source_proof.value = source_of(context.proofs, context.subject.trust, row)
+    }
+    move row
 }
 
-/// Keep extra, failed, skipped and reused rows. Only proof.complete against
-/// the current authority can decide what the evidence proves.
+/// Preserve every row, including unplanned work. The checker's independently
+/// supplied authority decides completeness after delivery.
 pub fn proof_of(evidence: ExecutionEvidence, context: ProofContext)
     -> ci.chain.proof.Proof fails { ci.chain.EncodingError } {
-    let planned = Map.new<str, u64>()
-    for i in 0..context.units.len() { planned.insert(context.units[i].id.clone(), i) }
     let rows: Vec<ci.chain.proof.Result> = []
-    for target in evidence.targets { rows.push(proof_row(target, evidence.session, planned, context.units)?) }
+    let fingerprint = run_failure(evidence)?
+    for target in evidence.targets { rows.push(proof_row(target, evidence.session, context, fingerprint)) }
     let coverage = ci.chain.proof.coverage_of(rows)?
     let receipt = ci.chain.proof.Receipt { digest: evidence.receipt.clone(), ok: evidence.ok, units: rows.len() }
     let proof = ci.chain.proof.Proof {
@@ -83,7 +105,7 @@ pub fn proof_of(evidence: ExecutionEvidence, context: ProofContext)
 }
 
 pub fn lookup_records(evidence: ExecutionEvidence, context: LookupContext, obligation_of: str -> str)
-    -> Vec<ci.chain.core.CacheLookupRecord> fails { ci.chain.EncodingError } {
+    -> Vec<ci.chain.core.CacheLookupRecord> {
     let result: Vec<ci.chain.core.CacheLookupRecord> = []
     for lookup in evidence.lookups {
         let unit = unit_of(lookup.label)
@@ -96,7 +118,7 @@ pub fn lookup_records(evidence: ExecutionEvidence, context: LookupContext, oblig
             target: move unit, key_class: if lookup.key_class == .Planned { "planned" } else { "resolved_at_run" },
             input_fingerprint: lookup.input_fingerprint.clone(), expected_reuse: lookup.expected_reuse,
             actual_outcome: outcome, not_reused_reason: lookup.not_reused_reason.clone(),
-            witness_digest: observed(lookup.witness_digest, "no-witness", lookup.key)?, attempt: evidence.session.clone(),
+            witness_digest: lookup.witness_digest.value.clone() ?? no_witness, attempt: evidence.session.clone(),
         })
     }
     move result

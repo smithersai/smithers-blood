@@ -1,17 +1,39 @@
 namespace ci.chain.proof;
 
+/// Canonical digest of ["outputs", "none"]. Fresh executions may attest
+/// that they stored nothing. A cache hit must replay stored outputs.
+pub const empty_outputs: str = "e438f614ea7d5ef2a637fcce7adf15305b1665a9b5e22c7c2f0745143f73aa9b"
+
+pub fn is_resolved_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn status_name(status: ci.chain.classifier.ResultStatus) -> str {
+    match status {
+        .PassedFresh => "passed_fresh", .Reused => "reused", .Failed => "failed",
+        .Skipped => "skipped", .Cancelled => "cancelled",
+    }
+}
+
 pub fn coverage_of(rows: Vec<Result>) -> str fails { ci.chain.EncodingError } {
-    let covered: Vec<(str, str, ci.chain.classifier.ResultStatus, str)> = []
-    for row in rows { covered.push((row.unit.clone(), row.key.clone(), row.status, row.outputs.clone())) }
-    covered.sort_by { a, b => ci.chain.compare_text(a.0, b.0) }
+    let covered: Vec<Vec<str>> = []
+    for row in rows {
+        covered.push([row.unit.clone(), row.inputs.clone(), row.key.clone(), status_name(row.status), row.outputs.clone()])
+    }
+    covered.sort_by { a, b => ci.chain.compare_text(a[0], b[0]) }
     ci.chain.canonical_digest(covered)?
 }
 
-/// Bind the actual action key and produced outputs to the planned input and
-/// output declarations. Neither digest is expected to equal a declaration.
-pub fn binding_of(unit: PlannedUnit, key: str, outputs: str) -> str fails { ci.chain.EncodingError } {
+/// Changes of oid alone cannot justify a new action key for the same plan.
+pub fn basis_of(subject: Subject) -> str fails { ci.chain.EncodingError } {
     let tuple: Vec<str> = [
-        "binding", unit.id.clone(), unit.inputs.clone(), unit.outputs.clone(), key.clone(), outputs.clone(),
+        "basis", subject.tree.clone(), subject.inputs.clone(), subject.graph.clone(), subject.plan.clone(),
+        subject.tools.clone(), subject.platform.clone(), subject.env.clone(), subject.rules.clone(), subject.trust.clone(),
     ]
     ci.chain.canonical_digest(tuple)?
 }
@@ -109,30 +131,70 @@ priv fn check_receipt(mut out: Vec<Denial>, p: Proof) fails { ci.chain.EncodingE
     if code != 0 { deny(mut out, .ReceiptOkExitZero, "processExit:$code") }
 }
 
+// Index the historical keys once. A disagreement between two accepted
+// records on one basis is itself drift, regardless of which row came last.
+priv fn settled_keys(records: Vec<ProofRecord>, basis: str, trust: str, revoked: Set<str>) -> Map<str, str> {
+    let keys = Map.new<str, str>()
+    for record in records {
+        if record.trust != trust || record.basis != basis || revoked.contains_str(record.id) { continue }
+        for row in record.proved {
+            if keys.get_view_str(row.unit) is .Some(key) {
+                if key != row.key { keys.insert(row.unit.clone(), "") }
+            } else { keys.insert(row.unit.clone(), row.key.clone()) }
+        }
+    }
+    move keys
+}
+
+priv fn collisions(rows: Vec<Result>) -> Set<str> {
+    let owners = Map.new<str, str>()
+    let shared = Set.new<str>()
+    for row in rows {
+        if owners.get_view_str(row.key) is .Some(unit) {
+            if unit != row.unit { let _ = shared.insert(row.key.clone()) }
+        } else { owners.insert(row.key.clone(), row.unit.clone()) }
+    }
+    move shared
+}
+
 priv fn check_rows(mut out: Vec<Denial>, p: Proof, current: Current, planned: Map<str, u64>)
     fails { ci.chain.EncodingError } {
     let revoked = membership(current.revoked)
     let taint = membership(current.taint)
-    let admissible = membership(current.admissible)
+    let sources = Map.new<str, u64>()
+    for i in 0..current.admissible.len() {
+        let record = current.admissible[i]
+        if record.trust == p.subject.trust && !revoked.contains_str(record.id) { sources.insert(record.id.clone(), i) }
+    }
+    let settled = settled_keys(current.admissible, basis_of(p.subject)?, p.subject.trust, revoked)
+    let shared = collisions(p.rows)
     for row in p.rows {
         let unit = row.unit
-        if planned.get_cloned_str(unit) is .Some(index) &&
-            row.binding != binding_of(current.units[index], row.key, row.outputs)? {
-            deny(mut out, .OutputsInputsAgree, unit)
+        if planned.get_cloned_str(unit) is .Some(index) && row.inputs != current.units[index].inputs {
+            deny(mut out, .OutputsInputsAgree, "$unit:inputs")
+        }
+        if !is_resolved_digest(row.key) { deny(mut out, .OutputsInputsAgree, "$unit:key") }
+        else if shared.contains_str(row.key) { deny(mut out, .OutputsInputsAgree, "$unit:key_collision") }
+        if !is_resolved_digest(row.outputs) || (row.status == .Reused && row.outputs == empty_outputs) {
+            deny(mut out, .OutputsInputsAgree, "$unit:outputs")
+        }
+        if settled.get_view_str(unit) is .Some(key) && key != row.key {
+            deny(mut out, .OutputsInputsAgree, "$unit:key_drift")
         }
         let code = row.exit
         if code != 0 { deny(mut out, .ReceiptOkExitZero, "$unit:$code") }
         let fresh = row.status == .PassedFresh
         let mixed = row.tries.is_empty() || (row.tries.any { attempt => attempt != .Pass })
-        if (fresh && mixed) || row.status == .Cancelled || taint.contains_str(row.key) {
+        if ((fresh || row.status == .Reused) && mixed) || row.status == .Cancelled || taint.contains_str(row.key) {
             deny(mut out, .CleanAttempts, unit)
         }
-        let hit = row.status == .Reused && row.source_proof.value is .Some(source) && admissible.contains_str(source)
+        let hit = row.status == .Reused && row.source_proof.value is .Some(source) &&
+            sources.get_cloned_str(source) is .Some(index) &&
+            (current.admissible[index].proved.any { proved =>
+                proved.unit == unit && proved.key == row.key && proved.outputs == row.outputs
+            })
         if !fresh && !hit {
-            let status = match row.status {
-                .PassedFresh => "passed_fresh", .Reused => "reused", .Failed => "failed",
-                .Skipped => "skipped", .Cancelled => "cancelled",
-            }
+            let status = status_name(row.status)
             deny(mut out, .AdmissibleRows, "$unit:$status")
         }
         if row.source_proof.value is .Some(source) && revoked.contains_str(source) {
@@ -146,7 +208,7 @@ priv fn check_rows(mut out: Vec<Denial>, p: Proof, current: Current, planned: Ma
 /// Every failure in the order prescribed by Proof.ts. Malformed records
 /// and encoding limits fail separately and cannot produce an empty answer.
 pub fn denials(p: Proof, current: Current) -> Vec<Denial> fails { ci.chain.EncodingError } {
-    if !valid_proof(p) || !valid_current(current) { fail ci.chain.EncodingError.Invalid }
+    if !valid_shape(p) || !valid_current(current) { fail ci.chain.EncodingError.Invalid }
     let out: Vec<Denial> = []
     if !(current.issuers.any { issuer => issuer.id == p.issuer && issuer.capabilities.contains(.Proof) }) {
         deny(mut out, .IssuerAuthenticated, p.issuer)
