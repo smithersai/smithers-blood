@@ -1,0 +1,97 @@
+namespace smithers.triggers;
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Result {
+    pub trigger_id: str, pub occurrence: i64, pub outcome: Outcome,
+    @std.Json(omit_empty) pub run_id: Option<str> = .None,
+    @std.Json(omit_empty) pub reservation_id: Option<str> = .None,
+    @std.Json(omit_empty) pub error: Option<str> = .None,
+}
+
+priv fn owns_occurrence(run: Option<str>, at: i64) -> bool {
+    run is .Some(owner) && reservation_occurrence(owner) == .Some(at)
+}
+
+/// Replays of a terminal decision are read-only. An unfinished launch
+/// belongs only to a particular attempt, never merely to its timestamp.
+pub fn result_refusal(result: Result, fire: Option<Fire>, active: Option<str>) -> Option<TriggerError> {
+    if result.error is .Some(message) && (message.len() > max_text || message.contains("\0")) {
+        return .Some(.InvalidOptions)
+    }
+    if result.run_id is .Some(run) && (run.contains("\0") || run.len() > max_text) {
+        return .Some(.InvalidOptions)
+    }
+    if result.outcome == Outcome.Launched {
+        let .Some(run) = result.run_id else { return .Some(.InvalidOptions) }
+        if run.trim().is_empty() || is_reservation(run) {
+            return .Some(.InvalidOptions)
+        }
+    }
+    let .Some(prior) = fire else { return .Some(.StaleOwner) }
+    let reserved = owns_occurrence(active, result.occurrence)
+    if result.outcome == Outcome.Launched {
+        if unfinished(prior) && reserved && result.reservation_id == active { return .None }
+        return .Some(.StaleOwner)
+    }
+    let same_run = result.run_id.is_none() || result.run_id == prior.run_id
+    if prior.outcome == .Some(result.outcome)
+        && (same_run || (prior.run_id.is_none() && owns_occurrence(result.run_id, result.occurrence))) {
+        return .None
+    }
+    if prior.outcome == .Some(Outcome.Launched) && result.outcome != Outcome.Skipped
+        && result.outcome != Outcome.Buffered && result.reservation_id.is_none() && same_run {
+        return .None
+    }
+    let token = if result.reservation_id.is_some() { result.reservation_id.clone() } else { result.run_id.clone() }
+    if unfinished(prior) && reserved && token == active { return .None }
+    .Some(.StaleOwner)
+}
+
+pub fn record_result(db: smithers.sqlite.Connection, result: Result)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    write<()>(db) { writer =>
+        let id = result.trigger_id
+        let at = result.occurrence
+        let held = inspect(writer, id)?
+        let fire = fire_at(writer, id, at)?
+        if result_refusal(result, fire, held.active_run_id) is .Some(error) { fail error }
+        let .Some(prior) = fire else { fail TriggerError.StaleOwner }
+        if prior.outcome != .Some(result.outcome) {
+            let launched = prior.outcome == .Some(Outcome.Launched)
+            let owner = if launched { prior.run_id.clone() } else { held.active_run_id.clone() }
+            let run = result.run_id.clone()
+            if run.is_none() && launched { run = prior.run_id.clone() }
+            if run is .Some(value) && is_reservation(value) { run = .None }
+            execute(writer, """
+                UPDATE flows_trigger_fires SET outcome=?, run_id=?, error=?
+                WHERE trigger_id=? AND occurrence_at_ms=?
+                """, [text(label(result.outcome)), maybe_text(run), maybe_text(result.error), text(id), num(at)])?
+            apply_write(writer, id, .AdvanceCursor { occurrence: at })?
+            let next_owner: Option<str> = if result.outcome == Outcome.Launched { run.clone() } else { .None }
+            execute(writer, """
+                UPDATE flows_triggers SET active_run_id=?, active_claimed_at_ms=NULL
+                WHERE trigger_id=? AND active_run_id=?
+                """, [maybe_text(next_owner), text(id), maybe_text(owner)])?
+        }
+    }?
+}
+
+pub fn set_pending(db: smithers.sqlite.Connection, id: str, at: i64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = day_of(at)?
+    write<()>(db) { writer =>
+        let held = inspect(writer, id)?
+        let pending = pending_after(held.pending_at, at)
+        if displaced(held.pending_at, at) is .Some(old) { apply_write(writer, id, skip_open(old))? }
+        apply_write(writer, id, .SetPending { occurrence: pending })?
+    }?
+}
+
+pub fn clear_active(db: smithers.sqlite.Connection, id: str, run_id: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    execute(db, """
+        UPDATE flows_triggers SET active_run_id=NULL, active_claimed_at_ms=NULL
+        WHERE trigger_id=? AND active_run_id=?
+        """, [text(id), text(run_id)])?
+}

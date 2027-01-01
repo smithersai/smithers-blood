@@ -1,0 +1,182 @@
+namespace smithers.triggers;
+
+pub const max_occurrences: u64 = 1000
+priv const day_ms: i64 = 86400000
+priv const max_ms: i64 = 8640000000000000
+
+@derive(Copy)
+priv struct Segment { bits: u64, wildcard: bool }
+
+/// Empty masks mean unrestricted. A leading wildcard step on either day
+/// field changes the relation between restricted fields from OR to AND.
+@derive(Copy)
+pub struct Cron {
+    priv seconds: u64, priv minutes: u64, priv hours: u64,
+    priv days: u64, priv months: u64, priv weekdays: u64,
+    priv both: bool,
+}
+
+priv fn number(raw: str, high: u64) -> u64 fails { TriggerError } {
+    if raw.is_empty() { fail TriggerError.InvalidCron }
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if byte < 48 || byte > 57 { fail TriggerError.InvalidCron }
+    }
+    let value = try { std.num.parse_u64(raw)? } catch { _ => fail TriggerError.InvalidCron }
+    if value > high { fail TriggerError.InvalidCron }
+    value
+}
+
+priv fn item(raw: str, low: u64, high: u64) -> u64 fails { TriggerError } {
+    if high == 12 || high == 7 {
+        let names: Vec<str> = if high == 12 {
+            ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        } else { ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] }
+        let word = std.text.ascii_lower_str(raw)
+        for i in 0..names.len() {
+            if names[i] == word { return i + low }
+        }
+    }
+    let n = number(raw, high)?
+    if n < low { fail TriggerError.InvalidCron }
+    n
+}
+
+priv fn segment(text: str, low: u64, high: u64) -> Segment fails { TriggerError } {
+    let parts = text.split(",")
+    let bits = 0u64
+    let any = false
+    for i in 0..parts.len() {
+        let field = parts[i].split("/")
+        if field.len() > 2 { fail TriggerError.InvalidCron }
+        let step = if field.len() == 2 { number(field[1], high)? } else { 1u64 }
+        if step == 0 { fail TriggerError.InvalidCron }
+        let first = low
+        let last = high
+        if field[0] == "*" {
+            if i == 0 && step == 1 { any = true }
+        } else {
+            let ends = field[0].split("-")
+            if ends.len() > 2 { fail TriggerError.InvalidCron }
+            first = item(ends[0], low, high)?
+            if ends.len() == 2 { last = item(ends[1], low, high)? }
+            else if field.len() == 1 { last = first }
+            if last < first { fail TriggerError.InvalidCron }
+        }
+        while first <= last {
+            let value = if high == 7 && first == 7 { 0u64 } else { first }
+            bits |= 1u64 << value
+            first += step
+        }
+    }
+    Segment { bits: if any { 0 } else { bits }, wildcard: text.starts_with("*") }
+}
+
+priv fn allows(mask: u64, value: u64) -> bool { mask == 0 || (mask & (1u64 << value)) != 0 }
+
+priv fn possible(cron: Cron) -> bool {
+    if cron.days == 0 || (cron.weekdays != 0 && !cron.both) { return true }
+    let lengths: Vec<u64> = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for i in 0..12 {
+        if allows(cron.months, i + 1) && (cron.days & ((1u64 << (lengths[i] + 1)) - 1)) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Five fields start at minutes, six at seconds. Reject unsupported
+/// timezone names instead of silently interpreting local time as UTC.
+pub fn parse(expression: str, timezone: Option<str> = .None) -> Cron fails { TriggerError } {
+    if timezone is .Some(zone) && zone != "UTC" && zone != "Etc/UTC" { fail TriggerError.InvalidCron }
+    let parts: Vec<str> = []
+    let start = 0u64
+    let at = 0u64
+    while at < expression.len() {
+        let point = std.text.decode_char(expression, at)
+        let c = point.c
+        // Effect splits on ECMAScript whitespace, including the BOM but excluding NEL.
+        if c == 0xfeff || c == 0x0b || (c != 0x85 && std.text.is_whitespace(c)) {
+            if start < at { parts.push(expression[start..at].clone()) }
+            start = at + point.len
+        } else if parts.len() == 6 { fail TriggerError.InvalidCron }
+        at += point.len
+    }
+    if start < at { parts.push(expression[start..at].clone()) }
+    if parts.len() != 5 && parts.len() != 6 { fail TriggerError.InvalidCron }
+    let i = parts.len() - 5
+    let days = segment(parts[i + 2], 1, 31)?
+    let weekdays = segment(parts[i + 4], 0, 7)?
+    let compiled = Cron {
+        seconds: if i == 0 { 1 } else { segment(parts[0], 0, 59)?.bits },
+        minutes: segment(parts[i], 0, 59)?.bits,
+        hours: segment(parts[i + 1], 0, 23)?.bits,
+        days: days.bits, months: segment(parts[i + 3], 1, 12)?.bits, weekdays: weekdays.bits,
+        both: days.wildcard || weekdays.wildcard,
+    }
+    if !possible(compiled) { fail TriggerError.UnsatisfiableCron }
+    compiled
+}
+
+priv fn day_of(ms: i64) -> i64 fails { TriggerError } {
+    if ms < -max_ms || ms > max_ms { fail TriggerError.InvalidOptions }
+    ms / day_ms - (if ms % day_ms < 0 { 1 } else { 0 })
+}
+
+priv fn date_matches(cron: Cron, day: i64) -> bool {
+    let date = std.time.civil_from_days(day)
+    if !allows(cron.months, date.month.to_u64()) { return false }
+    let dom = allows(cron.days, date.day.to_u64())
+    let dow = allows(cron.weekdays, ((day % 7 + 11) % 7).to_u64())
+    if cron.both { dom && dow } else { dom || dow }
+}
+
+// The search jumps over unmatched days and hours. One Gregorian cycle
+// covers every combination of leap years and weekdays.
+priv fn search(cron: Cron, ms: i64, direction: i64) -> i64 fails { TriggerError } {
+    let day = day_of(ms)?
+    let after = direction > 0
+    let offset = (ms - day * day_ms) / 1000 + (if after { 1 } else { 0 })
+    let edge = if after { 0i64 } else { 86399i64 }
+    for _ in 0..146098 {
+        if day < -100000000 || day > 100000000 { break }
+        if date_matches(cron, day) {
+            while offset >= 0 && offset < 86400 {
+                let jump = if !allows(cron.hours, (offset / 3600).to_u64()) { 3600i64 }
+                    else if !allows(cron.minutes, (offset / 60 % 60).to_u64()) { 60i64 }
+                    else if !allows(cron.seconds, (offset % 60).to_u64()) { 1i64 }
+                    else {
+                        let answer = day * day_ms + offset * 1000
+                        if answer > max_ms { fail TriggerError.UnsatisfiableCron }
+                        return answer
+                    }
+                let base = offset - offset % jump
+                offset = if after { base + jump } else { base - 1 }
+            }
+        }
+        day += direction
+        offset = edge
+    }
+    fail TriggerError.UnsatisfiableCron
+}
+
+pub fn next(cron: Cron, from: i64) -> i64 fails { TriggerError } { search(cron, from, 1)? }
+
+pub fn previous_at_or_before(cron: Cron, at: i64) -> i64 fails { TriggerError } { search(cron, at, -1)? }
+
+pub fn occurrences_between(cron: Cron, from: i64, to: i64, limit: Option<u64> = .None)
+    -> Vec<i64> fails { TriggerError } {
+    let _ = day_of(from)?
+    let _ = day_of(to)?
+    let result: Vec<i64> = []
+    let cap = limit ?? (max_occurrences + 1)
+    if cap > 9007199254740991 { fail TriggerError.InvalidOptions }
+    let cursor = from
+    while result.len() < cap {
+        cursor = next(cron, cursor)?
+        if cursor > to { break }
+        result.push(cursor)
+    }
+    if limit.is_none() && result.len() > max_occurrences { fail TriggerError.CatchUpBoundExceeded }
+    move result
+}

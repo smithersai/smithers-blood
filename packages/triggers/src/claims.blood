@@ -1,0 +1,174 @@
+namespace smithers.triggers;
+
+pub const reservation_lease_ms: i64 = 300000
+pub const reservation_prefix: str = "trigger-reservation:"
+
+pub fn reservation_id(id: str, occurrence: i64, attempt: Option<str> = .None) -> str {
+    if attempt is .Some(token) { return "$reservation_prefix$id:$token:$occurrence" }
+    "$reservation_prefix$id:$occurrence"
+}
+
+pub fn is_reservation(run: str) -> bool { run.starts_with(reservation_prefix) }
+
+pub fn reservation_occurrence(run: str) -> Option<i64> {
+    if !is_reservation(run) { return .None }
+    let fields = run.split(":")
+    let at = try { std.num.parse_i64(fields[fields.len() - 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(at)
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Launched, Completed, Skipped, Buffered, Superseded, Failed }
+
+@derive(Copy, Eq)
+pub enum Action { Fire, Skip, Buffer, Supersede }
+
+pub fn overlap_action(policy: Overlap, running: bool) -> Action {
+    if !running { return .Fire }
+    match policy { .Skip => .Skip, .BufferOne => .Buffer, .Supersede => .Supersede }
+}
+
+pub fn pending_after(pending: Option<i64>, due: i64) -> i64 {
+    if pending is .Some(at) && at > due { at } else { due }
+}
+
+pub fn displaced(pending: Option<i64>, due: i64) -> Option<i64> {
+    let .Some(at) = pending else { return .None }
+    if at == due { return .None }
+    .Some(if at < due { at } else { due })
+}
+
+@derive(Eq)
+pub struct Fire { pub outcome: Option<Outcome> = .None, pub run_id: Option<str> = .None }
+
+priv fn unfinished(fire: Fire) -> bool {
+    fire.outcome.is_none() || fire.outcome == .Some(Outcome.Buffered)
+}
+
+priv fn predecessor(fire: Fire) -> Option<str> {
+    if fire.run_id is .Some(run) && !is_reservation(run) { return .Some(run.clone()) }
+    .None
+}
+
+pub struct Snapshot {
+    pub revision: u64, pub enabled: bool, pub overlap: Overlap,
+    pub active_run_id: Option<str> = .None,
+    pub active_claimed_at: Option<i64> = .None,
+    pub pending: Option<i64> = .None,
+    pub existing_fire: Option<Fire> = .None,
+    /// Only unfinished reservations. A predecessor must still be launched.
+    pub active_fire: Option<Fire> = .None,
+}
+
+@derive(Eq)
+pub enum Lease {
+    Idle, Held { run_id: str },
+    Expired { expected: str, recovered: Option<str>, pending: Option<i64>, displaced: Option<i64> },
+}
+
+priv fn expired(run: str, claimed: Option<i64>, now: i64) -> bool {
+    if !is_reservation(run) { return false }
+    let .Some(start) = claimed else { return true }
+    now >= std.i64.MIN + reservation_lease_ms && start <= now - reservation_lease_ms
+}
+
+pub fn lease(row: Snapshot, now: i64) -> Lease {
+    let .Some(run) = row.active_run_id else { return .Idle }
+    if !expired(run, row.active_claimed_at, now) { return .Held { run_id: run.clone() } }
+    if reservation_occurrence(run) is .Some(at) && row.active_fire is .Some(fire) && unfinished(fire) {
+        return .Expired { expected: run.clone(), recovered: predecessor(fire),
+            pending: .Some(pending_after(row.pending, at)), displaced: displaced(row.pending, at) }
+    }
+    .Expired { expected: run.clone(), recovered: .None, pending: .None, displaced: .None }
+}
+
+pub struct ClaimFire {
+    pub trigger_id: str, pub occurrence: i64, pub expected_revision: u64, pub resume_buffered: bool = false,
+}
+
+@derive(Eq)
+pub enum Claim {
+    Duplicate, Skip, Buffer,
+    Fire { reservation_id: str },
+    Supersede { reservation_id: str, active_run_id: str },
+}
+
+@derive(Eq)
+pub enum Write {
+    SetOutcome { occurrence: i64, outcome: Outcome, while_open: bool },
+    SetRunId { occurrence: i64, run_id: str },
+    ReleaseReservation { expected: str, active_run_id: Option<str>, pending: Option<i64> },
+    AdvanceCursor { occurrence: i64 },
+    SetPending { occurrence: i64 },
+    Reserve { reservation_id: str, claimed_at: i64 },
+}
+
+@derive(Eq)
+pub struct Decision { pub claim: Claim, pub writes: Vec<Write> }
+
+priv fn resumable(row: Snapshot, fire: ClaimFire, previous: Fire, now: i64) -> bool {
+    if previous.outcome == .Some(Outcome.Buffered) { return fire.resume_buffered }
+    if previous.outcome.is_some() { return false }
+    let .Some(run) = row.active_run_id else { return true }
+    if expired(run, row.active_claimed_at, now) && reservation_occurrence(run) == .Some(fire.occurrence) {
+        return true
+    }
+    fire.resume_buffered && row.overlap == Overlap.Supersede && previous.run_id == row.active_run_id
+}
+
+priv fn skip_open(at: i64) -> Write {
+    .SetOutcome { occurrence: at, outcome: .Skipped, while_open: true }
+}
+
+/// Produce an ordered transaction without performing I/O. The store inserts
+/// a new fire and applies these writes under the same SQLite writer lock.
+pub fn decide(row: Snapshot, fire: ClaimFire, claimed_at: i64, attempt: str) -> Decision fails { TriggerError } {
+    if row.revision != fire.expected_revision { fail TriggerError.RevisionMismatch }
+    if !row.enabled { fail TriggerError.TriggerDisabled }
+    if row.existing_fire is .Some(previous) && !resumable(row, fire, previous, claimed_at) {
+        return Decision { claim: .Duplicate, writes: [] }
+    }
+    let at = fire.occurrence
+    let writes: Vec<Write> = []
+    let active = row.active_run_id.clone()
+    let pending = row.pending
+    if row.active_run_id is .Some(old) && expired(old, row.active_claimed_at, claimed_at) {
+        active = .None
+        if reservation_occurrence(old) is .Some(earlier) && row.active_fire is .Some(prior) && unfinished(prior) {
+            if row.overlap == Overlap.Supersede {
+                active = predecessor(prior)
+                if earlier != at {
+                    writes.push(.SetOutcome { occurrence: earlier, outcome: .Superseded, while_open: false })
+                }
+            } else if earlier != at {
+                if displaced(pending, earlier) is .Some(dropped) && dropped != at { writes.push(skip_open(dropped)) }
+                pending = .Some(pending_after(pending, earlier))
+            }
+        }
+        writes.push(.ReleaseReservation { expected: old.clone(), active_run_id: active.clone(), pending })
+    }
+    let action = overlap_action(row.overlap, active.is_some())
+    if action == Action.Skip || action == Action.Buffer {
+        let buffering = action == Action.Buffer
+        writes.push(.SetOutcome { occurrence: at, outcome: if buffering { .Buffered } else { .Skipped }, while_open: false })
+        writes.push(.AdvanceCursor { occurrence: at })
+        if buffering {
+            writes.push(.SetPending { occurrence: pending_after(pending, at) })
+            if displaced(pending, at) is .Some(dropped) { writes.push(skip_open(dropped)) }
+        }
+        return Decision { claim: if buffering { .Buffer } else { .Skip }, writes: move writes }
+    }
+    let token = reservation_id(fire.trigger_id, at, .Some(attempt.clone()))
+    let claim = if active is .Some(run) {
+        let previous = run.clone()
+        if reservation_occurrence(run) is .Some(earlier) {
+            if row.active_fire is .Some(prior) && predecessor(prior) is .Some(owner) { previous = owner.clone() }
+            writes.push(.SetOutcome { occurrence: earlier, outcome: .Superseded, while_open: true })
+        }
+        if !is_reservation(previous) { writes.push(.SetRunId { occurrence: at, run_id: previous.clone() }) }
+        Claim.Supersede { reservation_id: token.clone(), active_run_id: move previous }
+    } else { Claim.Fire { reservation_id: token.clone() } }
+    writes.push(.Reserve { reservation_id: move token, claimed_at })
+    Decision { claim: move claim, writes: move writes }
+}

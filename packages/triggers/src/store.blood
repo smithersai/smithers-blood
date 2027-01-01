@@ -1,0 +1,132 @@
+namespace smithers.triggers;
+
+pub fn get(db: smithers.sqlite.Connection, id: str) -> Option<Registered>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = statement(db, """
+        SELECT flow_id, input_json, cron, timezone, overlap, catch_up, max_catch_up,
+               enabled, revision, CAST(last_fired_at_ms AS TEXT), CAST(registered_at_ms AS TEXT),
+               CAST(resumed_at_ms AS TEXT)
+        FROM flows_triggers WHERE trigger_id = ?
+        """, [text(id)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let input = try { std.json.Value.parse(required(stmt, 1)?)? } catch { std.json.Bad { .. } => fail TriggerError.Store, _ => ? }
+    let enabled = natural(stmt, 7)?
+    if enabled > 1 { fail TriggerError.Store }
+    let trigger = Trigger {
+        id: id.clone(), flow_id: required(stmt, 0)?, input: move input, cron: required(stmt, 2)?,
+        timezone: column(stmt, 3)?, overlap: enum_value<Overlap>(required(stmt, 4)?)?,
+        catch_up: enum_value<CatchUp>(required(stmt, 5)?)?, max_catch_up: natural(stmt, 6)?, enabled: enabled == 1,
+    }
+    let _ = validate(trigger)?
+    .Some(Registered { trigger: move trigger, revision: natural(stmt, 8)?,
+        last_fired_at: millis(stmt, 9)?, registered_at: millis(stmt, 10)?, resumed_at: millis(stmt, 11)? })
+}
+
+pub fn register(db: smithers.sqlite.Connection, trigger: Trigger, now: i64) -> Registered
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = day_of(now)?
+    let _ = validate(trigger)?
+    let input = std.json.encode(trigger.input)
+    if input.len() > max_text || trigger.id.len() > max_text - 96 || trigger.flow_id.len() > max_text
+        || trigger.cron.len() > max_text { fail TriggerError.InvalidTrigger }
+    write<Registered>(db) { writer =>
+        execute(writer, """
+            INSERT INTO flows_triggers (trigger_id, flow_id, input_json, cron, timezone, overlap, catch_up,
+                max_catch_up, enabled, revision, registered_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT (trigger_id) DO UPDATE SET flow_id=excluded.flow_id, input_json=excluded.input_json,
+                cron=excluded.cron, timezone=excluded.timezone, overlap=excluded.overlap,
+                catch_up=excluded.catch_up, max_catch_up=excluded.max_catch_up, enabled=excluded.enabled,
+                revision=flows_triggers.revision+1,
+                registered_at_ms=COALESCE(flows_triggers.registered_at_ms, excluded.registered_at_ms),
+                resumed_at_ms=CASE WHEN flows_triggers.enabled=0 AND excluded.enabled=1
+                    THEN excluded.registered_at_ms ELSE flows_triggers.resumed_at_ms END
+            """, [text(trigger.id), text(trigger.flow_id), text(input), text(trigger.cron), maybe_text(trigger.timezone),
+                text(label(trigger.overlap)), text(label(trigger.catch_up)), num(trigger.max_catch_up.to_i64()),
+                num(if trigger.enabled { 1 } else { 0 }), num(now)])?
+        let .Some(saved) = get(writer, trigger.id)? else { fail TriggerError.Store }
+        saved.clone()
+    }?
+}
+
+pub fn trigger_ids(db: smithers.sqlite.Connection) -> Vec<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT trigger_id FROM flows_triggers ORDER BY trigger_id")?
+    defer smithers.sqlite.finalize(move stmt)?
+    let ids: Vec<str> = []
+    while smithers.sqlite.next(stmt)? { ids.push(required(stmt, 0)?) }
+    move ids
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Held {
+    @std.Json(omit_empty) pub active_run_id: Option<str> = .None,
+    @std.Json(omit_empty) pub pending_at: Option<i64> = .None,
+}
+
+pub fn inspect(db: smithers.sqlite.Connection, id: str) -> Held
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = statement(db,
+        "SELECT active_run_id, CAST(pending_at_ms AS TEXT) FROM flows_triggers WHERE trigger_id=?", [text(id)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail TriggerError.UnknownTrigger }
+    Held { active_run_id: column(stmt, 0)?, pending_at: millis(stmt, 1)? }
+}
+
+priv fn snapshot(db: smithers.sqlite.Connection, id: str) -> Snapshot
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = statement(db, """
+        SELECT revision, enabled, overlap, active_run_id,
+               CAST(active_claimed_at_ms AS TEXT), CAST(pending_at_ms AS TEXT)
+        FROM flows_triggers WHERE trigger_id=?
+        """, [text(id)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail TriggerError.UnknownTrigger }
+    let row = Snapshot { revision: natural(stmt, 0)?, enabled: natural(stmt, 1)? == 1,
+        overlap: enum_value<Overlap>(required(stmt, 2)?)?, active_run_id: column(stmt, 3)?,
+        active_claimed_at: millis(stmt, 4)?, pending: millis(stmt, 5)? }
+    if row.active_run_id is .Some(run) && reservation_occurrence(run) is .Some(at) {
+        row.active_fire = reservation_fire(db, id, at)?
+    }
+    move row
+}
+
+priv fn fire_at(db: smithers.sqlite.Connection, id: str, at: i64) -> Option<Fire>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = statement(db, """
+        SELECT outcome, run_id FROM flows_trigger_fires WHERE trigger_id=? AND occurrence_at_ms=?
+        """, [text(id), num(at)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(Fire { outcome: read_outcome(stmt, 0)?, run_id: column(stmt, 1)? })
+}
+
+priv fn read_outcome(stmt: smithers.sqlite.Statement, index: i32) -> Option<Outcome>
+    needs { smithers.sqlite.Native, std.Unsafe } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(word) = column(stmt, index)? else { return .None }
+    .Some(enum_value<Outcome>(word)?)
+}
+
+pub fn active_occurrence(db: smithers.sqlite.Connection, id: str, run_id: str) -> Option<i64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = inspect(db, id)?
+    if is_reservation(run_id) { return reservation_occurrence(run_id) }
+    let stmt = statement(db, """
+        SELECT CAST(occurrence_at_ms AS TEXT) FROM flows_trigger_fires
+        WHERE trigger_id=? AND run_id=? AND outcome='launched' ORDER BY occurrence_at_ms DESC LIMIT 1
+        """, [text(id), text(run_id)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if smithers.sqlite.next(stmt)? { .Some(instant(stmt, 0)?) } else { .None }
+}
+
+priv fn reservation_fire(db: smithers.sqlite.Connection, id: str, at: i64) -> Option<Fire>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(prior) = fire_at(db, id, at)? else { return .None }
+    if !unfinished(prior) { return .None }
+    let owner: Option<str> = if predecessor(prior) is .Some(run) && active_occurrence(db, id, run)?.is_some() {
+        .Some(run.clone())
+    } else { .None }
+    .Some(Fire { outcome: prior.outcome, run_id: move owner })
+}

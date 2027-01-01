@@ -1,0 +1,298 @@
+namespace smithers.triggers;
+
+@derive(Copy, Eq)
+priv enum Mode { Running, Completed, Reject, Timeout, Down, RefuseCancel, BrokenInspect, Missing }
+
+/// A second connection is a deliberate transaction-boundary check. A
+/// dispatch made while the scheduler holds its writer lock cannot succeed.
+priv layer Offline(peer: smithers.sqlite.Connection, mode: Mode): Runner
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn start(input: StartInput) -> str fails { RunnerFailure } {
+        if input.flow_id != "report" || !input.idempotency_key.contains(":1970-01-01T") {
+            fail RunnerFailure.Rejected
+        }
+        if mode == Mode.Down { fail RunnerFailure.Unavailable }
+        if mode == Mode.Reject { fail RunnerFailure.Rejected }
+        try {
+            execute(peer, """
+                INSERT INTO accepted (key, input, attempts) VALUES (?, ?, 1)
+                ON CONFLICT(key) DO UPDATE SET attempts=attempts+1
+                """, [text(input.idempotency_key), text(std.json.encode(input.input))])?
+        } catch { _ => fail RunnerFailure.Rejected }
+        if mode == Mode.Timeout { fail RunnerFailure.Timeout }
+        input.idempotency_key.clone()
+    }
+    fn inspect(run_id: str) -> RunState fails { RunnerFailure } {
+        if is_reservation(run_id) { fail RunnerFailure.Rejected }
+        if mode == Mode.BrokenInspect { fail RunnerFailure.Unavailable }
+        if mode == Mode.Missing { return .Missing }
+        if mode == Mode.Completed { .Completed } else { .Active }
+    }
+    fn cancel(run_id: str) fails { RunnerFailure } {
+        if is_reservation(run_id) || mode == Mode.RefuseCancel { fail RunnerFailure.Rejected }
+        try { execute(peer, "UPDATE accepted SET cancelled=cancelled+1 WHERE key=?", [text(run_id)])? }
+        catch { _ => fail RunnerFailure.Rejected }
+    }
+}
+
+priv fn fixture(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    initialize(db)?
+    smithers.sqlite.execute(db, """
+        CREATE TABLE accepted (key TEXT PRIMARY KEY, input TEXT, attempts INTEGER, cancelled INTEGER DEFAULT 0)
+        """)?
+}
+
+priv fn counts(db: smithers.sqlite.Connection) -> Vec<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT count(*),coalesce(sum(attempts),0),coalesce(sum(cancelled),0) FROM accepted")?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail TriggerError.Store }
+    [natural(stmt, 0)?, natural(stmt, 1)?, natural(stmt, 2)?]
+}
+
+priv fn poll(db: smithers.sqlite.Connection, peer: smithers.sqlite.Connection, mode: Mode, at: i64, since: Option<i64> = .None)
+    -> Ticked needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    provide { Offline(peer, mode) } { tick(db, at, TickOptions { since })? }
+}
+
+test "an accepted start with a lost reply retries its stable key across process state loss" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "handoff", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let id = "schedule:🐝"
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let peer = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move peer)?
+                fixture(db)?
+                let _ = register(db, sample(id), 0)?
+                assert poll(db, peer, .Running, 30000)?.watermark == .Some(30000)
+                let first = poll(db, peer, .Timeout, 61000, .Some(30000))?
+                assert first.watermark == .Some(30000) && first.issues[0].code == TriggerError.RunnerTimeout
+                assert counts(db)? == [1u64, 1, 0]
+                assert inspect(db, id)? == Held { pending_at: .Some(60000) }
+                assert get(db, id)? is .Some(saved) && saved.last_fired_at.is_none()
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            let retry = poll(db, peer, .Running, 62000, .Some(30000))?
+            assert retry.watermark == .Some(62000) && retry.issues.is_empty()
+            assert counts(db)? == [1u64, 2, 0]
+            let key = "schedule:🐝:1970-01-01T00:01:00.000Z"
+            assert inspect(db, id)? == Held { active_run_id: .Some(key.clone()) }
+            assert poll(db, peer, .Running, 62000, .Some(30000))?.issues.is_empty()
+            assert counts(db)? == [1u64, 2, 0]
+            assert poll(db, peer, .BrokenInspect, 63000, retry.watermark)?.watermark == retry.watermark
+            assert poll(db, peer, .Missing, 64000, retry.watermark)?.issues.is_empty()
+            let page = history(db)?
+            assert page.items.len() == 1 && page.items[0].outcome == .Some(Outcome.Failed)
+            assert page.items[0].error == .Some("Run $key is unknown to the runner")
+            assert last_heartbeat(db)? == .Some(Heartbeat { host: "local", ticked_at: 64000 })
+        })?
+    }
+}
+
+test "buffer-one retains the latest, survives pruning and discharges after completion" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "buffer", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            fixture(db)?
+            let spec = sample("buffered")
+            spec.overlap = .BufferOne
+            spec.catch_up = .All
+            spec.max_catch_up = 5
+            let _ = register(db, spec, 0)?
+            let first = poll(db, peer, .Running, 240001)?
+            assert first.issues.is_empty() && counts(db)? == [1u64, 1, 0]
+            let page = history(db, HistoryQuery { limit: .Some(2) })?
+            assert page.items.len() == 2 && page.items[0].outcome == .Some(Outcome.Buffered)
+            assert page.items[1].outcome == .Some(Outcome.Skipped)
+            let older = history(db, HistoryQuery { cursor: page.next_cursor.clone(), limit: .Some(2) })?
+            assert older.next_cursor.is_none() && older.items.len() == 2 && older.items[1].occurrence == 60000
+            assert prune_fires(db, 300000)? == 2
+            assert inspect(db, "buffered")?.pending_at == .Some(240000)
+            assert poll(db, peer, .Completed, 240002, first.watermark)?.issues.is_empty()
+            assert counts(db)? == [2u64, 2, 0]
+            assert history(db, HistoryQuery { outcome: .Some(.Completed) })?.items.len() == 1
+            assert get(db, "buffered")? is .Some(saved) && saved.last_fired_at == .Some(240000)
+            assert poll(db, peer, .Completed, 240003)?.issues.is_empty()
+            assert inspect(db, "buffered")? == Held {}
+            assert prune_fires(db, 300000)? == 2
+        })?
+    }
+}
+
+test "superseding compensates cancellation failure before starting a replacement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "supersede", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            fixture(db)?
+            let spec = sample("priority")
+            spec.overlap = .Supersede
+            let _ = register(db, spec, 0)?
+            let prior = poll(db, peer, .Running, 60000)?
+            let first = inspect(db, spec.id)?.active_run_id
+            let blocked = poll(db, peer, .RefuseCancel, 120000, prior.watermark)?
+            assert blocked.watermark == prior.watermark && blocked.issues.len() == 1
+            assert inspect(db, spec.id)? == Held { active_run_id: first.clone(), pending_at: .Some(120000) }
+            assert counts(db)? == [1u64, 1, 0]
+            let next_tick = poll(db, peer, .Running, 121000, blocked.watermark)?
+            assert next_tick.issues.is_empty() && counts(db)? == [2u64, 2, 1]
+            assert inspect(db, spec.id)?.active_run_id != first
+            let fires = history(db)?.items
+            assert fires[0].outcome == .Some(Outcome.Launched) && fires[1].outcome == .Some(Outcome.Superseded)
+            assert fires[1].run_id == first
+        })?
+    }
+}
+
+test "an unavailable start stays pending, a later refusal settles failed exactly once" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "reject", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            fixture(db)?
+            let _ = register(db, sample("offline"), 0)?
+            let down = poll(db, peer, .Down, 60000)?
+            assert down.watermark.is_none() && down.issues[0].code == TriggerError.RunnerUnavailable
+            assert inspect(db, "offline")?.pending_at == .Some(60000)
+            let failed = poll(db, peer, .Reject, 62000, down.watermark)?
+            assert failed.watermark == .Some(62000) && inspect(db, "offline")? == Held {}
+            assert poll(db, peer, .Running, 63000, failed.watermark)?.issues.is_empty()
+            let rows = history(db)?.items
+            assert rows.len() == 1 && rows[0].outcome == .Some(Outcome.Failed) && rows[0].run_id.is_none()
+            assert counts(db)? == [0u64, 0, 0]
+        })?
+    }
+}
+
+test "bad stored input is isolated while a failed catch-up claim holds the watermark and stops that row" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "isolation", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let peer = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move peer)?
+            fixture(db)?
+            for id in ["a", "broken", "z"] {
+                let spec = sample(id)
+                spec.catch_up = .All
+                spec.max_catch_up = 4
+                let _ = register(db, spec, 0)?
+            }
+            smithers.sqlite.execute(db, "UPDATE flows_triggers SET input_json='{' WHERE trigger_id='broken'")?
+            smithers.sqlite.execute(db, """
+                CREATE TEMP TRIGGER stop_second BEFORE INSERT ON flows_trigger_fires
+                WHEN new.trigger_id='a' AND new.occurrence_at_ms=120000
+                BEGIN SELECT RAISE(ABORT, 'refuse'); END
+                """)?
+            let interrupted = poll(db, peer, .Running, 180001, .Some(10))?
+            assert interrupted.watermark == .Some(10) && interrupted.issues.len() == 2
+            assert get(db, "a")? is .Some(saved) && saved.last_fired_at == .Some(60000)
+            assert get(db, "z")? is .Some(saved) && saved.last_fired_at == .Some(180000)
+            assert history(db)?.items.len() == 4
+            smithers.sqlite.execute(db, "DROP TRIGGER stop_second")?
+            let retry = poll(db, peer, .Running, 181000, interrupted.watermark)?
+            assert retry.issues.len() == 1 && retry.issues[0].trigger_id == .Some("broken")
+            assert retry.watermark == .Some(181000)
+            let page = history(db, HistoryQuery { limit: .Some(1) })?
+            assert page.items[0].trigger_id == "z" && page.items[0].occurrence == 180000
+            let tail = history(db, HistoryQuery { cursor: page.next_cursor.clone() })?
+            assert tail.items.len() == 5 && tail.items[0].trigger_id == "a" && tail.items[0].occurrence == 180000
+            assert counts(db)? == [2u64, 2, 0]
+        })?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Race { Adopted, Retrying, Replaced }
+
+/// Pause an accepted launch until another owner has either reclaimed the
+/// same timestamp or moved to a new one. The old receipt must not win.
+priv layer Racing(peer: smithers.sqlite.Connection, race: Race): Runner
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn start(input: StartInput) -> str fails { RunnerFailure } {
+        try {
+            execute(peer, "INSERT INTO accepted (key, input, attempts) VALUES (?, 'null', 1)",
+                [text(input.idempotency_key)])?
+            if race == Race.Replaced {
+                let newer = claim_fire(peer, request("racing", 120000), 120000)?
+                let .Supersede { reservation_id, .. } = newer else { fail RunnerFailure.Rejected }
+                record_result(peer, launch("racing", 120000, reservation_id, "winner"))?
+            } else {
+                let retry = claim_fire(peer, request("racing", 60000), 360000)?
+                let .Fire { reservation_id } = retry else { fail RunnerFailure.Rejected }
+                if race == Race.Adopted {
+                    record_result(peer, launch("racing", 60000, reservation_id, input.idempotency_key))?
+                }
+            }
+        } catch { _ => fail RunnerFailure.Rejected }
+        input.idempotency_key.clone()
+    }
+    fn inspect(_run_id: str) -> RunState fails { RunnerFailure } { fail RunnerFailure.Rejected }
+    fn cancel(run_id: str) fails { RunnerFailure } {
+        try { execute(peer, "UPDATE accepted SET cancelled=cancelled+1 WHERE key=?", [text(run_id)])? }
+        catch { _ => fail RunnerFailure.Rejected }
+    }
+}
+
+test "a losing start cancels only the displaced run, never an adopted or retrying occurrence" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "racing", |dir| {
+            let races: Vec<Race> = [.Adopted, .Retrying, .Replaced]
+            for i in 0..races.len() {
+                let path = "$dir/race$i.db"
+                std.sys.Fs.write(path, [])?
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let peer = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move peer)?
+                fixture(db)?
+                let spec = sample("racing")
+                spec.overlap = .Supersede
+                let _ = register(db, spec, 0)?
+                let ticked = provide { Racing(peer, races[i]) } { tick(db, 60000)? }
+                assert ticked.issues.len() == 1 && ticked.issues[0].code == TriggerError.StaleOwner
+                let active = inspect(db, spec.id)?.active_run_id
+                let rows = history(db)?.items
+                match races[i] {
+                    .Adopted => {
+                        assert active == .Some(idempotency_key(spec.id, 60000)?)
+                        assert rows.len() == 1 && rows[0].outcome == .Some(Outcome.Launched)
+                        assert counts(db)? == [1u64, 1, 0]
+                    },
+                    .Retrying => {
+                        assert owns_occurrence(active, 60000) && rows.len() == 1 && rows[0].outcome.is_none()
+                        assert counts(db)? == [1u64, 1, 0]
+                    },
+                    .Replaced => {
+                        assert active == .Some("winner") && rows.len() == 2
+                        assert rows[1].outcome == .Some(Outcome.Superseded)
+                        assert counts(db)? == [1u64, 1, 1]
+                    },
+                }
+            }
+        })?
+    }
+}

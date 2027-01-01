@@ -1,0 +1,222 @@
+namespace smithers.triggers;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StartInput { pub flow_id: str, pub input: std.json.Value, pub idempotency_key: str }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunState { Active, Completed, Failed, Cancelled, Missing }
+
+@derive(Copy, Eq)
+pub enum RunnerFailure { Rejected, Timeout, Unavailable }
+
+/// Start must return the same run for a repeated key, including after the
+/// caller loses its receipt. The host owns cancellation and time budgets.
+pub service Runner {
+    fn start(input: StartInput) -> str fails { RunnerFailure };
+    fn inspect(run_id: str) -> RunState fails { RunnerFailure };
+    fn cancel(run_id: str) fails { RunnerFailure };
+}
+
+pub struct TickOptions {
+    pub host: str = "local",
+    pub since: Option<i64> = .None,
+    pub stale_after: i64 = 300000,
+    pub fire_retention: i64 = 2592000000,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Issue {
+    @std.Json(omit_empty) pub trigger_id: Option<str>,
+    pub code: TriggerError,
+}
+
+@derive(Eq, std.Json)
+pub struct Ticked {
+    pub at: i64, pub watermark: Option<i64>,
+    @std.Json(omit_empty) pub issues: Vec<Issue> = [],
+}
+
+priv fn stopped(run: str, state: RunState) -> Option<str> {
+    match state {
+        .Failed => .Some("Run $run failed"),
+        .Cancelled => .Some("Run $run was cancelled"),
+        .Missing => .Some("Run $run is unknown to the runner"),
+        .Active | .Completed => .None,
+    }
+}
+
+priv fn reconcile(db: smithers.sqlite.Connection, id: str, now: i64) -> bool
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(run) = active_run(db, id, now)? else { return false }
+    if is_reservation(run) { return true }
+    let at = active_occurrence(db, id, run)?
+    let state = try { Runner.inspect(run)? } catch {
+        RunnerFailure.Timeout => fail TriggerError.RunnerTimeout,
+        RunnerFailure.Unavailable => fail TriggerError.RunnerUnavailable,
+        RunnerFailure.Rejected => fail TriggerError.Runner,
+    }
+    if state == RunState.Active { return true }
+    if at is .Some(occurrence) {
+        record_result(db, Result { trigger_id: id.clone(), occurrence, run_id: .Some(run.clone()),
+            outcome: if state == RunState.Completed { .Completed } else { .Failed }, error: stopped(run, state) })?
+    } else { clear_active(db, id, run)? }
+    false
+}
+
+priv fn cancel_prior(db: smithers.sqlite.Connection, id: str, at: i64, token: str, run: str)
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    if is_reservation(run) { return }
+    let prior = active_occurrence(db, id, run)?
+    try { Runner.cancel(run)? } catch {
+        RunnerFailure.Timeout | RunnerFailure.Rejected | RunnerFailure.Unavailable => {
+            restore_pending(db, id, at, token)?
+            fail TriggerError.Runner
+        },
+    }
+    if prior is .Some(occurrence) {
+        record_result(db, Result { trigger_id: id.clone(), occurrence, outcome: .Superseded, run_id: .Some(run.clone()) })?
+    }
+}
+
+priv fn launch_run(db: smithers.sqlite.Connection, trigger: Trigger, at: i64, token: str)
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let id = trigger.id
+    let request = StartInput { flow_id: trigger.flow_id.clone(), input: trigger.input.clone(),
+        idempotency_key: idempotency_key(id, at)? }
+    let run = try { Runner.start(request)? } catch {
+        RunnerFailure.Timeout => {
+            restore_pending(db, id, at, token)?
+            fail TriggerError.RunnerTimeout
+        },
+        RunnerFailure.Unavailable => {
+            restore_pending(db, id, at, token)?
+            fail TriggerError.RunnerUnavailable
+        },
+        RunnerFailure.Rejected => {
+            record_result(db, Result { trigger_id: id.clone(), occurrence: at, outcome: .Failed,
+                reservation_id: .Some(token.clone()), error: .Some("Runner refused the launch") })?
+            return
+        },
+    }
+    let result = Result { trigger_id: id.clone(), occurrence: at, outcome: .Launched,
+        run_id: .Some(run.clone()), reservation_id: .Some(token.clone()) }
+    try { record_result(db, result)? } catch {
+        TriggerError.StaleOwner => {
+            // A retry may already have adopted this same idempotent run.
+            let active = inspect(db, id)?.active_run_id
+            if active != .Some(run.clone()) && !owns_occurrence(active, at) {
+                try { Runner.cancel(run)? } catch { _ => fail TriggerError.Runner }
+            }
+            fail TriggerError.StaleOwner
+        },
+        TriggerError.InvalidOptions | smithers.sqlite.Error { .. } => {
+            // If this compensation itself cannot commit, lease expiry
+            // remains the fallback. Never turn an unknown launch into a skip.
+            restore_pending(db, id, at, token)?
+            fail TriggerError.Store
+        },
+        _ => ?,
+    }
+}
+
+priv fn dispatch(db: smithers.sqlite.Connection, trigger: Trigger, at: i64, claim: Claim)
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    match claim {
+        .Duplicate | .Skip | .Buffer => {},
+        .Fire { reservation_id } => launch_run(db, trigger, at, reservation_id)?,
+        .Supersede { reservation_id, active_run_id } => {
+            cancel_prior(db, trigger.id, at, reservation_id, active_run_id)?
+            launch_run(db, trigger, at, reservation_id)?
+        },
+    }
+}
+
+priv fn process_trigger(db: smithers.sqlite.Connection, entry: Registered, now: i64, options: TickOptions)
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let trigger = entry.trigger
+    let running = reconcile(db, trigger.id, now)?
+    if !trigger.enabled { return }
+    if !running || trigger.overlap == Overlap.Supersede {
+        if claim_pending(db, trigger.id, entry.revision, now)? is .Some(item) {
+            dispatch(db, trigger, item.occurrence, item.claim)?
+        }
+    }
+    let due = compute(entry, now, options.since, options.stale_after)?
+    for at in due.occurrences {
+        let fire = ClaimFire { trigger_id: trigger.id.clone(), occurrence: at, expected_revision: entry.revision }
+        let claim = claim_fire(db, fire, now)?
+        dispatch(db, trigger, at, claim)?
+    }
+}
+
+priv fn bucket(ms: i64) -> i64 {
+    ms / 3600000 - (if ms % 3600000 < 0 { 1 } else { 0 })
+}
+
+priv fn tick_one(db: smithers.sqlite.Connection, id: str, now: i64, options: TickOptions, mut result: Ticked)
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    for retry in 0..2 {
+        let saved = try { get(db, id)? } catch {
+            TriggerError.Store | TriggerError.InvalidTrigger | TriggerError.InvalidCron | TriggerError.UnsatisfiableCron => {
+                result.issues.push(Issue { trigger_id: .Some(id.clone()), code: .Store })
+                return
+            },
+            _ => ?,
+        }
+        let .Some(entry) = saved else { return }
+        try { process_trigger(db, entry, now, options)? } catch {
+            TriggerError.RevisionMismatch if retry == 0 => {
+                // One refresh. Never dispatch the previous declaration's
+                // occurrences against a new revision without recomputing.
+                result.watermark = options.since
+                continue
+            },
+            _ => ?,
+        }
+        return
+    }
+}
+
+/// One bounded, serial poll. Dispatch runs outside all transactions.
+/// Persist the returned watermark if the next poll uses a new process.
+pub fn tick(db: smithers.sqlite.Connection, now: i64, options: TickOptions = TickOptions {}) -> Ticked
+    needs { Runner, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = day_of(now)?
+    if options.stale_after <= 0 || options.fire_retention <= 0 || options.fire_retention > max_ms
+        || options.host.is_empty() || options.host.contains("\0") { fail TriggerError.InvalidOptions }
+    if options.since is .Some(since) && (since < -9007199254740991 || since > 9007199254740991) {
+        fail TriggerError.InvalidOptions
+    }
+    let result = Ticked { at: now, watermark: .Some(now) }
+    try { heartbeat(db, options.host, now)? } catch {
+        smithers.sqlite.Error { .. } => result.issues.push(Issue { trigger_id: .None, code: .Store }),
+        _ => ?,
+    }
+    if options.since.is_none() || bucket(now) != bucket(options.since ?? now) {
+        try { let _ = prune_fires(db, now - options.fire_retention)? } catch {
+            smithers.sqlite.Error { .. } | TriggerError.InvalidOptions =>
+                result.issues.push(Issue { trigger_id: .None, code: .Store }),
+            _ => ?,
+        }
+    }
+    for id in trigger_ids(db)? {
+        let failed: Option<TriggerError> = try { tick_one(db, id, now, options, mut result)?; .None } catch {
+            TriggerError.RunnerTimeout => .Some(.RunnerTimeout),
+            TriggerError.RunnerUnavailable => .Some(.RunnerUnavailable),
+            TriggerError.Runner => .Some(.Runner),
+            TriggerError.RevisionMismatch => .Some(.RevisionMismatch),
+            TriggerError.StaleOwner => .Some(.StaleOwner),
+            TriggerError.InvalidCron | TriggerError.UnsatisfiableCron | TriggerError.InvalidOptions
+            | TriggerError.InvalidTrigger | TriggerError.CatchUpBoundExceeded | TriggerError.TriggerDisabled
+            | TriggerError.UnknownTrigger | TriggerError.Store | smithers.sqlite.Error { .. } => .Some(.Store),
+        }
+        if failed is .Some(code) {
+            result.watermark = options.since
+            result.issues.push(Issue { trigger_id: .Some(id.clone()), code })
+        }
+    }
+    move result
+}

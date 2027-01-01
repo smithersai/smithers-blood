@@ -1,0 +1,177 @@
+namespace smithers.triggers;
+
+// test/reference.ts runs the original modules against the same vectors.
+priv fn fingerprint(rows: Vec<str>) -> str {
+    smithers.crypto.digest_sync(std.text.join(rows, "\n"))
+}
+
+test "UTC cron reproduces 168 upstream search pairs, ISO keys and 12 parser refusals" {
+    let schedules = [
+        "* * * * *", "0 */3 * * *", "*/7 5/10 3-9/3 * * mon-fri", "0 0 29 FeB *",
+        "30 3 1,15 * sun", "0 0 */2 * 7", "1-9/3 2,33 20-23 * Jun-Dec 2-5",
+        "30 0 1-31/3 Jan,may *", "59 59 23 31 12 *", "0 0 12 31 2 fri",
+        "13 5 11 */3 */2 */2", "1/8 0 * * 0-7", "0 23 * * SAT", "5 0 5 * * *",
+    ]
+    let instants: Vec<i64> = [-2203891200123, -172800001, -1001, -1, 0, 1200, 44123000,
+        951782400000, 1709164799999, 1735689600457, 1772341234000, 4107542400000]
+    let dates: Vec<str> = []
+    for expression in schedules {
+        let cron = parse(expression, .Some("UTC"))?
+        for ms in instants {
+            let after = next(cron, ms)?
+            let before = previous_at_or_before(cron, ms)?
+            let key = idempotency_key("sched", after)?
+            dates.push("$expression|$ms|$before|$after|$key")
+        }
+    }
+    assert fingerprint(dates) == "3e1a2a70aebdb84deec75f369ded445f5eaa2953fad54aa52f46665d80386da3"
+    let errors: Vec<str> = []
+    for raw in ["", "1", "0 0 30 2 *", "0 0 31 4 *", "1-0 0 * * *", "0 0 * 0 *",
+        "1e1 0 * * *", "0 */0 * * *", "0 0 * * 8", "*/60 * * * *", "0/ 0 * * *", "0 0 * sept *"] {
+        let code = try { let _ = parse(raw)?; "" } catch {
+            TriggerError.InvalidCron => "invalid_cron",
+            TriggerError.UnsatisfiableCron => "unsatisfiable_cron",
+            _ => ?,
+        }
+        errors.push("$raw|$code")
+    }
+    assert fingerprint(errors) == "35844e94de7f03e628010f410014e05415bba202bd5faf7908ea9e59a12b2dc5"
+}
+
+test "144 upstream due selections cover pause floors, stale windows and catch-up bounds" {
+    let rows: Vec<str> = []
+    let options: Vec<Option<i64>> = [.None, .Some(0), .Some(60000), .Some(90001), .Some(180000), .Some(600000)]
+    let policies: Vec<CatchUp> = [.None, .One, .All]
+    for policy in policies {
+        for cap in [0u64, 1, 2, 6] {
+            for i in 0..12 {
+                let spec = sample("a")
+                spec.catch_up = policy
+                spec.max_catch_up = cap
+                let trigger = Registered { trigger: move spec, revision: 1,
+                    registered_at: if i == 0 { .None } else { .Some(0) },
+                    last_fired_at: if i % 4 == 2 { .Some(120000) } else { .None },
+                    resumed_at: if i % 3 == 1 { .Some(179900) } else { .None } }
+                let due = compute(trigger, 240100, options[i % options.len()], if i < 6 { 99 } else { 100 })?
+                let parts: Vec<str> = ["${due.watermark}"]
+                for at in due.occurrences { parts.push("$at") }
+                rows.push(std.text.join(parts, "|"))
+            }
+        }
+    }
+    assert fingerprint(rows) == "0974081b49016502069738a1b8d22d44c5093f59ec2b1c407873b152bc40bb9a"
+}
+
+priv fn command(w: Write) -> str {
+    let fields: Vec<str> = ["", "", "", "", "", "", "", "", "", ""]
+    match w {
+        .SetOutcome { occurrence, outcome, while_open } => {
+            fields[0] = "SetOutcome"
+            fields[1] = "$occurrence"
+            fields[2] = label(outcome)
+            fields[3] = if while_open { "true" } else { "false" }
+        },
+        .SetRunId { occurrence, run_id } => {
+            fields[0] = "SetRunId"
+            fields[1] = "$occurrence"
+            fields[4] = run_id.clone()
+        },
+        .ReleaseReservation { expected, active_run_id, pending } => {
+            fields[0] = "ReleaseReservation"
+            fields[5] = expected.clone()
+            if active_run_id is .Some(run) { fields[6] = run.clone() }
+            if pending is .Some(at) { fields[7] = "$at" }
+        },
+        .AdvanceCursor { occurrence } => { fields[0] = "AdvanceCursor"; fields[1] = "$occurrence" },
+        .SetPending { occurrence } => { fields[0] = "SetPending"; fields[1] = "$occurrence" },
+        .Reserve { reservation_id, claimed_at } => {
+            fields[0] = "Reserve"
+            fields[8] = reservation_id.clone()
+            fields[9] = "$claimed_at"
+        },
+    }
+    std.text.join(fields, "/")
+}
+
+priv fn decision_row(decision: Decision) -> str {
+    let words: Vec<str> = match decision.claim {
+        .Duplicate => ["duplicate", "", ""],
+        .Buffer => ["buffer", "", ""],
+        .Skip => ["skip", "", ""],
+        .Fire { reservation_id } => ["fire", reservation_id.clone(), ""],
+        .Supersede { reservation_id, active_run_id } => ["supersede", reservation_id.clone(), active_run_id.clone()],
+    }
+    for change in decision.writes { words.push(command(change)) }
+    std.text.join(words, "|")
+}
+
+test "168 claim snapshots reproduce actions, predecessor identities and every ordered SQL intent" {
+    let rows: Vec<str> = []
+    let policies: Vec<Overlap> = [.Skip, .BufferOne, .Supersede]
+    for policy in policies {
+        for mode in 0..7 {
+            for prior in 0..4 {
+                for resume in [false, true] {
+                    let row = Snapshot { revision: 1, enabled: true, overlap: policy,
+                        active_run_id: match mode {
+                            0 => .None, 1 => .Some("run"),
+                            _ => .Some(reservation_id("n:a", if mode == 4 { 5 } else { 3 }, .Some("old"))),
+                        },
+                        active_claimed_at: .Some(if mode == 2 { 1 } else { 0 }),
+                        pending: .Some(if mode % 2 == 1 { 6 } else { 1 }),
+                    }
+                    if mode != 5 {
+                        row.active_fire = .Some(Fire { run_id: if mode == 6 { .Some("run") } else { .None } })
+                    }
+                    if prior > 0 {
+                        row.existing_fire = .Some(Fire { run_id: .Some("run"),
+                            outcome: match prior { 1 => .None, 2 => .Some(.Buffered), _ => .Some(.Completed) } })
+                    }
+                    let fire = request("n:a", 5)
+                    fire.resume_buffered = resume
+                    rows.push(decision_row(decide(row, fire, 300000, "new")?))
+                }
+            }
+        }
+    }
+    assert fingerprint(rows) == "41acf2eff6bbc728dfff28a8a0e01b96b2bc53bb35601ab21277cb0b186aa874"
+}
+
+test "21 full scheduler ticks agree with Smithers TestTriggers across all overlap policies" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "oracle", |dir| {
+            let rows: Vec<str> = []
+            let policies: Vec<Overlap> = [.Skip, .BufferOne, .Supersede]
+            for policy in policies {
+                let path = "$dir/${label(policy)}.db"
+                std.sys.Fs.write(path, [])?
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let peer = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move peer)?
+                fixture(db)?
+                let trigger = sample("hourly")
+                trigger.overlap = policy
+                let _ = register(db, trigger, 0)?
+                let since: Option<i64> = .None
+                for now in [30000i64, 61001, 121002, 181003, 182000, 241000, 242000] {
+                    let settled = now == 182000 || now == 242000
+                    let result = poll(db, peer, if settled { .Completed } else { .Running }, now, since)?
+                    assert result.issues.is_empty()
+                    since = result.watermark
+                    let held = inspect(db, trigger.id)?
+                    let totals = counts(db)?
+                    let words: Vec<str> = [label(policy), "${result.at}", "${since ?? -1}",
+                        "${totals[1]}", "${totals[2]}", held.active_run_id ?? "",
+                        if held.pending_at is .Some(at) { "$at" } else { "" }]
+                    for item in history(db)?.items {
+                        let .Some(outcome) = item.outcome else { fail TriggerError.Store }
+                        words.push("${item.occurrence}/${label(outcome)}/${item.run_id ?? ""}")
+                    }
+                    rows.push(std.text.join(words, "|"))
+                }
+            }
+            assert fingerprint(rows) == "37d0ac8d760f9d9fed8761ba81c27c1dddeeafb41b8bd468e49b2569dafda9a8"
+        })?
+    }
+}

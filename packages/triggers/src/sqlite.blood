@@ -1,0 +1,137 @@
+namespace smithers.triggers;
+
+@inline
+priv fn write<T>(db: smithers.sqlite.Connection, body: smithers.sqlite.Connection -> T fails E)
+    -> T needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, E } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let result = body(db)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move result
+}
+
+priv enum Arg { Text { value: str }, Num { value: i64 }, Null }
+priv fn text(value: str) -> Arg { .Text { value: value.clone() } }
+priv fn num(value: i64) -> Arg { .Num { value } }
+priv fn maybe_text(value: Option<str>) -> Arg {
+    if value is .Some(word) { text(word) } else { .Null }
+}
+priv fn maybe_num(value: Option<i64>) -> Arg {
+    if value is .Some(n) { num(n) } else { .Null }
+}
+
+priv fn statement(db: smithers.sqlite.Connection, sql: str, args: Vec<Arg>)
+    -> smithers.sqlite.Statement needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    errdefer { let _ = try smithers.sqlite.finalize(move stmt) }
+    for i in 0..args.len() {
+        let index = (i + 1).to_i32()
+        match args[i] {
+            .Null => smithers.sqlite.bind_text(stmt, index, .None)?,
+            .Text { value } => smithers.sqlite.bind_text(stmt, index, .Some(value.clone()))?,
+            .Num { value } => smithers.sqlite.bind_integer(stmt, index, value)?,
+        }
+    }
+    move stmt
+}
+
+priv fn execute(db: smithers.sqlite.Connection, sql: str, args: Vec<Arg>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = statement(db, sql, args)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if smithers.sqlite.next(stmt)? { fail TriggerError.Store }
+}
+
+priv const max_text: u64 = 16777216
+
+priv fn column(stmt: smithers.sqlite.Statement, i: i32) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error } {
+    smithers.sqlite.text(stmt, i, max_text)?
+}
+
+priv fn required(stmt: smithers.sqlite.Statement, i: i32) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(word) = column(stmt, i)? else { fail TriggerError.Store }
+    word.clone()
+}
+
+// The shared SQLite natural() decoder rejects pre-epoch values. Project
+// timestamps as decimal text and require a canonical integer representation.
+priv fn millis(stmt: smithers.sqlite.Statement, i: i32) -> Option<i64>
+    needs { smithers.sqlite.Native, std.Unsafe } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(word) = smithers.sqlite.text(stmt, i, 24)? else { return .None }
+    let value = try { std.num.parse_i64(word)? } catch { _ => fail TriggerError.Store }
+    if word != "$value" || value < -max_ms || value > max_ms { fail TriggerError.Store }
+    .Some(value)
+}
+
+priv fn instant(stmt: smithers.sqlite.Statement, i: i32) -> i64
+    needs { smithers.sqlite.Native, std.Unsafe } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(value) = millis(stmt, i)? else { fail TriggerError.Store }
+    value
+}
+
+priv fn natural(stmt: smithers.sqlite.Statement, i: i32) -> u64
+    needs { smithers.sqlite.Native } fails { TriggerError, smithers.sqlite.Error } {
+    let .Some(n) = smithers.sqlite.natural(stmt, i)? else { fail TriggerError.Store }
+    n
+}
+
+priv fn enum_value<T: std.Json>(word: str) -> T fails { TriggerError } {
+    try { std.json.decode<T>(std.json.encode(word))? } catch { _ => fail TriggerError.Store }
+}
+
+priv fn label<T: std.Json>(value: T) -> str {
+    let encoded = std.json.encode(value)
+    encoded[1..encoded.len() - 1].clone()
+}
+
+priv fn has_column(db: smithers.sqlite.Connection, name: str) -> bool
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    let stmt = statement(db, "SELECT 1 FROM pragma_table_info('flows_triggers') WHERE name = ?", [text(name)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.next(stmt)?
+}
+
+/// Creates the same application tables as migrations 0001–0007. Smithers
+/// migration bookkeeping belongs to the host, never overwrite its records.
+pub fn initialize(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    write<()>(db) { writer =>
+        smithers.sqlite.execute(writer, """
+            CREATE TABLE IF NOT EXISTS flows_triggers (
+                trigger_id TEXT PRIMARY KEY, flow_id TEXT NOT NULL, input_json TEXT NOT NULL,
+                cron TEXT NOT NULL, timezone TEXT,
+                overlap TEXT NOT NULL CHECK (overlap IN ('skip', 'buffer-one', 'supersede')),
+                catch_up TEXT NOT NULL CHECK (catch_up IN ('none', 'one', 'all')),
+                max_catch_up INTEGER NOT NULL CHECK (max_catch_up >= 0),
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)), revision INTEGER NOT NULL,
+                last_fired_at_ms INTEGER, pending_at_ms INTEGER, active_run_id TEXT
+            )
+            """)?
+        for name in ["active_claimed_at_ms", "registered_at_ms", "resumed_at_ms"] {
+            if !has_column(writer, name)? {
+                smithers.sqlite.execute(writer, "ALTER TABLE flows_triggers ADD COLUMN $name INTEGER")?
+            }
+        }
+        smithers.sqlite.execute(writer, """
+            CREATE TABLE IF NOT EXISTS flows_trigger_fires (
+                trigger_id TEXT NOT NULL REFERENCES flows_triggers(trigger_id), occurrence_at_ms INTEGER NOT NULL,
+                outcome TEXT, run_id TEXT, error TEXT, PRIMARY KEY (trigger_id, occurrence_at_ms)
+            )
+            """)?
+        smithers.sqlite.execute(writer, """
+            CREATE TABLE IF NOT EXISTS flows_scheduler_heartbeat (
+                host TEXT PRIMARY KEY, ticked_at_ms INTEGER NOT NULL
+            )
+            """)?
+        smithers.sqlite.execute(writer,
+            "CREATE INDEX IF NOT EXISTS flows_trigger_fires_run_id ON flows_trigger_fires (run_id)")?
+        smithers.sqlite.execute(writer, """
+            CREATE INDEX IF NOT EXISTS flows_trigger_fires_newest
+            ON flows_trigger_fires (occurrence_at_ms DESC, trigger_id DESC)
+            """)?
+    }?
+}

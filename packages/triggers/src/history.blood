@@ -1,0 +1,105 @@
+namespace smithers.triggers;
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FireRecord {
+    pub trigger_id: str, pub occurrence: i64, pub outcome: Option<Outcome>,
+    @std.Json(omit_empty) pub run_id: Option<str> = .None,
+    @std.Json(omit_empty) pub error: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cursor { pub trigger_id: str, pub occurrence: i64 }
+
+pub struct HistoryQuery {
+    pub trigger_id: Option<str> = .None, pub run_id: Option<str> = .None,
+    pub outcome: Option<Outcome> = .None, pub cursor: Option<Cursor> = .None,
+    pub limit: Option<u64> = .None,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HistoryPage {
+    pub items: Vec<FireRecord>,
+    @std.Json(omit_empty) pub next_cursor: Option<Cursor> = .None,
+}
+
+pub fn history(db: smithers.sqlite.Connection, query: HistoryQuery = HistoryQuery {}) -> HistoryPage
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let limit = -1i64
+    if query.limit is .Some(cap) {
+        if cap == 0 || cap > 9007199254740991 { fail TriggerError.InvalidOptions }
+        limit = cap.to_i64() + 1
+    }
+    let after = Arg.Null
+    let tie = Arg.Null
+    if query.cursor is .Some(key) {
+        after = num(key.occurrence)
+        tie = text(key.trigger_id)
+    }
+    let outcome = if query.outcome is .Some(kind) { text(label(kind)) } else { Arg.Null }
+    let stmt = statement(db, """
+        SELECT trigger_id, CAST(occurrence_at_ms AS TEXT), outcome, run_id, error
+        FROM flows_trigger_fires
+        WHERE (?1 IS NULL OR trigger_id=?1) AND (?2 IS NULL OR run_id=?2) AND (?3 IS NULL OR outcome=?3)
+        AND (?4 IS NULL OR occurrence_at_ms<?4 OR (occurrence_at_ms=?4 AND trigger_id<?5))
+        ORDER BY occurrence_at_ms DESC, trigger_id DESC LIMIT ?6
+        """, [maybe_text(query.trigger_id), maybe_text(query.run_id), move outcome, move after, move tie, num(limit)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    let page = HistoryPage { items: [] }
+    while smithers.sqlite.next(stmt)? {
+        if query.limit is .Some(cap) && page.items.len() == cap {
+            let last = page.items[cap - 1]
+            page.next_cursor = .Some(Cursor { trigger_id: last.trigger_id.clone(), occurrence: last.occurrence })
+            break
+        }
+        page.items.push(FireRecord { trigger_id: required(stmt, 0)?, occurrence: instant(stmt, 1)?,
+            outcome: read_outcome(stmt, 2)?, run_id: column(stmt, 3)?, error: column(stmt, 4)? })
+    }
+    move page
+}
+
+pub fn prune_fires(db: smithers.sqlite.Connection, older_than: i64) -> u64
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    if older_than < -9007199254740991 || older_than > 9007199254740991 { fail TriggerError.InvalidOptions }
+    write<u64>(db) { writer =>
+        execute(writer, """
+            DELETE FROM flows_trigger_fires
+            WHERE occurrence_at_ms < ? AND (outcome IS NULL OR outcome <> 'launched')
+            AND NOT EXISTS (
+                SELECT 1 FROM flows_triggers t WHERE t.trigger_id = flows_trigger_fires.trigger_id
+                AND (t.pending_at_ms = flows_trigger_fires.occurrence_at_ms OR t.active_run_id = flows_trigger_fires.run_id
+                    OR (t.active_run_id LIKE 'trigger-reservation:%'
+                        AND t.active_run_id LIKE '%:' || CAST(flows_trigger_fires.occurrence_at_ms AS TEXT))))
+            """, [num(older_than)])?
+        let stmt = smithers.sqlite.prepare(writer, "SELECT changes()")?
+        defer smithers.sqlite.finalize(move stmt)?
+        if !smithers.sqlite.next(stmt)? { fail TriggerError.Store }
+        natural(stmt, 0)?
+    }?
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Heartbeat { pub host: str, pub ticked_at: i64 }
+
+pub fn heartbeat(db: smithers.sqlite.Connection, host: str, now: i64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = day_of(now)?
+    execute(db, """
+        INSERT INTO flows_scheduler_heartbeat (host, ticked_at_ms) VALUES (?, ?)
+        ON CONFLICT (host) DO UPDATE SET ticked_at_ms=excluded.ticked_at_ms
+        """, [text(host), num(now)])?
+}
+
+pub fn last_heartbeat(db: smithers.sqlite.Connection) -> Option<Heartbeat>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT host, CAST(ticked_at_ms AS TEXT) FROM flows_scheduler_heartbeat
+        ORDER BY ticked_at_ms DESC, host ASC LIMIT 1
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(Heartbeat { host: required(stmt, 0)?, ticked_at: instant(stmt, 1)? })
+}

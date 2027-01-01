@@ -1,0 +1,116 @@
+namespace smithers.triggers;
+
+// Create a fresh attempt inside the local store, even across processes and
+// across retries of the same occurrence. The runner never sees this token.
+priv fn attempt_id(db: smithers.sqlite.Connection) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let stmt = smithers.sqlite.prepare(db, """
+        SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' ||
+               substr(hex(randomblob(2)), 2) || '-' ||
+               substr('89ab', (random() & 3) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))
+        """)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail TriggerError.Store }
+    required(stmt, 0)?
+}
+
+priv fn apply_write(db: smithers.sqlite.Connection, id: str, change: Write)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    match change {
+        .SetOutcome { occurrence, outcome, while_open } => execute(db, """
+            UPDATE flows_trigger_fires SET outcome=?
+            WHERE trigger_id=? AND occurrence_at_ms=? AND (?=0 OR outcome IS NULL OR outcome='buffered')
+            """, [text(label(outcome)), text(id), num(occurrence), num(if while_open { 1 } else { 0 })])?,
+        .SetRunId { occurrence, run_id } => execute(db, """
+            UPDATE flows_trigger_fires SET run_id=? WHERE trigger_id=? AND occurrence_at_ms=?
+            """, [text(run_id), text(id), num(occurrence)])?,
+        .ReleaseReservation { expected, active_run_id, pending } => execute(db, """
+            UPDATE flows_triggers SET active_run_id=?, active_claimed_at_ms=NULL, pending_at_ms=?
+            WHERE trigger_id=? AND active_run_id=?
+            """, [maybe_text(active_run_id), maybe_num(pending), text(id), text(expected)])?,
+        .AdvanceCursor { occurrence } => execute(db, """
+            UPDATE flows_triggers SET last_fired_at_ms=max(coalesce(last_fired_at_ms, ?1), ?1)
+            WHERE trigger_id=?2
+            """, [num(occurrence), text(id)])?,
+        .SetPending { occurrence } => execute(db,
+            "UPDATE flows_triggers SET pending_at_ms=? WHERE trigger_id=?", [num(occurrence), text(id)])?,
+        .Reserve { reservation_id, claimed_at } => execute(db, """
+            UPDATE flows_triggers SET active_run_id=?, active_claimed_at_ms=? WHERE trigger_id=?
+            """, [text(reservation_id), num(claimed_at), text(id)])?,
+    }
+}
+
+priv fn claim_in(db: smithers.sqlite.Connection, fire: ClaimFire, now: i64, row: Snapshot) -> Claim
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = day_of(fire.occurrence)?
+    let _ = day_of(now)?
+    let id = fire.trigger_id
+    let current = row.clone()
+    current.existing_fire = fire_at(db, id, fire.occurrence)?
+    let decision = decide(current, fire, now, attempt_id(db)?)?
+    if current.existing_fire.is_none() {
+        execute(db, "INSERT INTO flows_trigger_fires (trigger_id, occurrence_at_ms) VALUES (?, ?)",
+            [text(id), num(fire.occurrence)])?
+    }
+    for change in decision.writes { apply_write(db, id, change)? }
+    decision.claim.clone()
+}
+
+pub fn claim_fire(db: smithers.sqlite.Connection, fire: ClaimFire, now: i64) -> Claim
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    write<Claim>(db) { writer =>
+        claim_in(writer, fire, now, snapshot(writer, fire.trigger_id)?)?
+    }?
+}
+
+pub struct PendingClaim { pub occurrence: i64, pub claim: Claim }
+
+pub fn claim_pending(db: smithers.sqlite.Connection, id: str, expected_revision: u64, now: i64) -> Option<PendingClaim>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    write<Option<PendingClaim>>(db) { writer =>
+        let row = snapshot(writer, id)?
+        if row.pending is .Some(at) {
+            let claim = claim_in(writer, ClaimFire { trigger_id: id.clone(), expected_revision,
+                occurrence: at, resume_buffered: true }, now, row)?
+            if claim != Claim.Duplicate && claim != Claim.Buffer {
+                execute(writer, "UPDATE flows_triggers SET pending_at_ms=NULL WHERE trigger_id=? AND pending_at_ms=?",
+                    [text(id), num(at)])?
+            }
+            .Some(PendingClaim { occurrence: at, claim: move claim })
+        } else { .None }
+    }?
+}
+
+/// Reap a crashed launch at the lease boundary. Never ask a runner to
+/// inspect the placeholder. The pending slot keeps the latest occurrence.
+pub fn active_run(db: smithers.sqlite.Connection, id: str, now: i64) -> Option<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    let _ = day_of(now)?
+    write<Option<str>>(db) { writer =>
+        let row = snapshot(writer, id)?
+        match lease(row, now) {
+            .Idle => .None,
+            .Held { run_id } => .Some(run_id.clone()),
+            .Expired { expected, recovered, pending, displaced } => {
+                apply_write(writer, id, .ReleaseReservation { expected: expected.clone(),
+                    active_run_id: recovered.clone(), pending: if pending.is_none() { row.pending } else { pending } })?
+                if displaced is .Some(old) { apply_write(writer, id, skip_open(old))? }
+                recovered.clone()
+            },
+        }
+    }?
+}
+
+pub fn restore_pending(db: smithers.sqlite.Connection, id: str, at: i64, token: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { TriggerError, smithers.sqlite.Error } {
+    write<()>(db) { writer =>
+        let row = snapshot(writer, id)?
+        if row.active_run_id != .Some(token.clone()) || reservation_occurrence(token) != .Some(at) {
+            fail TriggerError.StaleOwner
+        }
+        let .Some(prior) = row.active_fire else { fail TriggerError.StaleOwner }
+        if displaced(row.pending, at) is .Some(old) { apply_write(writer, id, skip_open(old))? }
+        apply_write(writer, id, .ReleaseReservation { expected: token.clone(), active_run_id: predecessor(prior),
+            pending: .Some(pending_after(row.pending, at)) })?
+    }?
+}

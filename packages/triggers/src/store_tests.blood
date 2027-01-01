@@ -1,0 +1,178 @@
+namespace smithers.triggers;
+
+priv fn request(id: str, at: i64, revision: u64 = 1) -> ClaimFire {
+    ClaimFire { trigger_id: id.clone(), occurrence: at, expected_revision: revision }
+}
+
+priv fn launch(id: str, at: i64, token: str, run: str) -> Result {
+    Result { trigger_id: id.clone(), occurrence: at, reservation_id: .Some(token.clone()),
+        outcome: .Launched, run_id: .Some(run.clone()) }
+}
+
+priv fn finish(id: str, at: i64, run: str) -> Result {
+    Result { trigger_id: id.clone(), occurrence: at, outcome: .Completed, run_id: .Some(run.clone()) }
+}
+
+test "registration preserves its first instant, fences revisions and excludes paused minutes" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "register", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db)?
+            initialize(db)?
+            let id = "org:🕰️' / release"
+            let spec = sample(id)
+            spec.input = std.json.Value.parse(r#"{"path":"foo's","list":[0,null,"雪"]}"#)?
+            spec.catch_up = .All
+            spec.max_catch_up = 8
+            let first = register(db, spec, -123)?
+            assert first.revision == 1 && first.registered_at == .Some(-123)
+            assert std.json.encode(first.trigger) == std.json.encode(spec)
+            spec.enabled = false
+            assert register(db, spec, 500)?.revision == 2
+            let stale = try { let _ = claim_fire(db, request(id, 0), 1)?; false } catch {
+                TriggerError.RevisionMismatch => true, _ => ?,
+            }
+            let paused = try { let _ = claim_fire(db, request(id, 0, 2), 1)?; false } catch {
+                TriggerError.TriggerDisabled => true, _ => ?,
+            }
+            assert stale && paused && history(db)?.items.is_empty()
+            spec.enabled = true
+            let resumed = register(db, spec, 180000)?
+            assert resumed.registered_at == .Some(-123) && resumed.resumed_at == .Some(180000)
+            assert compute(resumed, 240000, .None)?.occurrences == [240000i64]
+            spec.cron = "0 0 30 Feb *"
+            let invalid = try { let _ = register(db, spec, 0)?; false } catch {
+                TriggerError.UnsatisfiableCron => true, _ => ?,
+            }
+            assert invalid && get(db, id)? is .Some(saved) && saved.revision == 3
+            assert get(db, "missing")?.is_none()
+        })?
+    }
+}
+
+test "a second writer and a restarted scheduler cannot steal, replay or release a fresh attempt" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "lease", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let id = "a:b"
+            let old = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                initialize(db)?
+                let _ = register(db, sample(id), 0)?
+                let .Fire { reservation_id } = claim_fire(db, request(id, 10), 100)? else { fail TriggerError.Store }
+                let other = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move other)?
+                assert claim_fire(other, request(id, 10), 300099)? == Claim.Duplicate
+                assert active_run(other, id, 300099)? == .Some(reservation_id.clone())
+                assert get(other, id)? is .Some(saved) && saved.last_fired_at.is_none()
+                reservation_id.clone()
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            assert active_run(db, id, 300100)?.is_none()
+            assert inspect(db, id)?.pending_at == .Some(10)
+            let .Some(pending) = claim_pending(db, id, 1, 300100)? else { fail TriggerError.Store }
+            let .Fire { reservation_id } = pending.claim else { fail TriggerError.Store }
+            assert old != reservation_id && reservation_occurrence(reservation_id) == .Some(10)
+            let late = try { record_result(db, launch(id, 10, old, "run"))?; false } catch {
+                TriggerError.StaleOwner => true, _ => ?,
+            }
+            let stale = try { restore_pending(db, id, 10, old)?; false } catch {
+                TriggerError.StaleOwner => true, _ => ?,
+            }
+            assert late && stale && inspect(db, id)?.active_run_id == .Some(reservation_id.clone())
+            record_result(db, launch(id, 10, reservation_id, "run"))?
+            assert claim_fire(db, request(id, 10), 600500)? == Claim.Duplicate
+            assert claim_fire(db, request(id, 11), 600500)? == Claim.Skip
+            record_result(db, finish(id, 10, "run"))?
+            record_result(db, finish(id, 10, "run"))?
+            assert get(db, id)? is .Some(saved) && saved.last_fired_at == .Some(11)
+            assert inspect(db, id)? == Held {}
+            assert history(db)?.items.len() == 2
+        })?
+    }
+}
+
+test "a failed trigger-row write rolls back the fire, outcome and monotonic cursor" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "atomic", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db)?
+            let _ = register(db, sample("x"), 0)?
+            let reject = """
+                CREATE TEMP TRIGGER reject_update BEFORE UPDATE ON flows_triggers
+                BEGIN SELECT RAISE(ABORT, 'refuse'); END
+                """
+            smithers.sqlite.execute(db, reject)?
+            let failed = try { let _ = claim_fire(db, request("x", 1), 1)?; false } catch {
+                smithers.sqlite.Error { stage: .Step, .. } => true, _ => ?,
+            }
+            assert failed && history(db)?.items.is_empty()
+            smithers.sqlite.execute(db, "DROP TRIGGER reject_update")?
+            let .Fire { reservation_id } = claim_fire(db, request("x", 1), 1)? else { fail TriggerError.Store }
+            smithers.sqlite.execute(db, reject)?
+            let blocked = try { record_result(db, launch("x", 1, reservation_id, "r"))?; false } catch {
+                smithers.sqlite.Error { stage: .Step, .. } => true, _ => ?,
+            }
+            assert blocked && history(db)?.items[0].outcome.is_none()
+            assert inspect(db, "x")?.active_run_id == .Some(reservation_id.clone())
+            assert get(db, "x")? is .Some(saved) && saved.last_fired_at.is_none()
+        })?
+    }
+}
+
+test "expired supersessions recover only a predecessor that is still launched" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "reclaim", |dir| {
+            let path = "$dir/triggers.db"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db)?
+            for id in ["live", "settled"] {
+                let spec = sample(id)
+                spec.overlap = .Supersede
+                let _ = register(db, spec, -1)?
+                let .Fire { reservation_id } = claim_fire(db, request(id, 1), 1)? else { fail TriggerError.Store }
+                record_result(db, launch(id, 1, reservation_id, "old"))?
+                let claim = claim_fire(db, request(id, 2), 2)?
+                assert claim is .Supersede { active_run_id, .. } && active_run_id == "old"
+                if id == "settled" { record_result(db, finish(id, 1, "old"))? }
+                let restored = active_run(db, id, 300002)?
+                if id == "live" { assert restored == .Some("old") } else { assert restored.is_none() }
+                assert inspect(db, id)?.pending_at == .Some(2)
+                let .Some(retry) = claim_pending(db, id, 1, 300003)? else { fail TriggerError.Store }
+                if id == "live" {
+                    assert retry.claim is .Supersede { active_run_id, .. } && active_run_id == "old"
+                } else { assert retry.claim is .Fire { .. } }
+            }
+        })?
+    }
+}
+
+test "bad launch ids, unclaimed results and old attempts leave no settlement authority" {
+    let active = reservation_id("x", 5, .Some("current"))
+    let held: Option<str> = .Some(active.clone())
+    let prior: Option<Fire> = .Some(Fire {})
+    for invalid in ["", "  \t", "bad\0id", "trigger-reservation:y:10"] {
+        assert result_refusal(launch("x", 5, active, invalid), prior, held) == .Some(TriggerError.InvalidOptions)
+    }
+    assert result_refusal(finish("x", 5, "r"), .None, held) == .Some(TriggerError.StaleOwner)
+    let denied = Result { trigger_id: "x", occurrence: 5, outcome: .Failed }
+    assert result_refusal(denied, prior, held) == .Some(TriggerError.StaleOwner)
+    denied.reservation_id = .Some(reservation_id("x", 5, .Some("obsolete")))
+    assert result_refusal(denied, prior, held) == .Some(TriggerError.StaleOwner)
+    denied.reservation_id = held.clone()
+    assert result_refusal(denied, prior, held).is_none()
+    let launched = Fire { outcome: .Some(.Launched), run_id: .Some("r") }
+    assert result_refusal(denied, .Some(launched.clone()), .Some("r")) == .Some(TriggerError.StaleOwner)
+    assert result_refusal(finish("x", 5, "other"), .Some(launched.clone()), .Some("r")) == .Some(TriggerError.StaleOwner)
+}
