@@ -1,0 +1,112 @@
+namespace smithers.build_infra;
+
+pub const cobuild_lease_milliseconds: u64 = 30000;
+pub const cobuild_renew_interval_milliseconds: u64 = 10000;
+pub const cobuild_busy_retry_max_milliseconds: u64 = 2000;
+pub const cobuild_terminal_ttl_milliseconds: u64 = 3600000;
+pub const cobuild_cleanup_grace_milliseconds: u64 = 60000;
+pub const cobuild_cleanup_batch_rows: u64 = 16;
+priv const max_timestamp: u64 = 9007199254740991;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CobuildOperation { Acquire, Renew, Finish, Fail }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CobuildState { Owned, Busy, Finished, Failed, Lost }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum LeaseStatus { Leased, Finished, Failed }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CobuildOutcome { pub state: CobuildState, pub retry_after_ms: u64 = 0 }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CobuildRow {
+    pub status: LeaseStatus,
+    pub owner: str,
+    pub expires_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+priv fn validate_time(state: CacheState, now: u64) fails { Error } {
+    if now < state.last_ms || now > max_timestamp { fail refuse(.Clock, "expected nondecreasing safe cache timestamps") }
+}
+
+priv fn advance(mut state: CacheState, now: u64) fails { Error } {
+    validate_time(state, now)?
+    state.last_ms = now
+}
+
+priv fn lease(state: CacheState, cobuild_id: str) -> Option<CobuildRow> { state.leases.get_cloned_str(cobuild_id) }
+
+pub fn CacheState.lease(state: CacheState, cobuild_id: str) -> Option<CobuildRow> {
+    lease(state, cobuild_id)
+}
+
+priv fn owns(row: CobuildRow, owner: str, now: u64) -> bool {
+    row.status == .Leased && row.owner == owner && row.expires_at_ms > now
+}
+
+pub fn CacheState.holds(state: CacheState, cobuild_id: str, owner: str, now: u64) -> bool {
+    now >= state.last_ms && state.leases.lookup(cobuild_id) is .Some(row) && owns(row, owner, now)
+}
+
+priv fn grant_lease(mut state: CacheState, id: str, owner: str, status: LeaseStatus, now: u64)
+    -> CobuildOutcome fails { Error } {
+    let duration = if status == .Leased { cobuild_lease_milliseconds } else { cobuild_terminal_ttl_milliseconds }
+    if now > max_timestamp - duration { fail refuse(.Clock, "lease expiry exceeds the safe timestamp range") }
+    state.leases.insert(id.clone(), CobuildRow { status, owner: owner.clone(), expires_at_ms: now + duration, updated_at_ms: now })
+    match status {
+        .Leased => CobuildOutcome { state: .Owned, retry_after_ms: cobuild_renew_interval_milliseconds },
+        .Finished => CobuildOutcome { state: .Finished },
+        .Failed => CobuildOutcome { state: .Failed },
+    }
+}
+
+/// Every lease operation uses one authoritative timestamp. An expired
+/// owner cannot reacquire its own row. Retries never extend terminal TTLs.
+pub fn CacheState.transition(mut state: CacheState, cobuild_id: str, op: CobuildOperation, owner: str, now: u64)
+    -> CobuildOutcome fails { Error } {
+    validate_time(state, now)?
+    let result = apply_transition(mut state, cobuild_id, op, owner, now)?
+    state.last_ms = now
+    result
+}
+
+priv fn apply_transition(mut state: CacheState, cobuild_id: str, op: CobuildOperation, owner: str, now: u64)
+    -> CobuildOutcome fails { Error } {
+    let current = lease(state, cobuild_id)
+    let lost = CobuildOutcome { state: .Lost }
+    if op == .Acquire {
+        let fresh = true
+        if current is .Some(row) {
+            if row.expires_at_ms <= now {
+                if row.owner == owner { return lost }
+            } else {
+                if row.status == .Finished { return CobuildOutcome { state: .Finished } }
+                if row.status == .Failed { return CobuildOutcome { state: .Failed } }
+                if row.owner != owner {
+                    return CobuildOutcome { state: .Busy, retry_after_ms: std.num.min(
+                        row.expires_at_ms - now, cobuild_busy_retry_max_milliseconds) }
+                }
+                fresh = false
+            }
+        }
+        let outcome = grant_lease(mut state, cobuild_id, owner, .Leased, now)?
+        if fresh && state.cleanup_on_acquire && now >= cobuild_cleanup_grace_milliseconds {
+            let _ = drop_leases(mut state, now - cobuild_cleanup_grace_milliseconds, cobuild_cleanup_batch_rows)
+        }
+        return outcome
+    }
+    let .Some(row) = current else { return lost }
+    if row.owner != owner || row.expires_at_ms <= now { return lost }
+    let status: LeaseStatus = match op { .Renew => LeaseStatus.Leased, .Finish => .Finished, .Fail => .Failed, .Acquire => return lost }
+    if row.status == .Leased { return grant_lease(mut state, cobuild_id, owner, status, now)? }
+    if row.status != status { return lost }
+    CobuildOutcome { state: if status == .Finished { .Finished } else { .Failed } }
+}

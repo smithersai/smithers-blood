@@ -1,0 +1,234 @@
+namespace smithers.build_infra;
+
+pub const retention_cron: str = "17 3 * * *";
+pub const artifact_retention_days: u64 = 90;
+pub const abandoned_upload_retention_days: u64 = 1;
+pub const worker_compatibility_date: str = "2026-08-14";
+pub const max_sandbox_instances: u64 = 250;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BudgetNamespaces { pub request: u64, pub find_missing: u64 }
+
+/// Stable per-stage resource numbers from the wrapper's UTF-8 FNV-1a rule.
+pub fn budget_namespaces(stage: str) -> BudgetNamespaces {
+    if stage == "prod" { return BudgetNamespaces { request: 1001, find_missing: 1002 } }
+    let number = 2166136261u64
+    for i in 0..stage.len() { number = ((number ^ stage.byte(i).to_u64()) * 16777619) & 4294967295 }
+    let request = 1000000 + (number % 100000000) * 2
+    BudgetNamespaces { request, find_missing: request + 1 }
+}
+
+priv fn dataset_name(stage: str) -> str {
+    let text = ""
+    let units = std.utf16.utf8_to_utf16(stage)
+    for i in 0..units.len() {
+        let c = units[i]
+        let b = if c < 128 { c.to_u8() } else { '_' }
+        text.push_byte(if std.text.is_ascii_alnum(b) { b } else { '_' })
+    }
+    move text
+}
+
+pub fn metrics_dataset(stage: str) -> str { "smithers_build_cache_requests_${dataset_name(stage)}" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorkerStage {
+    @std.Json(omit_empty) pub domain: Option<str> = .None,
+    pub workers_dev: bool,
+}
+
+pub fn worker_stage_options(stage: str) -> WorkerStage {
+    if stage == "prod" { return WorkerStage { domain: .Some("build.smithers.sh"), workers_dev: false } }
+    WorkerStage { workers_dev: true }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Condition { @std.Json(rename: "type") pub kind: str = "Age", pub max_age: u64 }
+
+@derive(std.Json)
+pub struct Transition { pub condition: Condition }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Rule {
+    pub id: str,
+    pub enabled: bool = true,
+    @std.Json(omit_empty) pub delete_objects_transition: Option<Transition> = .None,
+    @std.Json(omit_empty) pub abort_multipart_uploads_transition: Option<Transition> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BucketOptions {
+    pub lifecycle_rules: Vec<Rule>,
+    @std.Json(omit_empty) pub force_destroy: Option<bool> = .None,
+}
+
+pub fn cache_bucket_options(stage: str, throwaway: bool) -> BucketOptions {
+    let expire = Transition { condition: Condition { max_age: artifact_retention_days * 86400 } }
+    let abandon = Transition { condition: Condition { max_age: abandoned_upload_retention_days * 86400 } }
+    BucketOptions {
+        lifecycle_rules: [
+            Rule { id: "expire-cache-artifacts", delete_objects_transition: .Some(move expire) },
+            Rule { id: "abort-abandoned-uploads", abort_multipart_uploads_transition: .Some(move abandon) },
+        ],
+        force_destroy: if throwaway && !protected_stage(stage) { .Some(true) } else { .None },
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxInstance {
+    pub name: str, pub instance_type: str, pub cpus: u64, pub memory_mib: u64, pub binding: str, pub class_name: str,
+}
+
+pub fn sandbox_instance_types() -> Vec<SandboxInstance> {
+    [
+        SandboxInstance { name: "standard-4", instance_type: "standard-4", cpus: 4, memory_mib: 12288,
+            binding: "SANDBOX_STANDARD_4", class_name: "SandboxStandard4" },
+        SandboxInstance { name: "standard-3", instance_type: "standard-3", cpus: 2, memory_mib: 8192,
+            binding: "SANDBOX_STANDARD_3", class_name: "SandboxStandard3" },
+    ]
+}
+
+@derive(std.Json)
+pub struct Publish { pub repository: str = "smithers-sandbox" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Container {
+    pub class_name: str, pub context: str = "./sandbox", pub instance_type: str,
+    pub max_instances: u64 = max_sandbox_instances, pub publish: Publish = Publish {},
+}
+
+pub fn sandbox_container_options(instance: SandboxInstance) -> Container {
+    Container { class_name: instance.class_name.clone(), instance_type: instance.instance_type.clone() }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Sampling {
+    pub enabled: bool = true,
+    pub head_sampling_rate: f64,
+    @std.Json(omit_empty) pub invocation_logs: Option<bool> = .None,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Observability {
+    pub enabled: bool = true,
+    pub head_sampling_rate: f64 = 1.0,
+    pub logs: Sampling = Sampling { head_sampling_rate: 1.0, invocation_logs: .Some(true) },
+    pub traces: Sampling = Sampling { head_sampling_rate: 0.1 },
+}
+
+@derive(std.Json)
+pub struct Compatibility {
+    pub date: str = worker_compatibility_date,
+    @std.Json(omit_empty) pub flags: Option<Vec<str>> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct Simple { pub limit: u64, pub period: u64 = 60 }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Budget { pub namespace_id: u64, pub simple: Simple }
+
+@derive(std.Json)
+pub struct Metrics { pub id: str, pub dataset: str }
+
+/// Symbolic resource references. No secret bindings are represented.
+@derive(std.Json)
+pub struct CacheEnv {
+    @std.Json(rename: "CACHE_DATABASE") pub database: str = "CacheDatabase",
+    @std.Json(rename: "CACHE_BUCKET") pub bucket: str = "CacheBucket",
+    @std.Json(rename: "CACHE_REQUEST_BUDGET") pub request: Budget,
+    @std.Json(rename: "CACHE_FIND_MISSING_BUDGET") pub find_missing: Budget,
+    @std.Json(rename: "CACHE_BUDGET_SCOPE") pub stage: str,
+    @std.Json(rename: "CACHE_REQUEST_METRICS") pub metrics: Metrics,
+    @std.Json(rename: "CACHE_READ_NAMESPACE_PREFIX") pub read_namespace_prefix: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CacheWorker {
+    pub main: str = "./worker/CacheWorker.ts",
+    pub compatibility: Compatibility = Compatibility {},
+    pub crons: Vec<str> = [retention_cron],
+    pub env: CacheEnv,
+    pub observability: Observability = Observability {},
+    @std.Json(omit_empty) pub domain: Option<str> = .None,
+    pub workers_dev: bool,
+}
+
+pub fn cache_worker_options(stage: str, prefix: str = "") -> CacheWorker fails { Error } {
+    if !valid_prefix(prefix) { fail refuse(.Prefix, "SMITHERS_CACHE_READ_NAMESPACE_PREFIX must be one namespace ending in /") }
+    let budgets = budget_namespaces(stage)
+    let routing = worker_stage_options(stage)
+    let env = CacheEnv {
+        request: Budget { namespace_id: budgets.request, simple: Simple { limit: 120000 } },
+        find_missing: Budget { namespace_id: budgets.find_missing, simple: Simple { limit: 6000 } },
+        stage: stage.clone(), read_namespace_prefix: prefix.clone(),
+        metrics: Metrics { id: "CacheRequestMetrics", dataset: metrics_dataset(stage) },
+    }
+    CacheWorker { env: move env, domain: move routing.domain, workers_dev: routing.workers_dev }
+}
+
+@derive(std.Json)
+pub struct SandboxEnv {
+    @std.Json(rename: "SANDBOX_REQUEST_METRICS") pub metrics: Metrics,
+    @std.Json(rename: "SANDBOX_STANDARD_4") pub large: Container,
+    @std.Json(rename: "SANDBOX_STANDARD_3") pub medium: Container,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxWorker {
+    pub main: str = "./worker/SandboxWorker.ts",
+    pub compatibility: Compatibility = Compatibility { flags: .Some(["nodejs_compat"]) },
+    pub env: SandboxEnv,
+    pub observability: Observability = Observability {},
+    pub workers_dev: bool = true,
+}
+
+pub fn sandbox_worker_stage_options(stage: str) -> SandboxWorker {
+    let instances = sandbox_instance_types()
+    let metrics = Metrics { id: "SandboxRequestMetrics", dataset: "smithers_sandbox_requests_${dataset_name(stage)}" }
+    SandboxWorker { env: SandboxEnv { metrics: move metrics,
+        large: sandbox_container_options(instances[0]), medium: sandbox_container_options(instances[1]) } }
+}
+
+@derive(std.Json)
+pub struct DatabaseOptions { pub migrations: str = "./worker/migrations" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Deployment {
+    pub stack: str = stack_name,
+    pub state_key: str,
+    pub invocation: Invocation,
+    pub database: DatabaseOptions = DatabaseOptions {},
+    pub bucket: BucketOptions,
+    pub worker: CacheWorker,
+    @std.Json(omit_empty) pub sandbox: Option<SandboxWorker> = .None,
+}
+
+/// stage_entries is the already selected stage root, not a workspace-wide list.
+pub fn deployment(config: Config, args: Vec<str>, stage_entries: Vec<str>) -> Deployment fails { Error } {
+    assemble(config, invocation_of(args, config)?, stage_entries)?
+}
+
+priv fn assemble(config: Config, move invocation: Invocation, stage_entries: Vec<str>) -> Deployment fails { Error } {
+    check_sandbox(invocation, has(stage_entries, "$sandbox_worker_id.json"))?
+    let stage = invocation.stage
+    let state_key = state_object_key(stage)?
+    let bucket = cache_bucket_options(stage, invocation.cache_only)
+    let worker = cache_worker_options(stage, config.read_namespace_prefix)?
+    let sandbox: Option<SandboxWorker> = if invocation.cache_only { .None } else { .Some(sandbox_worker_stage_options(stage)) }
+    Deployment { invocation: move invocation, state_key: move state_key, worker: move worker,
+        bucket: move bucket, sandbox: move sandbox }
+}

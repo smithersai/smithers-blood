@@ -1,0 +1,179 @@
+namespace smithers.repo_targets;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Severity { Info, Warning, Error }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ReviewEngine { Claude, Codex }
+
+@derive(Copy, Eq)
+pub enum Review { Docs, Jsdoc, Durable }
+
+priv struct Rubric {
+    summary: str, rubric: str, batch_size: u64, fail_on: Severity,
+    include: Vec<Input>, context: Vec<Input>,
+}
+
+pub struct ReviewOptions {
+    pub cwd: str, pub include: Option<Vec<Input>> = .None, pub context: Option<Vec<Input>> = .None,
+    pub deps: Vec<str> = [], pub base: str = "origin/main", pub summary: Option<str> = .None,
+    pub featured: bool = false, pub engine: ReviewEngine = .Codex, pub model: Option<str> = .None,
+}
+
+priv fn relative(cwd: str, value: str) -> str fails { Error } {
+    let drive = value.len() >= 2 && std.text.is_ascii_alpha(value.byte(0)) && value.byte(1) == ':'
+    if drive || value.contains("\0") || value.contains("\\") {
+        fail Error { message: "declared input is not a portable workspace path: ${std.json.encode(value)}" }
+    }
+    if value.starts_with("/") && !value.starts_with("//") {
+        fail Error { message: "declared input starts with a single \"/\": ${std.json.encode(value)}; spell a workspace-root path with a leading \"//\"" }
+    }
+    let target = if value.starts_with("//") { value[2..].clone() } else { "$cwd/$value" }
+    let problem = Error { message: "declared input escapes the workspace: $value" }
+    if target.starts_with("/") { fail problem }
+    let parts: Vec<str> = []
+    for part in target.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.is_empty() { fail problem }
+            let _ = parts.pop() ?? ""
+        } else { parts.push(part.clone()) }
+    }
+    let path = std.text.join(parts, "/")
+    if path.is_empty() { return "." }
+    if target.ends_with("/") { path.push("/") }
+    move path
+}
+
+priv fn anchored(cwd: str, inputs: Vec<Input>) -> Vec<Input> fails { Error } {
+    let entries: Vec<Input> = []
+    for input in inputs {
+        match input {
+            .File { path } => entries.push(file("//${relative(cwd, path)?}")),
+            .Glob { pattern, exclude, .. } => {
+                let exclusions: Vec<str> = []
+                for pattern in exclude { exclusions.push("//${relative(cwd, pattern)?}") }
+                entries.push(.Glob { pattern: "//${relative(cwd, pattern)?}", exclude: move exclusions })
+            },
+            _ => fail Error { message: "A review takes only file or glob inputs" },
+        }
+    }
+    move entries
+}
+
+priv fn length_at_most(text: str, limit: u64) -> bool {
+    if text.len() <= limit { return true }
+    let units: u64 = 0
+    for point in text.chars() {
+        units += if point > 65535 { 2 } else { 1 }
+        if units > limit { return false }
+    }
+    true
+}
+
+/// Inert review input only. Model and engine are reference metadata, never
+/// launch authority. The invoking host must resolve its own execution policy.
+pub fn review(kind: Review, options: ReviewOptions) -> Declaration fails { Error } {
+    let o = options
+    checked_cwd(o.cwd, "ReviewLint")?
+    if o.engine != .Codex && o.model.is_none() { fail Error { message: "ReviewLint requires a model for this engine" } }
+    let model = o.model.clone() ?? "gpt-6-luna"
+    if model.is_empty() || !length_at_most(model, 1024) { fail Error { message: "Invalid review model" } }
+    if o.base.is_empty() || o.base.starts_with("-") || o.base.contains("\0") {
+        fail Error { message: "git diff base is not a usable revision: ${std.json.encode(o.base)}" }
+    }
+    let defaults = preset(kind)
+    let include = anchored(o.cwd, o.include.clone() ?? defaults.include.clone())?
+    let context = anchored(o.cwd, o.context.clone() ?? defaults.context.clone())?
+    if include.len() > 4096 || context.len() > 512 { fail Error { message: "Too many review inputs" } }
+    let paths: Vec<str> = []
+    for entry in include {
+        match entry {
+            .File { path } => paths.push(path[2..].clone()),
+            .Glob { pattern, .. } => paths.push(pattern[2..].clone()),
+            _ => fail Error { message: "Invalid review input" },
+        }
+    }
+    let a = std.json.object()
+    a.push("summary", .Str(o.summary.clone() ?? defaults.summary.clone()))
+    put(mut a, "featured", o.featured)?
+    put(mut a, "changes", Input.GitDiff { base: o.base.clone(), paths: .Some(move paths) })?
+    put(mut a, "include", include)?
+    put(mut a, "context", context)?
+    a.push("prompt", .Str(smithers_review_prompt))
+    a.push("rubric", .Str(defaults.rubric.clone()))
+    put(mut a, "engine", o.engine)?
+    put(mut a, "model", model)?
+    put(mut a, "batchSize", defaults.batch_size)?
+    put(mut a, "failOn", defaults.fail_on)?
+    let key = match kind { .Docs => "reviewDocs", .Jsdoc => "reviewJsdoc", .Durable => "reviewTagsMigrationsAndKeys" }
+    Declaration { key: move key, rule: .LlmLint, attrs: a.finish(), dependencies: o.deps.clone() }
+}
+
+pub fn review_docs_against_code(options: ReviewOptions) -> Declaration fails { Error } { review(.Docs, options)? }
+pub fn review_jsdoc_against_code(options: ReviewOptions) -> Declaration fails { Error } { review(.Jsdoc, options)? }
+pub fn review_tags_migrations_and_keys(options: ReviewOptions) -> Declaration fails { Error } { review(.Durable, options)? }
+
+pub struct JevRule {
+    pub id: str, pub files: Vec<str>, pub look_for: str, pub violation: str, pub compliant: str,
+    pub severity: Option<Severity> = .None,
+}
+
+pub struct JevOptions {
+    pub cwd: str, pub rules: Vec<JevRule>,
+    pub threshold: Option<f64> = .None, pub fail_on: Option<Severity> = .None,
+    pub summary: Option<str> = .None, pub featured: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Question {
+    id: str, files: Vec<Input>, look_for: str, violation: str, compliant: str,
+    @std.Json(omit_empty) severity: Option<Severity>,
+}
+
+priv fn rule_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 || !std.text.is_ascii_lower(text.byte(0)) { return false }
+    let boundary = false
+    for b in std.bytes.of_str(text) {
+        if b == '-' || b == '.' {
+            if boundary { return false }
+            boundary = true
+        } else if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) { boundary = false }
+        else { return false }
+    }
+    !boundary
+}
+
+priv fn valid_copy(value: str, n: u64) -> bool { !blank(value) && length_at_most(value, n) }
+
+pub fn jev_rules(options: JevOptions) -> Declaration fails { Error } {
+    let o = options
+    checked_cwd(o.cwd, "JevRules")?
+    if o.rules.is_empty() || o.rules.len() > 256 { fail Error { message: "JevRules requires 1 to 256 rules" } }
+    if o.threshold is .Some(n) && (!std.f64.is_finite(n) || n < 0.5 || n > 0.99) {
+        fail Error { message: "JevRules threshold must be between 0.5 and 0.99" }
+    }
+    let ids = Set.new<str>()
+    let questions: Vec<Question> = []
+    for r in o.rules {
+        if !rule_id(r.id) || r.files.is_empty() || r.files.len() > 4096 || !valid_copy(r.look_for, 8192) ||
+            !valid_copy(r.violation, 4096) || !valid_copy(r.compliant, 4096) {
+            fail Error { message: "Invalid Jev rule ${r.id}" }
+        }
+        if !ids.insert(r.id.clone()) { fail Error { message: "Rule id ${r.id} is declared more than once" } }
+        let files: Vec<Input> = []
+        for value in r.files { files.push(glob("//${relative(o.cwd, value)?}")) }
+        questions.push(Question { id: r.id.clone(), files: move files, look_for: r.look_for.clone(),
+            violation: r.violation.clone(), compliant: r.compliant.clone(), severity: r.severity })
+    }
+    let attrs = std.json.object()
+    put(mut attrs, "rules", questions)?
+    optional(mut attrs, "threshold", o.threshold)?
+    optional(mut attrs, "failOn", o.fail_on)?
+    optional(mut attrs, "summary", o.summary)?
+    put(mut attrs, "featured", o.featured)?
+    Declaration { key: "jevRules", rule: .JevLint, attrs: attrs.finish() }
+}

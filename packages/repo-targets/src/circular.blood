@@ -1,0 +1,156 @@
+namespace smithers.repo_targets;
+
+@derive(Eq, std.Json)
+pub struct Resolution { pub importer: str, pub specifier: str, pub file: str }
+
+@derive(Eq, std.Json)
+pub struct Program {
+    pub files: Vec<str>, pub imports: Vec<Resolution>,
+    pub errors: Vec<str> = [], pub nested_packages: Vec<str> = [], pub tsconfig: str = "tsconfig.json",
+}
+
+@derive(Eq, std.Json)
+pub struct Module { pub path: str, pub loads: Vec<str> = [] }
+
+/// Ignore a specifier only if *all* occurrences in this file are type-only.
+/// An inline type binding alone can still leave a runtime side effect.
+pub fn type_only_specifiers(analysis: Analysis) -> Set<str> {
+    let types = Set.new<str>()
+    let runtime = Set.new<str>()
+    for item in analysis.references {
+        if !item.type_only { let _ = runtime.insert(item.specifier.clone()) }
+    }
+    for item in analysis.references {
+        if !runtime.contains(item.specifier) { let _ = types.insert(item.specifier.clone()) }
+    }
+    move types
+}
+
+priv fn owned(path: str, boundaries: Set<str>) -> bool fails { Error } {
+    if path.starts_with("..") || path.starts_with("/") || path.is_empty() { return false }
+    if !portable(path) || path == "." { fail Error { message: "Compiler returned a non-normalized path: $path" } }
+    !nested(path, boundaries, false)
+}
+
+priv fn module_at(path: str, mut graph: Vec<Module>, mut indices: Map<str, u64>) -> u64 {
+    if indices.get_cloned_str(path) is .Some(index) { return index }
+    let i = graph.len()
+    graph.push(Module { path: path.clone() })
+    indices.insert(path.clone(), i)
+    i
+}
+
+pub fn module_graph(program: Program, evidence: Vec<Evidence>) -> Vec<Module> fails { Error } {
+    if !program.errors.is_empty() {
+        fail Error { message: "The compiler could not read ${program.tsconfig}:\n${std.text.join(program.errors, "\n")}" }
+    }
+    let boundaries = Set.new<str>()
+    for dir in program.nested_packages {
+        if dir == "." || !portable(dir) { fail Error { message: "Invalid nested package: $dir" } }
+        let _ = boundaries.insert(dir.clone())
+    }
+    let by_path = evidence_index(evidence)?
+    let types: Vec<Set<str>> = []
+    for row in evidence { types.push(type_only_specifiers(row.analysis)) }
+    let graph: Vec<Module> = []
+    let indices = Map.new<str, u64>()
+    for path in program.files {
+        if owned(path, boundaries)? { let _ = module_at(path, mut graph, mut indices) }
+    }
+    let seen = Set.new<str>()
+    for edge in program.imports {
+        if !owned(edge.importer, boundaries)? || !owned(edge.file, boundaries)? { continue }
+        let .Some(index) = by_path.get_cloned_str(edge.importer) else {
+            fail Error { message: "Missing compiler analysis for ${edge.importer}" }
+        }
+        if types[index].contains(edge.specifier) || !seen.insert("${edge.importer}\0${edge.file}") { continue }
+        let i = module_at(edge.importer, mut graph, mut indices)
+        graph[i].loads.push(edge.file.clone())
+    }
+    move graph
+}
+
+@derive(Copy)
+priv struct Frame { index: u64, next: u64 = 0 }
+
+/// Match Madge's ordered DFS back-edge paths. Explicit frames allow deep
+/// acyclic projects without recursive traversal or all-simple-cycle expansion.
+pub fn circular(graph: Vec<Module>) -> Vec<Vec<str>> fails { Error } {
+    let index = Map.new<str, u64>()
+    for i in 0..graph.len() {
+        let name = graph[i].path
+        if index.contains_str(name) { fail Error { message: "Duplicate module $name" } }
+        index.insert(name.clone(), i)
+    }
+    let done = Set.new<u64>()
+    let path = Map.new<u64, u64>()
+    let stack: Vec<Frame> = []
+    let cycles: Vec<Vec<str>> = []
+    for root in 0..graph.len() {
+        if done.contains(root) { continue }
+        stack.push(Frame { index: root })
+        path.insert(root, 0)
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let i = stack[top].index
+            let next = stack[top].next
+            if next == graph[i].loads.len() {
+                let _ = done.insert(i)
+                let _ = stack.pop() ?? Frame { index: 0 }
+                continue
+            }
+            stack[top].next += 1
+            let .Some(child) = index.get_cloned_str(graph[i].loads[next]) else { continue }
+            if done.contains(child) { continue }
+            if path.get_cloned(child) is .Some(start) {
+                let cycle: Vec<str> = []
+                for pos in start..stack.len() { cycle.push(graph[stack[pos].index].path.clone()) }
+                cycles.push(move cycle)
+            } else {
+                path.insert(child, stack.len())
+                stack.push(Frame { index: child })
+            }
+        }
+    }
+    move cycles
+}
+
+pub fn cycle_report(cycles: Vec<Vec<str>>) -> Option<str> {
+    if cycles.is_empty() { return .None }
+    let lines: Vec<str> = ["Circular dependencies found: ${cycles.len()}"]
+    for row in cycles {
+        if row.is_empty() { return .Some("Invalid empty cycle") }
+        lines.push("  ${std.text.join(row, " > ")} > ${row[0]}")
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// Analyze only owned importers, once each. The host supplies the compiler's
+/// complete project graph and any formatted diagnostics. A compiler failure
+/// has exit code 2 and must never be presented as an acyclic declaration.
+pub fn run_circular(program: Program, inventory: Vec<Source>) -> Outcome needs { Analyzer } fails { Error } {
+    if !program.errors.is_empty() {
+        return Outcome { exit_code: 2,
+            output: "The compiler could not read ${program.tsconfig}:\n${std.text.join(program.errors, "\n")}" }
+    }
+    let boundaries = Set.new<str>()
+    for dir in program.nested_packages { let _ = boundaries.insert(dir.clone()) }
+    let positions = Map.new<str, u64>()
+    for i in 0..inventory.len() {
+        let path = inventory[i].path
+        if positions.contains_str(path) { fail Error { message: "Duplicate source $path" } }
+        positions.insert(path.clone(), i)
+    }
+    let evidence: Vec<Evidence> = []
+    let analyzed = Set.new<str>()
+    for edge in program.imports {
+        if !owned(edge.importer, boundaries)? || !owned(edge.file, boundaries)? || !analyzed.insert(edge.importer.clone()) { continue }
+        let .Some(index) = positions.get_cloned_str(edge.importer) else {
+            fail Error { message: "Missing source for ${edge.importer}" }
+        }
+        evidence.push(Evidence { path: edge.importer.clone(), analysis: Analyzer.analyze(inventory[index], false)? })
+    }
+    let cycles = circular(module_graph(program, evidence)?)?
+    if cycle_report(cycles) is .Some(report) { return Outcome { exit_code: 1, output: report.clone() } }
+    Outcome { exit_code: 0, output: "" }
+}

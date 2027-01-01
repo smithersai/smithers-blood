@@ -1,0 +1,85 @@
+namespace smithers.build_infra;
+
+pub const migrated_format: str = "smithers-alchemy-state-migrated/1";
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Shared { Absent, Migrated, Split }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum MigrationAction { Create, Exists }
+
+@derive(std.Json)
+pub struct StageMigration { pub stage: str, pub key: str, pub files: u64, pub action: MigrationAction }
+
+@derive(std.Json)
+pub struct StateMigration {
+    pub shared: Shared,
+    @std.Json(omit_empty) pub backup: Option<MigrationAction> = .None,
+    pub stages: Vec<StageMigration> = [],
+}
+
+pub fn is_migration_marker(body: str) -> bool {
+    if body.len() > 8 * 1024 * 1024 { return false }
+    let .Ok(doc) = try std.json.Doc.parse_with(body, std.json.ParseOptions { surrogates: .Reject }) else { return false }
+    if !smithers.canonical.unique_members(doc.root(), 64) { return false }
+    doc.root().get("format") is .Some(value) && value.as_str() == .Some(migrated_format)
+}
+
+pub fn refuse_shared_state(shared: Option<str>, unpublished: bool) fails { Error } {
+    if unpublished { fail refuse(.Shared, "state from before the stage split has not been published") }
+    if shared is .Some(body) && !is_migration_marker(body) {
+        fail refuse(.Shared, "split the shared state before planning a stage")
+    }
+}
+
+/// Model the dry run over a supplied map of object names to exact text.
+/// A conflict anywhere rejects the whole plan. The map is never modified.
+pub fn plan_migration(objects: Map<str, str>, unpublished: bool = false) -> StateMigration fails { Error } {
+    if unpublished { fail refuse(.Shared, "cannot split unpublished state") }
+    let .Some(body) = objects.lookup(legacy_state_object_key) else { return StateMigration { shared: .Absent } }
+    if is_migration_marker(body) { return StateMigration { shared: .Migrated } }
+    let backup = objects.lookup(shared_state_backup_key)
+    if backup is .Some(prior) && prior != body { fail refuse(.Shared, "the backup differs from the shared snapshot") }
+    let plan = StateMigration { shared: .Split, backup: if backup.is_some() { .Some(.Exists) } else { .Some(.Create) } }
+    for stage in stage_snapshots(body)? {
+        let key = state_object_key(stage.stage)?
+        let existing = objects.lookup(key)
+        if existing is .Some(current) && current != stage.body { fail refuse(.Shared, "state differs for stage ${stage.stage}") }
+        let action: MigrationAction = if existing.is_some() { .Exists } else { .Create }
+        plan.stages.push(StageMigration { stage: stage.stage.clone(), key: move key, files: stage.files, action })
+    }
+    move plan
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Restored { Restored, Kept }
+
+@derive(Eq, std.Json)
+pub struct StageCopy { pub stage: str, pub key: str }
+
+@derive(std.Json)
+pub struct StateRestoration { pub shared: Restored, pub deleted: Vec<StageCopy> = [] }
+
+/// Dry-run counterpart to plan_migration. A stage changed since the split
+/// blocks the entire restoration, including removal of other matching copies.
+pub fn plan_restoration(objects: Map<str, str>) -> StateRestoration fails { Error } {
+    let .Some(backup) = objects.lookup(shared_state_backup_key) else {
+        fail refuse(.Shared, "a shared state backup is required for restoration")
+    }
+    let result = StateRestoration { shared: .Restored }
+    if objects.lookup(legacy_state_object_key) is .Some(current) {
+        if current == backup { result.shared = .Kept }
+        else if !is_migration_marker(current) { fail refuse(.Shared, "the shared snapshot differs from its backup") }
+    }
+    for stage in stage_snapshots(backup)? {
+        let key = state_object_key(stage.stage)?
+        if objects.lookup(key) is .Some(current) {
+            if current != stage.body { fail refuse(.Shared, "stage ${stage.stage} changed after the split") }
+            result.deleted.push(StageCopy { stage: stage.stage.clone(), key: move key })
+        }
+    }
+    move result
+}

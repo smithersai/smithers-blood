@@ -1,0 +1,116 @@
+namespace smithers.build_infra;
+
+pub service Millis { fn now() -> u64; }
+
+pub layer Millis.Fixed(value: u64): Millis { fn now() -> u64 { value } }
+
+/// A single service keeps the fence check and the publication atomic.
+pub service Cache {
+    fn transition(cobuild_id: str, op: CobuildOperation, owner: str) -> CobuildOutcome fails { Error };
+    fn holds(cobuild_id: str, owner: str) -> bool;
+    fn get(key: str) -> Option<str> fails { Error };
+    fn put(key: str, publication: ActionCachePublication) -> Publication fails { Error };
+    fn delete(key: str, fence: Option<DeleteFence>) -> bool;
+    fn quarantine(key: str, fence: Option<DeleteFence>) -> bool;
+    fn prune(table: Table, cutoff: u64) -> u64 fails { Error };
+}
+
+priv fn shared_cache(initial: CacheState) -> std.sync.Mutex<CacheState> {
+    std.sync.Mutex.new<CacheState>(initial.clone())
+}
+
+pub layer Cache.Memory(initial: CacheState): Cache needs { Millis } {
+    let data: std.sync.Mutex<CacheState> = shared_cache(initial)
+
+    fn transition(cobuild_id: str, op: CobuildOperation, owner: str) -> CobuildOutcome fails { Error } {
+        let result: Result<CobuildOutcome, Error> = data.with { mut state => try state.transition(cobuild_id, op, owner, Millis.now()) }
+        result?
+    }
+
+    fn holds(cobuild_id: str, owner: str) -> bool {
+        data.with { mut state => state.holds(cobuild_id, owner, Millis.now()) }
+    }
+
+    fn get(key: str) -> Option<str> fails { Error } {
+        let result: Result<Option<str>, Error> = data.with { mut state => try state.get(key, Millis.now()) }
+        result?
+    }
+
+    fn put(key: str, publication: ActionCachePublication) -> Publication fails { Error } {
+        let result: Result<Publication, Error> = data.with { mut state => try state.put(key, publication, Millis.now()) }
+        result?
+    }
+
+    fn delete(key: str, fence: Option<DeleteFence>) -> bool {
+        data.with { mut state => state.delete(key, fence) }
+    }
+
+    fn quarantine(key: str, fence: Option<DeleteFence>) -> bool {
+        data.with { mut state => state.quarantine(key, fence) }
+    }
+
+    fn prune(table: Table, cutoff: u64) -> u64 fails { Error } {
+        let result: Result<u64, Error> = data.with { mut state => try state.prune(table, cutoff, Millis.now()) }
+        result?
+    }
+}
+
+/// Run at least one batch. A full batch at the deadline signals possible
+/// backlog without inspecting or removing any further rows.
+pub fn sweep(table: Table, cutoff: u64, budget_ms: u64 = retention_budget_ms) -> RetentionResult
+    needs { Millis, Cache } fails { Error } {
+    let start = Millis.now()
+    let removed = 0u64
+    while true {
+        let count = Cache.prune(table, cutoff)?
+        if count > retention_batch_rows || removed > max_timestamp - count { fail refuse(.Limit, "invalid retention count") }
+        removed += count
+        if count < retention_batch_rows { return RetentionResult { removed, backlog: false } }
+        let now = Millis.now()
+        if now < start { fail refuse(.Clock, "retention clock moved backwards") }
+        if now - start >= budget_ms { return RetentionResult { removed, backlog: true } }
+    }
+    RetentionResult { removed, backlog: true }
+}
+
+pub fn prune_stale_entries(cutoff_ms: u64, budget_ms: u64 = retention_budget_ms) -> RetentionResult
+    needs { Millis, Cache } fails { Error } { sweep(.Entries, cutoff_ms, budget_ms)? }
+
+pub fn prune_expired_cobuild_leases(cutoff_ms: u64, budget_ms: u64 = retention_budget_ms) -> RetentionResult
+    needs { Millis, Cache } fails { Error } { sweep(.Leases, cutoff_ms, budget_ms)? }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ContentWrite { Inserted, Present }
+
+/// As in MemoryContentStore, keys are supplied by the caller. No claim
+/// about the integrity of an externally supplied object is made here.
+pub service ContentStore {
+    fn put(key: str, bytes: Vec<u8>) -> ContentWrite;
+    fn get(key: str) -> Option<Vec<u8>>;
+    fn has(key: str) -> bool;
+    fn present_digests(keys: Vec<str>) -> Vec<str>;
+}
+
+pub layer ContentStore.Memory: ContentStore {
+    let objects: std.sync.Mutex<Map<str, Vec<u8>>> = std.sync.Mutex.new<Map<str, Vec<u8>>>(Map.new())
+
+    fn put(key: str, bytes: Vec<u8>) -> ContentWrite {
+        objects.with { mut stored =>
+            if stored.contains(key) { ContentWrite.Present }
+            else { stored.insert(key.clone(), bytes.clone()); ContentWrite.Inserted }
+        }
+    }
+    fn get(key: str) -> Option<Vec<u8>> { objects.with { mut stored => stored.get_cloned_str(key) } }
+    fn has(key: str) -> bool { objects.with { mut stored => stored.contains(key) } }
+    fn present_digests(keys: Vec<str>) -> Vec<str> {
+        objects.with { mut stored =>
+            let unique = Set.new<str>()
+            let found: Vec<str> = []
+            for key in keys {
+                if stored.contains(key) && unique.insert(key.clone()) { found.push(key.clone()) }
+            }
+            move found
+        }
+    }
+}

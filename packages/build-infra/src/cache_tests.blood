@@ -1,0 +1,159 @@
+namespace smithers.build_infra;
+
+priv fn owned() -> CobuildOutcome {
+    CobuildOutcome { state: .Owned, retry_after_ms: cobuild_renew_interval_milliseconds }
+}
+
+priv fn publication(body: str, result: str, owner: str = "") -> ActionCachePublication {
+    let row = ActionCachePublication { body: body.clone(), result_json: result.clone(),
+        recorded_run_id: .Some("run"), recorded_event_seq: .Some(3) }
+    if !owner.is_empty() { row.cobuild_fence = .Some(CobuildFence { cobuild_id: "job", owner: owner.clone() }) }
+    move row
+}
+
+test "exact expiry, stale-owner retries, refusal of wrong finals and terminal TTL" {
+    for op in [CobuildOperation.Finish, CobuildOperation.Fail] {
+        let cache = CacheState.new()
+        let terminal = if op == .Finish { CobuildState.Finished } else { CobuildState.Failed }
+        let other = if op == .Finish { CobuildOperation.Fail } else { CobuildOperation.Finish }
+        assert cache.transition("job", .Acquire, "one", 0)? == owned()
+        assert cache.transition("job", .Acquire, "two", 1)?.retry_after_ms == 2000
+        assert cache.transition("job", .Acquire, "two", 29999)?.retry_after_ms == 1
+        assert !cache.holds("job", "one", 30000)
+        for invalid in [CobuildOperation.Renew, CobuildOperation.Acquire, op] {
+            assert cache.transition("job", invalid, "one", 30000)?.state == .Lost
+        }
+        assert cache.transition("job", .Acquire, "two", 30000)? == owned()
+        assert cache.transition("job", .Renew, "two", 40000)? == owned()
+        assert cache.transition("job", op, "two", 69999)?.state == terminal
+        let saved = cache.lease("job")
+        assert cache.transition("job", op, "two", 70000)?.state == terminal
+        assert cache.transition("job", other, "two", 70000)?.state == .Lost
+        assert cache.transition("job", op, "one", 70000)?.state == .Lost
+        assert cache.transition("job", .Acquire, "three", 3669998)?.state == terminal
+        assert cache.lease("job") == saved
+        assert cache.transition("job", .Acquire, "two", 3669999)?.state == .Lost
+        assert cache.transition("job", .Acquire, "three", 3669999)? == owned()
+    }
+}
+
+test "a failed clock or expiry validation cannot poison another lease" {
+    let cache = CacheState.new()
+    assert cache.transition("a", .Acquire, "one", 100)? == owned()
+    assert (try cache.transition("b", .Acquire, "two", 99)) is .Err(e) && e.code == .Clock
+    assert (try cache.transition("b", .Acquire, "two", max_timestamp)) is .Err(e) && e.code == .Clock
+    assert cache.lease("b").is_none()
+    assert cache.transition("a", .Renew, "one", 120)? == owned()
+}
+
+test "fences precede comparisons and a missed quarantine fence still blocks future publication" {
+    let cache = CacheState.new()
+    let value = publication("original", "1", "a")
+    assert cache.put("step", value, 0)? == .Fenced
+    assert cache.transition("job", .Acquire, "a", 10)? == owned()
+    assert cache.put("step", value, 20)? == .Inserted
+    assert cache.put("step", publication("new-body", "1", "a"), 21)? == .Identical
+    assert cache.put("step", publication("new-body", "2", "a"), 22)? == .Conflict
+    assert cache.get("step", 23)? == .Some("original")
+    assert cache.put("step", value, 30010)? == .Fenced
+    assert cache.transition("job", .Acquire, "b", 30010)? == owned()
+    assert cache.put("step", value, 30011)? == .Fenced
+    let wrong = DeleteFence { run_id: "run", event_seq: 4 }
+    let right = DeleteFence { run_id: "run", event_seq: 3 }
+    assert !cache.delete("step", .Some(wrong.clone()))
+    assert !cache.quarantine("step", .Some(wrong))
+    assert cache.get("step", 30012)?.is_none() && cache.put("step", value, 30012)? == .Quarantined
+    assert cache.delete("step", .Some(right))
+    assert cache.put("step", publication("late", "3", "b"), 30013)? == .Quarantined
+    assert !cache.quarantine("absent") && cache.put("absent", publication("late", "1"), 30014)? == .Quarantined
+}
+
+test "fresh acquire prunes at most one expired batch, never on same-owner retry" {
+    let cache = CacheState.new(true)
+    for i in 0..18u64 { assert cache.transition("build-$i", .Acquire, "runner", 0)? == owned() }
+    assert cache.transition("active", .Acquire, "runner", 89999)? == owned()
+    assert cache.transition("active", .Acquire, "runner", 90000)? == owned()
+    assert cache.leases.len() == 19
+    assert cache.transition("fresh", .Acquire, "new", 90000)? == owned()
+    assert cache.leases.len() == 4 && cache.holds("active", "runner", 90000)
+    assert cache.prune(.Leases, 9999999, 90000)? == 2
+    assert cache.leases.len() == 2 && cache.holds("fresh", "new", 90000)
+}
+
+test "the read touch cutoff and stale cleanup cutoff are strict" {
+    let state = CacheState.new()
+    for key in ["unchanged", "read", "conflict"] {
+        assert state.put(key, publication("one", "1"), 0)? == .Inserted
+    }
+    assert state.get("unchanged", day_ms)? == .Some("one")
+    assert state.get("read", day_ms + 1)? == .Some("one")
+    assert state.put("conflict", publication("two", "2"), day_ms + 1)? == .Conflict
+    assert state.prune(.Entries, 0, day_ms + 1)? == 0
+    assert state.prune(.Entries, day_ms + 1, day_ms + 1)? == 1
+    assert state.get("unchanged", day_ms + 2)?.is_none()
+    assert state.get("conflict", day_ms + 2)? == .Some("one")
+    assert state.get("read", day_ms + 2)? == .Some("one")
+}
+
+test "a zero retention budget grants one batch and reports a backlog until drained" {
+    let initial = CacheState.new()
+    for i in 0..501u64 {
+        assert initial.transition("job-$i", .Acquire, "owner", 0)? == owned()
+        assert initial.put("step-$i", publication("first", "1"), 0)? == .Inserted
+    }
+    provide { Millis.Fixed(30000), Cache.Memory(initial) } {
+        let batch = RetentionResult { removed: 500, backlog: true }
+        let tail = RetentionResult { removed: 1, backlog: false }
+        assert prune_stale_entries(1, 0)? == batch
+        assert prune_stale_entries(1)? == tail
+        assert prune_expired_cobuild_leases(30000, 0)? == batch
+        assert prune_expired_cobuild_leases(30000)? == tail
+    }
+}
+
+test "ordered content membership never overwrites an existing object" {
+    provide { ContentStore.Memory } {
+        assert ContentStore.put("b", [1, 3, 5]) == .Inserted
+        assert ContentStore.put("b", [7]) == .Present
+        assert ContentStore.put("a", []) == .Inserted
+        assert ContentStore.get("b") == .Some([1u8, 3, 5])
+        assert ContentStore.has("a") && !ContentStore.has("c")
+        assert ContentStore.present_digests(["x", "b", "a", "b", "y"]) == ["b", "a"]
+    }
+}
+
+test "at most one synthetic owner can publish on each generated lease trace" (seed: u64, mut tape: std.Tape) {
+    let state = CacheState.new()
+    let now = seed % 1000000
+    let operations: Vec<CobuildOperation> = [.Acquire, .Renew, .Acquire, .Finish, .Fail]
+    let owners: Vec<str> = ["a", "b", "c"]
+    for _ in 0..32u64 {
+        now += tape.pick(35000)
+        let owner = owners[tape.pick(3)]
+        let op = operations[tape.pick(5)]
+        let _ = state.transition("job", op, owner, now)?
+        let count = 0u64
+        for name in owners {
+            let result = state.put("step", publication("same", "1", name), now)?
+            if state.holds("job", name, now) {
+                count += 1
+                assert result is .Inserted | .Identical
+            } else { assert result == .Fenced }
+        }
+        assert count <= 1
+    }
+}
+
+test "the cache provider enforces fences and retains quarantine markers" {
+    provide { Millis.Fixed(100), Cache.Memory(CacheState.new()) } {
+        assert Cache.transition("job", .Acquire, "winner")? == owned()
+        assert Cache.holds("job", "winner")
+        assert Cache.put("key", publication("first", "1", "winner"))? == .Inserted
+        assert Cache.put("key", publication("other", "1", "loser"))? == .Fenced
+        assert Cache.get("key")? == .Some("first")
+        assert !Cache.delete("key", .Some(DeleteFence { run_id: "wrong", event_seq: 3 }))
+        assert Cache.quarantine("key", .Some(DeleteFence { run_id: "run", event_seq: 3 }))
+        assert Cache.get("key")?.is_none()
+        assert Cache.put("key", publication("second", "2", "winner"))? == .Quarantined
+    }
+}

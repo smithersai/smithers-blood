@@ -1,0 +1,142 @@
+namespace smithers.build_infra;
+
+/// Observations are supplied by a host, never inferred from the process table.
+@derive(Copy)
+pub enum Holder { Missing, Gone, Alive, Unknown, Vanished }
+pub struct LocalDirectory {
+    pub resolved: str,
+    pub is_directory: bool = true,
+    pub database_busy: bool = false,
+    pub holders: Vec<Holder> = [],
+}
+
+pub service LocalState {
+    fn observe(directory: str) -> Option<LocalDirectory> fails { Error };
+    fn claim(directory: str) -> u64 fails { Error };
+    fn release(directory: str, generation: u64);
+}
+
+pub struct Ownership { priv directory: str, priv generation: u64 }
+pub fn Ownership.directory(owner: Ownership) -> str { owner.directory.clone() }
+pub fn Ownership.release(owner: Ownership) needs { LocalState } { LocalState.release(owner.directory, owner.generation) }
+
+priv fn absolute(requested: str) -> str fails { Error } {
+    if !requested.starts_with("/") || requested.contains("\0") || requested.len() > 4096 {
+        fail refuse(.Root, "state directory must be an absolute path")
+    }
+    let parts: Vec<str> = []
+    for part in requested.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+        } else { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// Walk up to the nearest existing parent, including when the requested
+/// directory does not exist yet. Never accept a differently resolved root.
+pub fn resolve_state_root(requested: str) -> Option<str> needs { LocalState } fails { Error } {
+    let full = absolute(requested)?
+    let current = full.clone()
+    while true {
+        if LocalState.observe(current)? is .Some(root) {
+            if current != root.resolved {
+                if file_identity(current)? == file_identity(root.resolved)? { fail refuse(.Alias, "state root has another spelling") }
+                fail refuse(.Link, "state root resolves through a symbolic link")
+            }
+            if !root.is_directory { fail refuse(.Root, "state root is not a directory") }
+            if full == current { return .Some(move full) }
+            return .None
+        }
+        if current == "/" { fail refuse(.Root, "no existing parent for state root") }
+        let i = current.len() - 1
+        while i > 0 && current.byte(i) != '/' { i -= 1 }
+        current = current[..std.num.max(1u64, i)].clone()
+    }
+    .None
+}
+
+pub fn acquire_state_ownership(directory: str) -> Ownership needs { LocalState } fails { Error } {
+    let .Some(root) = resolve_state_root(directory)? else { fail refuse(.Root, "state directory must exist before claiming it") }
+    let generation = LocalState.claim(root)?
+    Ownership { directory: root.clone(), generation }
+}
+
+// A SQLite-exclusive observation precedes both marker attempts. Only an
+// explicitly gone holder permits reclaim. Unknown liveness remains busy.
+pub fn check_ownership(candidate: LocalDirectory) fails { Error } {
+    if !candidate.is_directory { fail refuse(.Root, "state root is not a directory") }
+    if candidate.database_busy { fail refuse(.Busy, "state is owned by another deployment") }
+    for attempt in 0..2u64 {
+        if attempt >= candidate.holders.len() { return }
+        match candidate.holders[attempt] {
+            .Missing => return,
+            .Gone | .Vanished => continue,
+            .Alive | .Unknown => fail refuse(.Busy, "state is owned by another deployment"),
+        }
+    }
+    fail refuse(.Reclaim, "ownership changed while a stale marker was reclaimed")
+}
+
+priv struct Owners {
+    next: u64 = 0,
+    active: Map<str, u64> = Map.new(),
+}
+
+/// All handles from one provider share its exclusive directory claims.
+/// Release is idempotent and an old handle cannot release a newer claim.
+pub layer LocalState.Memory(move roots: Map<str, LocalDirectory>): LocalState {
+    let locks: std.sync.Mutex<Owners> = std.sync.Mutex.new<Owners>(Owners {})
+    fn observe(directory: str) -> Option<LocalDirectory> { roots.get_cloned_str(directory) }
+    fn claim(directory: str) -> u64 fails { Error } {
+        let .Some(root) = roots.lookup(directory) else { fail refuse(.Root, "missing state directory") }
+        if root.resolved != directory { fail refuse(.Link, "state path changed") }
+        check_ownership(root)?
+        let stamp = locks.with { mut owners =>
+            if owners.active.contains(directory) || owners.next == 18446744073709551615u64 { 0u64 }
+            else {
+                owners.next += 1
+                owners.active.insert(directory.clone(), owners.next)
+                owners.next
+            }
+        }
+        if stamp == 0 { fail refuse(.Busy, "state is owned by another deployment") }
+        stamp
+    }
+    fn release(directory: str, generation: u64) {
+        locks.with { mut owners =>
+            if owners.active.lookup(directory) == .Some(generation) { let _ = owners.active.remove(directory) }
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct Preview { pub plan: Deployment, pub restore: Restore }
+
+/// Prepare a stage from supplied observations and relinquish the root
+/// claim even when the incoming topology or sandbox check refuses.
+pub fn preview(directory: str, config: Config, args: Vec<str>, local: StateTree, stage_body: str,
+    shared: Option<str> = .None, unpublished: bool = false) -> Preview needs { LocalState } fails { Error } {
+    let invocation = invocation_of(args, config)?
+    let owner = acquire_state_ownership(directory)?
+    defer release_owner(owner)
+    refuse_shared_state(shared, unpublished)?
+    let restore = restore_plan(local, stage_body)?
+    let roots: Vec<str> = []
+    for file in restore.write_files.keys() {
+        let end = std.text.find_byte_in(file, 0, file.len(), '/')
+        roots.push(file[..end].clone())
+    }
+    for name in local.kept {
+        let end = std.text.find_byte_in(name, 0, name.len(), '/')
+        roots.push(name[..end].clone())
+    }
+    for name in local.directories {
+        if !has(restore.remove_directories, name) { roots.push(name.clone()) }
+    }
+    let plan = assemble(config, move invocation, roots)?
+    Preview { plan: move plan, restore: move restore }
+}
+
+priv fn release_owner(owner: Ownership) needs { LocalState } { owner.release() }

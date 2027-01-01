@@ -1,0 +1,169 @@
+namespace smithers.build_infra;
+
+@derive(std.Json)
+pub struct Snapshot { pub format: str = snapshot_format, pub files: Map<str, str> = Map.new() }
+
+@derive(std.Json)
+pub struct StageSnapshot { pub stage: str, pub files: u64, pub body: str }
+
+@derive(std.Json)
+pub struct StateTree {
+    pub files: Vec<str> = [],
+    pub directories: Vec<str> = [],
+    pub kept: Vec<str> = [],
+    pub links: Vec<str> = [],
+}
+
+/// A preview only. Non-state files have no representation in the write set.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Restore {
+    pub remove_files: Vec<str>,
+    pub remove_directories: Vec<str> = [],
+    pub write_files: Map<str, str>,
+}
+
+priv fn compare(a: str, b: str) -> Ordering {
+    std.slice.cmp<u16>(std.utf16.utf8_to_utf16(a), std.utf16.utf8_to_utf16(b))
+}
+
+priv fn file_identity(path: str) -> str fails { Error } {
+    // Compare the normalized form, but preserve the original path in every plan.
+    try {
+        let nfc = smithers.unicode.nfc(path)?
+        smithers.unicode.nfc(smithers.unicode.uppercase(nfc.replace("ẞ", "SS"))?)?
+    } catch { _ => fail refuse(.Topology, "cannot normalize state path") }
+}
+
+priv fn prefixes(path: str) -> Vec<str> fails { Error } {
+    if path.len() > 4096 { fail refuse(.Limit, "state path exceeds 4096 bytes") }
+    let result: Vec<str> = []
+    let start = 0u64
+    for i in 0..(path.len() + 1) {
+        if i < path.len() && (path.byte(i) < 32 || path.byte(i) == '\\') { fail refuse(.Topology, "unsafe state path") }
+        if i != path.len() && path.byte(i) != '/' { continue }
+        if start == i || path[start..i] == "." || path[start..i] == ".." { fail refuse(.Topology, "unsafe state path") }
+        if result.len() == 128 { fail refuse(.Limit, "too many state path components") }
+        result.push(path[..i].clone())
+        start = i + 1
+    }
+    move result
+}
+
+priv struct SnapshotPath { path: str, file: bool }
+
+priv fn include_path(mut index: Map<str, SnapshotPath>, path: str, file: bool) fails { Error } {
+    for prefix in prefixes(path)? {
+        let leaf = file && prefix == path
+        let key = file_identity(prefix)?
+        if index.lookup(key) is .Some(prior) {
+            if prior.path != prefix || prior.file != leaf { fail refuse(.Alias, "state paths collide") }
+        } else { index.insert(move key, SnapshotPath { path: prefix.clone(), file: leaf }) }
+    }
+}
+
+priv fn index_of(snapshot: Snapshot) -> Map<str, SnapshotPath> fails { Error } {
+    if snapshot.format != snapshot_format { fail refuse(.Snapshot, "unknown state snapshot format") }
+    let index = Map.new<str, SnapshotPath>()
+    for file in snapshot.files.keys() {
+        if !file.ends_with(".json") { fail refuse(.Topology, "state files must end in .json") }
+        include_path(mut index, file, true)?
+    }
+    move index
+}
+
+priv fn parse(body: str) -> Snapshot fails { Error } {
+    if body.len() > 8 * 1024 * 1024 { fail refuse(.Limit, "state snapshot exceeds 8 MiB") }
+    let doc = try { std.json.Doc.parse_with(body, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { _ => fail refuse(.Snapshot, "invalid state snapshot JSON") }
+    if !smithers.canonical.unique_members(doc.root(), 64) || doc.root().get("format").is_none() || doc.root().get("files").is_none() {
+        fail refuse(.Snapshot, "missing or ambiguous snapshot fields")
+    }
+    try { doc.decode<Snapshot>()? } catch { _ => fail refuse(.Snapshot, "expected a file map containing only text") }
+}
+
+pub fn parse_snapshot(body: str) -> Snapshot fails { Error } {
+    let snapshot = parse(body)?
+    let _ = index_of(snapshot)?
+    move snapshot
+}
+
+pub fn render_snapshot(snapshot: Snapshot) -> str fails { Error } {
+    let _ = index_of(snapshot)?
+    let files: Vec<str> = []
+    for file in snapshot.files.keys() { files.push(file.clone()) }
+    files.sort_by { a, b => compare(a, b) }
+    let lines: Vec<str> = []
+    for file in files {
+        let .Some(text) = snapshot.files.lookup(file) else { fail refuse(.Snapshot, "missing state file") }
+        lines.push("    ${std.json.encode(file)}: ${std.json.encode(text)}")
+    }
+    let contents = if lines.is_empty() { "{}" } else { "{\n${std.text.join(lines, ",\n")}\n  }" }
+    let body = "{\n  \"format\": \"${snapshot_format}\",\n  \"files\": $contents\n}"
+    if body.len() > 8 * 1024 * 1024 { fail refuse(.Limit, "state snapshot exceeds 8 MiB") }
+    move body
+}
+
+pub fn stage_snapshots(shared: str) -> Vec<StageSnapshot> fails { Error } {
+    let snapshot = parse_snapshot(shared)?
+    let grouped = Map.new<str, Snapshot>()
+    let stages: Vec<str> = []
+    for file in snapshot.files.keys() {
+        let separator = std.text.find_byte_in(file, 0, file.len(), '/')
+        if separator == file.len() || !valid_stage(file[..separator]) { fail refuse(.Stage, "shared state file is outside a stage") }
+        let stage = file[..separator]
+        let .Some(value) = snapshot.files.lookup(file) else { fail refuse(.Snapshot, "missing state file") }
+        if !grouped.contains(stage) {
+            grouped.insert(stage.clone(), Snapshot {})
+            stages.push(stage.clone())
+        }
+        let .Some(i) = grouped.index_of_opt(stage) else { fail refuse(.Snapshot, "missing state stage") }
+        grouped.with_value_mut(i) { mut group => group.files.insert(file[separator + 1..].clone(), value.clone()) }
+    }
+    stages.sort_by { a, b => compare(a, b) }
+    let result: Vec<StageSnapshot> = []
+    for stage in stages {
+        let .Some(one) = grouped.lookup(stage) else { fail refuse(.Snapshot, "missing state stage") }
+        result.push(StageSnapshot { stage: stage.clone(), files: one.files.len(), body: render_snapshot(one)? })
+    }
+    move result
+}
+
+pub fn restore_plan(local: StateTree, body: str) -> Restore fails { Error } {
+    let incoming = parse(body)?
+    let index = index_of(incoming)?
+    if !local.links.is_empty() { fail refuse(.Link, "symbolic links are not allowed in a state tree") }
+    let existing = Map.new<str, SnapshotPath>()
+    for name in local.directories { include_path(mut existing, name, false)? }
+    let files = Set.new<str>()
+    for name in local.files {
+        if !name.ends_with(".json") || !files.insert(name.clone()) { fail refuse(.Topology, "invalid local state file") }
+        include_path(mut existing, name, true)?
+    }
+    for name in local.kept {
+        if files.contains(name) { fail refuse(.Topology, "a kept file cannot also be a state file") }
+        include_path(mut existing, name, true)?
+        for part in prefixes(name)? {
+            if index.lookup(file_identity(part)?) is .Some(remote) && (part == name || remote.file) {
+                fail refuse(.Topology, "incoming state conflicts with a kept local entry")
+            }
+        }
+    }
+    let result = Restore { remove_files: local.files.clone(), write_files: incoming.files.clone() }
+    for path in existing.values_view() {
+        if path.file { continue }
+        for part in prefixes(path.path)? {
+            if index.lookup(file_identity(part)?) is .Some(remote) {
+                if remote.file {
+                    result.remove_directories.push(path.path.clone())
+                    break
+                }
+                if remote.path != part { fail refuse(.Alias, "incoming directory aliases a local directory") }
+            }
+        }
+    }
+    result.remove_directories.sort_by { a, b =>
+        std.utf16.utf8_to_utf16(b).len().cmp(std.utf16.utf8_to_utf16(a).len())
+    }
+    move result
+}

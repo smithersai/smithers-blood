@@ -1,0 +1,79 @@
+namespace smithers.build_infra;
+
+priv fn body_with(file: str) -> str fails { Error } {
+    let snapshot = Snapshot {}
+    snapshot.files.insert(file.clone(), "opaque")
+    render_snapshot(snapshot)?
+}
+
+test "restore replaces a directory bottom-up and never removes unrelated data" {
+    let body = body_with("x.json")?
+    let local = StateTree { files: ["x.json/n/z.json"], directories: ["x.json", "x.json/n", "keep"], kept: ["keep/readme"] }
+    let restore = restore_plan(local, body)?
+    assert restore.remove_files == ["x.json/n/z.json"]
+    assert restore.remove_directories == ["x.json/n", "x.json"]
+    assert restore.write_files.lookup("x.json") == .Some("opaque")
+    local.kept.push("x.json/n/keep")
+    assert (try restore_plan(local, body)) is .Err(e) && e.code == .Topology
+    assert (try restore_plan(StateTree { links: ["x"] }, body)) is .Err(e) && e.code == .Link
+}
+
+test "snapshots reject ambiguous members, path aliases and file-directory collisions" {
+    let duplicate = r#"{"format":"smithers-alchemy-state/1","files":{"a.json":"1","a.json":"2"}}"#
+    assert (try parse_snapshot(duplicate)) is .Err(e) && e.code == .Snapshot
+    for file in ["./x.json", "../x.json", "x//y.json", "file.txt", "/x.json", "x\\y.json"] {
+        assert (try body_with(file)) is .Err(e) && e.code == .Topology
+    }
+    for alias in ["CAFÉ/b.json", "café/b.json", "café/a.json/b.json"] {
+        let state = Snapshot {}
+        state.files.insert("café/a.json", "")
+        state.files.insert(alias.clone(), "2")
+        assert (try render_snapshot(state)) is .Err(e) && e.code == .Alias
+    }
+}
+
+test "shared state splits in stage order and requires byte-identical existing objects" {
+    let state = Snapshot {}
+    state.files.insert("prod/Worker.json", "first")
+    state.files.insert("dev/Worker.json", "second")
+    let body = render_snapshot(state)?
+    let objects = Map.new<str, str>()
+    assert plan_migration(objects)?.shared == .Absent
+    objects.insert(legacy_state_object_key.clone(), body.clone())
+    let planned = plan_migration(objects)?
+    assert planned.shared == .Split && planned.backup == .Some(.Create)
+    assert planned.stages.len() == 2 && planned.stages[0].stage == "dev" && planned.stages[1].stage == "prod"
+    assert planned.stages[1].action == .Create && objects.len() == 1
+    objects.insert(shared_state_backup_key.clone(), body.clone())
+    for stage in stage_snapshots(body)? { objects.insert(state_object_key(stage.stage)?, stage.body.clone()) }
+    let replay = plan_migration(objects)?
+    assert replay.backup == .Some(.Exists) && replay.stages[1].action == .Exists
+    objects.insert(shared_state_backup_key.clone(), "$body\n")
+    assert (try plan_migration(objects)) is .Err(e) && e.code == .Shared
+    objects.insert(shared_state_backup_key.clone(), body.clone())
+    objects.insert(state_object_key("prod")?, body.clone())
+    assert (try plan_migration(objects)) is .Err(e) && e.code == .Shared
+    objects.insert(legacy_state_object_key.clone(), r#"{"format":"smithers-alchemy-state-migrated/1"}"#)
+    assert plan_migration(objects)?.shared == .Migrated
+    assert (try plan_migration(objects, true)) is .Err(e) && e.code == .Shared
+}
+
+
+test "restoration preserves unrelated stages and refuses to discard a newer deployment" {
+    let backup = body_with("dev/Worker.json")?
+    let objects = Map.new<str, str>()
+    assert (try plan_restoration(objects)) is .Err(e) && e.code == .Shared
+    objects.insert(shared_state_backup_key.clone(), backup.clone())
+    objects.insert(state_object_key("prod")?, "unrelated")
+    assert plan_restoration(objects)?.shared == .Restored && plan_restoration(objects)?.deleted.is_empty()
+    objects.insert(legacy_state_object_key.clone(), "changed")
+    assert (try plan_restoration(objects)) is .Err(e) && e.code == .Shared
+    objects.insert(legacy_state_object_key.clone(), backup.clone())
+    let dev = state_object_key("dev")?
+    objects.insert(dev.clone(), body_with("Worker.json")?)
+    let dry = plan_restoration(objects)?
+    assert dry.shared == .Kept && dry.deleted == [StageCopy { stage: "dev", key: dev.clone() }]
+    assert plan_restoration(objects)?.deleted == dry.deleted && objects.len() == 4
+    objects.insert(dev.clone(), "newer deployment")
+    assert (try plan_restoration(objects)) is .Err(e) && e.code == .Shared
+}

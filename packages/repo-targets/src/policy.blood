@@ -1,0 +1,206 @@
+namespace smithers.repo_targets;
+
+@derive(Eq, std.Json)
+pub struct Violation {
+    pub file: str, pub line: u64, pub rule: u64, pub kind: RuleKind, pub usage: str, pub because: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Outcome { pub exit_code: u64, pub output: str }
+
+priv struct Scope { index: u64, selected: Vec<u64>, modules: Matcher }
+
+priv fn scopes(rules: Vec<ImportRule>, paths: Vec<str>) -> Vec<Scope> fails { Error } {
+    validate_rules(rules)?
+    let results: Vec<Scope> = []
+    let empty: Vec<str> = []
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let selected: Vec<u64> = []
+        if r.files is .Some(files) {
+            let matcher = compile_list(files)?
+            for pos in 0..paths.len() { if matches(matcher, paths[pos]) { selected.push(pos) } }
+        } else {
+            for pos in 0..paths.len() { selected.push(pos) }
+        }
+        if selected.is_empty() {
+            let files = r.files.clone() ?? ["**/*"]
+            empty.push("ImportRules rule $i (${kind_text(r.kind)}) matches no source files; files: ${std.json.encode(files)}. ${r.because}")
+        }
+        let modules = if r.modules is .Some(patterns) { compile_list(patterns)? }
+            else if r.packages is .Some(packages) { compile_list(packages)? } else { Matcher {} }
+        results.push(Scope { index: i, selected: move selected, modules: move modules })
+    }
+    if !empty.is_empty() { fail Error { message: std.text.join(empty, "\n") } }
+    move results
+}
+
+priv fn root_package(specifier: str) -> Option<str> {
+    if specifier.is_empty() { return .None }
+    let first = specifier.byte(0)
+    if first == '.' || first == '/' || first == '#' || first == '~' { return .None }
+    if std.text.is_ascii_alpha(first) {
+        for c in std.bytes.of_str(specifier) {
+            if c == ':' { return .None }
+            if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { break }
+        }
+    }
+    let stop = std.text.find_byte_in(specifier, 0, specifier.len(), '/')
+    if stop == specifier.len() { return .None }
+    if first != '@' { return .Some(specifier[..stop].clone()) }
+    let second = std.text.find_byte_in(specifier, stop + 1, specifier.len(), '/')
+    if second == specifier.len() { return .None }
+    .Some(specifier[..second].clone())
+}
+
+priv fn resolve_relative(path: str, specifier: str) -> str {
+    let parts = path.split("/")
+    let _ = parts.pop() ?? ""
+    for part in specifier.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = parts.pop() ?? "" } else { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+// Bare names from Node 26.5.0. Prefixes are intentionally checked even
+// for a future host module unknown to this particular toolchain.
+priv fn host_module(value: str) -> bool {
+    if value.starts_with("node:") || value.starts_with("bun:") { return true }
+    match value {
+        "bun" | "_http_agent" | "_http_client" | "_http_common" | "_http_incoming" | "_http_outgoing" |
+        "_http_server" | "_tls_common" | "_tls_wrap" | "assert" | "assert/strict" | "async_hooks" | "buffer" |
+        "child_process" | "cluster" | "console" | "constants" | "crypto" | "dgram" | "diagnostics_channel" |
+        "dns" | "dns/promises" | "domain" | "events" | "fs" | "fs/promises" | "http" | "http2" | "https" |
+        "inspector" | "inspector/promises" | "module" | "net" | "os" | "path" | "path/posix" | "path/win32" |
+        "perf_hooks" | "process" | "punycode" | "querystring" | "readline" | "readline/promises" | "repl" |
+        "stream" | "stream/consumers" | "stream/promises" | "stream/web" | "string_decoder" | "sys" |
+        "timers" | "timers/promises" | "tls" | "trace_events" | "tty" | "url" | "util" | "util/types" |
+        "v8" | "vm" | "wasi" | "worker_threads" | "zlib" => true,
+        _ => false,
+    }
+}
+
+priv fn flag(mut rows: Vec<Violation>, scope: Scope, rule: ImportRule, path: str, line: u64, usage: str) {
+    rows.push(Violation { file: path.clone(), line, rule: scope.index, kind: rule.kind,
+        usage: usage.clone(), because: rule.because.clone() })
+}
+
+priv fn calls(mut rows: Vec<Violation>, scope: Scope, rule: ImportRule, file: Evidence) fails { Error } {
+    let refs = rule.include_references ?? false
+    if refs && !file.includes_references { fail Error { message: "Missing function-reference analysis for ${file.path}" } }
+    let .Some(names) = rule.callees else { fail rule_error(scope.index, "missing callees") }
+    for call in file.analysis.calls {
+        let reference = call.reference ?? false
+        if reference && !refs { continue }
+        for name in names {
+            let found = if name.starts_with("*.") { call.callee.ends_with(name[1..]) } else { call.callee == name }
+            if found {
+                let verb = if reference { "references" } else { "calls" }
+                flag(mut rows, scope, rule, file.path, call.line, "$verb ${call.callee}")
+                break
+            }
+        }
+    }
+}
+
+priv fn modules(mut rows: Vec<Violation>, scope: Scope, rule: ImportRule, file: Evidence) {
+    let skip = rule.allow_type_only ?? false
+    for item in file.analysis.references {
+        let spec = item.specifier
+        let verb = if item.form == .Export { "re-exports" } else { "imports" }
+        if rule.kind != .ForbidNames && skip && item.type_only { continue }
+        if rule.kind == .RootImportsOnly {
+            if root_package(spec) is .Some(pkg) && matches(scope.modules, pkg) {
+                flag(mut rows, scope, rule, file.path, item.line, "$verb \"$spec\", not the root \"$pkg\"")
+            }
+            continue
+        }
+        let hit = if rule.kind == .ForbidHostModules { host_module(spec) } else {
+            matches(scope.modules, spec) || ((rule.normalize_relative ?? false) &&
+                (spec.starts_with("./") || spec.starts_with("../")) && matches(scope.modules, resolve_relative(file.path, spec)))
+        }
+        if !hit { continue }
+        if rule.names is .Some(names) {
+            for name in item.names {
+                if names.contains(name.name) && !(skip && name.type_only) {
+                    flag(mut rows, scope, rule, file.path, name.line, "$verb ${name.name} from \"$spec\"")
+                }
+            }
+            for member in item.members {
+                if names.contains(member.name) && !(skip && member.type_only) {
+                    flag(mut rows, scope, rule, file.path, member.line, "uses ${member.binding}.${member.name} from \"$spec\"")
+                }
+            }
+            for entry in item.unnamed {
+                if skip && entry.type_only { continue }
+                let usage = if entry.binding is .Some(binding) {
+                    "uses $binding from \"$spec\" without naming what it takes"
+                } else { "$verb every name of \"$spec\"" }
+                flag(mut rows, scope, rule, file.path, entry.line, usage)
+            }
+        } else { flag(mut rows, scope, rule, file.path, item.line, "$verb \"$spec\"") }
+    }
+}
+
+priv fn compare_rows(a: Violation, b: Violation) -> Ordering {
+    if a.file != b.file { return compare(a.file, b.file) }
+    if a.line == b.line { a.rule.cmp(b.rule) } else { a.line.cmp(b.line) }
+}
+
+pub fn check_imports(rules: Vec<ImportRule>, evidence: Vec<Evidence>) -> Vec<Violation> fails { Error } {
+    let _ = evidence_index(evidence)?
+    let selected = scopes(rules, evidence.map { row => row.path.clone() })?
+    let rows: Vec<Violation> = []
+    for scope in selected {
+        let rule = rules[scope.index]
+        for index in scope.selected {
+            if rule.kind == .ForbidCalls { calls(mut rows, scope, rule, evidence[index])? }
+            else { modules(mut rows, scope, rule, evidence[index]) }
+        }
+    }
+    rows.sort_by { a, b => compare_rows(a, b) }
+    move rows
+}
+
+pub fn format_violation(cwd: str, row: Violation) -> str {
+    "- $cwd/${row.file}:${row.line} ${row.usage} (${kind_text(row.kind)}). ${row.because}"
+}
+
+priv fn plural(n: u64, unit: str) -> str { if n == 1 { "1 $unit" } else { "$n ${unit}s" } }
+
+pub fn import_report(cwd: str, rule_count: u64, source_count: u64, violations: Vec<Violation>) -> Outcome {
+    let summary = "${plural(rule_count, "rule")} over ${plural(source_count, "source file")}"
+    if violations.is_empty() { return Outcome { exit_code: 0, output: "ImportRules passed in $cwd: $summary." } }
+    let lines: Vec<str> = ["ImportRules failed in $cwd: ${plural(violations.len(), "violation")} of $summary.", ""]
+    for row in violations { lines.push(format_violation(cwd, row)) }
+    Outcome { exit_code: 1, output: std.text.join(lines, "\n") }
+}
+
+/// Analyze each scoped file once and stop before analyzing any source when
+/// any rule has empty scope. A provider failure cannot become an empty pass.
+pub fn run_imports(cwd: str, rules: Vec<ImportRule>, inventory: Vec<Source>)
+    -> Outcome needs { Analyzer } fails { Error } {
+    checked_cwd(cwd, "ImportRules")?
+    let paths = list_sources(inventory.map { row => row.path.clone() })?
+    let selected = scopes(rules, paths)?
+    let used = Set.new<u64>()
+    let refs = false
+    for scope in selected {
+        if rules[scope.index].include_references ?? false { refs = true }
+        for i in scope.selected { let _ = used.insert(i) }
+    }
+    let index = Map.new<str, u64>()
+    for i in 0..inventory.len() {
+        if index.contains_str(inventory[i].path) { fail Error { message: "Duplicate source ${inventory[i].path}" } }
+        index.insert(inventory[i].path.clone(), i)
+    }
+    let evidence: Vec<Evidence> = []
+    for i in 0..paths.len() {
+        if !used.contains(i) { continue }
+        let .Some(at) = index.get_cloned_str(paths[i]) else { fail Error { message: "Missing source" } }
+        evidence.push(Evidence { path: paths[i].clone(), analysis: Analyzer.analyze(inventory[at], refs)?, includes_references: refs })
+    }
+    import_report(cwd, rules.len(), paths.len(), check_imports(rules, evidence)?)
+}

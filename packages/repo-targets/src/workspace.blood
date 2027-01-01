@@ -1,0 +1,250 @@
+namespace smithers.repo_targets;
+
+/// The host supplies one immutable inventory of declared workspace members.
+/// Paths are relative to the member. Directory existence follows from a
+/// named file below the directory, or from an explicit directory path.
+@derive(Eq)
+pub struct Member {
+    pub dir: str, pub name: str, pub paths: Vec<str> = [],
+    pub dependencies: Vec<str> = [], pub optional_dependencies: Vec<str> = [],
+    pub peer_dependencies: Vec<str> = [], pub dev_dependencies: Vec<str> = [],
+    pub exports: Vec<str> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct SourceGroup { pub key: str, pub cwd: str, pub srcs: Vec<Input> }
+
+priv fn dependency_names(node: std.json.DocNode, name: str) -> Vec<str> fails { Error } {
+    let .Some(deps) = node.get(name) else { return [] }
+    if !deps.is_object() { fail Error { message: "Expected a dependency object in $name" } }
+    let keys: Vec<str> = []
+    let fields = deps.fields()
+    while fields.next(deps) is .Some(field) { keys.push(field.key_str().clone()) }
+    move keys
+}
+
+priv fn export_targets(node: std.json.DocNode, mut paths: Vec<str>, depth: u64) fails { Error } {
+    if depth > 128 { fail Error { message: "Manifest exports nested too deeply" } }
+    if node.as_str() is .Some(text) {
+        if text.starts_with("./") { paths.push(text[2..].clone()) }
+    } else if node.is_array() {
+        let elems = node.elems()
+        while elems.next(node) is .Some(child) { export_targets(child, mut paths, depth + 1)? }
+    } else if node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) { export_targets(field.value, mut paths, depth + 1)? }
+    }
+}
+
+/// Decode the package.json fields relevant to source reachability. Membership
+/// is explicit so a nested package never becomes a member by accident.
+pub fn member(dir: str, manifest: str, paths: Vec<str> = []) -> Member fails { Error } {
+    checked_cwd(dir, "Member")?
+    let .Ok(doc) = try std.json.Doc.parse_with(manifest, std.json.ParseOptions { surrogates: .Reject }) else {
+        fail Error { message: "Invalid manifest for $dir" }
+    }
+    let root = doc.root()
+    let .Some(field) = root.get("name") else { fail Error { message: "Missing package name for $dir" } }
+    let .Some(name) = field.as_str() else { fail Error { message: "Invalid package name for $dir" } }
+    let exports: Vec<str> = []
+    if root.get("exports") is .Some(tree) { export_targets(tree, mut exports, 0)? }
+    Member { dir: dir.clone(), name: name.clone(), paths: paths.clone(), exports: move exports,
+        dependencies: dependency_names(root, "dependencies")?, dev_dependencies: dependency_names(root, "devDependencies")?,
+        optional_dependencies: dependency_names(root, "optionalDependencies")?,
+        peer_dependencies: dependency_names(root, "peerDependencies")? }
+}
+
+pub struct Workspace {
+    members: Vec<Member> = [], keys: Vec<str> = [], names: Map<str, u64>, dirs: Map<str, u64>,
+}
+
+/// Assign source keys across the *entire* workspace before traversing edges.
+/// A path ending in "-2" reserves its own key ahead of collisions.
+pub fn workspace(members: Vec<Member>) -> Workspace fails { Error } {
+    let sorted = members.clone()
+    sorted.sort_by { a, b => compare(a.dir, b.dir) }
+    let names = Map.new<str, u64>()
+    let dirs = Map.new<str, u64>()
+    let next = Map.new<str, u64>()
+    let bases: Vec<str> = []
+    for i in 0..sorted.len() {
+        let item = sorted[i]
+        checked_cwd(item.dir, "Member")?
+        if blank(item.name) || names.contains_str(item.name) || dirs.contains_str(item.dir) {
+            fail Error { message: "Invalid or duplicate workspace member ${item.name} in ${item.dir}" }
+        }
+        names.insert(item.name.clone(), i)
+        dirs.insert(item.dir.clone(), i)
+        let base = "sources-${item.dir.replace("/", "-")}"
+        next.insert(base.clone(), 1)
+        bases.push(move base)
+    }
+    let keys: Vec<str> = []
+    for base in bases {
+        let suffix = next.get_cloned_str(base) ?? 1
+        while suffix > 1 && next.contains_str("$base-$suffix") { suffix += 1 }
+        next.insert(base.clone(), suffix + 1)
+        keys.push(if suffix == 1 { base.clone() } else { "$base-$suffix" })
+    }
+    Workspace { members: move sorted, keys: move keys, names: move names, dirs: move dirs }
+}
+
+priv fn reach(ws: Workspace, own: u64, imports: Vec<str>) -> Set<u64> {
+    let result = Set.new<u64>()
+    let pending: Vec<u64> = [own]
+    let i: u64 = 0
+    while i < pending.len() {
+        let index = pending[i]
+        i += 1
+        let member = ws.members[index]
+        let next = member.dependencies.clone()
+        for name in member.optional_dependencies { next.push(name.clone()) }
+        for name in member.peer_dependencies { next.push(name.clone()) }
+        if index == own {
+            for name in member.dev_dependencies { next.push(name.clone()) }
+            for name in imports { next.push(name.clone()) }
+        }
+        for name in next {
+            if ws.names.get_cloned_str(name) is .Some(x) && x != own && result.insert(x) { pending.push(x) }
+        }
+    }
+    move result
+}
+
+priv fn pattern(text: str) -> bool {
+    text.contains("*") || text.contains("?") || text.contains("[") || text.contains("{")
+}
+
+priv fn known_paths(member: Member) -> Set<str> {
+    let found = Set.new<str>()
+    let _ = found.insert("package.json")
+    let _ = found.insert("")
+    for path in member.paths {
+        let _ = found.insert(path.clone())
+        for i in 0..path.len() {
+            if path.byte(i) == '/' { let _ = found.insert(path[..i].clone()) }
+        }
+    }
+    move found
+}
+
+// The reference checks existence only for directory globs and a leading
+// brace selection. A direct custom input stays declared even if absent.
+priv fn included(path: str, paths: Set<str>) -> bool {
+    if path.len() > 3 && path.ends_with("/**") && !pattern(path[..path.len() - 3]) {
+        return paths.contains(path[..path.len() - 3].clone())
+    }
+    if path.starts_with("{") {
+        let stop = std.text.find_byte_in(path, 1, path.len(), '}')
+        if stop > 1 && stop < path.len() && !pattern(path[stop + 1..]) {
+            let tail = path[stop + 1..]
+            let options = path[1..stop].clone()
+            for part in options.split(",") { if paths.contains("$part$tail") { return true } }
+            return false
+        }
+    }
+    true
+}
+
+priv fn group(ws: Workspace, i: u64, files: Option<Vec<str>>) -> SourceGroup {
+    let member = ws.members[i]
+    let paths = known_paths(member)
+    let inputs = files.clone() ?? ["src/**", "bin/**", "package.json", "{tsconfig,jsconfig,vibe.config}.json"]
+    let srcs: Vec<Input> = []
+    for path in inputs {
+        if included(path, paths) { srcs.push(if pattern(path) { glob(path) } else { file(path) }) }
+    }
+    let extra: Vec<str> = []
+    let seen = Set.new<str>()
+    for path in member.exports {
+        if path == "package.json" || path.starts_with("bin/") || path.starts_with("src/") ||
+            path.starts_with("dist/") || !seen.insert(path.clone()) { continue }
+        let check = if path.contains("*") {
+            if (try std.text.rfind(path, "/")) is .Ok(pos) { path[..pos].clone() } else { "" }
+        } else { path.clone() }
+        if paths.contains(check) { extra.push(path.clone()) }
+    }
+    extra.sort_by { a, b => compare(a, b) }
+    for path in extra { srcs.push(if pattern(path) { glob(path) } else { file(path) }) }
+    SourceGroup { key: ws.keys[i].clone(), cwd: member.dir.clone(), srcs: move srcs }
+}
+
+pub fn workspace_sources(ws: Workspace, cwd: str, files: Option<Vec<str>> = .None) -> Vec<SourceGroup> fails { Error } {
+    let .Some(own) = ws.dirs.get_cloned_str(cwd) else {
+        fail Error { message: "WorkspaceSources: $cwd is not a workspace package" }
+    }
+    let reached = reach(ws, own, [])
+    let groups: Vec<SourceGroup> = []
+    for i in 0..ws.members.len() {
+        if reached.contains(i) { groups.push(group(ws, i, files)) }
+    }
+    move groups
+}
+
+pub fn test_sources(ws: Workspace, cwd: str, imports: Vec<str>, files: Option<Vec<str>> = .None)
+    -> Vec<SourceGroup> fails { Error } {
+    let .Some(own) = ws.dirs.get_cloned_str(cwd) else {
+        fail Error { message: "TestSources: $cwd is not a workspace package" }
+    }
+    let normal = reach(ws, own, [])
+    let all = reach(ws, own, imports)
+    for name in imports {
+        let i = ws.names.get_cloned_str(name) ?? own
+        if i == own { fail Error { message: "TestSources: $name is not another workspace package" } }
+        if normal.contains(i) { fail Error { message: "TestSources: the manifest of $cwd already reaches $name" } }
+    }
+    let groups: Vec<SourceGroup> = []
+    for i in 0..ws.members.len() {
+        if all.contains(i) && !normal.contains(i) { groups.push(group(ws, i, files)) }
+    }
+    move groups
+}
+
+/// Read a caller-supplied snapshot using the package patterns from the
+/// workspace declaration. Ignore unselected manifests entirely. Positive
+/// patterns form a union and exclusions apply to every positive pattern.
+pub fn workspace_from(patterns: Vec<str>, files: Vec<Source>) -> Workspace fails { Error } {
+    if patterns.is_empty() { fail Error { message: "Workspace needs a non-empty packages list" } }
+    let include: Vec<str> = []
+    let exclude: Vec<str> = []
+    for raw in patterns {
+        let negative = raw.starts_with("!") && !raw.starts_with("!(")
+        let pattern = if negative { raw[1..].clone() } else { raw.clone() }
+        let dir = if pattern.ends_with("/") { pattern[..pattern.len() - 1].clone() } else { pattern.clone() }
+        if dir.is_empty() || dir.starts_with("/") || dir.split("/").contains("..") {
+            fail Error { message: "Invalid workspace membership pattern $raw" }
+        }
+        let normalized = if dir.starts_with("./") { dir[2..].clone() } else { dir.clone() }
+        let path = if normalized == "." { "package.json" } else { "$normalized/package.json" }
+        if negative { exclude.push(move path) } else { include.push(move path) }
+    }
+    let positive = compile_list(include)?
+    let negative = compile_list(exclude)?
+    let members: Vec<Member> = []
+    let paths = Set.new<str>()
+    for item in files {
+        if !portable(item.path) || item.path == "." || !paths.insert(item.path.clone()) {
+            fail Error { message: "Invalid or duplicate workspace path: ${item.path}" }
+        }
+        if item.path != "package.json" && !item.path.ends_with("/package.json") { continue }
+        let parts = item.path.split("/")
+        if parts.contains("node_modules") || parts.contains("bower_components") ||
+            !matches(positive, item.path) || matches(negative, item.path) { continue }
+        let dir = if item.path == "package.json" { "." } else { item.path[..item.path.len() - 13].clone() }
+        members.push(member(dir, item.text)?)
+    }
+    let ws = workspace(members)?
+    for item in files {
+        if ws.dirs.get_cloned_str(".") is .Some(i) { ws.members[i].paths.push(item.path.clone()) }
+        for pos in 0..item.path.len() {
+            if item.path.byte(pos) == '/' && ws.dirs.get_cloned_str(item.path[..pos]) is .Some(i) {
+                ws.members[i].paths.push(item.path[pos + 1..].clone())
+            }
+        }
+    }
+    move ws
+}
+
+pub fn Workspace.directories(ws: Workspace) -> Vec<str> {
+    ws.members.map { member => member.dir.clone() }
+}

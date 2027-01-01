@@ -1,0 +1,165 @@
+namespace smithers.repo_targets;
+
+priv fn digest<T: std.Json>(value: T) -> str { std.enc.hex_str(std.crypto.sha256(std.json.encode(value))) }
+
+priv fn env(key: str, value: str) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    result.insert(key.clone(), value.clone())
+    move result
+}
+
+priv fn example_options() -> Options {
+    Options {
+        cwd: "packages/a", reads: .Some(["//lib:sources"]), test_timeout_ms: .Some(55),
+        test_tools: .Some([.HostBin { name: "git" }]), test_env: .Some(env("CI", "1")),
+        test_data: [glob("fixtures/**"), file("a.txt")], test_units: .Some(.File), test_hosts: .Some([.Darwin]),
+        check_deps: ["//app:types"], test_deps: ["//app:fixtures"], bench_deps: ["//app:benchData"],
+        bench_data: ["bench/*.json"], bench_env: .Some(env("A", "b")), bench_cache: false,
+        build_inputs: [file("tools/build.sh")], build_extra_dirs: .Some(["generated"]),
+        examples: [Example { page: file("p"), example: file("a"), test_file: file("t") }],
+        test_parts: [
+            TestPart { key: "smoke", config: "smoke.ts", tests: .Some([glob("test/smoke/**")]), test_sources: .Some([]),
+                test_data: .Some([]), reads: .Some([]), deps: .Some([]), tools: .Some([]), units: .Some(.Target) },
+            TestPart { key: "full", config: "full.ts", timeout_ms: .Some(1000), extra_sources: [file("large.txt")] },
+        ],
+    }
+}
+
+test "the default ten declarations match the pinned constructors and feed the existing target planner" {
+    let p = build_and_check_typescript_package(workspace([])?, Options { cwd: "packages/a" })?
+    assert p.declarations.len() == 10
+    let planned = p.plan_for([":test", ":bench"])?
+    assert std.text.join(planned.order, " ") == "//packages/a:lib //packages/a:test //packages/a:bench"
+    assert digest(p) == "740d046ac64f371754e011b1cf863362113c783439f10593d8f9b0480b7d845d"
+}
+
+test "exclusive Vitest parts distinguish empty overrides from inheritance and carry shared data" {
+    let o = example_options()
+    o.bench_hosts = .Some([.Linux])
+    o.bench_timeout_ms = .Some(70)
+    o.bench_environment = "jsdom"
+    let p = build_and_check_typescript_package(workspace([])?, o, ["//tools:lib"])?
+    let .Some(first) = p.find("testParts.smoke") else { fail std.NotFound {} }
+    assert std.text.join(first.dependencies, " ") == "//packages/a:lib //tools:lib"
+    let .Some(full) = p.find("testParts.full") else { fail std.NotFound {} }
+    assert std.text.join(full.dependencies, " ") == "//packages/a:lib //tools:lib //lib:sources //app:fixtures"
+    let .Some(bench) = p.find("bench") else { fail std.NotFound {} }
+    assert std.text.join(bench.dependencies, " ") == "//lib:sources //app:benchData"
+    assert digest(p) == "eba171cdedcc12e25daba2314ae10dc30f9d4fe597667101e88749f01f16d189"
+}
+
+test "programs get the declared runtime and do not erase named Vitest targets" {
+    let o = example_options()
+    o.test_program = .Some("test.mjs")
+    o.bench_program = .Some("bench.mjs")
+    o.bench_args = .Some(["--all"])
+    o.vitest_config = .Disabled
+    o.circular_script = .Some("custom.mjs")
+    o.package_manager = .Some(PackageManager { name: .Pnpm, version: "11.25.0", executable: "pnpm",
+        runtime: Runtime { name: .Node, version: ">=26.4.0", executable: "node" } })
+    let ws = workspace([])?
+    let p = build_and_check_typescript_package(ws, o, ["//tools:lib"])?
+    assert p.declarations.len() == 12 && p.find("test") is .Some(row) && row.rule == .NodeTest
+    assert digest(p) == "db62cdfde8b6d3c2b2f04424bb372a5cab24c5459a592fc67e42fb75b12cd61b"
+    o.bench_hosts = .Some([.Darwin])
+    assert (try build_and_check_typescript_package(ws, o)) is .Err(e) && e.message.contains("cannot combine")
+}
+
+test "custom program default timeouts and test tsconfig match the upstream node runners" {
+    let p = build_and_check_typescript_package(workspace([])?, Options { cwd: "packages/a",
+        test_program: .Some("tests.cjs"), bench_program: .Some("bench.ts"), test_tsconfig: "other.json" })?
+    assert digest(p) == "bf33cf6267eb1f34d348e3399753a5ea40655cce5172172c7f472bf7101bacb0"
+}
+
+priv fn fixture() -> Workspace fails { Error } {
+    workspace([
+        member("packages/a", r#"{"name":"a","dependencies":{"b":"*"},"devDependencies":{"c":"*","dev":"*"}}"#, ["src/a.ts"])?,
+        member("packages/a-b", r#"{"name":"b","peerDependencies":{"p":"*"},"devDependencies":{"ignored":"*"},"exports":{".":"./dist/index.js","./public":["./extra.ts",{"x":"./misc/*.ts"},null,"./absent"]}}"#,
+            ["src/a.ts", "extra.ts", "misc/nested.ts", "jsconfig.json"])?,
+        member("packages/a/b", r#"{"name":"c","optionalDependencies":{"a":"*","opt":"*"}}"#, ["src/a.ts", "bin/run"])?,
+        member("packages/a-b-2", r#"{"name":"dev","dependencies":{"outside":"*"}}"#, ["src/a.ts"])?,
+        Member { dir: "packages/ignored", name: "ignored", paths: ["src/a.ts"] },
+        Member { dir: "packages/opt", name: "opt", paths: ["src/a.ts"] },
+        Member { dir: "packages/z", name: "other", paths: ["src/a.ts"] },
+        Member { dir: "packages/peer", name: "p", paths: ["src/a.ts"] },
+        Member { dir: "packages/test", name: "t", dependencies: ["p", "other"], paths: ["src/a.ts"] },
+    ])?
+}
+
+test "workspace closures resolve cycles, conditional exports, existence gates and reserved key suffixes" {
+    let ws = fixture()?
+    let main = workspace_sources(ws, "packages/a")?
+    let tests = test_sources(ws, "packages/a", ["t"])?
+    let custom = workspace_sources(ws, "packages/a", .Some(["test/**", "src/a.ts", "missing.ts", "{js,ts}config.json"]))?
+    assert main.len() == 5 && tests.len() == 2
+    assert main[2].key == "sources-packages-a-b-3"
+    assert digest((main.clone(), tests.clone(), custom.clone())) == "a20f19066c40a9651f86571b37d9fef544c8859b841a33f40fc752557d41b1d2"
+    let o = Options { cwd: "packages/a", test_deps: tests.map { row => label("packages/a", row.key) } }
+    let p = build_and_check_typescript_package(ws, o, [], tests)?
+    assert p.plan_for([":test"])?.order.len() == 9
+    assert p.plan_for([":check"])?.order.len() == 7
+    assert (try test_sources(ws, "packages/a", ["b"])) is .Err(e) && e.message.contains("already reaches")
+    assert (try test_sources(ws, "packages/a", ["a"])) is .Err(e) && e.message.contains("another workspace")
+    assert (try workspace_sources(ws, "missing")) is .Err(_)
+    assert (try member("bad", r#"{"name":"a","dependencies":[]}"#)) is .Err(_)
+}
+
+test "membership uses explicit patterns, exclusions and reachable inventory just like workspace-packages.mjs" {
+    let files: Vec<Source> = []
+    for row in [
+        ("packages/a", r#"{"name":"a","dependencies":{"b":"*"},"devDependencies":{"c":"*","dev":"*"}}"#),
+        ("packages/a-b", r#"{"name":"b","peerDependencies":{"p":"*"},"devDependencies":{"ignored":"*"},"exports":{".":"./dist/index.js","./public":["./extra.ts",{"x":"./misc/*.ts"},null,"./absent"]}}"#),
+        ("packages/a/b", r#"{"name":"c","optionalDependencies":{"a":"*","opt":"*"}}"#),
+        ("packages/a-b-2", r#"{"name":"dev","dependencies":{"outside":"*"}}"#),
+        ("packages/ignored", r#"{"name":"ignored"}"#), ("packages/opt", r#"{"name":"opt"}"#),
+        ("packages/z", r#"{"name":"other"}"#), ("packages/peer", r#"{"name":"p"}"#),
+        ("packages/test", r#"{"name":"t","dependencies":{"p":"*","other":"*"}}"#),
+    ] {
+        let (dir, text) = row
+        files.push(Source { path: "$dir/package.json", text: text.clone() })
+        files.push(Source { path: "$dir/src/a.ts", text: "" })
+    }
+    for extra in ["a-b/extra.ts", "a-b/misc/nested.ts", "a-b/jsconfig.json", "a/b/bin/run",
+        "a/node_modules/dep/package.json", "unlisted/package.json", "a/b/sub/package.json"] {
+        files.push(Source { path: "packages/$extra", text: "" })
+    }
+    let ws = workspace_from(["packages/*", "packages/a/*", "packages/a/b", "packages/a/node_modules/*", "!packages/unlisted"], files)?
+    assert ws.directories() == fixture()?.directories()
+    let defaults = workspace_sources(ws, "packages/a")?
+    let tests = test_sources(ws, "packages/a", ["t"])?
+    let custom = workspace_sources(ws, "packages/a", .Some(["test/**", "src/a.ts", "missing.ts", "{js,ts}config.json"]))?
+    assert digest((move defaults, move tests, move custom)) == "a20f19066c40a9651f86571b37d9fef544c8859b841a33f40fc752557d41b1d2"
+    assert (try workspace_from(["packages/**"], files)) is .Err(_)
+    assert (try workspace_from(["../*"], files)) is .Err(_)
+}
+
+test "configuration rejects malformed runner prerequisites and explicit source overrides remain distinct" {
+    let ws = fixture()?
+    let options = Options { cwd: "packages/a", reads: .Some([]) }
+    assert build_and_check_typescript_package(ws, options)?.plan_for([":check"])?.order.len() == 2
+    options.test_timeout_ms = .Some(0)
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.test_timeout_ms = .Some(42)
+    options.test_tools = .Some([.HostBin { name: "tool", env: .Some("1INVALID") }])
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.test_tools = .None
+    options.build_extra_dirs = .Some(["../outputs"])
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.build_extra_dirs = .None
+    options.package_manager = .Some(PackageManager { name: .Bun, version: ">=1.4.0", executable: "bun",
+        runtime: Runtime { name: .Node, version: ">=26.4.0", executable: "node" } })
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.package_manager = .None
+    options.test_parts = [TestPart { key: "bad/key", config: "config.ts" }]
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.test_parts = []
+    options.test_data = [.NodeModules { path: "node_modules" }]
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.test_data = [.PnpmWorkspace { path: "//pnpm-workspace.yaml" }]
+    options.bench_config = .File("")
+    assert (try build_and_check_typescript_package(ws, options)) is .Err(_)
+    options.bench_config = .Default
+    options.test_deps = ["//missing:target"]
+    let bad = build_and_check_typescript_package(ws, options)?
+    assert (try bad.plan_for([":test"])) is .Err(_)
+}
