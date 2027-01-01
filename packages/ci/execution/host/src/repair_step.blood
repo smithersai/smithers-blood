@@ -1,0 +1,117 @@
+namespace ci.execution.repair;
+
+priv fn ref_event(op: RefAction) -> ci.chain.core.CoreEvent needs { ManagedRefs } fails { ManagedRefsError } {
+    match op {
+        .Acquire { intent } => .Lease { op: .Acquired, lock: ManagedRefs.acquire(intent)? },
+        .Release { lock } => {
+            ManagedRefs.release(lock)?
+            .Lease { op: .Released, lock: lock.clone() }
+        },
+        .Replace { lock, intent, dropped } => {
+            let receipt = ManagedRefs.replace(lock, intent, dropped)?
+            .Replaced {
+                fence: lock.fence, intent: intent.clone(), receipt: move receipt.receipt,
+                survivors: move receipt.survivors, dropped: move receipt.dropped,
+            }
+        },
+    }
+}
+
+priv fn ref_refusal(op: RefAction, key: str, issuer: str, reason: RefReason)
+    -> Option<ci.chain.core.CoreEvent> fails { ci.chain.EncodingError } {
+    if op is .Replace { lock, .. } | .Release { lock } {
+        if reason is .StaleFence | .LeaseExpired { return .Some(.Lease { op: .Lost, lock: lock.clone() }) }
+        if reason == .Conflict && op is .Replace { .. } {
+            let conflict = ci.chain.core.ReplaceConflict { conflict: [lock.expected.clone()] }
+            let body = try { std.json.decode<std.json.Value>(std.json.encode(conflict))? }
+                catch { std.json.Bad { .. } => fail ci.chain.EncodingError.Invalid }
+            let reply = ci.chain.evidence.answer(key, lock.incident, issuer, body)?
+            return .Some(.Observed { reply: move reply })
+        }
+    }
+    .None
+}
+
+priv enum Answer { Event { event: ci.chain.core.CoreEvent }, Refused { fact: str } }
+
+priv fn dispatch(lineage: str, operation: Operation, request: ci.chain.core.Requested, issuer: str)
+    -> Answer needs { Runner, ManagedRefs } fails { ci.execution.line.LineError } {
+    let .Ref { action: op } = operation else {
+        let reply = try { Runner.probe(request.key, request.demand)? } catch {
+            error => {
+                let reason = match error.reason { .Cancelled => "cancelled", .Lost => "lost", .Unavailable => "unavailable" }
+                fail ci.execution.line.port(lineage, "runner:$reason")
+            },
+        }
+        if reply.key != request.key { fail ci.execution.line.port(lineage, "runner:wrong_key") }
+        return .Event { event: .Observed { reply: move reply } }
+    }
+    let event = try { ref_event(op)? } catch {
+        error => {
+            let bound = match op {
+                .Acquire { intent } => error.intent == intent.intent,
+                .Replace { intent, .. } => error.intent == intent,
+                .Release { lock } => error.intent == lock.id,
+            }
+            if !bound { fail ci.execution.line.port(lineage, "repair:wrong_intent") }
+            let refusal = try { ref_refusal(op, request.key, issuer, error.reason)? }
+                catch { _ => fail ci.execution.line.port(lineage, "repair:encoding") }
+            if refusal is .Some(event) { return .Event { event: event.clone() } }
+            let kind = match op { .Acquire { .. } => "acquire", .Replace { .. } => "replace",
+                .Release { .. } => "release" }
+            let reason = try { ci.chain.core.wire_label(error.reason)? }
+                catch { _ => fail ci.execution.line.port(lineage, "repair:encoding") }
+            return .Refused { fact: "ref_refused:$kind:$reason" }
+        },
+    }
+    if op is .Replace { dropped, .. } && event is .Replaced { dropped: actual, receipt, .. } {
+        if receipt.is_empty() || ci.chain.sorted_unique(actual) != ci.chain.sorted_unique(dropped) {
+            fail ci.execution.line.port(lineage, "repair:invalid_receipt")
+        }
+    }
+    .Event { event: move event }
+}
+
+/// Interpret only the oldest reconciliation request. No SQLite transaction
+/// crosses a service call. A crash before commit replays the same intent.
+pub fn repair_step(db: smithers.sqlite.Connection, directory: str, lineage: str, options: RepairOptions)
+    -> Option<Vec<str>> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner, ManagedRefs }
+    fails { ci.execution.line.LineError } {
+    let pending = ci.execution.line.pending_of(db, lineage, [.Probe, .Acquire, .Replace, .Release])?
+    if pending.is_empty() { return .None }
+    if options.issuer.is_empty() { fail ci.execution.line.port(lineage, "repair:issuer") }
+    let request = pending[0]
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let op = try { request_of(state, request)? }
+        catch { _ => fail ci.execution.line.port(lineage, "repair:pending_mismatch") }
+    ci.execution.cache.acknowledged(db, lineage)?
+    let outcome = dispatch(lineage, op, request, options.issuer)?
+    let latest = ci.execution.line.load_line(db, directory, lineage)?
+    ci.execution.cache.acknowledged(db, lineage)?
+    if op is .Probe && latest.cache.catastrophic != state.cache.catastrophic {
+        fail ci.execution.line.port(lineage, "repair:quarantine_changed")
+    }
+    let .Ok(current) = try request_of(latest, request) else {
+        fail ci.execution.line.port(lineage, "repair:stale_operation")
+    }
+    if current != op { fail ci.execution.line.port(lineage, "repair:stale_operation") }
+    match move outcome {
+        .Refused { fact } => {
+            ci.execution.line.commit_step(db, directory, latest, ci.chain.core.fact(latest, fact))?
+            .Some([move fact])
+        },
+        .Event { event } => {
+            let step = try { ci.chain.derive.reduce(latest, event)? }
+                catch { _ => fail ci.execution.line.port(lineage, "reducer:encoding") }
+            // A rejected answer is not a disposition. Keep the demand
+            // available for another attempt, even if its key was valid.
+            for fact in step.facts {
+                if fact.starts_with("stale_") || fact.starts_with("invalid_") {
+                    fail ci.execution.line.port(lineage, "repair:$fact")
+                }
+            }
+            ci.execution.line.commit_ack(db, directory, latest, step, request.key)?
+            .Some(move step.facts)
+        },
+    }
+}

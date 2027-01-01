@@ -1,0 +1,102 @@
+namespace ci.execution.repair;
+
+// Exact JSON.stringify results of the upstream RepairFlow.repair over
+// the same three-entry spine and synthetic ports, pinned at ab9230be5db1.
+priv const idle: str = r#"{"steps":0,"facts":[],"open":false,"drained":[]}"#
+
+test "bisect, reproduce, control and isolate before one fenced replacement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "bisect", |dir| {
+            let start = sample(.Failure)?
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            assert std.json.encode(play(db, dir, .Never, 0)?) == r#"{"steps":0,"facts":[],"open":true,"drained":[]}"#
+            let result = play(db, dir, .Ok)?
+            assert std.json.encode(result) == r#"{"steps":7,"facts":["blame:c2","locked:1","replaced:b0ae44332975d0a9f499d9b1339bff9f63311de44439119b204125aca08cf931","dropped:c2","released:1","drain"],"open":false,"drained":[]}"#
+            let after = ci.execution.line.load_line(db, dir, start.state.lineage)?
+            assert after.closed.len() == 1 && after.closed[0].blamed == ["c2"]
+            assert after.unsafe_head is .Some(tip) && tip == "c1"
+            assert after.head_lock.is_none() && after.replaced.len() == 1
+            assert ci.journal.strict_outbox(db, start.state.lineage)?.is_empty()
+            assert std.json.encode(play(db, dir, .Never)?) == idle
+        })?
+    }
+}
+
+test "refusals preserve requests, lost leases advance the fence, and restart only releases" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "sync", |dir| {
+            let start = sample(.Sync)?
+            let lineage = start.state.lineage
+            let path = ci.journal.ready_database(dir)?
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, start)?
+                assert std.json.encode(play(db, dir, .Mismatch)?) == r#"{"steps":1,"facts":["ref_refused:acquire:expected_mismatch"],"open":true,"drained":[]}"#
+                assert ci.journal.strict_outbox(db, lineage)? == start.requests
+                assert std.json.encode(play(db, dir, .Expired, 2)?) == r#"{"steps":2,"facts":["locked:1","lease_lost"],"open":true,"drained":[]}"#
+                assert std.json.encode(play(db, dir, .Stale, 2)?) == r#"{"steps":2,"facts":["locked:2","lease_lost"],"open":true,"drained":[]}"#
+                assert std.json.encode(play(db, dir, .Unavailable)?) == r#"{"steps":2,"facts":["locked:3","ref_refused:replace:unavailable"],"open":true,"drained":[]}"#
+                let awaiting = ci.journal.strict_outbox(db, lineage)?
+                assert awaiting.len() == 1 && awaiting[0].demand is .Replace { .. }
+            }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.journal.initialize(db, dir)?
+                assert std.json.encode(play(db, dir, .Busy)?) == r#"{"steps":2,"facts":["replaced:e5255e951071cb7a7dc369b142e07799181c2c537a3acb12257f70fb7b9636ea","dropped:c1","dropped:c2","ref_refused:release:conflict"],"open":true,"drained":[]}"#
+                let awaiting = ci.journal.strict_outbox(db, lineage)?
+                assert awaiting.len() == 1 && awaiting[0].demand is .Release { .. }
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            assert std.json.encode(play(db, dir, .Ok)?) == r#"{"steps":1,"facts":["released:3","drain"],"open":false,"drained":[]}"#
+            let after = ci.execution.line.load_line(db, dir, lineage)?
+            assert after.last_fence == 3 && after.replaced.len() == 1 && after.head_lock.is_none()
+            assert after.unsafe_head is .Some(tip) && tip == "c0"
+            assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+        })?
+    }
+}
+
+test "textual conflict blocks the whole original tip and releases the lease" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "conflict", |dir| {
+            let start = sample(.Sync)?
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            assert std.json.encode(play(db, dir, .Conflict)?) == r#"{"steps":3,"facts":["locked:1","blocked:c2","released:1"],"open":true,"drained":[]}"#
+            let after = ci.execution.line.load_line(db, dir, start.state.lineage)?
+            assert after.incident is .Some(incident) && incident.phase == .Blocked && incident.blocked == ["c2"]
+            assert after.unsafe_head == start.state.unsafe_head && after.replaced.is_empty() && after.head_lock.is_none()
+            assert ci.journal.strict_outbox(db, start.state.lineage)?.is_empty()
+        })?
+    }
+}
+
+test "one step budgets drain a replay ahead of the held arrival on the old tip" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "queue", |dir| {
+            let start = sample(.Queue)?
+            let lineage = start.state.lineage
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            assert std.json.encode(play(db, dir, .Ok, 1)?) == r#"{"steps":1,"facts":["locked:1"],"open":true,"drained":[]}"#
+            assert std.json.encode(play(db, dir, .Ok, 1)?) == r#"{"steps":1,"facts":["replaced:d7690a959830df7b50e097402502a6b31a548cae7cacee008a497384a6eb2d05","dropped:c1"],"open":true,"drained":[]}"#
+            let locked = ci.execution.line.load_line(db, dir, lineage)?
+            assert locked.held.len() == 2 && locked.held[0].oid == "replay" && locked.held[1].oid == "old"
+            assert std.json.encode(play(db, dir, .Ok, 1)?) == r#"{"steps":1,"facts":["released:1","drain"],"open":false,"drained":[{"oid":"replay","tag":"accepted"}]}"#
+            assert std.json.encode(play(db, dir, .Ok)?) == r#"{"steps":0,"facts":[],"open":false,"drained":[{"oid":"old","tag":"refused"}]}"#
+            assert std.json.encode(play(db, dir, .Never)?) == idle
+            let after = ci.execution.line.load_line(db, dir, lineage)?
+            assert after.held.is_empty() && after.closed[0].blamed.is_empty()
+            assert after.unsafe_head is .Some(tip) && tip == "replay"
+            assert ci.journal.decisions(db, lineage)?.len() == 1
+        })?
+    }
+}

@@ -1,0 +1,143 @@
+namespace ci.execution.repair;
+
+// Same deterministic world as the ab9230be5db1 RepairFlow.ts oracle.
+// No ref, checkout, network request or process is used by these fixtures.
+priv fn line_init() -> ci.chain.core.LineInit {
+    ci.chain.core.LineInit {
+        tenant: "tenant", repo: "repo", line: "main",
+        issuers: [ci.chain.proof.Issuer { id: "host", capabilities: [.Inspect, .Analyze, .Probe, .Replace] }],
+    }
+}
+
+priv fn arrival(oid: str, parent: str, order: u64) -> ci.chain.classifier.Commit {
+    ci.chain.classifier.Commit { oid: oid.clone(), tree: "t$oid", parents: [parent.clone()], order, diff: .None }
+}
+
+priv fn sample(trigger: ci.chain.core.Trigger, tip: u64 = 2, fingerprint: Option<str> = .None) -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let state = ci.chain.core.initial_state(line_init())?
+    for i in 0u64..(tip + 1) {
+        let oid = "c$i"
+        let tree = "t$i"
+        let parents: Vec<str> = []
+        if state.cursor is .Some(parent) { parents.push(parent.clone()) }
+        let subject = ci.chain.proof.Subject {
+            lineage: state.lineage.clone(), epoch: 0, oid: oid.clone(), tree: tree.clone(), parents: parents.clone(),
+            obligations: "o", graph: "g", plan: "plan", inputs: "inputs", tools: "tools", platform: "platform",
+            env: "env", rules: state.rules.clone(), trust: state.trust.clone(),
+        }
+        state.seq += 1
+        state.generation += 1
+        state.cursor = .Some(oid.clone())
+        state.unsafe_head = .Some(oid.clone())
+        state.order = .Some(i)
+        state.spine.push(ci.chain.core.SpineEntry {
+            oid: move oid, tree: move tree, parents: move parents, order: i, seq: state.seq, subject: move subject,
+            obligations: [], units: [], decision: "d",
+        })
+    }
+    let withdrawn: Vec<str> = if trigger == .Queue { ["c1"] } else { [] }
+    let step = ci.chain.reconcile.open_withdrawn(state, trigger, .Some("c0"), "c$tip", fingerprint, withdrawn)?
+    if trigger == .Queue { step.state.held = [arrival("old", "c2", 3)] }
+    move step
+}
+
+priv fn seed(db: smithers.sqlite.Connection, directory: str, step: ci.chain.core.Transition)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.journal.Error, smithers.sqlite.Error, std.sys.IoError } {
+    ci.journal.initialize(db, directory)?
+    ci.journal.commit(db, directory, ci.journal.Committed {
+        before: "initial", state: step.state.clone(), requests: step.requests.clone(),
+    })?
+}
+
+@derive(Copy, Eq)
+priv enum Scenario {
+    Ok, Never, Cancel, Infra, BadAnswer, BadLock, WrongIntent, BadReceipt, BadSurvivors, Offline, Mismatch,
+    Expired, Stale, Unavailable, Conflict, Busy,
+}
+
+priv layer Probes(mode: Scenario, move failures: Vec<str>): Runner {
+    fn probe(key: str, demand: ci.chain.core.Demand) -> ci.chain.core.Answer fails { RunnerError } {
+        assert mode != .Never
+        if mode == .Cancel { fail RunnerError { reason: .Cancelled, key: key.clone() } }
+        let .Probe { bracket, oid, counterfactual, .. } = demand else {
+            fail RunnerError { reason: .Unavailable, key: key.clone() }
+        }
+        let red = if counterfactual is .Some(cf) {
+            (failures.contains(cf.base) && !cf.revert.contains(cf.base)) || (cf.apply.any { item => failures.contains(item) })
+        } else { failures.contains(oid) }
+        let report = ci.chain.core.ProbeReply {
+            outcome: if mode == .Infra { .Infra } else if red { .Fail } else { .Pass },
+            fingerprint: ci.chain.graph.Nullable { value: if red { .Some("red") } else { .None } },
+        }
+        try {
+            let body = std.json.decode<std.json.Value>(std.json.encode(report))?
+            let issuer = if mode == .BadAnswer { "untrusted" } else { "host" }
+            ci.chain.evidence.answer(key, bracket, issuer, body)?
+        } catch { _ => fail RunnerError { reason: .Lost, key: key.clone() } }
+    }
+}
+
+priv layer Refs(mode: Scenario): ManagedRefs {
+    fn acquire(intent: LockIntent) -> ci.chain.core.Lock fails { ManagedRefsError } {
+        assert mode != .Never
+        if mode == .Mismatch { fail ManagedRefsError { reason: .ExpectedMismatch, intent: intent.intent.clone() } }
+        ci.chain.core.Lock {
+            id: "lock", owner: "host", fence: if mode == .BadLock { 0 } else { intent.fence },
+            expected: intent.expected.clone(), epoch: intent.epoch, base_proof: .None, generation: intent.generation,
+            lease: "lease", incident: intent.incident.clone(),
+        }
+    }
+    fn replace(lock: ci.chain.core.Lock, intent: str, dropped: Vec<str>) -> Replacement fails { ManagedRefsError } {
+        assert mode != .Never && lock.expected == "c2"
+        if mode == .WrongIntent { fail ManagedRefsError { reason: .StaleFence, intent: "other" } }
+        let refusal: Option<RefReason> = match mode {
+            .Expired => .Some(.LeaseExpired), .Stale => .Some(.StaleFence), .Unavailable => .Some(.Unavailable),
+            .Conflict => .Some(.Conflict), _ => .None,
+        }
+        if refusal is .Some(reason) { fail ManagedRefsError { reason, intent: intent.clone() } }
+        let survivors: Vec<ci.chain.classifier.Commit> = []
+        if dropped == ["c1"] && mode != .BadSurvivors { survivors.push(arrival("replay", "c0", 2)) }
+        Replacement {
+            receipt: "receipt", survivors: move survivors, recovery_ref: "recovery", replay: [],
+            dropped: if mode == .BadReceipt { [] } else { dropped.clone() },
+        }
+    }
+    fn release(lock: ci.chain.core.Lock) fails { ManagedRefsError } {
+        assert mode != .Never
+        if mode == .Busy { fail ManagedRefsError { reason: .Conflict, intent: lock.id.clone() } }
+    }
+}
+
+priv layer NoQuarantine: ci.execution.cache.Quarantine {
+    fn quarantine(key: str, trust_scope: str, keys: Vec<str>) fails { ci.execution.cache.AuthorityError } {
+        fail ci.execution.cache.AuthorityError.Unavailable
+    }
+}
+
+priv layer Trees(mode: Scenario): ci.execution.derive.Observation {
+    fn inspect(key: str, demand: ci.chain.core.Demand) -> ci.chain.core.Answer fails { ci.execution.derive.ObservationError } {
+        let .Inspect { tree, .. } = demand else { fail ci.execution.derive.ObservationError { reason: "unexpected" } }
+        if mode == .Offline { fail ci.execution.derive.ObservationError { reason: "offline" } }
+        try {
+            let payload = std.json.decode<std.json.Value>(r#"{"inventory":"inv","labels":"labels","platform":"x","env":"e","declarations":[],"units":[],"workflows":[],"removals":[]}"#)?
+            ci.chain.evidence.answer(key, tree, "host", payload)?
+        } catch { _ => fail ci.execution.derive.ObservationError { reason: "bad_inspection" } }
+    }
+    fn analyze(key: str, demand: ci.chain.core.Demand, commit: ci.chain.classifier.Commit)
+        -> ci.chain.core.Answer fails { ci.execution.derive.ObservationError } {
+        let .Analyze { graph, .. } = demand else { fail ci.execution.derive.ObservationError { reason: "unexpected" } }
+        try {
+            let payload = std.json.decode<std.json.Value>(r#"{"diffKnown":true,"changedFiles":[],"units":[],"assumptions":[]}"#)?
+            ci.chain.evidence.answer(key, graph, "host", payload)?
+        } catch { _ => fail ci.execution.derive.ObservationError { reason: "bad_analysis" } }
+    }
+}
+
+priv fn play(db: smithers.sqlite.Connection, directory: str, mode: Scenario, limit: u64 = 256)
+    -> Repaired needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.execution.line.LineError } {
+    provide { Probes(mode, ["c2"]), Refs(mode), NoQuarantine, Trees(mode) } {
+        repair(db, directory, line_init(), RepairOptions { issuer: "host", max_steps: limit })?
+    }
+}

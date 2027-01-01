@@ -1,0 +1,130 @@
+namespace ci.execution.repair;
+
+// A synthetic authority durably remembers one applied intent, then
+// simulates losing the response. A second writer also queues an arrival
+// while the request is outstanding. No real ref exists in this fixture.
+priv fn remember(directory: str, intent: str, dropped: Vec<str>, first: bool) -> Option<Replacement>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.journal.Error, smithers.sqlite.Error, std.sys.IoError,
+        ci.execution.line.LineError, ci.chain.EncodingError, std.json.Bad } {
+    let db = smithers.sqlite.open(ci.journal.ready_database(directory)?, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    ci.journal.initialize(db, directory)?
+    let lineage = ci.chain.core.initial_state(line_init())?.lineage
+    let key = "authority:$intent"
+    let claim = ci.execution.line.claim(db, lineage, key)?
+    if first {
+        assert claim is .New
+        let receipt = Replacement {
+            receipt: "remembered", recovery_ref: "recovery", survivors: [arrival("replay", "c0", 2)],
+            dropped: dropped.clone(), replay: [Replay { source: "c2", target: "replay", empty: false }],
+        }
+        let _ = ci.execution.line.settle(db, lineage, key, std.json.encode(receipt))?
+        return .None
+    }
+    let .Settled { result } = claim else { fail ci.journal.Error.Invalid }
+    let current = ci.execution.line.load_line(db, directory, lineage)?
+    let changed = current.clone()
+    changed.held.push(arrival("later", "old", 4))
+    ci.execution.line.commit_step(db, directory, current, ci.chain.core.Transition {
+        state: move changed, requests: [], facts: ["held:later"],
+    })?
+    .Some(std.json.decode<Replacement>(result)?)
+}
+
+priv layer Recorded(move directory: str, first: bool): ManagedRefs
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn acquire(intent: LockIntent) -> ci.chain.core.Lock fails { ManagedRefsError } {
+        fail ManagedRefsError { reason: .Conflict, intent: intent.intent.clone() }
+    }
+    fn replace(lock: ci.chain.core.Lock, intent: str, dropped: Vec<str>) -> Replacement fails { ManagedRefsError } {
+        assert lock.fence == 1
+        let stored = try { remember(directory, intent, dropped, first)? }
+            catch { _ => fail ManagedRefsError { reason: .ExpectedMismatch, intent: intent.clone() } }
+        let .Some(receipt) = move stored else {
+            fail ManagedRefsError { reason: .Unavailable, intent: intent.clone() }
+        }
+        move receipt
+    }
+    fn release(lock: ci.chain.core.Lock) fails { ManagedRefsError } {
+        fail ManagedRefsError { reason: .Conflict, intent: lock.id.clone() }
+    }
+}
+
+test "a lost replacement response replays its stored receipt and includes a concurrent held arrival" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "replay", |dir| {
+            let start = sample(.Queue)?
+            let path = ci.journal.ready_database(dir)?
+            let lineage = start.state.lineage
+            let options = RepairOptions { issuer: "host" }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, start)?
+                assert play(db, dir, .Ok, 1)?.facts == ["locked:1"]
+                let pending = ci.journal.strict_outbox(db, lineage)?
+                provide { Probes(.Never, []), Recorded(dir.clone(), true) } {
+                    let refused = repair_step(db, dir, lineage, options)?
+                    assert refused is .Some(facts) && facts == ["ref_refused:replace:unavailable"]
+                }
+                assert ci.journal.strict_outbox(db, lineage)? == pending
+            }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.journal.initialize(db, dir)?
+                provide { Probes(.Never, []), Recorded(dir.clone(), false) } {
+                    let resumed = repair_step(db, dir, lineage, options)?
+                    assert resumed is .Some(facts) && facts[0].starts_with("replaced:")
+                }
+                let .Err(stopped) = try play(db, dir, .Offline) else { fail ci.journal.Error.Invalid }
+                assert stopped.detail == "observation:offline"
+                let after = ci.execution.line.load_line(db, dir, lineage)?
+                assert after.replaced.len() == 1 && after.held.len() == 3 && after.head_lock.is_none()
+                assert after.held[0].oid == "replay" && after.held[1].oid == "old" && after.held[2].oid == "later"
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            let resumed = play(db, dir, .Never)?
+            assert resumed.steps == 0 && resumed.drained == [
+                Drained { oid: "replay", tag: .Accepted }, Drained { oid: "old", tag: .Refused },
+                Drained { oid: "later", tag: .Refused },
+            ]
+            assert ci.execution.line.load_line(db, dir, lineage)?.held.is_empty()
+        })?
+    }
+}
+
+test "a refusal cannot dispose a different front, changed payload, or newly held queue" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, Trees(.Never) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "refusal", |dir| {
+            let start = sample(.Sync)?
+            let initial = start.state.clone()
+            initial.incident = .None
+            initial.held = [arrival("old", "wrong-parent", 3), arrival("next", "old", 4)]
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, ci.chain.core.Transition { state: initial.clone(), requests: [], facts: [] })?
+            let before = state_digest(initial)?
+            let result = ci.execution.derive.derive_held(db, dir, line_init(), initial.held[0], before)?
+            assert result.tag == .Refused
+            for change in 0..3 {
+                let prior = ci.execution.line.load_line(db, dir, initial.lineage)?
+                let changed = initial.clone()
+                if change == 0 { changed.held = [initial.held[1].clone(), initial.held[0].clone()] }
+                if change == 1 { changed.held[0].tree = "other" }
+                if change == 2 { changed.incident = start.state.incident.clone() }
+                ci.execution.line.commit_step(db, dir, prior, ci.chain.core.Transition {
+                    state: changed.clone(), requests: [], facts: ["concurrent"],
+                })?
+                let .Err(error) = try dispose_refused(db, dir, initial, before, initial.held[0], result) else {
+                    fail ci.journal.Error.Invalid
+                }
+                assert error.reason == .Conflict
+                assert state_digest(ci.execution.line.load_line(db, dir, initial.lineage)?)? == state_digest(changed)?
+            }
+        })?
+    }
+}

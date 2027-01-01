@@ -1,0 +1,134 @@
+namespace ci.execution.repair;
+
+test "failed observations and unauthorized probe answers do not consume the pending probe" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "probe-denied", |dir| {
+            let start = sample(.Failure)?
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            let .Err(cancelled) = try play(db, dir, .Cancel) else { fail ci.journal.Error.Invalid }
+            assert cancelled.detail == "runner:cancelled"
+            let .Err(untrusted) = try play(db, dir, .BadAnswer) else { fail ci.journal.Error.Invalid }
+            assert untrusted.detail.starts_with("repair:stale_reply:")
+            assert ci.journal.strict_outbox(db, start.state.lineage)? == start.requests
+            let after = ci.execution.line.load_line(db, dir, start.state.lineage)?
+            assert state_digest(after)? == state_digest(start.state)?
+            assert !play(db, dir, .Ok)?.open
+        })?
+    }
+}
+
+test "wrong lease, incomplete receipt and missing survivor cannot strand the incident" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "invalid-ref", |dir| {
+            let start = sample(.Queue)?
+            let lineage = start.state.lineage
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            let .Err(lock) = try play(db, dir, .BadLock) else { fail ci.journal.Error.Invalid }
+            assert lock.detail == "repair:stale_lease:fence"
+            assert ci.journal.strict_outbox(db, lineage)? == start.requests
+            assert play(db, dir, .Ok, 1)?.facts == ["locked:1"]
+            let pending = ci.journal.strict_outbox(db, lineage)?
+            let .Err(intent) = try play(db, dir, .WrongIntent) else { fail ci.journal.Error.Invalid }
+            assert intent.detail == "repair:wrong_intent"
+            assert ci.journal.strict_outbox(db, lineage)? == pending
+            let .Err(receipt) = try play(db, dir, .BadReceipt) else { fail ci.journal.Error.Invalid }
+            assert receipt.detail == "repair:invalid_receipt"
+            let .Err(survivors) = try play(db, dir, .BadSurvivors) else { fail ci.journal.Error.Invalid }
+            assert survivors.detail == "repair:stale_replace:survivors"
+            assert ci.journal.strict_outbox(db, lineage)? == pending
+            let still = ci.execution.line.load_line(db, dir, lineage)?
+            assert still.replaced.is_empty() && still.head_lock.is_some() && still.held.len() == 1
+            assert !play(db, dir, .Ok)?.open
+        })?
+    }
+}
+
+test "an unrelated outbox key or intent cannot dispatch a managed operation" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "wrong-request", |dir| {
+            let start = sample(.Sync)?
+            let wrong = ci.chain.core.Requested {
+                key: start.requests[0].key.clone(), demand: .Acquire { intent: "another-intent" },
+            }
+            assert (try request_of(start.state, wrong)) is .Err(_)
+            start.requests[0].key = "wrong-key"
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            let .Err(error) = try play(db, dir, .Never) else { fail ci.journal.Error.Invalid }
+            assert error.detail == "repair:pending_mismatch"
+            assert ci.journal.strict_outbox(db, start.state.lineage)? == start.requests
+        })?
+    }
+}
+
+test "a direct repair step cannot bypass the quarantine barrier" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, Probes(.Never, []), Refs(.Never) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "barrier", |dir| {
+            let start = sample(.Sync)?
+            start.requests.push(ci.chain.core.Requested {
+                key: "pending", demand: .QuarantineCache { keys: ["key"], trust_scope: "trust" },
+            })
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, dir, start)?
+            let options = RepairOptions { issuer: "host" }
+            let .Err(error) = try repair_step(db, dir, start.state.lineage, options) else { fail ci.journal.Error.Invalid }
+            assert error.detail == "quarantine_pending:1"
+            let .Err(blocked) = try play(db, dir, .Never) else { fail ci.journal.Error.Invalid }
+            assert blocked.detail == "invalid_quarantine"
+            assert ci.journal.strict_outbox(db, start.state.lineage)? == start.requests
+        })?
+    }
+}
+
+priv layer InterruptedProbe(move directory: str, move lineage: str, settled: bool): Runner
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } {
+    fn probe(key: str, demand: ci.chain.core.Demand) -> ci.chain.core.Answer fails { RunnerError } {
+        let .Probe { bracket, .. } = demand else { fail RunnerError { reason: .Lost, key: key.clone() } }
+        try {
+            let other = smithers.sqlite.open(ci.journal.ready_database(directory)?, .Writer)?
+            defer smithers.sqlite.close(move other)?
+            ci.journal.initialize(other, directory)?
+            let latest = ci.execution.line.load_line(other, directory, lineage)?
+            let updated = latest.clone()
+            updated.cache.catastrophic += 1
+            ci.execution.line.commit_step(other, directory, latest, ci.chain.core.Transition {
+                state: move updated, facts: ["quarantine_pending"],
+                requests: [ci.chain.core.Requested {
+                    key: "pending", demand: .QuarantineCache { keys: ["impacted"], trust_scope: "trust" },
+                }],
+            })?
+            if settled { ci.execution.line.acknowledge(other, lineage, "pending")? }
+            let body = std.json.decode<std.json.Value>(r#"{"outcome":"pass","fingerprint":null}"#)?
+            ci.chain.evidence.answer(key, bracket, "host", body)?
+        } catch { _ => fail RunnerError { reason: .Lost, key: key.clone() } }
+    }
+}
+
+test "quarantine arriving mid probe defers the answer without consuming its key" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, Refs(.Never) } {
+        for settled in [true, false] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "during-probe", |dir| {
+                let start = sample(.Failure)?
+                let lineage = start.state.lineage
+                let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, dir, start)?
+                provide { InterruptedProbe(dir.clone(), lineage.clone(), settled) } {
+                    let options = RepairOptions { issuer: "host" }
+                    let .Err(error) = try repair_step(db, dir, lineage, options) else { fail ci.journal.Error.Invalid }
+                    assert error.detail == (if settled { "repair:quarantine_changed" } else { "quarantine_pending:1" })
+                }
+                let requests = ci.journal.strict_outbox(db, lineage)?
+                assert requests[0] == start.requests[0]
+                if settled { assert requests.len() == 1 }
+                else { assert requests.len() == 2 && requests[1].key == "pending" }
+            })?
+        }
+    }
+}

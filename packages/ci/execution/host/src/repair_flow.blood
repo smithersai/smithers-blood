@@ -1,0 +1,68 @@
+namespace ci.execution.repair;
+
+priv fn state_digest(state: ci.chain.core.State) -> str fails { ci.execution.line.LineError } {
+    try { ci.chain.core.state_digest(state)? }
+        catch { _ => fail ci.execution.line.port(state.lineage, "repair:encoding") }
+}
+
+// Refusal records a fact without changing the state. Only dispose the
+// exact queue head from that state. A concurrent arrival, reorder, lease
+// or incident leaves the current queue intact for a fresh attempt.
+priv fn dispose_refused(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State,
+    before: str, commit: ci.chain.classifier.Commit, result: ci.execution.derive.Derived)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.execution.line.LineError } {
+    let lineage = state.lineage
+    let oid = commit.oid
+    let reason = result.reason.clone().unwrap_or("refused")
+    let latest = ci.execution.line.load_line(db, directory, lineage)?
+    if !(ci.chain.reconcile.next_held(latest) is .Some(front) && front.oid == oid) ||
+        state_digest(latest)? != before {
+        fail ci.execution.line.LineError { reason: .Conflict, lineage: lineage.clone(), detail: "repair:held_changed" }
+    }
+    let step = ci.chain.core.Transition {
+        state: ci.chain.reconcile.dispose_held(latest, oid), requests: [], facts: ["held_disposed:$oid:$reason"],
+    }
+    ci.execution.line.commit_step(db, directory, latest, step)?
+}
+
+priv fn drain_one(db: smithers.sqlite.Connection, directory: str, lineage: str, init: ci.chain.core.LineInit)
+    -> Option<Drained> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, ci.execution.derive.Observation }
+    fails { ci.execution.line.LineError } {
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let .Some(commit) = ci.chain.reconcile.next_held(state) else { return .None }
+    let before = state_digest(state)?
+    let result = ci.execution.derive.derive_held(db, directory, init, commit, before)?
+    if result.tag == .Refused {
+        dispose_refused(db, directory, state, before, commit, result)?
+    }
+    .Some(Drained { oid: move commit.oid, tag: result.tag })
+}
+
+/// Complete cache fences first. Reconciliation and held derivations each
+/// receive their own budget. An authority refusal ends the first loop so
+/// retrying a pending intent cannot consume the whole run.
+pub fn repair(db: smithers.sqlite.Connection, directory: str, init: ci.chain.core.LineInit, options: RepairOptions)
+    -> Repaired needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Runner,
+        ManagedRefs, ci.execution.cache.Quarantine, ci.execution.derive.Observation }
+    fails { ci.execution.line.LineError } {
+    let lineage = try { ci.chain.core.lineage_of(init.tenant, init.repo, init.line)? }
+        catch { _ => fail ci.execution.line.port("", "repair:invalid_line") }
+    if options.issuer.is_empty() { fail ci.execution.line.port(lineage, "repair:issuer") }
+    ci.execution.cache.require_quarantined(db, directory, lineage)?
+    let facts: Vec<str> = []
+    let steps = 0u64
+    while steps < options.max_steps {
+        let .Some(batch) = repair_step(db, directory, lineage, options)? else { break }
+        steps += 1
+        facts.append_cloned(batch)
+        if (batch.any { fact => fact.starts_with("ref_refused:") }) { break }
+    }
+    let drained: Vec<Drained> = []
+    while drained.len() < options.max_steps {
+        let .Some(item) = drain_one(db, directory, lineage, init)? else { break }
+        drained.push(move item)
+    }
+    let after = ci.execution.line.load_line(db, directory, lineage)?
+    Repaired { steps, facts: move facts, open: after.incident.is_some(), drained: move drained }
+}

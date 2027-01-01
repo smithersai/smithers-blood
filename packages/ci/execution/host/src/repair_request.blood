@@ -1,0 +1,71 @@
+namespace ci.execution.repair;
+
+// Reconstruct authority from the durable incident, never from the outbox
+// alone. A held arrival may change state without changing this operation.
+@derive(Eq)
+priv enum Operation { Probe, Ref { action: RefAction } }
+
+@derive(Eq)
+priv enum RefAction {
+    Acquire { intent: LockIntent },
+    Replace { lock: ci.chain.core.Lock, intent: str, dropped: Vec<str> },
+    Release { lock: ci.chain.core.Lock },
+}
+
+priv fn matches_key(state: ci.chain.core.State, request: ci.chain.core.Requested,
+    phase: str, expected: str, fence: u64, epoch: u64) -> bool fails { ci.chain.EncodingError } {
+    let .Some(incident) = state.incident else { return false }
+    let .Some(intent) = incident.intent else { return false }
+    let key = ci.chain.evidence.join_key(ci.chain.evidence.JoinParts {
+        tenant: state.tenant.clone(), repo: state.repo.clone(), line: state.line.clone(), epoch,
+        oid: expected.clone(), subject: incident.id.clone(), input: intent.clone(),
+        phase: phase.clone(), attempt: "$fence",
+    })?
+    request.key == key
+}
+
+priv fn request_of(state: ci.chain.core.State, request: ci.chain.core.Requested)
+    -> Operation fails { ci.chain.EncodingError } {
+    let .Some(incident) = state.incident else { fail ci.chain.EncodingError.Invalid }
+    if request.demand is .Probe { .. } {
+        let .Some(probe) = ci.chain.reconcile.pending_probe(state)? else { fail ci.chain.EncodingError.Invalid }
+        if state.head_lock.is_some() || probe != request { fail ci.chain.EncodingError.Invalid }
+        return .Probe
+    }
+    let .Some(id) = incident.intent else { fail ci.chain.EncodingError.Invalid }
+    if request.demand is .Acquire { intent } {
+        let .Some(tip) = state.unsafe_head else { fail ci.chain.EncodingError.Invalid }
+        if intent != id || incident.phase != .AwaitingLock || state.head_lock.is_some() ||
+            state.last_fence >= 9007199254740991 { fail ci.chain.EncodingError.Invalid }
+        let fence = state.last_fence + 1
+        if !matches_key(state, request, "acquire", tip, fence, state.epoch)? { fail ci.chain.EncodingError.Invalid }
+        return .Ref { action: .Acquire { intent: LockIntent {
+            intent: id.clone(), expected: tip.clone(), fence, generation: state.generation,
+            incident: incident.id.clone(), epoch: state.epoch,
+        } } }
+    }
+    let .Some(lock) = state.head_lock else { fail ci.chain.EncodingError.Invalid }
+    if lock.incident != incident.id || lock.fence != state.last_fence { fail ci.chain.EncodingError.Invalid }
+    if request.demand is .Release { intent } {
+        // Replacement advances the epoch, but both release paths use
+        // the pre-replacement lease epoch and its original expected tip.
+        if incident.phase == .Releasing {
+            if state.epoch == 0 || lock.epoch != state.epoch - 1 || !state.replaced.contains(id) {
+                fail ci.chain.EncodingError.Invalid
+            }
+        } else if lock.epoch != state.epoch { fail ci.chain.EncodingError.Invalid }
+        if intent != id || !(incident.phase is .Releasing | .Blocked) ||
+            !matches_key(state, request, "release", lock.expected, lock.fence, lock.epoch)? { fail ci.chain.EncodingError.Invalid }
+        return .Ref { action: .Release { lock: lock.clone() } }
+    }
+    let .Replace { intent } = request.demand else { fail ci.chain.EncodingError.Invalid }
+    if intent != id || incident.phase != .Locked || lock.generation != state.generation || lock.epoch != state.epoch ||
+        !(state.unsafe_head is .Some(tip) && tip == lock.expected) ||
+        !matches_key(state, request, "replace", lock.expected, lock.fence, lock.epoch)? { fail ci.chain.EncodingError.Invalid }
+    let dropped = ci.chain.reconcile.drops_of(incident)
+    if incident.trigger == .Sync {
+        dropped = []
+        for i in 1..incident.spine.len() { dropped.push(incident.spine[i].clone()) }
+    }
+    .Ref { action: .Replace { lock: lock.clone(), intent: id.clone(), dropped: move dropped } }
+}
