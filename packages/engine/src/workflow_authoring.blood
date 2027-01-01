@@ -38,8 +38,10 @@ pub fn inspect(input: Submission) -> PlanIdentity
     PlanIdentity { workflow_key: prepared.key.clone(), attempts: move attempts }
 }
 
-priv fn local_action(submission: Submission, prepared: Prepared, slots: Vec<Option<StepValue>>, order: u64)
-    -> Option<ActionResult> needs { Actions } fails { WorkflowError } {
+priv fn local_action(submission: Submission, prepared: Prepared, slots: Vec<Option<StepValue>>, order: u64,
+    cancellation: Option<std.tasks.CancelToken>, remaining: u64)
+    -> Option<ActionResult> needs { Actions, std.tasks.Tasks, std.sys.Clock } fails { WorkflowError } {
+    if cancellation is .Some(stop) && stop.is_cancelled() { return .None }
     let step = submission.definition.steps[order]
     if !branch_admits(prepared, step, order, slots)? { return .None }
     for binding in prepared.references[order] {
@@ -50,24 +52,46 @@ priv fn local_action(submission: Submission, prepared: Prepared, slots: Vec<Opti
     match value_kind(step.action) {
         .Some(.Succeed) => .Some(.Succeeded { value: move input }),
         .Some(.Fail) => .Some(.Failed { error: move input }),
-        .None => .Some(Actions.invoke(Call {
-            run_id: submission.run_id.clone(), step: step.node.id.clone(), action: step.action.clone(),
-            attempt: 1, input: move input, dependencies: dependency_values(prepared, step, slots)?,
-        })?),
+        .None => {
+            let call = Call {
+                run_id: submission.run_id.clone(), step: step.node.id.clone(), action: step.action.clone(),
+                attempt: 1, input: move input, dependencies: dependency_values(prepared, step, slots)?,
+                interruption: cancellation,
+            }
+            if step.retry is .Some(policy) { return invoke_local_attempts(move call, step, policy, remaining)? }
+            .Some(Actions.invoke(call)?)
+        },
     }
 }
 
-/// Store-free execution is restricted to replayable, single-attempt actions
-/// and value nodes. Check the entire graph before invoking even the first
-/// action. Suspensions, retries and irreversible actions require run().
+/// The original store-free entry point has no access to time. Refuse all
+/// retry declarations before invoking even the first action.
 pub fn run_local(input: Submission, expected_key: str) -> RunResult
     needs { Actions, smithers.keys.Digest, std.sys.Random, std.tasks.Tasks } fails { WorkflowError, std.sys.IoError } {
     let prepared = prepare_submission(input)?
+    provide { std.sys.Clock.Fixed } { local_graph(input, expected_key, move prepared, .None)? }
+}
+
+/// The opt-in path keeps attempts within a single local invocation. A
+/// durable run uses the attempt store and lease protocol instead.
+pub fn run_local_with_retries(input: Submission, expected_key: str) -> RunResult
+    needs { Actions, smithers.keys.Digest, std.sys.Random, std.tasks.Tasks, std.sys.Clock }
+    fails { WorkflowError, std.sys.IoError } {
+    let prepared = prepare_submission(input)?
+    scope {
+        let token = std.tasks.scope_token()
+        local_graph(input, expected_key, move prepared, .Some(token))?
+    }
+}
+
+priv fn local_graph(input: Submission, expected_key: str, move prepared: Prepared,
+    cancellation: Option<std.tasks.CancelToken>) -> RunResult
+    needs { Actions, std.tasks.Tasks, std.sys.Clock } fails { WorkflowError } {
     if prepared.key != expected_key { fail WorkflowError.PlanChanged }
     let slots: Vec<Option<StepValue>> = []
     for i in 0..input.definition.steps.len() {
         if prepared.waits[i].is_some() || !prepared.declarations[i].replayable ||
-            input.definition.steps[i].retry.is_some() { fail WorkflowError.InvalidDefinition }
+            (cancellation.is_none() && input.definition.steps[i].retry.is_some()) { fail WorkflowError.InvalidDefinition }
         slots.push(.None)
     }
     let result = RunResult { status: "completed", outputs: [] }
@@ -76,7 +100,11 @@ pub fn run_local(input: Submission, expected_key: str) -> RunResult
         let batch = prepared.graph.admit(prepared.policy)
         if batch.is_empty() { fail WorkflowError.InvalidDefinition }
         let wave = std.tasks.for_n_bounded<Result<Option<ActionResult>, WorkflowError>>(batch.len(), prepared.policy.step_limit()) { i =>
-            try local_action(input, prepared, slots, batch[i].order)
+            try local_action(input, prepared, slots, batch[i].order, cancellation, remaining)
+        }
+        if cancellation is .Some(stop) && stop.is_cancelled() {
+            result.status = "cancelled"
+            return move result
         }
         let i = 0u64
         for action in move wave {

@@ -1,0 +1,172 @@
+namespace durable_flow;
+
+test "a frozen durable host commits exactly one failed attempt, then a fresh clock resumes at attempt two" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Lookup } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "retry", |dir| {
+            let db = "$dir/read.db"
+            let runtime = flows.Runtime.make([retrying_flow(retry_policy())?])?
+            let plan = runtime.plan("read", retry_id, "東京")?
+            let first = flows.sqlite(runtime, db, "first", no_renewal)?
+            provide { std.sys.Clock.Fixed } {
+                let code = try { let _ = first.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                assert code == "clock_unavailable"
+                assert first.observe(retry_id)? is .Some(run) && run.status == "suspended" && run.result.is_none()
+            }
+            provide { std.sys.Clock.Test } {
+                let changed = retry_policy()
+                changed.factor = 3.0
+                let other = flows.Runtime.make([retrying_flow(changed)?])?
+                let mismatch = flows.sqlite(other, db, "drift", no_renewal)?
+                let code = try { let _ = mismatch.resume(retry_id)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                assert code == "plan_changed" && std.sys.Clock.now() == 0
+                let fresh = flows.Runtime.make([retrying_flow(retry_policy())?])?
+                let host = flows.sqlite(fresh, db, "second", no_renewal)?
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 5125000 })
+                let result = host.resume(retry_id)?
+                assert result.status() == "completed" && result.value<str>("data")? == "loaded 東京"
+                assert host.resume(retry_id)?.json() == result.json() && first.run(plan)?.json() == result.json()
+                assert std.sys.Clock.now() == 33000000
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "fetch 1\nfetch 2\nfetch 3\n"
+        })?
+    }
+}
+
+test "expired durable attempts retain the original typed cause on restart without another lookup" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Lookup } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "expire", |dir| {
+            let args: Vec<str> = ["$dir/state.db", no_renewal, "retry", "hold"]
+            let code = try { let _ = retry_command(args)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+            assert code == "clock_unavailable"
+            args[3] = "expire"
+            let expired = retry_command(args)?
+            let runtime = flows.Runtime.make([retrying_flow(retry_policy())?])?
+            let host = flows.sqlite(runtime, args[0], "again", no_renewal)?
+            provide { std.sys.Clock.Test } {
+                let result = host.resume(retry_id)?
+                assert result.status() == "failed" && result.failed_step() == .Some("data")
+                assert result.json() == expired
+                assert result.cause_json() == .Some(r#"{"reasons":[{"_tag":"Fail","error":{"_tag":"Busy","attempt":1,"code":"429","retryAfterMillis":13}}]}"#)
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "fetch 1\n"
+        })?
+    }
+}
+
+test "a backoff beyond representable wall time cannot authorize another durable attempt" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Lookup } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "ceiling", |dir| {
+            let policy = flows.RetryPolicy { initial_ms: 20000000000000.0, max_ms: 20000000000000.0,
+                max_attempts: .Some(2) }
+            let runtime = flows.Runtime.make([retrying_flow(policy)?])?
+            let host = flows.sqlite(runtime, "$dir/state.db", "first", no_renewal)?
+            let plan = runtime.plan("read", retry_id, "fixture")?
+            let code = try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+            assert code == "clock_unavailable" && std.sys.Clock.now() == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == "fetch 1\n"
+        })?
+    }
+}
+
+priv layer Uncertain(lost: bool): flows.Interpreter needs { std.sys.Stdio } {
+    fn version(action: str) -> Option<str> {
+        if action == "fetch" { .Some("v1") } else { .None }
+    }
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        std.sys.Stdio.eprintln("attempt ${call.attempt}")
+        if lost { return flows.Outcome.unresolved() }
+        flows.Outcome.succeed(call.attempt)
+    }
+}
+
+test "an unknown durable outcome stops the drive and only an explicit resume can adopt its original ordinal" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "unresolved", |dir| {
+            let policy = flows.RetryPolicy { max_attempts: .Some(5) }
+            let runtime = flows.Runtime.make([retrying_flow(policy)?])?
+            let host = flows.sqlite(runtime, "$dir/run.db", "first", no_renewal)?
+            let plan = runtime.plan("read", retry_id, "fixture")?
+            provide { Uncertain(true) } {
+                let code = try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                assert code == "unresolved_attempt" && std.sys.Clock.now() == 0
+            }
+            assert host.observe(retry_id)? is .Some(row) && row.status == "suspended" && row.result.is_none()
+            let fresh = flows.sqlite(runtime, "$dir/run.db", "new", no_renewal)?
+            provide { Uncertain(false) } {
+                let result = fresh.resume(retry_id)?
+                assert result.status() == "completed" && result.value<u64>("data")? == 1
+                assert fresh.resume(retry_id)?.json() == result.json()
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "attempt 1\nattempt 1\n"
+        })?
+    }
+}
+
+test "local and SQLite hosts derive the same jitter from the run and step" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Lookup } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "jitter", |dir| {
+            let policy = retry_policy()
+            policy.jitter_ratio = .Some(0.75)
+            let runtime = flows.Runtime.make([retrying_flow(policy)?])?
+            let plan = runtime.plan("read", "jitter", "fixture")?
+            let elapsed = provide { std.sys.Clock.Test } {
+                assert plan.execute_with_retries()?.status() == "completed"
+                std.sys.Clock.now()
+            }
+            assert elapsed >= 18000000 && elapsed < 33000000
+            let host = flows.sqlite(runtime, "$dir/jitter.db", "a", no_renewal)?
+            provide { std.sys.Clock.Test } {
+                assert host.run(plan)?.status() == "completed"
+                assert std.sys.Clock.now() == elapsed
+            }
+        })?
+    }
+}
+
+priv layer Reject: flows.Interpreter needs { std.sys.Stdio } {
+    fn version(action: str) -> Option<str> {
+        if action == "fetch" { .Some("v1") } else { .None }
+    }
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        std.sys.Stdio.eprintln("attempt ${call.attempt}")
+        flows.Outcome.fail_with("failure-${call.attempt}")
+    }
+}
+
+// The attempt and expiry boundaries in Smithers' DeclaredRetryRecovery:
+// the final business failure remains available for the caller to recover.
+test "a three millisecond lifetime permits the fourth attempt exactly at expiry, a count of three does not" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "limits", |dir| {
+            for by_count in [true, false] {
+                let policy = flows.RetryPolicy { initial_ms: 1.0, factor: 1.0, max_ms: 1.0 }
+                if by_count { policy.max_attempts = .Some(3) } else { policy.expiration_ms = .Some(3.0) }
+                let id = if by_count { "exhausted" } else { "expired" }
+                let runtime = flows.Runtime.make([retrying_flow(policy)?])?
+                let plan = runtime.plan("read", id, "fixture")?
+                let host = flows.sqlite(runtime, "$dir/limits.db", "first", no_renewal)?
+                let expected = if by_count { "failure-3" } else { "failure-4" }
+                let trace = if by_count { "attempt 1\nattempt 2\nattempt 3\n" }
+                    else { "attempt 1\nattempt 2\nattempt 3\nattempt 4\n" }
+                let local = provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Reject } {
+                    let result = plan.execute_with_retries()?
+                    assert result.status() == "failed"
+                    assert result.cause_json() == .Some("{\"reasons\":[{\"_tag\":\"Fail\",\"error\":\"$expected\"}]}")
+                    assert std.sys.Stdio.Capture.stderr_text()? == trace
+                    result.json()
+                }
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Reject } {
+                    let result = host.run(plan)?
+                    assert result.json() == local && host.resume(id)?.json() == local
+                    assert std.sys.Stdio.Capture.stderr_text()? == trace
+                }
+            }
+        })?
+    }
+}

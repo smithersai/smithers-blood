@@ -1,0 +1,70 @@
+namespace durable_flow;
+
+priv const retry_id: str = "retry-1"
+
+pub fn retry_policy() -> flows.RetryPolicy {
+    flows.RetryPolicy { initial_ms: 10.0, factor: 2.0, max_ms: 100.0, max_attempts: .Some(3),
+        expiration_ms: .Some(100.0), retryable: .Some([flows.Retryable { tag: "Busy", code: .Some("429") }]) }
+}
+
+pub fn retrying_flow(policy: flows.RetryPolicy) -> flows.Flow fails { flows.Error } {
+    let source = flows.Node.input("source")
+    let fetch = flows.Action.make("fetch", "v1").with_retry(policy)?
+    let data = fetch.call("data", flows.Input.from(source.planned()))
+    flows.Flow.make("read", [move source, move data])?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Busy {
+    @std.Json(rename: "_tag") tag: str = "Busy",
+    code: str = "429",
+    attempt: u64,
+    retry_after_millis: u64,
+}
+
+// Simulate a replayable lookup. No I/O beyond the diagnostic trace.
+pub layer Lookup: flows.Interpreter needs { std.sys.Stdio } {
+    fn version(action: str) -> Option<str> {
+        if action == "fetch" { .Some("v1") } else { .None }
+    }
+
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        std.sys.Stdio.eprintln("fetch ${call.attempt}")
+        let source = try { call.decode<str>()? } catch {
+            std.json.Bad { .. } => return flows.Outcome.fail_with("expected text"),
+        }
+        if call.attempt < 3 {
+            return flows.Outcome.fail_with(Busy { attempt: call.attempt,
+                retry_after_millis: if call.attempt == 1 { 13 } else { 0 } })
+        }
+        flows.Outcome.succeed("loaded $source")
+    }
+}
+
+priv fn retry_args(args: Vec<str>) -> bool {
+    args.len() == 4 && args[2] == "retry" &&
+        (args[3] == "hold" || args[3] == "changed" || args[3] == "resume" || args[3] == "expire")
+}
+
+// Stop the first process at the first backoff. A new process resumes
+// with a virtual clock. The SQLite journal is the only shared state.
+priv fn retry_command(args: Vec<str>) -> str
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Stdio,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { flows.Error, std.sys.IoError, std.os.Errno } {
+    let policy = retry_policy()
+    if args[3] == "changed" { policy.max_attempts = .Some(4) }
+    let runtime = flows.Runtime.make([retrying_flow(policy)?])?
+    let host = flows.sqlite(runtime, args[0], "example", args[1])?
+    provide { Lookup } {
+        if args[3] == "hold" {
+            let plan = runtime.plan("read", retry_id, "雪")?
+            return provide { std.sys.Clock.Fixed } { host.run(plan)?.json() }
+        }
+        provide { std.sys.Clock.Test } {
+            if args[3] == "expire" { std.sys.Clock.Test.advance(std.time.millis(101)) }
+            host.resume(retry_id)?.json()
+        }
+    }
+}

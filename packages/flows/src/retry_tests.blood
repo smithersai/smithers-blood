@@ -1,0 +1,250 @@
+namespace flows;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Throttle {
+    @std.Json(rename: "_tag") tag: str = "NetworkError",
+    code: str = "429",
+    retry_after_millis: u64 = 0,
+}
+
+priv layer Flaky: Interpreter {
+    fn version(action: str) -> Option<str> {
+        if action == "read" || action == "twice" { .Some("v1") } else { .None }
+    }
+
+    fn invoke(call: Call) -> Outcome {
+        let n = try { call.decode<u64>()? } catch { std.json.Bad { .. } => return Outcome.fail_with("bad input") }
+        if call.action == "twice" {
+            assert call.attempt == 1
+            return Outcome.succeed(n * 2)
+        }
+        assert call.step == "read" && call.dependencies.len() == 1 && call.dependencies[0].id == "input"
+        assert call.dependencies[0].value == "$n"
+        if call.attempt < 3 { return Outcome.fail_with(Throttle { retry_after_millis: if call.attempt == 1 { 13 } else { 0 } }) }
+        Outcome.succeed(n + call.attempt)
+    }
+}
+
+priv fn fixed_policy(count: u64) -> RetryPolicy {
+    RetryPolicy { initial_ms: 10.0, factor: 2.0, max_ms: 30.0, max_attempts: .Some(count),
+        retryable: .Some([Retryable { tag: "NetworkError", code: .Some("429") }]) }
+}
+
+priv fn authored(policy: RetryPolicy) -> Flow fails { Error } {
+    let input = Node.input("input")
+    let action = Action.make("read", "v1").with_retry(policy)?
+    let read = action.call("read", Input.from(input.planned()))
+    let finish = Action.make("twice", "v1").call("finish", Input.from(read.planned()))
+    Flow.make("retry", [move input, move read, move finish])?
+}
+
+test "registered retries preserve dependencies, honor hints and advance only the injected clock" {
+    provide { Flaky, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let runtime = Runtime.make([authored(fixed_policy(3))?])?
+        let plan = runtime.plan("retry", "run", 4u64)?
+        let single = try { let _ = plan.execute()?; "" } catch { Error { code } => code.clone(), _ => ? }
+        assert single == "invalid_definition" && std.sys.Clock.now() == 0
+        let result = plan.execute_with_retries()?
+        assert result.status() == "completed" && result.value<u64>("finish")? == 14
+        assert std.sys.Clock.now() == 33000000
+        let again = runtime.execute_with_retries("retry", "run", 4u64)?
+        assert again.json() == result.json() && std.sys.Clock.now() == 66000000
+    }
+}
+
+priv layer OnlyOnce: Interpreter {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: Call) -> Outcome {
+        assert call.attempt == 1
+        if call.run_id == "unknown" { return Outcome.unresolved() }
+        Outcome.fail_with(Throttle {})
+    }
+}
+
+test "unresolved invocations and an absent retry declaration never spend the retry budget" {
+    provide { OnlyOnce, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let retry = authored(fixed_policy(3))?
+        let code = try { let _ = retry.execute_with_retries("unknown", 1u64)?; "" }
+            catch { Error { code } => code.clone(), _ => ? }
+        assert code == "unresolved_attempt"
+        let ordinary = Action.make("read", "v1").call("read", Input.literal(4u64))
+        let plain = Flow.make("ordinary", [move ordinary])?
+        assert plain.execute_with_retries("none", 1u64)?.status() == "failed"
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+priv layer Interrupted(stop: std.tasks.CancelSource): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn is_cancelled(token: std.tasks.CancelToken) -> bool {
+        stop.token().is_cancelled() || token.is_cancelled()
+    }
+    ..
+}
+
+priv layer Interrupt(stop: std.tasks.CancelSource): Interpreter needs { std.tasks.Tasks } {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: Call) -> Outcome {
+        assert call.attempt == 1
+        stop.cancel()
+        Outcome.fail_with(Throttle {})
+    }
+}
+
+test "cancellation of the caller's scope stops the failed attempt before backoff" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let plan = authored(fixed_policy(4))?.plan("stop", 0u64)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let run = provide { Interrupt(stop), Interrupted(stop) } { plan.execute_with_retries()? }
+        assert run.status() == "cancelled" && run.cause_json().is_none()
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+test "the last typed failure survives exhaustion, expiration, allow lists and explicit refusals" {
+    provide { Flaky, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let budget = fixed_policy(2)
+        let failed = authored(budget)?.execute_with_retries("exhausted", 2u64)?
+        assert failed.status() == "failed" && failed.failed_step() == .Some("read")
+        assert failed.cause_json() == .Some(r#"{"reasons":[{"_tag":"Fail","error":{"_tag":"NetworkError","code":"429","retryAfterMillis":0}}]}"#)
+        assert std.sys.Clock.now() == 13000000
+        budget.max_attempts = .Some(3)
+        budget.expiration_ms = .Some(19.0)
+        let expired = authored(budget)?.execute_with_retries("expired", 2u64)?
+        assert expired.cause_json() == failed.cause_json() && std.sys.Clock.now() == 26000000
+        budget.expiration_ms = .None
+        budget.non_retryable = ["NetworkError"]
+        assert authored(budget)?.execute_with_retries("blocked", 2u64)?.status() == "failed"
+        budget.non_retryable = []
+        budget.retryable = .Some([])
+        assert authored(budget)?.execute_with_retries("empty", 2u64)?.status() == "failed"
+        budget.retryable = .Some([Retryable { tag: "NetworkError", code: .Some("503") }])
+        assert authored(budget)?.execute_with_retries("other", 2u64)?.status() == "failed"
+        assert std.sys.Clock.now() == 26000000
+    }
+}
+
+test "invalid counts, delays, jitter and empty failure selectors refuse authoring" {
+    let a = Action.make("read", "v1")
+    for p in [
+        RetryPolicy { initial_ms: 0.0 }, RetryPolicy { factor: -1.0 }, RetryPolicy { max_ms: 1.0 },
+        RetryPolicy { max_attempts: .Some(0) }, RetryPolicy { max_attempts: .Some(9007199254740992) },
+        RetryPolicy { expiration_ms: .Some(0.0) }, RetryPolicy { jitter_ratio: .Some(1.001) },
+        RetryPolicy { retryable: .Some([Retryable { tag: "" }]) },
+        RetryPolicy { retryable: .Some([Retryable { tag: "a", code: .Some("") }]) },
+    ] {
+        assert (try a.with_retry(p)) is .Err(Error { code: "invalid_retry_policy" })
+    }
+    assert (try Action.make("system/sleep", "v1").with_retry(fixed_policy(2))) is .Err(Error { code: "invalid_definition" })
+    let transient = RetryPolicy.transient()
+    assert transient.next_delay(1)? == .Some(5000.0) && transient.next_delay(7)? == .Some(300000.0)
+}
+
+test "frozen and overflowing clocks fail closed before another attempt" {
+    provide { OnlyOnce, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let policy = fixed_policy(3)
+        for delay in [0.001f64, 20000000000000.0] {
+            policy.initial_ms = delay
+            policy.max_ms = delay
+            let code = try { let _ = authored(policy)?.execute_with_retries("clock", 1u64)?; "" } catch {
+                Error { code } => code.clone(), _ => ?,
+            }
+            assert code == "clock_unavailable"
+        }
+    }
+}
+
+priv layer LateClock: std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    ..
+}
+
+test "expiration includes the attempted wait and refuses a late wake" {
+    provide { OnlyOnce, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let policy = fixed_policy(3)
+        policy.expiration_ms = .Some(10.0)
+        let plan = authored(policy)?.plan("late", 1u64)?
+        let result = provide { LateClock } { plan.execute_with_retries()? }
+        assert result.status() == "failed" && result.failed_step() == .Some("read")
+        assert std.sys.Clock.now() == 11000000
+    }
+}
+
+priv layer StopWaiting(stop: std.tasks.CancelSource): std.sys.Clock needs { std.sys.Clock, std.tasks.Tasks } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        stop.cancel()
+    }
+    ..
+}
+
+test "cancellation during long backoff is observed at the next bounded sleep" {
+    provide { OnlyOnce, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let policy = fixed_policy(2)
+        policy.initial_ms = 2000.0
+        policy.max_ms = 2000.0
+        let plan = authored(policy)?.plan("cancel", 1u64)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let run = provide { Interrupted(stop), StopWaiting(stop) } { plan.execute_with_retries()? }
+        assert run.status() == "cancelled" && std.sys.Clock.now() == 100000000
+    }
+}
+
+test "a retry declaration captures a policy without changing the original action" {
+    provide { std.sys.Random.Fixed } {
+        let action = Action.make("read", "v1")
+        let policy = fixed_policy(3)
+        let retry = action.with_retry(policy)?
+        policy.retryable = .Some([])
+        let refusing = action.with_retry(policy)?
+        let a = Flow.make("read", [action.call("read", Input.literal(1u64))])?.plan("k", true)?
+        let b = Flow.make("read", [retry.call("read", Input.literal(1u64))])?.plan("k", true)?
+        let c = Flow.make("read", [refusing.call("read", Input.literal(1u64))])?.plan("k", true)?
+        let reference = Action.make("read", "v1").with_retry(fixed_policy(3))?
+        let original = Flow.make("read", [reference.call("read", Input.literal(1u64))])?.plan("k", true)?
+        assert b.key() == original.key() && a.key() != b.key() && b.key() != c.key()
+    }
+}
+
+priv layer Rewind: Interpreter needs { std.sys.Clock.TestControl } {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: Call) -> Outcome {
+        if call.attempt == 2 { std.sys.Clock.Test.reset() }
+        Outcome.fail_with(Throttle {})
+    }
+}
+
+test "a clock moving backwards during an action cannot keep resetting elapsed time" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let plan = authored(fixed_policy(3))?.plan("regress", 1u64)?
+        provide { Rewind } {
+            let code = try { let _ = plan.execute_with_retries()?; "" } catch {
+                Error { code } => code.clone(), _ => ?,
+            }
+            assert code == "clock_unavailable"
+        }
+    }
+}
+
+priv layer Timed: Interpreter needs { std.sys.Clock } {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: Call) -> Outcome {
+        assert call.attempt == 1
+        Outcome.succeed(std.sys.Clock.now())
+    }
+}
+
+test "the one-attempt host preserves the interpreter's own clock" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Timed } {
+        let operation = Action.make("timestamp", "v1").call("now", Input.literal(true))
+        let plan = Flow.make("clock", [move operation])?.plan("sample", 0u64)?
+        std.sys.Clock.Test.advance(std.time.millis(123))
+        assert plan.execute()?.value<u64>("now")? == 123000000
+        assert plan.execute_with_retries()?.value<u64>("now")? == 123000000
+    }
+}

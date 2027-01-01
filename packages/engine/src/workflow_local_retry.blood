@@ -1,0 +1,63 @@
+namespace smithers.workflow;
+
+// Plan workers cannot share a host's digest provider. Use the same pure
+// SHA-256 step identity and jitter stream as the native durable host.
+priv fn local_jitter(step: Step, call: Call, policy: smithers.retry.RetryPolicy)
+    -> Option<f64> fails { WorkflowError } {
+    if (policy.jitter_ratio ?? 0.0) == 0.0 { return .None }
+    provide { smithers.keys.Digest.Native } {
+        let digest = attempt_key(call.run_id, step, "compensable")?
+        .Some(jitter(digest, call.attempt)?)
+    }
+}
+
+// An injected monotonic clock can start near its ceiling. Check before
+// multiplying milliseconds, and never spin on a frozen or regressing clock.
+priv fn wait_local(call: Call, origin: u64, mut now: u64, window: RetryWindow)
+    -> RetryWake needs { std.sys.Clock, std.tasks.Tasks } fails { WorkflowError } {
+    let delay = window.ready_at - (now - origin) / retry_ns_per_ms
+    if delay > (std.u64.MAX - now) / retry_ns_per_ms { fail WorkflowError.ClockUnavailable }
+    let target = now + delay * retry_ns_per_ms
+    loop {
+        if call.interrupted() { return .Cancelled }
+        if (now - origin) / retry_ns_per_ms > window.expires_at { return .Expired }
+        if now >= target { return .Ready }
+        // Poll cancellation without introducing a second clock.
+        let ns = std.num.min(target - now, 100000000)
+        std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+        let after = std.sys.Clock.now()
+        if after <= now { fail WorkflowError.ClockUnavailable }
+        now = after
+    }
+}
+
+priv fn invoke_local_attempts(move call: Call, step: Step, policy: smithers.retry.RetryPolicy, remaining: u64)
+    -> Option<ActionResult> needs { Actions, std.tasks.Tasks, std.sys.Clock } fails { WorkflowError } {
+    let origin = std.sys.Clock.now()
+    let latest = origin
+    loop {
+        if call.interrupted() { return .None }
+        // The failure channel carries engine faults and unknown outcomes.
+        // Only a well-formed, bounded domain failure can enter the policy.
+        let result = Actions.invoke(call)?
+        let .Failed { error } = result else { return .Some(move result) }
+        if call.interrupted() { return .None }
+        let raw = bounded_result(step.node.id, error, remaining)?
+        let _ = bounded_result(step.node.id, smithers.run_store.typed_attempt_cause(raw), remaining)?
+        let failure = try { smithers.decode_retry_failure(raw)? } catch { _ => fail WorkflowError.InvalidResult }
+        let finished = std.sys.Clock.now()
+        // Carry the last wake into the next invocation. Rewinding past it
+        // would let an action keep resetting a time-only retry budget.
+        if finished < latest { fail WorkflowError.ClockUnavailable }
+        latest = finished
+        let elapsed = (finished - origin) / retry_ns_per_ms
+        let sample = local_jitter(step, call, policy)?
+        let .Some(window) = policy_window(policy, call.attempt, failure, 0, elapsed, sample)
+            else { return .Some(move result) }
+        match wait_local(call, origin, mut latest, window)? {
+            .Cancelled => return .None,
+            .Expired => return .Some(move result),
+            .Ready => call.attempt += 1,
+        }
+    }
+}
