@@ -1,0 +1,198 @@
+namespace smithers.migrate;
+
+// Legacy module names and package fields come from Detect.ts, not the
+// installed host. A local "smithers" module is legacy only with evidence.
+priv fn deleted(name: str) -> bool {
+    match name {
+        "accounts" | "agents" | "aws" | "cloudflare" | "components" | "control-plane" |
+        "daytona" | "db" | "devtools" | "driver" | "errors" | "gateway-client" |
+        "gateway-react" | "gateway-ui" | "gcp" | "graph" | "herdr" | "integrations" |
+        "microsandbox" | "openapi" | "pi-plugin" | "protocol" | "react-reconciler" |
+        "review" | "scheduler" | "server" | "telegram" | "tool-context" | "tui" |
+        "usage" | "vcs" | "vercel" | "xstate" => true,
+        _ => false,
+    }
+}
+
+priv fn companion(name: str) -> bool {
+    for prefix in ["@ai-sdk/", "@mdx-js/", "@types/mdx", "@types/react", "@types/react-dom",
+        "ai", "effect", "react", "react-dom", "xstate", "zod"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn skip_space(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn version_at(text: str, start: u64, partial: bool) -> Option<bool> {
+    let parts: Vec<u64> = []
+    let i = start
+    while parts.len() < 3 {
+        if partial && !parts.is_empty() && i < text.len() &&
+            (text.byte(i) == 'X' || text.byte(i) == 'x' || text.byte(i) == '*') {
+            parts.push(0)
+            i += 1
+        } else {
+            let end = digits(text, i)
+            if end == i { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(text[i..end])
+            let .Some(number) = parsed else { return .None }
+            if number > 9007199254740991 { return .None }
+            parts.push(number)
+            i = end
+        }
+        if i == text.len() || text.byte(i) != '.' || parts.len() == 3 { break }
+        i += 1
+    }
+    if partial {
+        if i < text.len() && !std.text.is_ascii_space(text.byte(i)) && text.byte(i) != '|' { return .None }
+    } else if parts.len() < 3 { return .None }
+    if parts[0] == 0 { return .Some(true) }
+    if parts[0] != 1 || !text.starts_with("<") || text.starts_with("<=") { return .Some(false) }
+    for j in 1..parts.len() { if parts[j] != 0 { return .Some(false) } }
+    .Some(true)
+}
+
+// Accept a leading partial comparator, then fall back to a full version
+// inside an alias, pre-release or protocol, as internal/Semver.ts does.
+priv fn before_one(raw: str) -> Option<bool> {
+    let text = raw.trim()
+    let i: u64 = 0
+    if text.starts_with("<=") || text.starts_with(">=") { i = 2 }
+    else if text.starts_with("~") || text.starts_with("^") || text.starts_with("=") ||
+        text.starts_with("<") || text.starts_with(">") { i = 1 }
+    i = skip_space(text, i)
+    if i < text.len() && text.byte(i) == 'v' { i += 1 }
+    if version_at(text, i, true) is .Some(old) { return .Some(old) }
+    i = 0
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { i += 1; continue }
+        if version_at(text, i, false) is .Some(old) { return .Some(old) }
+        i = digits(text, i)
+    }
+    .None
+}
+
+pub fn classify_package(name: str, version: str) -> Option<str> {
+    let key = name.clone()
+    let spec = version.clone()
+    while true {
+        if key == "smthrs" || key == "smithers-orchestrator" { return .Some("old-name") }
+        if key.starts_with("@smithers/") || key.starts_with("@smithers-orchestrator/") { return .Some("old-scope") }
+        if key != "smithers" && !key.starts_with("@smthrs/") { return .None }
+        if key.starts_with("@smthrs/") && deleted(key[8..]) { return .Some("deleted-package") }
+        if !spec.starts_with("npm:") || spec.len() <= 4 { break }
+        let at = std.text.find_byte_in(spec, 5, spec.len(), '@')
+        key = spec[4..at].clone()
+        if at == spec.len() { spec = ""; continue }
+        spec = spec[at + 1..].clone()
+    }
+    let local = spec.starts_with("file:") || spec.starts_with("link:")
+    if key == "smithers" && (local || spec.starts_with("workspace:")) { return .Some("old-name") }
+    if before_one(spec) ?? local { return .Some("old-version") }
+    .None
+}
+
+pub fn is_old_specifier(specifier: str, project: ProjectDetection = ProjectDetection {}) -> bool {
+    if specifier == "smthrs" || specifier.starts_with("smthrs/") ||
+        specifier == "smithers-orchestrator" || specifier.starts_with("smithers-orchestrator/") ||
+        specifier.starts_with("@smithers/") || specifier.starts_with("@smithers-orchestrator/") { return true }
+    let local = specifier == "smithers" || specifier.starts_with("smithers/")
+    if !local && !specifier.starts_with("@smthrs/") { return false }
+    let name = if local { "smithers" } else { specifier[..std.text.find_byte_in(specifier, 8, specifier.len(), '/')].clone() }
+    if !local && deleted(name[8..]) { return true }
+    for manifest in project.manifests {
+        for dep in manifest.old_packages { if dep.name == name { return true } }
+    }
+    false
+}
+
+priv fn warn(mut project: ProjectDetection, code: str, file: str, message: str) {
+    project.warnings.push(Warning { code: code.clone(), file: file.clone(), message: message.clone() })
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(field) = node.get(key) else { return .None }
+    field.as_str()
+}
+
+priv fn read_manifest(mut out: Inspection, path: str, root: std.json.DocNode) {
+    let kind = if path == "package.json" { "root" }
+        else if path == ".smithers/package.json" { "smithers" } else { "workspace-member" }
+    let manifest = Manifest { path: path.clone(), kind: kind.clone() }
+    if kind == "root" {
+        out.project.package_manager = text_at(root, "packageManager")
+        out.root_prettier = text_at(root, "name") == .Some("prettier")
+        if root.get("scripts") is .Some(scripts) { out.test_script = text_at(scripts, "test").is_some() }
+    }
+    for field in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"] {
+        let .Some(record) = root.get(field) else { continue }
+        if !record.is_object() { continue }
+        let members = record.fields()
+        while members.next(record) is .Some(pair) {
+            let .Some(version) = pair.value.as_str() else { continue }
+            let name = pair.key_str()
+            if version.len() > 2048 || name.len() > 512 || name.contains("://") || version.contains("://") || version.contains("?") ||
+                version.contains("\n") || version.contains("\r") {
+                warn(mut out.project, "incomplete-scan", path, "a nonportable dependency declaration needs host review")
+                continue
+            }
+            if classify_package(name, version) is .Some(reason) {
+                manifest.old_packages.push(OldPackage { name: name.clone(), version: version.clone(),
+                    field: field.clone(), reason: reason.clone() })
+            }
+            if companion(name) {
+                manifest.companions.push(Companion { name: name.clone(), version: version.clone(), field: field.clone() })
+                if name == "effect" && version != "4.1.1" {
+                    warn(mut out.project, "effect-pin-conflict", path, "$field.\"effect\" is \"$version\"; a migrated project declares 4.1.1")
+                }
+            }
+        }
+    }
+    out.project.manifests.push(move manifest)
+}
+
+priv fn effect_pins(mut project: ProjectDetection) {
+    let pins: Vec<str> = []
+    let first = ""
+    let root = false
+    for manifest in project.manifests {
+        for dep in manifest.companions {
+            if dep.name != "effect" { continue }
+            if project.effect_pin.is_none() || (!root && manifest.path == "package.json") {
+                project.effect_pin = .Some(dep.version.clone())
+                root = manifest.path == "package.json"
+            }
+            if dep.field == "peerDependencies" { continue }
+            if first.is_empty() || manifest.path == "package.json" { first = manifest.path.clone() }
+            push_unique(mut pins, "\"${dep.version}\"")
+        }
+    }
+    if pins.len() > 1 {
+        sort_text(mut pins)
+        let list = std.text.join(pins, ", ")
+        warn(mut project, "effect-pin-conflict", first, "the manifests declare effect as $list; one version, 4.1.1, has to be installed everywhere")
+    }
+}
+
+priv fn read_config(mut project: ProjectDetection, path: str, root: std.json.DocNode) {
+    let config = Tsconfig { path: path.clone() }
+    if root.get("compilerOptions") is .Some(options) {
+        config.jsx = text_at(options, "jsx")
+        config.jsx_import_source = text_at(options, "jsxImportSource")
+        if options.get("paths") is .Some(paths) && paths.is_object() {
+            let keys = paths.fields()
+            while keys.next(paths) is .Some(field) {
+                let name = field.key_str()
+                if name.starts_with("smthrs") || name.starts_with("@smithers/") || name.starts_with("@smthrs/") {
+                    config.paths.push(name.clone())
+                }
+            }
+        }
+    }
+    project.tsconfigs.push(move config)
+}

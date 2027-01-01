@@ -1,0 +1,163 @@
+namespace smithers.migrate;
+
+priv fn digits(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+    i
+}
+
+priv fn duration(value: str, absolute: bool) -> bool {
+    let text = value.trim()
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let end = digits(text, start)
+    if end == start { return false }
+    if end < text.len() && text.byte(end) == 46 {
+        end += 1
+        let next = digits(text, end)
+        if next == end { return false }
+        end = next
+    }
+    let .Ok(count) = try std.num.parse_f64(text[..end]) else { return false }
+    if !std.f64.is_finite(count) || (!absolute && count < 0.0) { return false }
+    let suffix = text[end..].trim().lower()
+    if suffix.is_empty() { return true }
+    if absolute { return false }
+    let multiplier = match suffix {
+        "ms" | "millis" | "millisecond" | "milliseconds" => 1.0,
+        "s" | "second" | "seconds" => 1000.0,
+        "m" | "minute" | "minutes" => 60000.0,
+        "h" | "hour" | "hours" => 3600000.0,
+        "d" | "day" | "days" => 86400000.0,
+        "w" | "week" | "weeks" => 604800000.0,
+        _ => return false,
+    }
+    std.f64.is_finite(count * multiplier)
+}
+
+// Only accept literal evidence. Typed schema, payload, control-flow and CLI
+// rewrites which require the upstream compiler deliberately stay guided.
+priv fn literal_rewrite(hit: InventoryEntry) -> bool {
+    if any_prop(hit, "skipIf ...") { return false }
+    match hit.construct {
+        "Timer" => {
+            let absolute = hit.props.contains("until")
+            if hit.props.contains("every") || (absolute && hit.props.contains("duration")) { return false }
+            let .Some(value) = detail_of(hit, if absolute { "until" } else { "duration" }) else { return false }
+            duration(value, absolute)
+        },
+        "WaitForEvent" | "Signal" => {
+            if any_prop(hit, "onTimeout output outputSchema schema timeoutMs") { return false }
+            let event = hit.props.contains("event")
+            if event == hit.props.contains("correlationId") { return false }
+            detail_of(hit, if event { "eventLiteral" } else { "correlationIdLiteral" }).is_some()
+        },
+        "Approval" | "ApprovalGate" => {
+            !any_prop(hit, "allowedUsers allowedScopes mode options") &&
+                (detail_of(hit, "request").is_some() || detail_of(hit, "reason").is_some())
+        },
+        _ => false,
+    }
+}
+
+priv fn escalation(hit: InventoryEntry, group: str) -> bool {
+    hit.props.contains("...") || any_prop(hit, group)
+}
+
+pub fn classify_with_reason(table: Catalog, hit: InventoryEntry) -> Classification {
+    let .Some(row) = by_construct(table, hit.construct) else { return Classification { classification: .Unsafe } }
+    let result = row.classification
+    let reasons: Vec<str> = []
+    let spread = hit.props.contains("...")
+    if spread { reasons.push("a `{...spread}` attribute can supply props the scan cannot read") }
+    match hit.construct {
+        "Task" => {
+            if escalation(hit, "hijack onHijackExit") {
+                result = .Unsafe
+                reasons.push("hijack has no counterpart: there is no way to take a running step over")
+            }
+            if escalation(hit, "sideEffect revert idempotent") {
+                reasons.push("effect tiers and compensation handlers replace the side-effect props and need a decision per step")
+            }
+            if escalation(hit, "cache") { reasons.push("a sealed content key replaces the TTL cache; TTL and scope have no counterpart") }
+            if escalation(hit, "memory scorers groundTruth context") {
+                reasons.push("memory, scorers, and context move to their own packages and bind at the host")
+            }
+            if escalation(hit, "fork bind async priority failurePolicy continueOnFail repair depsOptional") {
+                reasons.push("map priority to `Node.priority` and continue-on-fail to `Quarantine`; review the remaining scheduling behavior")
+            }
+            if escalation(hit, "skipIf") {
+                reasons.push("a skipped step becomes an explicit `Node.branch`, so the predicate has to be rewritten against the planned value")
+            }
+        },
+        "Parallel" => {
+            if escalation(hit, "maxConcurrency subtreeConcurrency priority failurePolicy continueOnFail") {
+                reasons.push("map concurrency and group priority to `Bounded.all`, node priority to `Node.priority`, and continue-on-fail to `Quarantine`")
+            }
+            if escalation(hit, "skipIf") {
+                reasons.push("a skipped group becomes an explicit `Node.branch`, so the predicate has to be rewritten against the planned value")
+            }
+        },
+        "Sequence" => {
+            if escalation(hit, "failurePolicy skipIf") { reasons.push("failure policy has no plan-level counterpart") }
+        },
+        "Loop" | "Ralph" => {
+            if hit.construct == "Loop" && escalation(hit, "continueAsNewEvery") {
+                reasons.push("hand off with `<flow>.to(payload)` in @smthrs/flow; the lineage's `maxRounds` bounds the chain")
+            }
+            if spread || (hit.props.contains("maxIterations") && detail_of(hit, "maxIterations") == .Some("Infinity")) {
+                reasons.push("an unbounded loop cannot become bounded recursion; the migration has to choose a fuel")
+            }
+        },
+        "Approval" => {
+            if escalation(hit, "allowedUsers allowedScopes") {
+                reasons.push("the operator must map allowedUsers to `allowedPrincipals` and preserve allowedScopes in the host approval policy")
+            }
+            if escalation(hit, "mode options") { reasons.push("choose the matching `HumanTask` kind, options, and answer schema") }
+        },
+        "Timer" => {
+            if escalation(hit, "every") { reasons.push("move `every` to a recurring schedule in `@smthrs/triggers`") }
+        },
+        _ => {},
+    }
+    if reasons.len() > (if spread { 1 } else { 0 }) { result = worse(result, .Guided) }
+    if result == .Automatic {
+        let kind = construct_kind(table, hit.construct) ?? ""
+        if (kind == "component" || kind == "cli" || hit.construct == "createSmithers") && !literal_rewrite(hit) {
+            result = .Guided
+            reasons.push(if kind == "cli" { "the captured invocation has no verified automatic rewrite; map it under the rule" }
+                else { "the source this rewrite needs was not captured, so the agent writes it under the rule" })
+        }
+    }
+    Classification { classification: result, reason: nonempty(std.text.join(reasons, "; ")) }
+}
+
+pub fn classify(table: Catalog, hit: InventoryEntry) -> MappingClass { classify_with_reason(table, hit).classification }
+
+/// Repeated constructs retain the worst class and a sorted set of reasons.
+pub fn decisions(table: Catalog, hits: Vec<InventoryEntry>) -> Vec<MappingDecision> {
+    let groups: Map<str, u64> = Map.new()
+    let result: Vec<MappingDecision> = []
+    let reasons: Vec<Vec<str>> = []
+    for hit in hits {
+        let .Some(row) = by_construct(table, hit.construct) else { continue }
+        let index = groups.get_cloned_str(hit.construct) ?? result.len()
+        if index == result.len() {
+            groups.insert(hit.construct.clone(), index)
+            result.push(MappingDecision { construct: hit.construct.clone(), target: row.target.clone(),
+                rule: row.rule.clone(), classification: row.classification, occurrences: 0 })
+            reasons.push([])
+        }
+        let finding = classify_with_reason(table, hit)
+        result[index].classification = worse(result[index].classification, finding.classification)
+        result[index].occurrences += 1
+        if finding.reason is .Some(text) {
+            for part in text.split("; ") { if !part.is_empty() { push_unique(mut reasons[index], part) } }
+        }
+    }
+    for i in 0..result.len() {
+        sort_text(mut reasons[i])
+        result[i].reason = nonempty(std.text.join(reasons[i], "; "))
+    }
+    result.sort_by { a, b => compare_text(a.construct, b.construct) }
+    move result
+}

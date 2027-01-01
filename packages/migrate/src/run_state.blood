@@ -1,0 +1,120 @@
+namespace smithers.migrate;
+
+/// The host supplies read-only evidence. Absent evidence for a known database
+/// is represented as unreadable, never as an empty set of successful runs.
+@derive(Eq)
+pub struct DatabaseSnapshot {
+    pub path: str, pub unreadable_reason: Option<str> = .None,
+    pub migrations: u64 = 0, pub runs: Vec<RunStateRun> = [],
+}
+
+@derive(Eq)
+pub struct ExternalDatabase { pub declared: str, pub resolved: str }
+
+@derive(Eq)
+pub struct StateEvidence {
+    pub databases: Vec<DatabaseSnapshot> = [], pub external: Vec<ExternalDatabase> = [],
+    pub postgres: Vec<str> = [], pub pglite: Vec<str> = [],
+    pub state_dirs: Vec<StateDir> = [], pub gateway_state: Vec<str> = [],
+}
+
+pub const default_live_window_ms: u64 = 600000
+
+pub fn terminal(status: str) -> bool {
+    status == "finished" || status == "failed" || status == "cancelled" || status == "continued"
+}
+
+priv fn live(row: RunStateRun, now: i64, window: u64) -> bool {
+    let .Some(heartbeat) = row.heartbeat_at_ms else { return false }
+    if heartbeat >= now { return true }
+    // Unsigned subtraction would wrap on a pre-epoch heartbeat.
+    if heartbeat < 0 && now >= 0 {
+        let before = (0 - (heartbeat + 1)).to_u64() + 1
+        return before <= window && now.to_u64() <= window - before
+    }
+    (now - heartbeat).to_u64() <= window
+}
+
+pub fn read_database(snapshot: DatabaseSnapshot, now: i64, window: u64 = default_live_window_ms) -> Database {
+    if snapshot.unreadable_reason.is_some() { return Database { path: snapshot.path.clone(), readable: false } }
+    let result = Database { path: snapshot.path.clone(), readable: true, migrations: snapshot.migrations }
+    let counts: Map<str, u64> = Map.new()
+    for row in snapshot.runs {
+        let count = counts.get_cloned_str(row.status) ?? 0
+        counts.insert(row.status.clone(), count + 1)
+        if terminal(row.status) { continue }
+        if live(row, now, window) { result.live.push(row.clone()) }
+        else { result.parked.push(row.clone()) }
+    }
+    // SQLite SELECT ... ORDER BY uses its BINARY collation.
+    let keys = counts.keys()
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    for status in keys {
+        result.runs_by_status.push(StatusCount { status: status.clone(), count: counts.get_cloned_str(status) ?? 0 })
+    }
+    result.live.sort_by { a, b => std.text.cmp(a.run_id, b.run_id) }
+    result.parked.sort_by { a, b => std.text.cmp(a.run_id, b.run_id) }
+    move result
+}
+
+priv fn archive_path(path: str) -> str {
+    for b in std.bytes.of_str(path) {
+        if !std.text.is_ascii_alnum(b) && b != 95 && b != 46 && b != 47 && b != 45 {
+            let escaped = path.replace("'", "'\\''")
+            return "'${escaped}'*"
+        }
+    }
+    "${path}*"
+}
+
+pub fn run_state(evidence: StateEvidence, now: i64, window: u64 = default_live_window_ms) -> RunStateSummary {
+    let result = RunStateSummary { postgres: evidence.postgres.clone(), pglite: evidence.pglite.clone(),
+        state_dirs: evidence.state_dirs.clone(), gateway_state: evidence.gateway_state.clone() }
+    let unreadable: Vec<str> = []
+    let reasons: Vec<str> = []
+    let paths: Vec<str> = []
+    let active = false
+    let parked = false
+    let databases = evidence.databases.clone()
+    databases.sort_by { a, b => compare_text(a.path, b.path) }
+    for snapshot in databases {
+        let db = read_database(snapshot, now, window)
+        if snapshot.unreadable_reason is .Some(reason) {
+            unreadable.push(snapshot.path.clone())
+            reasons.push(reason.clone())
+        } else { paths.push(archive_path(snapshot.path)) }
+        active = active || !db.live.is_empty()
+        parked = parked || !db.parked.is_empty()
+        result.databases.push(move db)
+    }
+    let history = !paths.is_empty() || !evidence.state_dirs.is_empty()
+    let backend = !evidence.postgres.is_empty() || !evidence.pglite.is_empty()
+    let blocked = active || parked || !unreadable.is_empty() || !evidence.external.is_empty() ||
+        backend || !evidence.gateway_state.is_empty()
+    result.verdict = if blocked { .Blocked } else if history { .HistoryOnly } else { .Clean }
+    if active {
+        result.instructions.push("finish or cancel these runs with the 0.x CLI you already have (`smithers cancel <run-id>` or `smithers down`), then rerun the scan")
+    }
+    if parked { result.instructions.push("cancel or accept the loss of these parked runs; the 1.0 runtime cannot resume them") }
+    if !unreadable.is_empty() {
+        let names = std.text.join(unreadable, ", ")
+        let why = std.text.join(reasons, "; ")
+        result.instructions.push("$names could not be opened read only ($why); close whatever holds it, then rerun the scan")
+    }
+    for entry in evidence.external {
+        result.instructions.push("${entry.declared} names a 0.x database at ${entry.resolved}, outside this project; the migration cannot protect a file it cannot reach, so archive it and remove the setting before migrating")
+    }
+    if history {
+        let globs = if paths.is_empty() { ".smithers/smithers.db*" } else { std.text.join(paths, " ") }
+        result.instructions.push("archive the database: `mkdir -p .smithers-migrate/archive && mv $globs .smithers-migrate/archive/`; 1.0 does not import history")
+    }
+    if backend {
+        result.instructions.push("export any needed 0.x history with the 0.x CLI and archive it separately; 1.0 does not import it. New PostgreSQL state is supported with `@effect/sql-pg` and `SMITHERS_POSTGRES_URL` (or `SMITHERS_BACKEND=postgres` with `DATABASE_URL`); PGlite is unsupported. Remove PGlite settings, review legacy backend settings and `--backend` flags, then rerun with `--acknowledge-run-state` after handling the 0.x state")
+    }
+    if !evidence.gateway_state.is_empty() {
+        let names = std.text.join(evidence.gateway_state, ", ")
+        result.instructions.push("a 0.x gateway still names this workspace in $names; stop it with `smithers down` before migrating")
+    }
+    sort_text(mut result.gateway_state)
+    move result
+}

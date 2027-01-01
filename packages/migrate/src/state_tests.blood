@@ -1,0 +1,141 @@
+namespace smithers.migrate;
+
+priv fn run(id: str, status: str, at: Option<i64> = .None) -> RunStateRun {
+    RunStateRun { run_id: id.clone(), workflow_name: "main", status: status.clone(), heartbeat_at_ms: at }
+}
+
+priv fn database() -> DatabaseSnapshot {
+    DatabaseSnapshot { path: ".smithers/smithers.db", migrations: 3, runs: [
+        run("h", "running", .Some(800000)), run("g", "failed", .Some(700000)),
+        run("f", "continued"), run("e", "cancelled"), run("d", "finished", .Some(700000)),
+        run("c", "waiting"), run("b", "running", .Some(99999)), run("a", "running", .Some(100000)),
+    ] }
+}
+
+test "real RunState SQL adapter oracle at exact heartbeat boundary and on future and missing heartbeats" {
+    let state = run_state(StateEvidence { databases: [database()] }, 700000)
+    assert state.verdict == .Blocked
+    assert state.databases[0].live[0].run_id == "a" && state.databases[0].live[1].run_id == "h"
+    assert state.databases[0].parked[0].run_id == "b" && state.databases[0].parked[1].run_id == "c"
+    assert digest(std.json.encode(state)) == "99310f3d36c8487234c86792a0a8f93b8ff63b53c1e54d8f3344d60b609c3656"
+    assert live(run("x", "running", .Some(-1)), 0, 1)
+    assert !live(run("x", "running", .Some(-9223372036854775807)), 9223372036854775807, 600000)
+}
+
+test "a failed verification replaces exactly one unit then reloads every checkpoint and manual entry" {
+    let snapshot = fixture()
+    snapshot.state.databases.push(database())
+    let result = scan(snapshot)?
+    let table = catalog()
+    let partial = to_report(table, result, .Apply, "fixed")
+    assert partial.exit_code == 3
+    let unit = partial.units[2].clone()
+    unit.status = .Failed
+    unit.checkpoint = .Some(Checkpoint { vcs: .Git, reference: "fixture", restore: "fixture | restore" })
+    unit.changed_files = [ChangedFile { path: "z", change: .Deleted, bytes: 12 }, ChangedFile { path: "a", change: .Added, bytes: 31 }]
+    unit.verification = .Some(VerificationResult { typecheck: [
+        CommandResult { command: "typecheck", exit_code: 1, duration_ms: 3, stderr_tail: "synthetic" },
+    ] })
+    unit.decisions.push(Decision { construct: "Task", choice: "inspect", reason: "defer|note\ncontinued", file: "a.tsx", line: 9 })
+    unit.repair_rounds = 1
+    unit.duration_ms = 100
+    let failed = finalize(with_unit(partial, unit))
+    assert failed.exit_code == 1 && failed.units.len() == 5
+    assert partial.units[2].status == .Planned
+    assert failed.units[2].changed_files[0].path == "a"
+    assert finalize(with_unit(failed, unit)) == failed
+    let saved = to_json(failed)?
+    assert load_report(saved)? == failed
+    assert digest(saved) == "2e082e91b5e80876d155c21e10cbd0e10baccc69f45fcaa67c896a463b389350"
+    assert digest(to_markdown(failed)) == "1f8fce1d0866b328578061673dfc223a6e95ce62729c50b5673ad7f22b1249c1"
+}
+
+test "all ninety mode verdict unit status and acknowledgment reports match upstream" {
+    let cases = ""
+    for mode in [Mode.Scan, Mode.Plan, Mode.Apply] {
+        for verdict in [Verdict.Clean, Verdict.HistoryOnly, Verdict.Blocked] {
+            for status in [Status.Planned, Status.Skipped, Status.Blocked, Status.Migrated, Status.Failed] {
+                for acknowledged in [false, true] {
+                    let base = empty("/demo", mode, "fixed")
+                    base.run_state.verdict = verdict
+                    let unit = UnitReport { id: "dependencies", kind: .Dependencies,
+                        sources: ["package.json"], targets: ["package.json"], status }
+                    let report = finalize(with_unit(base, unit), acknowledged)
+                    cases.push(to_json(report)?)
+                }
+            }
+        }
+    }
+    assert digest(cases) == "e0c962ba9214df2df16dee52274732910b2523c288e1270d4b77658778c04368"
+}
+
+test "report gate priority is incomplete evidence then run state then named unsafe constructs" {
+    let sample = fixture()
+    sample.files.push(File { path: ".smithers/smithers.db" })
+    let report = to_report(catalog(), scan(sample)?, .Plan, "fixed")
+    let refusal = GateOptions { mode: .Apply }
+    evaluate_report(report, GateOptions { mode: .Plan })?
+    assert (try evaluate_report(report, refusal)) is .Err(Error { code: "run-state-blocked", .. })
+    refusal.acknowledge_run_state = true
+    refusal.allow_unsafe = ["Timer"]
+    assert (try evaluate_report(report, refusal)) is .Err(Error { code: "unsafe-blocked", detail: "Task", .. })
+    refusal.allow_unsafe = ["Task"]
+    evaluate_report(report, refusal)?
+    refusal.allow_all = true
+    refusal.acknowledge_run_state = false
+    warn(mut report.project, "incomplete-scan", "x", "skipped")
+    assert (try evaluate_report(report, refusal)) is .Err(Error { code: "unsupported-project", detail: "skipped", .. })
+}
+
+test "restart rejects ambiguous JSON, invalid versions, extra fields and stale aggregate decisions" {
+    let base = empty("/synthetic", .Apply, "now")
+    let text = std.json.encode(base)
+    assert load_report(text)? == base
+    for tampered in ["{}", text.replace("\"version\":1", "\"version\":2"), text.replace("\"version\":1", "\"version\":1,\"x\":0"),
+        text.replace("\"version\":1", "\"version\":1,\"\\u0076ersion\":1"), text.replace("\"exitCode\":0", "\"exitCode\":3")] {
+        assert (try load_report(tampered)) is .Err(Error { code: "invalid-report", .. })
+    }
+    let unit = UnitReport { id: "workflow:a", kind: .Workflow, status: .Failed }
+    let pending = with_unit(base, unit)
+    assert (try load_report(std.json.encode(pending))) is .Err(_)
+    pending.units.push(unit.clone())
+    assert (try load_report(std.json.encode(finalize(pending)))) is .Err(_)
+}
+
+test "unlinked state, unreadable stores, environment markers and history can never resume a legacy run" {
+    let sample = Snapshot { root: "/sample", files: [
+        File { path: ".smithers/smithers.db-wal" },
+        File { path: ".smithers/runs/old/blob", contents: "evidence" },
+        File { path: ".env.example", contents: "SMITHERS_POSTGRES_URL=placeholder-value" },
+        File { path: "package.json", contents: r#"{"dependencies":{"effect":"https://example.invalid/?placeholder-value"}}"# },
+    ] }
+    let report = to_report(catalog(), survey(sample)?, .Apply, "fixed")
+    assert report.run_state.databases[0].path == ".smithers/smithers.db"
+    assert !report.run_state.databases[0].readable && report.exit_code == 3
+    assert report.run_state.postgres == [".env.example: SMITHERS_POSTGRES_URL"]
+    assert report.run_state.state_dirs == [StateDir { path: ".smithers/runs", files: 1, bytes: 8 }]
+    let text = to_json(report)?
+    assert !text.contains("placeholder-value")
+    assert load_report(text)? == report
+    report.run_state.verdict = .Clean
+    assert (try load_report(to_json(finalize(report))?)) is .Err(_)
+    let historical = run_state(StateEvidence { databases: [
+        DatabaseSnapshot { path: "logs/O'Brien.db", runs: [run("old", "finished")] },
+    ] }, 0)
+    assert historical.verdict == .HistoryOnly
+    assert historical.instructions[0].contains("'logs/O'\\''Brien.db'*")
+    let stalled = run_state(StateEvidence { external: [ExternalDatabase { declared: "old", resolved: "/outside/db" }],
+        gateway_state: ["/workspace/state.json"] }, 0)
+    assert stalled.verdict == .Blocked && stalled.instructions.len() == 2
+}
+
+test "quoted backend settings with spaces remain blocked, with no URL retained" {
+    let result = scan(Snapshot { root: "/sample", files: [
+        File { path: ".env.test", contents: "export SMITHERS_BACKEND  = 'pglite'\nSMITHERS_POSTGRES_URL=synthetic" },
+        File { path: "smithers.config.ts", contents: "export const cfg = {backend :  \"postgres\"}" },
+    ] })?
+    assert result.run_state.verdict == .Blocked
+    assert result.run_state.postgres == [".env.test: SMITHERS_POSTGRES_URL", "smithers.config.ts: backend :  \"postgres\""]
+    assert result.run_state.pglite == [".env.test: SMITHERS_BACKEND  = 'pglite"]
+    assert !std.json.encode(result.run_state).contains("synthetic")
+}

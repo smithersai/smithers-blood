@@ -1,0 +1,171 @@
+namespace smithers.migrate;
+
+@derive(Eq)
+pub struct File { pub path: str, pub contents: str = "", pub unreadable: bool = false }
+
+/// Immutable, rooted project snapshot. All paths are project relative, and
+/// contents are data only. Supply inaccessible files explicitly.
+@derive(Eq)
+pub struct Snapshot {
+    pub root: str, pub files: Vec<File>, pub state: StateEvidence = StateEvidence {},
+    pub now: i64 = 0, pub live_window_ms: u64 = default_live_window_ms,
+}
+
+priv fn valid_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.contains("\\") || path.contains(":") { return false }
+    for c in path.chars() { if c < 32 || c == 127 { return false } }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn hidden(path: str) -> bool {
+    if path.starts_with(".smithers-migrate/") { return true }
+    let source = path.starts_with("src/") || path.starts_with("scripts/") || path.starts_with("flows/") ||
+        path.starts_with("workflows/") || path.starts_with(".smithers/flows/") || path.starts_with(".smithers/workflows/")
+    for part in path.split("/") {
+        if part == ".git" || part == ".jj" || part == ".flows" || part == ".next" || part == ".turbo" ||
+            part == "node_modules" { return true }
+        if !source && (part == "build" || part == "coverage" || part == "dist" || part == "out" ||
+            part == "target" || part == "vendor") { return true }
+    }
+    false
+}
+
+priv fn config_at(path: str, text: str) -> Option<Config> {
+    let key = "/$path"
+    let kind = if path.ends_with(".gitignore") { "gitignore" }
+        else if key.ends_with("/.smithers/gateway.ts") || key.ends_with("/.smithers/gateway.js") { "gateway" }
+        else if key.ends_with("/.smithers/agents.ts") || key.ends_with("/.smithers/agents.js") ||
+            key.contains("/.smithers/agents/") { "agents" }
+        else if key.ends_with("/.smithers/smithers.toon") { "toon" }
+        else if key.ends_with("/.smithers/listeners.json") { "listeners" }
+        else if key.ends_with("/.smithers/packs.lock") || key.contains("/.smithers/packs/") { "packs" }
+        else if key.contains("/.smithers/skills/") && key.ends_with(".md") { "skills" }
+        else if key.contains("/.smithers/evals/") { "evals" }
+        else if key.ends_with("/types/assets.d.ts") || key.ends_with("/mdx-assets.d.ts") { "asset-types" }
+        else if key.ends_with("/preload.ts") || key.ends_with("/preload.js") { "preload" }
+        else if key.ends_with("/smithers.config.ts") || key.ends_with("/smithers.config.js") { "smithers.config" }
+        else { return .None }
+    let detail = if kind == "agents" { "agent pool" }
+        else if kind == "preload" { if text.contains("mdxPlugin(") { "calls mdxPlugin()" } else { "no mdxPlugin" } }
+        else if kind == "smithers.config" { "requires inspection" }
+        else { "" }
+    .Some(Config { kind: move kind, path: path.clone(), detail: move detail })
+}
+
+priv fn source_file(path: str) -> bool {
+    for ext in [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cjs", ".cts"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn imported_by_workflow(path: str, input: Inspection) -> bool {
+    for edge in input.imports {
+        if edge.kind == "mdx" && edge.specifier == path {
+            for workflow in input.project.workflow_files {
+                if workflow.path == edge.file { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn classify_prompt(text: str) -> str {
+    for line in text.split("\n") {
+        if line.trim_start().starts_with("import ") || line.trim_start().starts_with("export ") { return "jsx" }
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == '<' && i < text.len() && text.byte(i) >= 'A' && text.byte(i) <= 'Z' { return "jsx" }
+        if b != '{' { continue }
+        let end = std.text.find_byte_in(text, i, text.len(), '}')
+        if end == text.len() { return "jsx" }
+        let body = text[i..end].trim()
+        if body.starts_with("JSON.stringify(") && body.ends_with(")") { body = body[15..body.len() - 1].trim() }
+        if !body.starts_with("props.") || body.len() <= 6 || std.text.is_ascii_digit(body.byte(6)) { return "jsx" }
+        for j in 6..body.len() { if !id_byte(body.byte(j)) || body.byte(j) >= 128 { return "jsx" } }
+        i = end + 1
+    }
+    "interpolation-only"
+}
+
+priv fn workflow_kind(source: Module, project: ProjectDetection) -> Option<str> {
+    let path = "/${source.path}"
+    let name = basename(path)
+    if name.contains(".test.") || name.contains(".spec.") || path.contains("/.worktrees/") { return .None }
+    for directory in ["prompts", "components", "ui", "agents", "skills", "evals"] {
+        if path.contains("/.smithers/$directory/") { return .None }
+    }
+    let pragma = false
+    for entry in project.pragmas { if entry.file == source.path { pragma = true } }
+    if path.ends_with(".tsx") || path.ends_with(".jsx") {
+        let key = "/.smithers/workflows/"
+        if std.text.find_sub_in(path, 0, path.len(), key) is .Some(at) {
+            if path[at + key.len()..].contains("/") && !(source.default_export && source.authors) && !source.factory {
+                return .None
+            }
+        } else if !(source.path.starts_with("examples/") && !source.path[9..].contains("/")) &&
+            !pragma && !source.authors { return .None }
+        return .Some(if path.ends_with(".tsx") { "tsx" } else { "jsx" })
+    }
+    if !source.default_export || !(pragma || source.jsx || source.authors) { return .None }
+    .Some(if path.ends_with(".ts") { "ts" } else { "js" })
+}
+
+priv fn categorize(modules: Vec<Module>, mut out: Inspection) {
+    let reaches = Set.new<str>()
+    for source in modules { if source.old { let _ = reaches.insert(source.path.clone()) } }
+    for _pass in 0..8 {
+        let grew = false
+        for edge in out.imports {
+            if edge.kind == "relative" && reaches.contains(edge.specifier) && reaches.insert(edge.file.clone()) { grew = true }
+        }
+        if !grew { break }
+    }
+    let workflows: Vec<str> = []
+    for source in modules {
+        let path = source.path.clone()
+        let key = "/$path"
+        if source.incomplete {
+            warn(mut out.project, "incomplete-scan", path, "\"$path\" uses syntax the snapshot inspector cannot resolve completely")
+        }
+        if key.contains("/components/") && (key.contains("/.smithers/") || key.contains("/examples/")) &&
+            reaches.contains(path) { out.project.components.push(path.clone()) }
+        let .Some(kind) = workflow_kind(source, out.project) else { continue }
+        let api = if source.orchestrator { "smithers-orchestrator" }
+            else if reaches.contains(path) { "smthrs" }
+            else if source.foreign { "foreign" } else if source.modern { "flows" } else { "unknown" }
+        if api == "flows" {
+            warn(mut out.project, "already-migrated", path, "\"$path\" already imports the Smithers 1.0 authoring API and is not migrated again")
+        } else if api == "foreign" {
+            warn(mut out.project, "unknown-authoring-api", path, "\"$path\" is written against @smithers-ai/workflow, not Smithers 0.x")
+        } else if api == "unknown" {
+            warn(mut out.project, "unknown-authoring-api", path, "\"$path\" looks like a workflow but imports no known authoring API")
+        } else if source.foreign {
+            warn(mut out.project, "mixed-authoring-api", path, "\"$path\" imports Smithers 0.x and \"@smithers-ai/workflow\" in the same file; only the 0.x half is inventoried")
+        }
+        workflows.push(path.clone())
+        out.project.workflow_files.push(Workflow { path: path.clone(), kind: kind.clone(), api: move api })
+    }
+    for path in workflows {
+        for file in reachable(path, out.imports) {
+            if reaches.contains(file) && !workflows.contains(file) { push_unique(mut out.project.libs, file) }
+        }
+        for i in 0..out.project.manifests.len() {
+            if out.project.manifests[i].kind == "workspace-member" &&
+                (std.path.parent(out.project.manifests[i].path) ?? "") == (std.path.parent(path) ?? "") {
+                out.project.manifests[i].kind = "workflow-adjacent"
+            }
+        }
+    }
+    sort_text(mut out.project.libs)
+    for source in modules {
+        if workflows.contains(source.path) || out.project.components.contains(source.path) ||
+            out.project.libs.contains(source.path) || out.project.tests.contains(source.path) {
+            out.inventory.append_cloned(source.inventory)
+        }
+    }
+}

@@ -1,0 +1,189 @@
+namespace smithers.migrate;
+
+@derive(Eq)
+pub struct Error { pub code: str, pub message: str, pub detail: str = "" }
+
+priv fn unsupported(message: str) -> Error { Error { code: "unsupported-project", message: message.clone() } }
+
+@derive(Eq)
+pub struct Import { pub file: str, pub specifier: str, pub kind: str = "relative" }
+
+/// Inputs for callers that already have compiler and project evidence.
+/// Relative imports name the resolved file in the same project.
+@derive(Eq)
+pub struct Inspection {
+    pub root: str, pub project: ProjectDetection = ProjectDetection {}, pub run_state: RunStateSummary = RunStateSummary {},
+    pub inventory: Vec<InventoryEntry> = [], pub imports: Vec<Import> = [], pub files: Vec<str> = [],
+    pub test_script: bool = false, pub root_prettier: bool = false,
+}
+
+@derive(Eq)
+pub struct Options {
+    pub flows_dir: str = ".smithers/flows", pub units: Option<Vec<str>> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Argv {
+    @std.Json(rename: "_tag") pub tag: str = "argv", pub executable: str, pub args: Vec<str> = [],
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Discovery { pub flows_dir: str }
+
+@derive(Eq, std.Json)
+pub struct VerifyCommands {
+    @std.Json(omit_empty) pub install: Option<Argv> = .None,
+    @std.Json(omit_empty) pub format: Option<Argv> = .None,
+    pub typecheck: Vec<Argv> = [],
+    @std.Json(rename: "test", omit_empty) pub tests: Option<Argv> = .None,
+    pub discovery: Discovery, pub notes: Vec<UnresolvedEntry> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct UnitPlan {
+    pub id: str, pub kind: UnitKind, pub sources: Vec<str> = [], pub targets: Vec<str> = [],
+    pub constructs: Vec<InventoryEntry> = [], pub mapping: Vec<MappingRow> = [],
+    @std.Json(rename: "unsafe") pub unsafe_constructs: Vec<str> = [], pub notes: Vec<UnresolvedEntry> = [],
+    pub verification: VerifyCommands,
+}
+
+@derive(Eq)
+pub struct ScanResult {
+    pub root: str, pub detection: ProjectDetection, pub run_state: RunStateSummary, pub inventory: Vec<InventoryEntry>,
+    pub mapping: Vec<MappingDecision>, pub units: Vec<UnitPlan>,
+}
+
+priv fn basename(path: str) -> str {
+    if (try std.text.rfind(path, "/")) is .Ok(i) { return path[i + 1..].clone() }
+    path.clone()
+}
+
+pub fn flow_name(path: str) -> str {
+    let key = ".smithers/workflows/"
+    let offset = if path.starts_with(key) { key.len() }
+        else if std.text.find_sub_in(path, 0, path.len(), "/$key") is .Some(i) { i + key.len() + 1 }
+        else { 0 }
+    let relative = path[offset..].clone()
+    if (try std.text.rfind(relative, ".")) is .Ok(dot) && dot + 1 < relative.len() && !relative[dot..].contains("/") {
+        return relative[..dot].clone()
+    }
+    move relative
+}
+
+priv fn manager_for(lock: str) -> str {
+    match lock {
+        "bun.lock" | "bun.lockb" => "bun", "yarn.lock" => "yarn",
+        "pnpm-lock.yaml" => "pnpm", "package-lock.json" => "npm", _ => "",
+    }
+}
+
+/// Advisory argument vectors only. Never evaluate package scripts or run tools.
+pub fn verify_commands(input: Inspection, flows_dir: str = ".smithers/flows") -> VerifyCommands {
+    let commands = VerifyCommands { discovery: Discovery { flows_dir: flows_dir.clone() } }
+    let locks: Vec<str> = []
+    for name in input.project.lockfiles { locks.push(basename(name)) }
+    let manager = ""
+    for lock in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"] {
+        if locks.contains(lock) { manager = manager_for(lock); break }
+    }
+    let installer = manager.clone()
+    if input.project.package_manager is .Some(declared) {
+        manager = ""
+        for name in ["bun", "pnpm", "yarn", "npm"] {
+            if declared.starts_with(name) { manager = name.clone(); installer = name.clone(); break }
+        }
+    }
+    if !installer.is_empty() { commands.install = .Some(Argv { executable: move installer, args: ["install"] }) }
+    let prettier = input.root_prettier
+    for path in input.files {
+        if path.ends_with("dprint.json") {
+            commands.format = .Some(Argv { executable: "dprint", args: ["check"] })
+            break
+        }
+        let name = basename(path)
+        if name.starts_with(".prettierrc") || name.starts_with("prettierrc") { prettier = true }
+    }
+    if prettier && commands.format.is_none() {
+        commands.format = .Some(Argv { executable: "prettier", args: ["--check", "."] })
+    }
+    let targets: Vec<str> = []
+    for config in input.project.tsconfigs {
+        if !config.path.contains("tsconfig.test.json") { targets.push(config.path.clone()) }
+    }
+    sort_text(mut targets)
+    for target in targets { commands.typecheck.push(Argv { executable: "tsc", args: ["--noEmit", "-p", target.clone()] }) }
+    if input.test_script {
+        if manager.is_empty() { manager = "npm" }
+        let args: Vec<str> = if manager == "yarn" { ["test"] } else { ["run", "test"] }
+        commands.tests = .Some(Argv { executable: move manager, args: move args })
+    }
+    move commands
+}
+
+@derive(Eq, std.Json)
+pub struct WorkflowOrder { pub ordered: Vec<str> = [], pub cycles: Vec<Vec<str>> = [] }
+
+priv struct Frame { file: str, edges: Vec<str>, cursor: u64 = 0 }
+
+priv fn frame(path: str, paths: Vec<str>, imports: Vec<Import>) -> Frame {
+    let edges: Vec<str> = []
+    for edge in imports {
+        if edge.kind == "relative" && edge.file == path && edge.specifier != path && paths.contains(edge.specifier) {
+            push_unique(mut edges, edge.specifier)
+        }
+    }
+    sort_text(mut edges)
+    Frame { file: path.clone(), edges: move edges }
+}
+
+// Iterative DFS with separate active and completed sets. A cycle is a note
+// on each participant, never a reason to drop one of the workflows.
+pub fn order_workflows(workflows: Vec<Workflow>, imports: Vec<Import>) -> WorkflowOrder {
+    let paths: Vec<str> = []
+    for workflow in workflows { paths.push(workflow.path.clone()) }
+    sort_text(mut paths)
+    let result = WorkflowOrder {}
+    let active: Vec<Frame> = []
+    for start in paths {
+        if result.ordered.contains(start) { continue }
+        active.push(frame(start, paths, imports))
+        while !active.is_empty() {
+            let i = active.len() - 1
+            let cursor = active[i].cursor
+            if cursor == active[i].edges.len() {
+                result.ordered.push(active[i].file.clone())
+                let _ = active.try_pop()
+                continue
+            }
+            let next = active[i].edges[cursor].clone()
+            active[i].cursor += 1
+            if result.ordered.contains(next) { continue }
+            let cycle: Vec<str> = []
+            for visit in active {
+                if visit.file == next || !cycle.is_empty() { cycle.push(visit.file.clone()) }
+            }
+            if cycle.is_empty() { active.push(frame(next, paths, imports)) }
+            else { cycle.push(move next); result.cycles.push(move cycle) }
+        }
+    }
+    move result
+}
+
+priv fn reachable(from: str, imports: Vec<Import>) -> Vec<str> {
+    let visited: Vec<str> = []
+    let frontier: Vec<str> = [from.clone()]
+    for _depth in 0..8 {
+        if frontier.is_empty() { break }
+        let next: Vec<str> = []
+        for hit in imports {
+            if (hit.kind == "relative" || hit.kind == "mdx") && frontier.contains(hit.file) && !visited.contains(hit.specifier) {
+                visited.push(hit.specifier.clone())
+                next.push(hit.specifier.clone())
+            }
+        }
+        frontier = move next
+    }
+    sort_text(mut visited)
+    move visited
+}

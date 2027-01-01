@@ -1,0 +1,92 @@
+namespace smithers.migrate;
+
+@derive(Eq)
+pub struct GateOptions {
+    pub mode: Mode, pub acknowledge_run_state: bool = false,
+    pub allow_unsafe: Vec<str> = [], pub allow_all: bool = false,
+}
+
+pub fn unsafe_in_report(report: MigrationReport) -> Vec<str> {
+    let names: Vec<str> = []
+    for unit in report.units {
+        for issue in unit.unsupported { push_unique(mut names, issue.construct) }
+    }
+    sort_text(mut names)
+    move names
+}
+
+/// Preview the upstream application gate. Passing it never invokes an applier.
+pub fn evaluate_report(report: MigrationReport, options: GateOptions) fails { Error } {
+    if options.mode != .Apply { return }
+    let skipped: Vec<str> = []
+    for issue in report.project.warnings {
+        if issue.code == "incomplete-scan" { skipped.push(issue.message.clone()) }
+    }
+    if !skipped.is_empty() {
+        let count = skipped.len()
+        let suffix = if count == 1 { " was" } else { "s were" }
+        let which = if count == 1 { "it" } else { "them" }
+        fail Error { code: "unsupported-project", detail: std.text.join(skipped, "\n"),
+            message: "The scan did not read the whole project, so the plan may be incomplete: $count path$suffix skipped. Make $which readable or move $which out of the project, then rerun." }
+    }
+    if !options.acknowledge_run_state && report.run_state.verdict != .Clean {
+        let verdict = if report.run_state.verdict == .Blocked { "blocked" } else { "history-only" }
+        fail Error { code: "run-state-blocked", detail: std.text.join(report.run_state.instructions, "\n"),
+            message: "This project still holds Smithers 0.x run state ($verdict). Finish, archive, or discard it, then rerun with --acknowledge-run-state." }
+    }
+    if options.allow_all { return }
+    let blocked: Vec<str> = []
+    for name in unsafe_in_report(report) {
+        if !options.allow_unsafe.contains(name) { blocked.push(name.clone()) }
+    }
+    if !blocked.is_empty() {
+        let count = blocked.len()
+        let verb = if count == 1 { " has" } else { "s have" }
+        let list = std.text.join(blocked, ", ")
+        let names = std.text.join(blocked, ",")
+        fail Error { code: "unsafe-blocked", detail: std.text.join(blocked, "\n"),
+            message: "$count construct$verb no safe translation: $list. Rerun with --allow-unsafe $names to accept a TODO marker and a report entry for each, or --allow-unsafe all." }
+    }
+}
+
+priv fn malformed_report() -> Error { Error { code: "invalid-report", message: "expected a finalized version 1 report" } }
+
+// A contradictory summary must not turn a blocked report into a clean one.
+// External stores are represented only by instructions on the report wire.
+priv fn consistent_state(state: RunStateSummary) -> bool {
+    let history = !state.state_dirs.is_empty()
+    let blocked = !state.postgres.is_empty() || !state.pglite.is_empty() || !state.gateway_state.is_empty()
+    let paths = Set.new<str>()
+    for db in state.databases {
+        if !paths.insert(db.path.clone()) { return false }
+        history = history || db.readable
+        blocked = blocked || !db.readable || !db.live.is_empty() || !db.parked.is_empty()
+        for item in db.runs_by_status {
+            if !terminal(item.status) && item.count > 0 { blocked = true }
+        }
+    }
+    if state.verdict == .Blocked { return true }
+    if blocked { return false }
+    if state.verdict == .Clean { return !history && state.instructions.is_empty() }
+    history
+}
+
+/// Reload a finalized report, with one interpretation for each object key.
+/// The stored exit code can reflect either explicit acknowledgment setting.
+/// The requested gates are always re-evaluated against the stored findings.
+pub fn load_report(text: str) -> MigrationReport fails { Error } {
+    if text.len() > smithers.canonical.max_input_bytes { fail malformed_report() }
+    let .Ok(doc) = try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) else { fail malformed_report() }
+    if !smithers.canonical.unique_members(doc.root(), 64) { fail malformed_report() }
+    let .Ok(report) = try std.json.decode<MigrationReport>(text) else { fail malformed_report() }
+    if report.version != 1 || report.tool.name != "@smthrs/migrate" || !consistent_state(report.run_state) { fail malformed_report() }
+    let ids = Set.new<str>()
+    for unit in report.units {
+        if unit.id.is_empty() || !ids.insert(unit.id.clone()) { fail malformed_report() }
+    }
+    let .Ok(raw) = try smithers.canonical.encode(doc.root().to_value()) else { fail malformed_report() }
+    let .Ok(parsed) = try smithers.canonical.parse(std.json.encode(report)) else { fail malformed_report() }
+    let .Ok(typed) = try smithers.canonical.encode(parsed) else { fail malformed_report() }
+    if raw != typed || (finalize(report) != report && finalize(report, true) != report) { fail malformed_report() }
+    report.clone()
+}

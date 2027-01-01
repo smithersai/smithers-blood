@@ -1,0 +1,238 @@
+namespace smithers.migrate;
+
+priv fn known_database(evidence: StateEvidence, path: str) -> bool {
+    for db in evidence.databases { if db.path == path { return true } }
+    false
+}
+
+priv fn record_state(mut evidence: StateEvidence, file: File, supplied: Vec<StateDir>) -> bool {
+    let path = file.path.clone()
+    if path == ".smithers/smithers.db" || path == "smithers.db" || path.ends_with(".db") || path.ends_with(".sqlite") {
+        if !known_database(evidence, path) {
+            evidence.databases.push(DatabaseSnapshot { path: path.clone(), unreadable_reason: .Some("no read-only snapshot supplied") })
+        }
+        return true
+    }
+    for name in ["smithers.db", ".smithers/smithers.db"] {
+        for suffix in ["-shm", "-wal", "-journal"] {
+            if path == "$name$suffix" {
+                if !known_database(evidence, name) {
+                    evidence.databases.push(DatabaseSnapshot { path: name.clone(), unreadable_reason: .Some("sidecar without a read-only snapshot") })
+                }
+                return true
+            }
+        }
+    }
+    for directory in [".smithers/executions", ".smithers/runs", ".smithers/logs", ".smithers/sandboxes",
+        ".smithers/state", ".smithers/workflows/.worktrees"] {
+        if !path.starts_with("$directory/") { continue }
+        for entry in supplied { if entry.path == directory { return true } }
+        for i in 0..evidence.state_dirs.len() {
+            if evidence.state_dirs[i].path == directory {
+                evidence.state_dirs[i].files += 1
+                evidence.state_dirs[i].bytes += file.contents.len()
+                return true
+            }
+        }
+        evidence.state_dirs.push(StateDir { path: directory.clone(), files: 1, bytes: file.contents.len() })
+        return true
+    }
+    if path == ".smithers/claude-mirror-subscriptions.json" ||
+        (path.starts_with(".smithers/workflows/run-") && path.ends_with(".log")) {
+        for entry in supplied { if entry.path == path { return true } }
+        evidence.state_dirs.push(StateDir { path: path.clone(), files: 1, bytes: file.contents.len() })
+        return true
+    }
+    if path.ends_with("/PG_VERSION") && (path.ends_with(".smithers/pg/PG_VERSION") ||
+        path.ends_with("pglite/PG_VERSION")) {
+        let directory = path[..path.len() - 11].clone()
+        evidence.pglite.push("$path: $directory is a PGlite data directory")
+    }
+    false
+}
+
+// Match a fixed backend name including source whitespace and quotation,
+// never the value after a database URL or arbitrary environment setting.
+priv fn backend_setting(text: str, key: str, name: str, environment: bool) -> Option<str> {
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(at) = std.text.find_sub_in(text, i, text.len(), key) else { return .None }
+        i = at + key.len()
+        let sep = skip_space(text, i)
+        if sep == text.len() || (text.byte(sep) != '=' && (environment || text.byte(sep) != ':')) { continue }
+        let start = skip_space(text, sep + 1)
+        if start == text.len() { continue }
+        let quoted = text.byte(start) == 39 || text.byte(start) == '"'
+        if !environment && !quoted { continue }
+        let pos = if quoted { start + 1 } else { start }
+        if !contains_at(text, pos, name) { continue }
+        let end = pos + name.len()
+        if !environment {
+            if end == text.len() || (text.byte(end) != 39 && text.byte(end) != '"') { continue }
+            return .Some(text[at..end + 1].clone())
+        }
+        return .Some(text[at..end].clone())
+    }
+    .None
+}
+
+priv fn backend_markers(mut evidence: StateEvidence, path: str, text: str) {
+    if backend_setting(text, "backend", "postgres", false) is .Some(marker) {
+        push_unique(mut evidence.postgres, "$path: $marker")
+    }
+    if text.contains("createSmithersPostgres") { push_unique(mut evidence.postgres, "$path: createSmithersPostgres(") }
+    if backend_setting(text, "SMITHERS_BACKEND", "postgres", true) is .Some(marker) {
+        push_unique(mut evidence.postgres, "$path: $marker")
+    }
+    for marker in ["SMITHERS_POSTGRES_URL", "SMITHERS_POSTGRES_POOL_MAX", "SMITHERS_TEST_PG_URL"] {
+        if text.contains(marker) { push_unique(mut evidence.postgres, "$path: $marker") }
+    }
+    if backend_setting(text, "backend", "pglite", false) is .Some(marker) {
+        push_unique(mut evidence.pglite, "$path: $marker")
+    }
+    if text.contains("pgliteDataDir") { push_unique(mut evidence.pglite, "$path: pgliteDataDir") }
+    if backend_setting(text, "SMITHERS_BACKEND", "pglite", true) is .Some(marker) {
+        push_unique(mut evidence.pglite, "$path: $marker")
+    }
+}
+
+priv fn declaration(mut out: Inspection, file: File, manifest: bool) {
+    let path = file.path.clone()
+    let text = if manifest { file.contents.clone() } else { normalize_config(file.contents) ?? "" }
+    if (try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })) is .Ok(doc) {
+        let root = doc.root()
+        if root.is_object() && smithers.canonical.unique_members(root, 64) {
+            if manifest { read_manifest(mut out, path, root); metadata_scripts(mut out.project, path, text, root) }
+            else { read_config(mut out.project, path, root) }
+            return
+        }
+    }
+    let code = if manifest { "unparsable-manifest" } else { "unparsable-tsconfig" }
+    warn(mut out.project, code, path, "\"$path\" is not valid JSON")
+    warn(mut out.project, "incomplete-scan", path, "\"$path\" cannot be inspected unambiguously")
+}
+
+priv fn pragmas(mut project: ProjectDetection, path: str, text: str) {
+    if !text.contains("@jsx") { return }
+    let line: u64 = 0
+    for record in text.split("\n") {
+        line += 1
+        for key in ["@jsxImportSource", "@jsxRuntime"] {
+            let .Some(start) = std.text.find_sub_in(record, 0, record.len(), key) else { continue }
+            let value = skip_space(record, start + key.len())
+            let end = value
+            while end < record.len() && !std.text.is_ascii_space(record.byte(end)) && record.byte(end) != '*' { end += 1 }
+            if value == end || value == start + key.len() { continue }
+            if key == "@jsxRuntime" || record[value..end] == "smthrs" || record[value..end] == "smithers-orchestrator" {
+                project.pragmas.push(Pragma { file: path.clone(), line, text: record[start..end].clone() })
+            }
+        }
+    }
+}
+
+priv fn project_files(snapshot: Snapshot, mut out: Inspection, mut evidence: StateEvidence) -> Vec<u64> fails { Error } {
+    if snapshot.files.len() > 4096 { fail unsupported("snapshot exceeds 4096 files") }
+    let indexes: Vec<u64> = []
+    let seen = Set.new<str>()
+    let bytes: u64 = 0
+    for i in 0..snapshot.files.len() {
+        let path = snapshot.files[i].path.clone()
+        if !valid_path(path) || !seen.insert(path.clone()) { fail unsupported("invalid or duplicate project path") }
+        if hidden(path) { continue }
+        indexes.push(i)
+        if snapshot.files[i].contents.len() <= 8388608 { bytes += snapshot.files[i].contents.len() }
+        if bytes > 33554432 { fail unsupported("snapshot exceeds 32 MiB") }
+    }
+    indexes.sort_by { a, b => compare_text(snapshot.files[a].path, snapshot.files[b].path) }
+    let readable: Vec<u64> = []
+    for index in indexes {
+        let file = snapshot.files[index].clone()
+        let path = file.path.clone()
+        if record_state(mut evidence, file, snapshot.state.state_dirs) { continue }
+        if path.split("/").len() > 13 || file.unreadable || file.contents.len() > 8388608 {
+            warn(mut out.project, "incomplete-scan", path, "\"$path\" is unavailable or exceeds the scan limits")
+            continue
+        }
+        let name = basename(path)
+        if name.starts_with(".env") || name == "smithers.config.js" || name == "smithers.config.ts" ||
+            name == "package.json" || path.ends_with(".sh") || path.starts_with(".github/workflows/") {
+            backend_markers(mut evidence, path, file.contents)
+        }
+        if name.starts_with(".env") {
+            if file.contents.contains("SMITHERS_DB") {
+                warn(mut out.project, "incomplete-scan", path, "a database reference needs host inspection")
+            }
+            continue
+        }
+        readable.push(index)
+        out.files.push(path.clone())
+        if script_file(path) { script_hits(mut out.project, path, file.contents) }
+        if name == "package.json" { declaration(mut out, file, true) }
+        else if name.starts_with("tsconfig") && name.ends_with(".json") { declaration(mut out, file, false) }
+        if !manager_for(name).is_empty() { out.project.lockfiles.push(path.clone()) }
+        if config_at(path, file.contents) is .Some(config) {
+            out.project.config.push(config.clone())
+            if config.kind == "smithers.config" {
+                warn(mut out.project, "incomplete-scan", path, "repository settings require a host-supplied projection")
+            }
+        }
+    }
+    effect_pins(mut out.project)
+    move readable
+}
+
+/// Offline source lane. The alternative plan() entry accepts already resolved
+/// declarations and inventory when the project needs a full TS/MDX compiler.
+pub fn inspect(table: Catalog, snapshot: Snapshot) -> Inspection fails { Error } {
+    let out = Inspection { root: snapshot.root.clone() }
+    let evidence = snapshot.state.clone()
+    let readable = project_files(snapshot, mut out, mut evidence)?
+    let modules: Vec<Module> = []
+    let occurrences: u64 = 0
+    for index in readable {
+        let path = snapshot.files[index].path.clone()
+        if !source_file(path) { continue }
+        if modules.len() >= 1024 || out.imports.len() > 4096 { fail unsupported("source graph exceeds inspection budget") }
+        let text = snapshot.files[index].contents.clone()
+        pragmas(mut out.project, path, text)
+        let source = read_source(table, path, text, mut out)
+        source.factory = text.contains("// smithers-source:")
+        if text.contains("dbPath") && !text.contains(":memory:") {
+            warn(mut out.project, "incomplete-scan", path, "a database reference needs host inspection")
+        }
+        occurrences += source.inventory.len()
+        if occurrences > 16384 || out.imports.len() > 4096 || out.project.integrations.len() > 1024 {
+            fail unsupported("source evidence exceeds inspection budget")
+        }
+        modules.push(move source)
+    }
+    categorize(modules, mut out)
+    if out.project.workflow_files.len() > 512 { fail unsupported("snapshot exceeds workflow budget") }
+    // Bound repetition when one file belongs to many integration units.
+    let width = 2 + out.project.workflow_files.len() + out.project.integrations.len()
+    if width * out.project.tsconfigs.len() > 32768 ||
+        out.project.integrations.len() * occurrences > 131072 { fail unsupported("unit fan-out exceeds inspection budget") }
+    for index in readable {
+        let path = snapshot.files[index].path.clone()
+        if path.ends_with(".mdx") {
+            let key = "/$path"
+            if key.contains("/prompts/") || imported_by_workflow(path, out) {
+                let classification = classify_prompt(snapshot.files[index].contents)
+                out.project.prompts.push(Prompt { path: path.clone(), classification: move classification })
+            } else if key.contains("/.smithers/workflows/") {
+                warn(mut out.project, "incomplete-scan", path, "an MDX workflow needs compiler inspection")
+            }
+        }
+    }
+    out.project.config.sort_by { a, b => if a.kind == b.kind { compare_text(a.path, b.path) } else { compare_text(a.kind, b.kind) } }
+    out.project.warnings.sort_by { a, b => if a.code == b.code { compare_text(a.file, b.file) } else { compare_text(a.code, b.code) } }
+    out.project.scripts.sort_by { a, b => by_site(a.file, b.file, a.line, b.line, a.text, b.text) }
+    out.project.integrations.sort_by { a, b => by_site(a.file, b.file, a.line, b.line) }
+    out.run_state = run_state(evidence, snapshot.now, snapshot.live_window_ms)
+    move out
+}
+
+pub fn scan(snapshot: Snapshot, options: Options = Options {}) -> ScanResult fails { Error } {
+    let table = catalog()
+    plan(table, inspect(table, snapshot)?, options)?
+}

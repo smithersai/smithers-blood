@@ -1,0 +1,195 @@
+namespace smithers.migrate;
+
+priv fn fill_unit(table: Catalog, mut unit: UnitPlan, inventory: Vec<InventoryEntry>) {
+    let mapped: Vec<str> = []
+    for file in unit.sources {
+        for hit in inventory {
+            if hit.file != file { continue }
+            unit.constructs.push(hit.clone())
+            if classify(table, hit) == .Unsafe { push_unique(mut unit.unsafe_constructs, hit.construct) }
+            if !mapped.contains(hit.construct) && by_construct(table, hit.construct) is .Some(row) {
+                mapped.push(hit.construct.clone())
+                unit.mapping.push(row.clone())
+            }
+        }
+    }
+    sort_text(mut unit.unsafe_constructs)
+    unit.mapping.sort_by { a, b => compare_text(a.construct, b.construct) }
+}
+
+priv fn build_units(table: Catalog, input: Inspection, flows_dir: str) -> Vec<UnitPlan> {
+    let verification = verify_commands(input, flows_dir)
+    let units: Vec<UnitPlan> = []
+    let dependencies = UnitPlan { id: "dependencies", kind: .Dependencies, verification: verification.clone(),
+        notes: verification.notes.clone() }
+    let project = UnitPlan { id: "project", kind: .Project, verification: verification.clone() }
+    for manifest in input.project.manifests {
+        if !manifest.old_packages.is_empty() { dependencies.sources.push(manifest.path.clone()) }
+        push_unique(mut project.sources, manifest.path)
+    }
+    sort_text(mut dependencies.sources)
+    dependencies.targets = dependencies.sources.clone()
+    if by_construct(table, "package.json") is .Some(row) { dependencies.mapping.push(row.clone()) }
+    units.push(move dependencies)
+    let workflows: Vec<Workflow> = []
+    for workflow in input.project.workflow_files {
+        if workflow.api != "flows" { workflows.push(workflow.clone()) }
+    }
+    let order = order_workflows(workflows, input.imports)
+    let claimed: Vec<str> = []
+    for path in order.ordered {
+        let name = flow_name(path)
+        let unit = UnitPlan { id: "workflow:$name", kind: .Workflow, sources: [path.clone()],
+            targets: ["$flows_dir/$name/flow.ts"], verification: verification.clone() }
+        let closure = reachable(path, input.imports)
+        for file in closure {
+            if (input.project.components.contains(file) || input.project.libs.contains(file)) && !claimed.contains(file) {
+                claimed.push(file.clone())
+                unit.sources.push(file.clone())
+            }
+        }
+        for file in closure {
+            if claimed.contains(file) { continue }
+            for prompt in input.project.prompts {
+                if prompt.path == file { claimed.push(file.clone()); unit.sources.push(file.clone()); break }
+            }
+        }
+        for cycle in order.cycles {
+            if cycle.contains(path) {
+                let chain = std.text.join(cycle, " -> ")
+                unit.notes.push(UnresolvedEntry { construct: "workflow import cycle", file: path.clone(), line: 1,
+                    reason: "$chain import each other, so no dependency order exists",
+                    suggestion: "migrate these workflows together, or break the cycle before running apply" })
+            }
+        }
+        fill_unit(table, mut unit, input.inventory)
+        units.push(move unit)
+    }
+    let integrations: Vec<str> = []
+    for hit in input.project.integrations { push_unique(mut integrations, hit.integration) }
+    sort_text(mut integrations)
+    for integration in integrations {
+        let unit = UnitPlan { id: "integration:$integration", kind: .Integration, verification: verification.clone() }
+        for hit in input.project.integrations {
+            if hit.integration == integration { push_unique(mut unit.sources, hit.file) }
+        }
+        sort_text(mut unit.sources)
+        fill_unit(table, mut unit, input.inventory)
+        units.push(move unit)
+    }
+    for config in input.project.tsconfigs { push_unique(mut project.sources, config.path) }
+    for config in input.project.config {
+        if config.kind == "preload" || config.kind == "bunfig" || config.kind == "gateway" || config.kind == "agents" ||
+            config.kind == "smithers.config" || config.kind == "asset-types" || (config.kind == "gitignore" && config.path == ".gitignore") {
+            push_unique(mut project.sources, config.path)
+        }
+    }
+    for script in input.project.scripts { push_unique(mut project.sources, script.file) }
+    sort_text(mut project.sources)
+    if !project.sources.contains(".gitignore") { project.targets.push(".gitignore") }
+    project.targets.push("$flows_dir/seats.ts")
+    for name in ["package.json", "tsconfig.json", "smithers.config.ts", "docs"] {
+        if by_construct(table, name) is .Some(row) { project.mapping.push(row.clone()) }
+    }
+    units.push(move project)
+    move units
+}
+
+priv fn quoted(values: Vec<str>, sep: str) -> str {
+    let result: Vec<str> = []
+    for value in values { result.push("\"$value\"") }
+    std.text.join(result, sep)
+}
+
+priv fn select_units(move planned: Vec<UnitPlan>, asked: Option<Vec<str>>) -> Vec<UnitPlan> fails { Error } {
+    let known: Vec<str> = []
+    let duplicates: Vec<str> = []
+    for unit in planned {
+        if known.contains(unit.id) { push_unique(mut duplicates, unit.id) }
+        known.push(unit.id.clone())
+    }
+    if !duplicates.is_empty() {
+        sort_text(mut duplicates)
+        let details: Vec<str> = []
+        for id in duplicates {
+            let sources: Vec<str> = []
+            for unit in planned {
+                if unit.id == id { for path in unit.sources { push_unique(mut sources, path) } }
+            }
+            sort_text(mut sources)
+            let paths = quoted(sources, " and ")
+            details.push("\"$id\" is planned for $paths")
+        }
+        let message = std.text.join(details, "; ")
+        fail unsupported("two units share one id, so one would overwrite the other: $message")
+    }
+    let .Some(ids) = asked else { return move planned }
+    let unknown: Vec<str> = []
+    for id in ids { if !known.contains(id) { push_unique(mut unknown, id) } }
+    if !unknown.is_empty() {
+        sort_text(mut unknown)
+        let invalid = quoted(unknown, ", ")
+        let valid = quoted(known, ", ")
+        fail unsupported("no unit is planned for $invalid; this project plans $valid")
+    }
+    let selected: Vec<UnitPlan> = []
+    for unit in planned { if ids.contains(unit.id) { selected.push(unit.clone()) } }
+    move selected
+}
+
+pub fn plan(table: Catalog, input: Inspection, options: Options = Options {}) -> ScanResult fails { Error } {
+    if !target_dir(options.flows_dir) { fail invalid_layout("invalid layout.flowsDir") }
+    for workflow in input.project.workflow_files {
+        if workflow.api != "flows" && !target_dir(flow_name(workflow.path)) {
+            fail invalid_layout("workflow name would escape the flow layout")
+        }
+    }
+    let units = select_units(build_units(table, input, options.flows_dir), options.units)?
+    ScanResult { root: input.root.clone(), detection: input.project.clone(), run_state: input.run_state.clone(),
+        inventory: input.inventory.clone(), mapping: decisions(table, input.inventory), units: move units }
+}
+
+pub fn operator_decisions(table: Catalog, unit: UnitPlan) -> Vec<UnresolvedEntry> {
+    let entries: Vec<UnresolvedEntry> = []
+    for hit in unit.constructs {
+        let name = hit.construct.clone()
+        if name != "ClaudeCodeAgent" && name != "CodexAgent" && name != "OpenCodeAgent" && name != "fallbackAgents" { continue }
+        let reason = if by_construct(table, name) is .Some(row) { row.rule.clone() } else { "an operator decision" }
+        entries.push(UnresolvedEntry { construct: move name, reason: move reason, file: hit.file.clone(), line: hit.line,
+            suggestion: "keep subscription auth through the flows harness, or choose an API seat; pools stay pools" })
+    }
+    move entries
+}
+
+pub fn to_report(table: Catalog, result: ScanResult, mode: Mode, generated_at: str,
+    acknowledge_run_state: bool = false) -> MigrationReport {
+    let report = empty(result.root, mode, generated_at)
+    report.project = result.detection.clone()
+    report.run_state = result.run_state.clone()
+    report.mapping = result.mapping.clone()
+    for hit in result.inventory {
+        report.inventory.push(InventoryRow { file: hit.file.clone(), line: hit.line, column: hit.column,
+            construct: hit.construct.clone(), props: hit.props.clone(), classification: classify(table, hit) })
+    }
+    for unit in result.units {
+        let entry = UnitReport { id: unit.id.clone(), kind: unit.kind, sources: unit.sources.clone(),
+            targets: unit.targets.clone(), unresolved: operator_decisions(table, unit) }
+        entry.unresolved.append_cloned(unit.notes)
+        for name in unit.unsafe_constructs {
+            let reason = "no counterpart"
+            let closest = "none"
+            if by_construct(table, name) is .Some(row) { reason = row.rule.clone(); closest = row.rule.clone() }
+            let file = if unit.sources.is_empty() { result.root.clone() } else { unit.sources[0].clone() }
+            let line: u64 = 1
+            for hit in unit.constructs {
+                if hit.construct == name { file = hit.file.clone(); line = hit.line; break }
+            }
+            entry.unsupported.push(UnsupportedEntry { construct: name.clone(), reason: move reason, closest: move closest,
+                file: move file, line })
+            entry.status = .Blocked
+        }
+        put_unit(mut report, move entry)
+    }
+    conclusion(mut report, acknowledge_run_state)
+    move report
+}

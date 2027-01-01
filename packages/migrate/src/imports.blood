@@ -1,0 +1,138 @@
+namespace smithers.migrate;
+
+priv struct Module {
+    path: str, old: bool = false, orchestrator: bool = false, foreign: bool = false, modern: bool = false,
+    default_export: bool = false, authors: bool = false, jsx: bool = false, factory: bool = false,
+    incomplete: bool = false, inventory: Vec<InventoryEntry> = [],
+    names: Map<str, str> = Map.new(), namespaces: Vec<str> = [],
+}
+
+priv fn integration_of(specifier: str) -> Option<str> {
+    let prefix = "@smthrs/integrations/"
+    if specifier.starts_with(prefix) { return .Some(specifier[prefix.len()..].clone()) }
+    let pair = specifier.split("/")
+    if pair.len() != 2 || (pair[0] != "smthrs" && pair[0] != "smithers-orchestrator") { return .None }
+    match pair[1] {
+        "aws" | "gcp" | "vercel" | "cloudflare" | "daytona" | "microsandbox" | "telegram" | "openapi" |
+        "xstate" | "control-plane" | "evals" | "scorers" | "memory" | "sandbox" | "gateway-client" |
+        "linear" | "zod" | "mdx-plugin" | "jsx-runtime" | "ai" => .Some(pair[1].clone()),
+        _ => .None,
+    }
+}
+
+priv fn resolved_path(file: str, specifier: str, files: Vec<str>) -> Option<str> {
+    let path = file.split("/")
+    let _ = path.try_pop()
+    for part in specifier.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if path.try_pop().is_none() { return .None }
+        } else { path.push(part.clone()) }
+    }
+    let base = std.text.join(path, "/")
+    for suffix in ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".mdx",
+        "/index.ts", "/index.tsx", "/index.js", "/index.jsx"] {
+        let candidate = "$base$suffix"
+        if files.contains(candidate) { return .Some(move candidate) }
+    }
+    if base.ends_with(".js") {
+        let stem = base[..base.len() - 3].clone()
+        for candidate in ["$stem.ts", "$stem.tsx"] { if files.contains(candidate) { return .Some(candidate.clone()) } }
+    }
+    .None
+}
+
+priv fn bind_names(table: Catalog, tokens: Vec<Token>, start: u64, end: u64, specifier: str,
+    mut source: Module, mut project: ProjectDetection) {
+    let i = start
+    while i < end {
+        let name = word(tokens, i)
+        if name == "," || name == "{" || name == "}" { i += 1; continue }
+        if name == "type" { i += 2; continue }
+        if name == "*" && word(tokens, i + 1) == "as" {
+            source.namespaces.push(word(tokens, i + 2))
+            i += 3
+            continue
+        }
+        let alias = word(tokens, i + 1) == "as"
+        let local = if alias { word(tokens, i + 2) } else { name.clone() }
+        if source.names.get_view_str(local).is_some() || name.is_empty() { source.incomplete = true }
+        if table.kinds.get_view_str(name).is_none() && table.aliases.get_view_str(name).is_none() {
+            warn(mut project, "uncatalogued-import", source.path, "\"$name\" from \"$specifier\" has no construct-catalog row")
+        }
+        source.names.insert(move local, name.clone())
+        i += if alias { 3 } else { 1 }
+    }
+}
+
+priv fn import_at(table: Catalog, tokens: Vec<Token>, at: u64, mut source: Module, mut out: Inspection) {
+    let start = at + 1
+    if start >= tokens.len() || word(tokens, start) == "(" || word(tokens, start) == "." {
+        source.incomplete = true
+        return
+    }
+    let i = start
+    if !tokens[i].literal {
+        while i < tokens.len() && i - start < 1024 && tokens[i].text != "from" && tokens[i].text != ";" { i += 1 }
+        if word(tokens, i) != "from" { source.incomplete = true; return }
+        i += 1
+    }
+    if !literal_at(tokens, i) { source.incomplete = true; return }
+    if tokens[i].text.len() > 4096 || tokens[i].text.contains("://") || tokens[i].text.contains("?") {
+        source.incomplete = true
+        return
+    }
+    let specifier = tokens[i].text.clone()
+    if integration_of(specifier) is .Some(name) {
+        out.project.integrations.push(Integration { file: source.path.clone(), line: tokens[at].line,
+            integration: name.clone(), kind: "import" })
+    }
+    if specifier == "smthrs/testing" || specifier == "smithers-orchestrator/testing" || specifier == "@smthrs/testing" {
+        push_unique(mut out.project.tests, source.path)
+    }
+    if specifier.starts_with(".") {
+        let path = resolved_path(source.path, specifier, out.files)
+        if path.is_none() { source.incomplete = true }
+        let target = path ?? specifier.clone()
+        let kind = if specifier.ends_with(".mdx") { "mdx" } else { "relative" }
+        out.imports.push(Import { file: source.path.clone(), specifier: move target, kind: move kind })
+        return
+    }
+    if specifier == "@smithers-ai/workflow" { source.foreign = true; return }
+    if !is_old_specifier(specifier, out.project) {
+        if specifier.starts_with("@smthrs/") { source.modern = true }
+        return
+    }
+    source.old = true
+    if specifier.starts_with("smithers-orchestrator") { source.orchestrator = true }
+    if i > start && word(tokens, start) != "type" {
+        bind_names(table, tokens, start, i - 1, specifier, mut source, mut out.project)
+    }
+}
+
+priv fn resolved_name(source: Module, tokens: Vec<Token>, at: u64) -> Option<str> {
+    let head = word(tokens, at)
+    if word(tokens, at + 1) == "." && source.namespaces.contains(head) { return nonempty(word(tokens, at + 2)) }
+    source.names.get_cloned_str(head)
+}
+
+priv fn factory_name(name: str) -> bool {
+    name == "createSmithers" || name == "createSmithersCloudflare" || name == "createSmithersPostgres"
+}
+
+priv fn destructure(tokens: Vec<Token>, at: u64, mut source: Module) {
+    let start = at + 1
+    let .Some(end) = closing(tokens, start, "{", "}") else { source.incomplete = true; return }
+    if word(tokens, end + 1) != "=" { return }
+    let name = resolved_name(source, tokens, end + 2) ?? word(tokens, end + 2)
+    if !factory_name(name) { return }
+    let i = start + 1
+    while i < end {
+        if tokens[i].text == "," { i += 1; continue }
+        if tokens[i].text == "..." { source.incomplete = true; return }
+        let alias = word(tokens, i + 1) == ":"
+        let local = word(tokens, if alias { i + 2 } else { i })
+        source.names.insert(move local, tokens[i].text.clone())
+        i += if alias { 3 } else { 1 }
+    }
+}
