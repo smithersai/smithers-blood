@@ -1,0 +1,67 @@
+namespace ci.execution.runner;
+
+priv fn require_pending(db: smithers.sqlite.Connection, directory: str, batch: Batch) -> ci.chain.core.State
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { ci.execution.line.LineError } {
+    let state = ci.execution.line.load_line(db, directory, batch.lineage)?
+    if state.cache.catastrophic != batch.catastrophic || ci.execution.verify.pending_request(db, state)? != batch.request {
+        fail ci.execution.line.port(batch.lineage, "runner:stale_read")
+    }
+    move state
+}
+
+// A single transition publishes the records, any triage requests and
+// the address of the original engine evidence. A partial batch or a
+// duplicate cannot silently count as a newly recorded measurement.
+priv fn ingest(state: ci.chain.core.State, batch: Batch, digest: str)
+    -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let expected = ci.adapters.build.pending_records(state, batch.request.demand, batch.evidence, batch.generation)?
+    if batch.records.len() != expected.len() { fail ci.chain.EncodingError.Invalid }
+    let transition = ci.chain.core.Transition {
+        state: state.clone(), requests: [], facts: ["measurement:$digest"],
+    }
+    for i in 0..batch.records.len() {
+        let row = batch.records[i]
+        if std.json.encode(row) != std.json.encode(expected[i]) { fail ci.chain.EncodingError.Invalid }
+        let event = ci.chain.core.CoreEvent.CacheLookupRecorded { lookup: row.clone() }
+        let next = ci.chain.derive.reduce(transition.state, event)?
+        if next.state.cache.ledger.len() != transition.state.cache.ledger.len() + 1 { fail ci.chain.EncodingError.Invalid }
+        transition.state = move next.state
+        transition.requests.append_cloned(next.requests)
+        transition.facts.append_cloned(next.facts)
+    }
+    move transition
+}
+
+priv fn persist(directory: str, batch: Batch)
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { ci.execution.line.LineError, ci.journal.Error, smithers.sqlite.Error, std.sys.IoError } {
+    if !ci.adapters.build.valid_evidence(batch.evidence) || batch.records.len() != batch.evidence.lookups.len() {
+        fail ci.execution.line.port(batch.lineage, "runner:invalid_batch")
+    }
+    let db = smithers.sqlite.open(ci.journal.ready_database(directory)?, .Writer)?
+    defer smithers.sqlite.close(move db)?
+    ci.journal.initialize(db, directory)?
+    let state = require_pending(db, directory, batch)?
+    let bytes = std.json.encode(batch)
+    let digest = ci.journal.put_blob(db, directory, std.bytes.of_str(bytes))?
+    let step = try { ingest(state, batch, digest)? }
+        catch { _ => fail ci.execution.line.port(batch.lineage, "runner:lookup_refused") }
+    ci.execution.line.commit_step(db, directory, state, step)?
+    let _ = require_pending(db, directory, batch)?
+}
+
+/// Borrow no transaction across the engine call. A second connection
+/// checks the current line, including quarantines raised during execution.
+pub layer LookupSink.Journal(move directory: str): LookupSink
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+    fn record(batch: Batch) fails { ci.execution.line.LineError } {
+        try { persist(directory, batch)? } catch {
+            std.sys.IoError { .. } => fail ci.execution.line.port(batch.lineage, "runner:record_io"),
+            smithers.sqlite.Error { .. } => fail ci.execution.line.port(batch.lineage, "runner:record_database"),
+            ci.execution.line.LineError { reason, lineage, detail } => fail ci.execution.line.LineError {
+                reason, lineage: lineage.clone(), detail: detail.clone(),
+            },
+            error => fail ci.execution.line.from_journal(batch.lineage, error),
+        }
+    }
+}

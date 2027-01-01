@@ -1,0 +1,101 @@
+namespace ci.execution.runner;
+
+priv fn recorded(db: smithers.sqlite.Connection, dir: str) -> Batch
+    needs { std.sys.Fs, std.Unsafe, std.mem.Arena, smithers.sqlite.Native }
+    fails { smithers.sqlite.Error, std.sys.IoError, ci.journal.Error, ci.chain.EncodingError, Failure } {
+    let query = smithers.sqlite.prepare(db, "SELECT facts FROM l1_step WHERE facts LIKE '%measurement:%' ORDER BY seq DESC LIMIT 1")?
+    defer smithers.sqlite.finalize(move query)?
+    if !smithers.sqlite.next(query)? { fail Failure.Lost }
+    let .Some(raw) = smithers.sqlite.text(query, 0, 8192)? else { fail Failure.Lost }
+    let facts = ci.chain.decode_wire<Vec<str>>(raw)?
+    if facts.is_empty() || !facts[0].starts_with("measurement:") { fail Failure.Lost }
+    let .Some(data) = ci.journal.get_blob(dir, facts[0][12..])? else { fail Failure.Lost }
+    let value = try { data.into_str()? } catch { _ => fail Failure.Evidence }
+    ci.chain.decode_wire<Batch>(value)?
+}
+
+test "when the tip has changed the historical graph runs and its original evidence remains readable" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "bound", |dir| {
+            let (source, root, candidate, tip) = revisions(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let pending = ci.chain.heads.schedule(plan(initial()?, repo, root)?)?
+            let state = plan(plan(pending.state, repo, candidate)?, repo, tip)?
+            assert state.graph is .Some(latest) && latest.declarations[0].1.contains("inspect-later")
+            let journal = "$dir/journal"
+            let path = ci.journal.ready_database(journal)?
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, journal, state, pending.requests)?
+                let _ = bundle(dir)?
+                provide { Fixture(.Green), LookupSink.Journal(journal.clone()), BuildRunner(repo.clone(), options()) } {
+                    let result = ci.execution.verify.verify_once(db, journal, state.lineage)?
+                    assert result.complete && result.oid.value == .Some(root.clone())
+                }
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, journal)?
+            let batch = recorded(db, journal)?
+            assert batch.request == pending.requests[0] && batch.lineage == state.lineage
+            assert batch.generation == .Some("generation-7") && batch.evidence.receipt == ci.chain.digest("receipt")
+            assert batch.records.len() == 1 && batch.records[0].oid == root
+            assert batch.records[0].generation_json == std.json.encode(batch.generation)
+            assert batch.evidence.lookups[0].session == batch.records[0].attempt
+            // Independent copies of an authentic batch can be checked before
+            // triage. Same target and session alone do not bind its contents.
+            assert ingest(state, batch, "fixture")?.state.cache.ledger.len() == 1
+            for n in 0..8 {
+                let edited = batch.clone()
+                match n {
+                    0 => edited.records[0].decision_id = "different",
+                    1 => edited.records[0].key = .Some(ci.chain.digest("different")),
+                    2 => edited.records[0].generation_json = "null",
+                    3 => edited.records[0].outputs_json = "null",
+                    4 => edited.records[0].obligation = "different",
+                    5 => edited.evidence.lookups[0].input_fingerprint = ci.chain.digest("different"),
+                    6 => edited.records[0].signal = .Some(std.json.Value.Null),
+                    _ => edited.evidence.patterns[0] = "//:substituted",
+                }
+                assert (try ingest(state, edited, "fixture")) is .Err(.Invalid)
+            }
+            let loaded = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert loaded.safe_head is .Some(safe) && safe.oid == root
+            assert loaded.verifying is .Some(v) && v.oid == tip
+            assert loaded.proofs.len() == 1 && loaded.proofs[0].proved[0].inputs == state.spine[0].units[0].inputs
+            assert loaded.proofs[0].proved[0].inputs != batch.evidence.targets[0].inputs
+        })?
+    }
+}
+
+test "failure in SQLite cache projection blocks answer settlement and rolls back the record batch" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "storage", |dir| {
+            let (source, root, _, _) = revisions(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let asked = ci.chain.heads.schedule(plan(initial()?, repo, root)?)?
+            let lineage = asked.state.lineage
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, asked.state, asked.requests)?
+            // A persistent trigger covers the sink's independent connection.
+            smithers.sqlite.execute(db, "CREATE TRIGGER refuse_cache BEFORE INSERT ON l1_cache_lookup
+                BEGIN SELECT RAISE(ABORT, 'injected cache failure'); END")?
+            let _ = bundle(dir)?
+            provide { Fixture(.Green), LookupSink.Journal(journal.clone()), BuildRunner(repo.clone(), options()) } {
+                assert (try ci.execution.verify.verify_once(db, journal, lineage)) is .Err(e) && e.detail == "journal:database"
+            }
+            let loaded = ci.execution.line.load_line(db, journal, lineage)?
+            assert loaded.cache.ledger.is_empty() && loaded.proofs.is_empty() && loaded.safe_head.is_none()
+            assert ci.execution.verify.pending_request(db, loaded)? == asked.requests[0]
+            assert ci.execution.line.claim(db, lineage, asked.requests[0].key)? == .Unknown
+            assert try { let _ = recorded(db, journal)?; false } catch { Failure.Lost => true, _ => ? }
+        })?
+    }
+}

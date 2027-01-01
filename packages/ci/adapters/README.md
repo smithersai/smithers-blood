@@ -37,6 +37,8 @@ The three-argument `observe_checkout` is for plans explicitly inspected as `loca
 
 [Lower-level projections](src/build_replies.blood) accept a trusted input map via `measure_observed`. The diagnostic `measurement` path can retain disagreeing engine inputs for the checker. If an engine input coincides with a planned value without an independent observation, issuing a measurement fails with `Error.Lost`. Direct callers of `proof_of` also get an encoding refusal for an ambiguous match or a foreign label aliasing a planned unit. These helpers do not verify a checkout. Missing outputs and missing witnesses have distinct constant digests.
 
+[The optional checkout runner](../execution/runner/README.md) connects these helpers to the durable verifier. Pass the observed generation to `measure_checkout` when present. Use `pending_records` only after joining the request to the current verifier and checking its outbox entry.
+
 ### Cache evidence
 
 `decode_evidence` accepts the engine's optional integer `cacheReads`. A cold run must have zero reads when counted. A warm run cannot claim a cold bypass. A stored publication requires an actual output. Both a fenced publication and a refusal to store require a reason and its fingerprint. The lookup outcome describes the read, independently of whether publication was fenced.

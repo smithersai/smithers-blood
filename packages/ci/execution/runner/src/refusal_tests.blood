@@ -1,0 +1,126 @@
+namespace ci.execution.runner;
+
+priv layer Reject: LookupSink {
+    fn record(batch: Batch) fails { ci.execution.line.LineError } {
+        assert batch.generation == .Some("generation-7")
+        assert batch.evidence.lookups.len() == batch.records.len()
+        fail ci.execution.line.port(batch.lineage, "fixture:lookup_refused")
+    }
+}
+
+priv layer NoRecord: LookupSink {
+    fn record(batch: Batch) fails { ci.execution.line.LineError } {
+        assert false
+        fail ci.execution.line.port(batch.lineage, "fixture:unexpected_record")
+    }
+}
+
+test "failed lookup recording keeps the claimed measurement pending even when the engine emitted zero lookups" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        for mode in [Scenario.Green, Scenario.Empty] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "sink", |dir| {
+                let (source, root, _, _) = revisions(dir)?
+                let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+                let repo = snapshot.repo
+                defer ci.adapters.git.cleanup(repo)?
+                let _ = bundle(dir)?
+                let state = plan(initial()?, repo, root)?
+                let journal = "$dir/journal"
+                let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, journal, state, [])?
+                provide { Fixture(mode), Reject, BuildRunner(repo.clone(), options()) } {
+                    assert (try ci.execution.verify.verify_once(db, journal, state.lineage)) is .Err(e) &&
+                        e.detail == "fixture:lookup_refused"
+                    assert (try ci.execution.verify.verify_once(db, journal, state.lineage)) is .Err(e) &&
+                        e.detail == "runner:unknown"
+                }
+                let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+                assert latest.safe_head.is_none() && latest.proofs.is_empty() && latest.cache.ledger.is_empty()
+                let pending = ci.execution.verify.pending_request(db, latest)?
+                assert ci.execution.line.claim(db, latest.lineage, pending.key)? == .Unknown
+            })?
+        }
+    }
+}
+
+test "a different revision, dirty checkout, newer graph or untrusted engine result cannot answer a frozen join" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "lease", |dir| {
+            let (source, root, candidate, tip) = revisions(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let _ = bundle(dir)?
+            let pending = ci.chain.heads.schedule(plan(initial()?, repo, root)?)?
+            let state = plan(plan(pending.state, repo, candidate)?, repo, tip)?
+            let request = pending.requests[0]
+            let checkout = "$dir/original"
+            let other = "$dir/newer"
+            ci.adapters.git.materialize(repo, root, checkout)?
+            ci.adapters.git.materialize(repo, tip, other)?
+            provide { Fixture(.Never), NoRecord } {
+                assert (try measure_at(repo, other, options(), state, request)) is .Err(e) && e.detail == "runner:checkout"
+                let mismatched = state.clone()
+                mismatched.graph = pending.state.graph.clone()
+                assert (try measure_at(repo, checkout, options(), mismatched, request)) is .Err(e) && e.detail == "runner:lost"
+                let wrong = Options { issuer: "not-authorized", platform: "linux-x64" }
+                assert (try measure_at(repo, checkout, wrong, state, request)) is .Err(e) && e.detail == "runner:lost"
+                let platform = Options { issuer: ci.execution.issuer, platform: "darwin-arm64" }
+                assert (try measure_at(repo, checkout, platform, state, request)) is .Err(e) && e.detail == "runner:lost"
+            }
+            // Each discovery sees only the original graph. A different
+            // graph in either discovery or runtime evidence is refused.
+            for mode in [Scenario.Repo, Scenario.WrongGraph, Scenario.WrongRun, Scenario.BadLookup, Scenario.Dirty] {
+                provide { Fixture(mode), NoRecord } {
+                    let expected = match mode {
+                        .Repo => "runner:repo_declarations", .WrongGraph => "runner:lost", .Dirty => "runner:checkout",
+                        _ => "runner:evidence",
+                    }
+                    assert (try measure_at(repo, checkout, options(), state, request)) is .Err(e) && e.detail == expected
+                }
+            }
+            provide { Fixture(.Never), NoRecord } {
+                assert (try measure_at(repo, checkout, options(), state, request)) is .Err(e) && e.detail == "runner:checkout"
+            }
+        })?
+    }
+}
+
+test "a cold probe yields a fresh same-revision request and warm evidence cannot settle it" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cold", |dir| {
+            let (source, root, _, _) = revisions(dir)?
+            let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+            let repo = snapshot.repo
+            defer ci.adapters.git.cleanup(repo)?
+            let _ = bundle(dir)?
+            let state = plan(initial()?, repo, root)?
+            let incident = ci.chain.reconcile.open(state, .Guard, .None, root, .None)?
+            let partition = ci.chain.cache_triage.trust_scope_of(incident.state)?
+            let step = provide { Fixture(.Cold), ColdEngine(move partition) } {
+                let answer = ci.adapters.build.run_probe_on(incident.state, incident.requests[0],
+                    ci.execution.issuer, repo, "$dir/probe", "linux-x64")?
+                ci.chain.reconcile.observe_probe(incident.state, answer)?
+            }
+            let request = step.requests[0]
+            assert request.demand is .Measure { fresh: true, .. }
+            ci.adapters.git.materialize(repo, root, "$dir/lease")?
+            provide { Fixture(.Warm), NoRecord } {
+                assert (try measure_at(repo, "$dir/lease", options(), step.state, request)) is .Err(e) &&
+                    e.detail == "runner:evidence"
+            }
+            let journal = "$dir/journal"
+            let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            seed(db, journal, step.state, step.requests)?
+            provide { Fixture(.Cold), LookupSink.Journal(journal.clone()), BuildRunner(repo.clone(), options()) } {
+                let result = ci.execution.verify.verify_once(db, journal, state.lineage)?
+                assert result.complete && result.facts.contains("repaired_same_oid:$root")
+            }
+            let latest = ci.execution.line.load_line(db, journal, state.lineage)?
+            assert latest.incident.is_none() && latest.cache.ledger.len() == 1
+            assert latest.cache.ledger[0].record.actual_outcome == .Bypass
+        })?
+    }
+}

@@ -1,0 +1,151 @@
+namespace ci.execution.runner;
+
+// The fixture graph contains a literal workflow command. No test layer
+// executes a graph, loads repository declarations or runs a build.
+priv fn plan(state: ci.chain.core.State, repo: ci.adapters.git.Repository, oid: str) -> ci.chain.core.State
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, ci.adapters.git.Error, ci.adapters.observation.Error, ci.execution.Error, ci.chain.EncodingError } {
+    let info = ci.adapters.git.commit_info(repo, oid)?
+    let files = ci.adapters.observation.read_tree(repo, info.tree)?
+    let inspection = ci.adapters.observation.strict_inspection_of(files, "linux-x64")?
+    let commit = ci.chain.classifier.Commit {
+        oid: oid.clone(), tree: info.tree.clone(), parents: info.parents.clone(), order: state.spine.len(), diff: .None,
+    }
+    let result = ci.execution.derive_observed(state, commit, inspection, [])?
+    move result.state
+}
+
+priv fn initial() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    ci.chain.core.initial_state(ci.execution.local_init("example", "main"))?
+}
+
+priv fn options() -> Options { Options { issuer: ci.execution.issuer, platform: "linux-x64" } }
+
+priv fn bundle(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$dir/private.bundle"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .ReadWriteCreateNew, 0o444u32)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, b"synthetic fixture")?
+    move file
+}
+
+@derive(Copy, Eq)
+priv enum Scenario { Green, Red, Never, Dirty, Repo, WrongGraph, WrongRun, Warm, BadLookup, Cold, Empty }
+
+priv fn evidence(job: Job, red: bool) -> ci.adapters.build.ExecutionEvidence {
+    let label = job.targets[0]
+    let key = ci.chain.digest("result")
+    let input = ci.chain.digest("engine-input")
+    let cold = !job.cache
+    ci.adapters.build.ExecutionEvidence {
+        version: 1, session: "test-attempt", request: ci.chain.digest("request"), verb: "test",
+        patterns: job.targets.clone(), cold, ok: !red, receipt: ci.chain.digest("receipt"),
+        targets: [ci.adapters.build.TargetExecutionEvidence {
+            label: label.clone(), rule: "shell", run_status: if red { .Failed } else { .Ran },
+            status: if red { .Failed } else { .PassedFresh }, fresh: !red,
+            key: key.clone(), planned_key: key.clone(), inputs: input.clone(), dependencies: [], duration_ms: 1.0,
+            outputs: ci.chain.graph.Nullable { value: .Some(ci.chain.digest("outputs")) },
+            witness: ci.chain.graph.Nullable { value: .Some(ci.chain.digest("witness")) },
+        }],
+        lookups: [ci.adapters.build.CacheLookupEmission {
+            sequence: 0, session: "test-attempt", label: label.clone(), rule: "shell", source: .StrictBazel,
+            key_class: .Planned, key: key.clone(), planned_key: key.clone(), input_fingerprint: input.clone(),
+            expected_reuse: false, outcome: if cold { .Bypassed } else { .Miss },
+            cause: ci.adapters.build.Cause {
+                kind: if cold { .ColdBypass } else { .FirstRun }, fingerprint: ci.chain.digest("cause"),
+            },
+            publication: .NotApplicable, witness_digest: ci.chain.graph.Nullable { value: .None },
+        }],
+    }
+}
+
+priv fn workspace(job: Job) -> str {
+    let parent = std.path.parent(job.checkout) ?? ""
+    "$parent/private.bundle"
+}
+
+priv layer Fixture(mode: Scenario): Engine needs { std.sys.Fs } {
+    fn discover(job: Job) -> Discovery fails { Failure } {
+        assert mode != .Never && job.targets.len() == 1 && !job.partition.is_empty()
+        assert job.graph.declarations[0].1.contains("inspect-start")
+        let graph = try { ci.chain.graph.graph_digest(job.graph)? } catch { _ => fail Failure.Lost }
+        if mode == .Dirty {
+            try { std.sys.Fs.write("${job.checkout}/untracked", b"dirty")? } catch { _ => fail Failure.Lost }
+        }
+        Discovery {
+            graph_digest: if mode == .WrongGraph { "other" } else { move graph },
+            workspace_file: workspace(job), ignore_repo_declarations: .Some(true),
+            package_files: if mode == .Repo { ["PACKAGE.ts"] } else { [] },
+        }
+    }
+
+    fn run_with_evidence(job: Job, request: ci.adapters.build.SynthesizedRequest) -> Run fails { Failure } {
+        assert mode != .Never && mode != .Dirty && mode != .Repo && mode != .WrongGraph
+        assert request.workspace_file == workspace(job) && request.targets == job.targets && request.ignore_repo_declarations
+        assert request.cache == (mode != .Cold && mode != .Warm)
+        let graph = try { ci.chain.graph.graph_digest(job.graph)? } catch { _ => fail Failure.Lost }
+        let run = evidence(job, mode == .Red)
+        if mode == .Warm { run.cold = false }
+        if mode == .BadLookup { run.lookups[0].session = "elsewhere" }
+        if mode == .Empty { run.lookups.clear() }
+        Run {
+            key: job.key.clone(), graph_digest: if mode == .WrongRun { "other" } else { move graph },
+            evidence: move run, generation: .Some("generation-7"),
+        }
+    }
+}
+
+priv fn seed(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State,
+    requests: Vec<ci.chain.core.Requested>)
+    needs { std.sys.Fs, std.Unsafe, std.mem.Arena, smithers.sqlite.Native }
+    fails { std.sys.IoError, smithers.sqlite.Error, ci.journal.Error } {
+    ci.journal.initialize(db, directory)?
+    ci.journal.commit(db, directory, ci.journal.Committed { before: "initial", state: state.clone(), requests: requests.clone() })?
+}
+
+test "a real checkout records fresh or failed measurement evidence in the journal before proof delivery" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemProcess } {
+        for scenario in [Scenario.Green, Scenario.Red] {
+            std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "runner", |dir| {
+                let (source, root, candidate, _) = revisions(dir)?
+                let snapshot = ci.adapters.git.isolate("$dir/check.git", source, "line")?
+                let repo = snapshot.repo
+                defer ci.adapters.git.cleanup(repo)?
+                let base = plan(initial()?, repo, root)?
+                let lineage = base.lineage
+                let journal = "$dir/journal"
+                let db = smithers.sqlite.open(ci.journal.ready_database(journal)?, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                seed(db, journal, base, [])?
+                let _ = bundle(dir)?
+                provide { Fixture(.Green), LookupSink.Journal(journal.clone()), BuildRunner(repo.clone(), options()) } {
+                    assert ci.execution.verify.verify_once(db, journal, lineage)?.complete
+                }
+                let anchor = ci.execution.line.load_line(db, journal, lineage)?
+                assert anchor.safe_head is .Some(head) && head.oid == root
+                let state = plan(anchor, repo, candidate)?
+                ci.execution.line.commit_step(db, journal, anchor, ci.chain.core.Transition {
+                    state: state.clone(), requests: [], facts: ["accepted"],
+                })?
+                let scheduled = ci.chain.heads.schedule(state)?
+                let key = scheduled.requests[0].key
+                provide { Fixture(scenario), LookupSink.Journal(journal.clone()), BuildRunner(repo.clone(), options()) } {
+                    let result = ci.execution.verify.verify_once(db, journal, lineage)?
+                    assert result.oid.value == .Some(candidate.clone())
+                    if scenario == .Green { assert result.complete && result.outcome == .Verified }
+                    else { assert !result.complete && result.outcome == .Diverged }
+                }
+                let latest = ci.execution.line.load_line(db, journal, lineage)?
+                assert latest.cache.ledger.len() == 2
+                let record = latest.cache.ledger[1].record
+                assert record.oid == candidate && record.attempt == "test-attempt" && record.actual_outcome == .Miss
+                assert record.decision_id == state.spine[1].decision
+                if scenario == .Green { assert latest.safe_head is .Some(safe) && safe.oid == candidate }
+                else { assert latest.safe_head == anchor.safe_head && latest.incident.is_some() }
+                assert ci.execution.line.claim(db, lineage, key)? is .Settled { .. }
+                let token = ci.chain.digest(key)
+                assert !std.sys.Fs.exists("$dir/measure-$token")?
+            })?
+        }
+    }
+}

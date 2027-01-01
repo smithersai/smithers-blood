@@ -1,0 +1,105 @@
+namespace ci.execution.runner;
+
+pub struct Options { pub issuer: str, pub platform: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Batch {
+    pub lineage: str, pub request: ci.chain.core.Requested, pub catastrophic: u64,
+    pub evidence: ci.adapters.build.ExecutionEvidence, pub generation: Option<str>,
+    pub records: Vec<ci.chain.core.CacheLookupRecord>,
+}
+
+/// A successful return confirms the entire batch was recorded. This is
+/// required even for a failed measurement or an empty lookup list.
+pub service LookupSink {
+    fn record(batch: Batch) fails { ci.execution.line.LineError };
+}
+
+priv fn checked_oid(options: Options, state: ci.chain.core.State, request: ci.chain.core.Requested)
+    -> str fails { ci.execution.line.LineError } {
+    let .Some(v) = state.verifying else { fail ci.execution.line.port(state.lineage, "runner:lost") }
+    if !ci.chain.evidence.authorized(state, options.issuer, .Measure) ||
+        !ci.chain.evidence.authorized(state, options.issuer, .Proof) ||
+        ci.execution.verify.expected_request(state)? != request {
+        fail ci.execution.line.port(state.lineage, "runner:lost")
+    }
+    v.oid.clone()
+}
+
+priv fn engine_error(lineage: str, error: Failure) -> ci.execution.line.LineError {
+    let detail = match error {
+        .Lost => "runner:lost", .Unavailable => "runner:unavailable",
+        .Declarations => "runner:repo_declarations", .Evidence => "runner:evidence",
+    }
+    ci.execution.line.port(lineage, detail)
+}
+
+/// Measure a host-leased private checkout. The caller retains exclusive
+/// ownership until this call returns, including through sink admission.
+pub fn measure_at(repo: ci.adapters.git.Repository, checkout: str, options: Options,
+    state: ci.chain.core.State, request: ci.chain.core.Requested) -> ci.chain.core.Answer
+    needs { std.sys.Fs, std.sys.Process, Engine, LookupSink } fails { ci.execution.line.LineError } {
+    let oid = checked_oid(options, state, request)?
+    let lineage = state.lineage
+    let .Measure { units, fresh, .. } = request.demand else { fail ci.execution.line.port(lineage, "runner:lost") }
+    let observed = try { ci.adapters.build.observe_checkout_on(repo, checkout, oid, options.platform)? }
+        catch { _ => fail ci.execution.line.port(lineage, "runner:checkout") }
+    let graph = try { ci.adapters.build.checkout_graph(state, request.key, request.demand, observed)? }
+        catch { _ => fail ci.execution.line.port(lineage, "runner:lost") }
+    let index = ci.chain.commit.spine_index(state, oid)
+    if index < 0 { fail ci.execution.line.port(lineage, "runner:lost") }
+    let entry = state.spine[index.to_u64()]
+    let partition = try { ci.chain.cache_triage.trust_scope_of(state)? }
+        catch { _ => fail ci.execution.line.port(lineage, "runner:lost") }
+    let targets: Vec<str> = []
+    for unit in units { targets.push("//:$unit") }
+    let job = Job {
+        key: request.key.clone(), checkout: checkout.clone(), tree: entry.tree.clone(), platform: options.platform.clone(),
+        partition: move partition, graph: move graph, targets: move targets, cache: !fresh,
+    }
+    let synthesized = try { prepare(job, entry.subject.graph)? } catch { error => fail engine_error(lineage, error) }
+    // Discovery is a host boundary. Verify its checkout is still pristine.
+    try { let _ = ci.adapters.git.clean_checkout(repo, checkout, oid)? }
+        catch { _ => fail ci.execution.line.port(lineage, "runner:checkout") }
+    let run = try { execute(job, entry.subject.graph, synthesized)? } catch { error => fail engine_error(lineage, error) }
+    let measured = try {
+        ci.adapters.build.measure_checkout(state, request.key, request.demand, options.issuer, run.evidence, observed, run.generation)?
+    } catch { _ => fail ci.execution.line.port(lineage, "runner:evidence") }
+    LookupSink.record(Batch {
+        lineage: lineage.clone(), request: request.clone(), catastrophic: state.cache.catastrophic,
+        evidence: move run.evidence, generation: move run.generation, records: move measured.records,
+    })?
+    move measured.answer
+}
+
+priv fn release(directory: str, identity: std.sys.FileId, lineage: str)
+    needs { std.sys.Fs } fails { ci.execution.line.LineError } {
+    try {
+        let info = std.sys.Fs.lstat(directory)?
+        if !(info.kind is .Dir) || info.file_id() != .Some(identity) || std.sys.Fs.resolve(directory)? != directory {
+            fail ci.execution.line.port(lineage, "runner:ownership")
+        }
+        std.sys.Fs.remove_tree(directory)?
+    } catch { std.sys.IoError { .. } => fail ci.execution.line.port(lineage, "runner:cleanup"), _ => ? }
+}
+
+/// One new detached worktree per durable key. Never adopt an existing
+/// directory, including one left behind by an interrupted run.
+pub layer BuildRunner(move repo: ci.adapters.git.Repository, move options: Options): ci.execution.verify.Runner
+    needs { std.sys.Fs, std.sys.Process, Engine, LookupSink } {
+    fn measure(state: ci.chain.core.State, request: ci.chain.core.Requested)
+        -> ci.chain.core.Answer fails { ci.execution.line.LineError } {
+        let oid = checked_oid(options, state, request)?
+        let parent = std.path.parent(ci.adapters.git.git_dir(repo)) ?? ""
+        let token = ci.chain.digest(request.key)
+        let directory = "$parent/measure-$token"
+        let identity = try {
+            ci.adapters.git.materialize(repo, oid, directory)?
+            std.sys.Fs.lstat(directory)?.file_id()
+        } catch { _ => fail ci.execution.line.port(state.lineage, "runner:checkout") }
+        let .Some(id) = identity else { fail ci.execution.line.port(state.lineage, "runner:ownership") }
+        defer release(directory, id, state.lineage)?
+        measure_at(repo, directory, options, state, request)?
+    }
+}

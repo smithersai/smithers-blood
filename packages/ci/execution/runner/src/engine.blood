@@ -1,0 +1,78 @@
+namespace ci.execution.runner;
+
+pub struct Job {
+    pub key: str, pub checkout: str, pub tree: str, pub platform: str, pub partition: str,
+    pub graph: ci.chain.graph.Graph, pub targets: Vec<str>, pub cache: bool,
+}
+
+pub struct Discovery {
+    pub graph_digest: str, pub workspace_file: str,
+    pub ignore_repo_declarations: Option<bool>, pub package_files: Vec<str>,
+}
+
+pub struct Run {
+    pub key: str, pub graph_digest: str, pub evidence: ci.adapters.build.ExecutionEvidence,
+    pub generation: Option<str>,
+}
+
+@derive(Copy, Eq)
+pub enum Failure { Lost, Unavailable, Declarations, Evidence }
+
+/// The host lowers only the supplied graph to a private bundle. It owns
+/// isolation, execution, generation fences and evidence authentication.
+/// Discovery must never load declarations from the checkout.
+pub service Engine {
+    fn discover(job: Job) -> Discovery fails { Failure };
+    fn run_with_evidence(job: Job, request: ci.adapters.build.SynthesizedRequest) -> Run fails { Failure };
+}
+
+priv fn prepare(job: Job, graph: str) -> ci.adapters.build.SynthesizedRequest
+    needs { Engine, std.sys.Fs } fails { Failure } {
+    if job.partition.is_empty() || job.targets.is_empty() { fail Failure.Lost }
+    let discovery = Engine.discover(job)?
+    if discovery.graph_digest != graph { fail Failure.Lost }
+    let file = discovery.workspace_file
+    if !file.starts_with("/") || file.contains("\0") || file.starts_with("${job.checkout}/") {
+        fail Failure.Declarations
+    }
+    let valid = try {
+        let info = std.sys.Fs.lstat(file)?
+        info.kind is .File && info.mode & 0o222u16 == 0 && std.sys.Fs.resolve(file)? == file
+    } catch { std.sys.IoError { .. } => fail Failure.Declarations }
+    if !valid { fail Failure.Declarations }
+    try {
+        ci.adapters.build.synthesized_request(file, job.targets, job.cache,
+            discovery.ignore_repo_declarations, discovery.package_files)?
+    } catch { _ => fail Failure.Declarations }
+}
+
+priv fn execute(job: Job, graph: str, request: ci.adapters.build.SynthesizedRequest)
+    -> Run needs { Engine } fails { Failure } {
+    let run = Engine.run_with_evidence(job, request)?
+    if run.key != job.key || run.graph_digest != graph || run.generation == .Some("") ||
+        !ci.adapters.build.valid_evidence(run.evidence) || run.evidence.patterns != request.targets ||
+        (!request.cache && !run.evidence.cold) { fail Failure.Evidence }
+    move run
+}
+
+priv fn cold_evidence(job: Job) -> ci.adapters.build.ExecutionEvidence
+    needs { Engine, std.sys.Fs } fails { ci.chain.EncodingError, Failure } {
+    let graph = ci.chain.graph.graph_digest(job.graph)?
+    let request = prepare(job, graph)?
+    let run = execute(job, graph, request)?
+    move run.evidence
+}
+
+/// The existing probe adapter owns the private index, counterfactual
+/// order, graph reconstruction and verdict. An unavailable run yields
+/// no evidence and the adapter reports infrastructure failure.
+pub layer ColdEngine(move partition: str): ci.adapters.build.ProbeEngine needs { Engine, std.sys.Fs } {
+    fn cold_run(job: ci.adapters.build.ColdProbe) -> Option<ci.adapters.build.ExecutionEvidence> {
+        let cold = Job {
+            key: job.key.clone(), checkout: job.checkout.clone(), tree: job.tree.clone(), platform: job.platform.clone(),
+            partition: partition.clone(), graph: job.graph.clone(), targets: job.targets.clone(), cache: false,
+        }
+        let measured: Option<ci.adapters.build.ExecutionEvidence> = try cold_evidence(cold)
+        move measured
+    }
+}
