@@ -4,6 +4,8 @@ This Blood package defines 20 operations, 22 event types and 25 named records. E
 
 Use the [typed client](CLIENT.md) with an in-memory or SQLite backend. The [HTTP and event stream adapter](HTTP.md) takes its authenticated identity and transport from the host.
 
+The [webhook adapter](WEBHOOKS.md) signs event payloads, verifies deliveries and schedules retries through host-provided services.
+
 ## Inspect and validate
 
 Build `blood build ci.main -o dist/smithers-ci` at the workspace root.

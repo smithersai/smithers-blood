@@ -1,0 +1,107 @@
+namespace ci.api.webhook;
+
+priv layer SimulatedReceiver(expected_seconds: i64, expected_attempt: u64, reply: Response): Host {
+    fn send(delivery: Delivery, policy: Policy) -> Response {
+        assert policy.attempt == expected_attempt && policy.timeout_ms == 10000 && !policy.follow_redirects
+        assert delivery.body == event_json
+        assert delivery.headers.content_type == "application/json"
+        assert delivery.headers.event_type == "operation.changed" && delivery.headers.delivery_id == "dlv"
+        assert delivery.headers.timestamp == "$expected_seconds"
+        let received = Received {
+            header: .Some(delivery.headers.signature.clone()), timestamp: .Some(delivery.headers.timestamp.clone()),
+            delivery_id: .Some(delivery.headers.delivery_id.clone()), raw_body: delivery.body.clone(),
+        }
+        let check = std.Redacted.new(sample_key.clone())
+        provide { Verifier.Hmac(move check) } {
+            assert (try verify(received, expected_seconds)) is .Ok(result) && result.ok
+        }
+        reply
+    }
+}
+
+priv layer NoTransport: Host {
+    fn send(delivery: Delivery, policy: Policy) -> Response {
+        assert false
+        Response { status: .None }
+    }
+}
+
+priv layer NoSigner: Signer {
+    fn mac(payload: str) -> [u8; 32] fails { Error } { fail Error.Unavailable }
+}
+
+priv layer NoVerifier: Verifier {
+    fn accepts(payload: str, candidates: Vec<str>) -> bool fails { Error } { fail Error.Unavailable }
+}
+
+priv fn simulate(mut state: State, at: u64, number: u64, response: Response) -> Decision fails { Error } {
+    let key = std.Redacted.new(sample_key.clone())
+    provide { Signer.Hmac(move key), SimulatedReceiver((at / 1000).to_i64(), number, response) } {
+        attempt(mut state, at)?
+    }
+}
+
+test "webhook waits after each response, re-signs due retries and parks the sixth failure" {
+    let event = std.json.Value.parse(event_json)?
+    let state = start(event, "dlv")?
+    let now = fixture_time.to_u64() * 1000
+    let statuses: Vec<Option<u64>> = [.None, .Some(408), .Some(429), .Some(500), .Some(503)]
+    for index in 0u64..statuses.len() {
+        let delay = retry_schedule_ms[index]
+        let reply = Response { status: statuses[index], elapsed_ms: 7 }
+        let decision = simulate(mut state, now, index + 1, reply)?
+        assert decision == Decision.Retry { after_ms: delay }
+        now += delay + 7
+        provide { NoSigner, NoTransport } {
+            assert attempt(mut state, now - 1)? == Decision.Retry { after_ms: 1 }
+        }
+        assert attempts(state) == index + 1
+    }
+    assert simulate(mut state, now, 6, Response { status: .Some(503) })? == .Park
+    provide { NoSigner, NoTransport } { assert attempt(mut state, now + 1)? == .Park }
+    assert attempts(state) == 6
+}
+
+test "webhook enforces the timeout even on late success and never follows a redirect" {
+    let event = std.json.Value.parse(event_json)?
+    let state = start(event, "dlv")?
+    let late = Response { status: .Some(204), elapsed_ms: 10001 }
+    assert simulate(mut state, 0, 1, late)? == Decision.Retry { after_ms: 60000 }
+    provide { NoSigner, NoTransport } {
+        assert attempt(mut state, 69999)? == Decision.Retry { after_ms: 1 }
+    }
+    let on_time = Response { status: .Some(204), elapsed_ms: 10000 }
+    assert simulate(mut state, 70000, 2, on_time)? == .Done
+    provide { NoSigner, NoTransport } { assert attempt(mut state, 80000)? == .Done }
+    assert attempts(state) == 2
+
+    let redirect = start(event, "dlv")?
+    assert simulate(mut redirect, 0, 1, Response { status: .Some(302) })? == .Park
+    assert attempts(redirect) == 1
+}
+
+test "webhook refuses invalid outbound input and never consumes an attempt without a signature" {
+    let event = std.json.Value.parse(event_json)?
+    for id in ["", " ", " leading", "trailing ", "line\nbreak", "tab\there", "☃", "dlv\r\nX: x"] {
+        assert (try start(event, id)) is .Err(.InvalidDeliveryId)
+    }
+    assert (try start(std.json.Value.parse("{}")?, "dlv")) is .Err(.InvalidEvent)
+    let state = start(event, "dlv")?
+    provide { NoSigner, NoTransport } {
+        assert (try delivery(event, "dlv", -1)) is .Err(.InvalidTimestamp)
+        assert (try attempt(mut state, 1000000000000000)) is .Err(.InvalidTimestamp)
+        assert (try attempt(mut state, 0)) is .Err(.Unavailable)
+    }
+    assert attempts(state) == 0
+    assert simulate(mut state, 900, 1, Response { status: .Some(201) })? == .Done
+}
+
+test "webhook keeps malformed and expired denials distinct from verifier unavailability" {
+    let received = sample()?
+    provide { NoVerifier } {
+        assert (try verify(received, fixture_time)) is .Err(.Unavailable)
+        assert verify(received, fixture_time + 301)?.reason == .Some(.Expired)
+        received.header = .Some("v2=only")
+        assert verify(received, fixture_time + 301)?.reason == .Some(.Malformed)
+    }
+}

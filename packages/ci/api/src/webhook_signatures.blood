@@ -1,0 +1,118 @@
+namespace ci.api.webhook;
+
+pub const signature_header: str = "Smithers-Signature"
+pub const tolerance_seconds: i64 = 300
+
+@derive(Copy, Eq)
+pub enum Error { Unavailable, InvalidDeliveryId, InvalidTimestamp, InvalidEvent }
+
+/// A sender can request a MAC without receiving any key material.
+pub service Signer {
+    fn mac(payload: str) -> [u8; 32] fails { Error };
+}
+
+/// A receiver needs only the decision. Candidates are complete v1 fields.
+pub service Verifier {
+    fn accepts(payload: str, candidates: Vec<str>) -> bool fails { Error };
+}
+
+pub layer Signer.Hmac(move key: std.Redacted<str>): Signer {
+    fn mac(payload: str) -> [u8; 32] fails { Error } {
+        std.crypto.hmac_sha256(std.bytes.of_str(key.expose()), std.bytes.of_str(payload))
+    }
+}
+
+pub layer Verifier.Hmac(move key: std.Redacted<str>): Verifier {
+    fn accepts(payload: str, candidates: Vec<str>) -> bool fails { Error } {
+        // Compute one MAC per body, even during rotation. The fixed-size
+        // lowercase tag comes first in ct_eq, independently of input size.
+        let tag = std.crypto.hmac_sha256(std.bytes.of_str(key.expose()), std.bytes.of_str(payload))
+        let expected = "v1=${std.enc.hex_32(tag)}"
+        let matched = false
+        for candidate in candidates {
+            if std.crypto.ct_eq(expected, candidate) { matched = true }
+        }
+        matched
+    }
+}
+
+pub fn hmac_sha256(message: str) -> str needs { Signer } fails { Error } {
+    std.enc.hex_32(Signer.mac(message)?)
+}
+
+/// The MAC covers the transmitted bytes, including any JSON whitespace.
+pub fn signed_payload(timestamp: i64, delivery_id: str, raw_body: str) -> str {
+    "$timestamp.$delivery_id.$raw_body"
+}
+
+pub fn sign(timestamp: i64, delivery_id: str, raw_body: str) -> str needs { Signer } fails { Error } {
+    let digest = hmac_sha256(signed_payload(timestamp, delivery_id, raw_body))?
+    "v1=$digest"
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Refusal { Malformed, Expired, Mismatch }
+
+@derive(Copy, Eq, std.Json)
+pub struct Verification {
+    pub ok: bool,
+    @std.Json(omit_empty) pub reason: Option<Refusal> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Received {
+    pub header: Option<str>, pub timestamp: Option<str>, pub delivery_id: Option<str>, pub raw_body: str,
+}
+
+priv fn refuse(reason: Refusal) -> Verification {
+    Verification { ok: false, reason: .Some(reason) }
+}
+
+priv fn seconds(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 12 { return .None }
+    let result = 0i64
+    for byte in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(byte) { return .None }
+        result = result * 10 + (byte - '0').to_i64()
+    }
+    .Some(result)
+}
+
+priv fn space(c: std.text.Char) -> bool { c == 0xfeff || c == 0x0b || (c != 0x85 && std.text.is_whitespace(c)) }
+
+// Mirror String.trim around each comma-separated header field only.
+priv fn trim(text: str) -> view str from { text } {
+    let first = 0u64
+    let end = text.len()
+    while first < end {
+        let point = std.text.decode_char(text, first)
+        if !space(point.c) { break }
+        first += point.len
+    }
+    while end > first {
+        let at = text.floor_char_boundary(end - 1)
+        if !space(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    text[first..end]
+}
+
+pub fn verify(received: Received, now_seconds: i64) -> Verification needs { Verifier } fails { Error } {
+    let .Some(header) = received.header else { return refuse(.Malformed) }
+    let .Some(id) = received.delivery_id else { return refuse(.Malformed) }
+    let .Some(text) = received.timestamp else { return refuse(.Malformed) }
+    let .Some(at) = seconds(text) else { return refuse(.Malformed) }
+    let candidates: Vec<str> = []
+    for field in header.split(",") {
+        let candidate = trim(field)
+        if candidate.starts_with("v1=") { candidates.push(candidate.to_owned()) }
+    }
+    if candidates.is_empty() { return refuse(.Malformed) }
+    // The parsed timestamp has at most 12 digits. Bound it on either
+    // side so an extreme receiver clock cannot overflow a subtraction.
+    if now_seconds < at - tolerance_seconds || now_seconds > at + tolerance_seconds { return refuse(.Expired) }
+    if !Verifier.accepts(signed_payload(at, id, received.raw_body), candidates)? { return refuse(.Mismatch) }
+    Verification { ok: true }
+}

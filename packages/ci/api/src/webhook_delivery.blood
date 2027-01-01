@@ -1,0 +1,108 @@
+namespace ci.api.webhook;
+
+pub const delivery_timeout_ms: u64 = 10000
+pub const retry_schedule_ms: [u64; 5] = [60000, 300000, 1800000, 7200000, 43200000]
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Headers {
+    @std.Json(rename: "Content-Type") pub content_type: str = "application/json",
+    @std.Json(rename: "Smithers-Event") pub event_type: str,
+    @std.Json(rename: "Smithers-Delivery") pub delivery_id: str,
+    @std.Json(rename: "Smithers-Timestamp") pub timestamp: str,
+    @std.Json(rename: "Smithers-Signature") pub signature: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Delivery { pub body: str, pub headers: Headers }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", rename_all_fields: "camelCase", deny_unknown_fields: true)
+pub enum Decision { Done, Retry { after_ms: u64 }, Park }
+
+/// Attempt numbers start at one. None denotes a timeout or no response.
+pub fn after_attempt(attempt: u64, status: Option<u64>) -> Decision {
+    if status is .Some(code) {
+        if code >= 200 && code < 300 { return .Done }
+        if code != 408 && code != 429 && code < 500 { return .Park }
+    }
+    if attempt == 0 || attempt > retry_schedule_ms.len() { return .Park }
+    .Retry { after_ms: retry_schedule_ms[attempt - 1] }
+}
+
+/// The same event bytes and delivery ID travel on every attempt. Only
+/// the host knows the destination. No signature or signing key is stored.
+pub struct State {
+    priv body: str,
+    priv event_type: str,
+    priv delivery_id: str,
+    priv attempts: u64 = 0,
+    priv due_ms: u64 = 0,
+    priv terminal: Option<Decision> = .None,
+}
+
+pub fn start<T: std.Json>(event: T, delivery_id: str) -> State fails { Error } {
+    // Reject header injection and IDs that an HTTP transport would trim.
+    if delivery_id.is_empty() || delivery_id.starts_with(" ") || delivery_id.ends_with(" ") {
+        fail Error.InvalidDeliveryId
+    }
+    for b in std.bytes.of_str(delivery_id) {
+        if b < 32 || b > 126 { fail Error.InvalidDeliveryId }
+    }
+    let body = std.json.encode(event)
+    if !ci.api.validate_body("Event", body).is_empty() { fail Error.InvalidEvent }
+    let .Ok(value) = try std.json.Value.parse(body) else { fail Error.InvalidEvent }
+    let .Some(field) = value.get_view("type") else { fail Error.InvalidEvent }
+    let .Some(kind) = field.as_str() else { fail Error.InvalidEvent }
+    State { body: move body, event_type: move kind, delivery_id: delivery_id.clone() }
+}
+
+priv fn envelope(state: State, now_seconds: i64) -> Delivery needs { Signer } fails { Error } {
+    if now_seconds < 0 || now_seconds > 999999999999 { fail Error.InvalidTimestamp }
+    let signature = sign(now_seconds, state.delivery_id, state.body)?
+    Delivery {
+        body: state.body.clone(),
+        headers: Headers {
+            event_type: state.event_type.clone(), delivery_id: state.delivery_id.clone(),
+            timestamp: "$now_seconds", signature: move signature,
+        },
+    }
+}
+
+pub fn delivery<T: std.Json>(event: T, delivery_id: str, now_seconds: i64) -> Delivery needs { Signer } fails { Error } {
+    envelope(start(event, delivery_id)?, now_seconds)?
+}
+
+@derive(Copy, Eq)
+pub struct Policy { pub attempt: u64, pub timeout_ms: u64, pub follow_redirects: bool }
+
+@derive(Copy, Eq)
+pub struct Response { pub status: Option<u64>, pub elapsed_ms: u64 = 0 }
+
+/// The host enforces timeout and redirects, reports elapsed time, and
+/// returns None when the attempt did not reach the receiver.
+pub service Host {
+    fn send(delivery: Delivery, policy: Policy) -> Response;
+}
+
+pub fn attempts(state: State) -> u64 { state.attempts }
+
+/// Run at most one due attempt. An early poll returns the remaining wait,
+/// and a completed or parked state never requests another signature.
+pub fn attempt(mut state: State, now_ms: u64) -> Decision needs { Signer, Host } fails { Error } {
+    if state.terminal is .Some(result) { return result }
+    if now_ms < state.due_ms { return .Retry { after_ms: state.due_ms - now_ms } }
+    let request = envelope(state, (now_ms / 1000).to_i64())?
+    state.attempts += 1
+    let result = Host.send(request, Policy {
+        attempt: state.attempts, timeout_ms: delivery_timeout_ms, follow_redirects: false,
+    })
+    let late = result.elapsed_ms > delivery_timeout_ms
+    let decision = after_attempt(state.attempts, if late { .None } else { result.status })
+    if decision is .Retry { after_ms } {
+        let elapsed = if late { delivery_timeout_ms } else { result.elapsed_ms }
+        state.due_ms = now_ms + elapsed + after_ms
+    } else { state.terminal = .Some(decision) }
+    decision
+}
