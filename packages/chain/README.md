@@ -145,6 +145,8 @@ deterministic mock author still passes the normal author gate. Grant
 `smithers.chain.author_capability` and the exact report claim returned
 by `smithers.chain.ci.capability(report)`.
 
+For repeated reads, call `smithers.chain.ci.prepare(report)` once. Its result binds the original bytes to a validated selection. Use `prepared.capability()` to grant the read, `prepared.answers(queries)` for the canonical values and `prepared.run(queries, options)` for execution. The raw `run` entry point uses the same preparation and refuses a malformed report before appending events. A changed private field changes the claim even when the visible rows match. A complete journal replays across either entry point.
+
 | Query | Result |
 | --- | --- |
 | `.Summary` | File selection counts or Blood suite counts |

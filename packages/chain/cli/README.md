@@ -2,6 +2,8 @@
 
 `smithers-ci codemode chain` and `smithers-blood codemode chain` share a typed query runner. Each query reads one saved OpenCode report. The installed Anomaly Code Mode provider supplies fresh answers. A complete journal can answer the same query list without Bun, a provider or a checkout.
 
+The runner parses the report once per invocation. Preflight, fresh queries and replay verification share the same validated selection. A live chain still starts a separate provider for each unsettled call and verifies its tool name and result before journaling. Replays check the exact report bytes, including fields hidden from the provider.
+
 ## Start with one report
 
 Use a trusted, private directory. Give each report and ordered query list its own journal. The example uses a Bun selection in `run.json` and a trusted runtime installed beside the CLI.

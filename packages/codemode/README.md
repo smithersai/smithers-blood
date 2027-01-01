@@ -2,6 +2,8 @@
 
 The Blood CLI validates a Smithers CI plan and passes a read-only projection to a pluggable interpreter. The default provider uses Anomaly’s `@opencode/codemode` 2.7.0, Effect 4.1.0 and PsychoScript 0.22.0. Bun runs the trusted bridge. Only `CodeMode.make(...).execute(source)` interprets guest code.
 
+Blood callers can reuse `codemode.prepare(json)` for several questions. Read its validated rows with `prepared.projection()` or submit a program with `prepared.ask(code)` under the chosen `Runtime` layer. The host chooses whether excluded rows are available when it prepares the report. Each call still enforces the program and response bounds. Use [typed chains](../chain/cli/README.md) for durable replay. The [agent cell runtime](../../README.md#run-blood-code-mode) executes Blood programs in a separate container.
+
 ## Install the default provider
 
 Use a trusted installation directory separate from the repository being analyzed. From the Smithers Blood checkout, with Bun 1.4.5 or a compatible release already on PATH, run
