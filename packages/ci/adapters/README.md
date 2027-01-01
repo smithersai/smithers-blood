@@ -61,6 +61,26 @@ blood build --frozen --dev ci.main -o dist/smithers-ci
 python3 packages/ci/adapters/test/host_tools.py dist/smithers-ci
 ```
 
+### Reproduce the workflow comparisons offline
+
+The [reference test](test/workflow_reference.ts) compares nine ordered result sets with the assertions in the Blood tests. It checks the source archive digest before loading Smithers, reads only the literal command table from `HostTools.ts`, and never updates recorded digests. It uses Bun 1.4.5 with an existing trusted dependency directory containing Effect 4.1.1 and YAML 2.9.1. No install or tool probe is part of this comparison.
+
+From the repository root, set `SMITHERS` to the local Smithers repository and `REFERENCE_MODULES` to the absolute path of that prepared `node_modules` directory. Run in Bash with the pinned commit available locally.
+
+```bash
+set -eu -o pipefail
+reference=$(mktemp -d)
+trap 'rm -rf -- "$reference"' EXIT
+revision=766c75b6bad0ace505a472ca32d95787de6c62c8
+GIT_NO_LAZY_FETCH=1 git -C "$SMITHERS" archive "$revision" -- \
+  packages/ci/src/{chain,inventory/Expression.ts} \
+  packages/ci/src/adapters/{HostTools,LocalActions,Matrix,RootManifests,SetupActions,Toolchains,WorkflowScope,Workflows}.ts \
+  | tar -xf - -C "$reference"
+ln -s "$REFERENCE_MODULES" "$reference/node_modules"
+bun --no-install --no-env-file packages/ci/adapters/test/workflow_reference.ts "$reference"
+blood test --frozen --guard --engine native packages/ci/adapters/src/{observation*,host_tools}_tests.blood
+```
+
 ## Convert authenticated measurement evidence
 
 The [build adapter](src/build.blood) accepts a private synthesized workspace only when the engine explicitly confirms isolated discovery and returns no repository package files. Validate the engine's evidence with [decode_evidence](src/build_evidence.blood). Keep the private checkout under the host's control through dispatch.
