@@ -1,0 +1,92 @@
+namespace ci.local;
+
+test "terminal proof, measurement, pending key and events commit together or all roll back" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "settle", |dir| {
+            let file = "$dir/l2.sqlite"
+            std.sys.Fs.write(file, [])?
+            let layer = managed()
+            let call = verify_call()
+            let receipt = observation("trusted", 5)?
+            let committed_seq = {
+                let db = smithers.sqlite.open(file, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                setup(db)?
+                let accepted = answer(db, layer, call, 3)?
+                let .Some(job) = accepted.pending else { fail Error.Invalid }
+                let id = job.operation
+                let ready = done_with(id, receipt)?
+                assert try { settle_measured(db, layer, ready, receipt, 4)?; false } catch {
+                    Error.Conflict => true, _ => ?,
+                }
+                advance(db, layer, step(id, "running"), 5)?
+                let before = read(db, "repo", "main", 5)?
+                let wrong = done_with(id, observation("other", 5)?)?
+                assert try { settle_measured(db, layer, wrong, receipt, 5)?; false } catch {
+                    Error.Invalid => true, _ => ?,
+                }
+                let rollback = read(db, "repo", "main", 5)?
+                assert std.json.encode(rollback.log) == std.json.encode(before.log) && rollback.facts == before.facts && rollback.measurements.is_empty()
+                // Trigger a failure at the very end of persistence, after
+                // SQLite has already seen the event and request updates.
+                smithers.sqlite.execute(db, "CREATE TEMP TRIGGER stop_update BEFORE UPDATE ON main.l2_factory_local
+                    BEGIN SELECT RAISE(ABORT, 'test rollback'); END")?
+                assert try { settle_measured(db, layer, ready, receipt, 5)?; false } catch {
+                    smithers.sqlite.Error { .. } => true, _ => ?,
+                }
+                smithers.sqlite.execute(db, "DROP TRIGGER temp.stop_update")?
+                let again = read(db, "repo", "main", 5)?
+                assert std.json.encode(again.log) == std.json.encode(before.log) && again.measurements.is_empty()
+                assert again.requests[1].operation == before.requests[1].operation
+                settle_measured(db, layer, ready, receipt, 5)?
+                assert try { settle_measured(db, layer, ready, receipt, 6)?; false } catch {
+                    Error.Conflict => true, _ => ?,
+                }
+                read(db, "repo", "main", 6)?.log.seq
+            }
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let replay = answer(db, layer, call, 7)?
+            assert replay.outcome.replayed == .Some(true) && replay.dispatch.is_none()
+            let row = read(db, "repo", "main", 7)?
+            assert row.log.seq == committed_seq && facts_of(row)?.pending.is_none()
+            assert row.measurements.len() == 1 && row.measurements[0] == receipt
+            let view = current(row, layer, 7)?
+            assert view.status.get("safeHead")?.is_null()
+            assert view.revisions[0].get("proof")?.get("id")?.as_str() == .Some("trusted")
+        })?
+    }
+}
+
+test "a failed measurement records its attempt without allowing a successful settlement" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "failed", |dir| {
+            let file = "$dir/l2.sqlite"
+            std.sys.Fs.write(file, [])?
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            setup(db)?
+            let layer = managed()
+            let call = verify_call()
+            let .Some(job) = answer(db, layer, call, 3)?.pending else { fail Error.Invalid }
+            let id = job.operation
+            advance(db, layer, step(id, "running"), 4)?
+            let item = observation("failure", 5, true, false)?
+            item.proof.counts.passed_fresh = 0
+            item.proof.counts.failed = 1
+            item.rows[0].status = .Failed
+            item.rows[0].tries = [.Fail]
+            let invalid = done_with(id, item)?
+            assert try { settle_measured(db, layer, invalid, item, 5)?; false } catch {
+                Error.Invalid => true, _ => ?,
+            }
+            let failed = Progress { operation: id.clone(), patch: .Some(ci.factory.commands.OperationUpdate {
+                state: .Some("failed"), oid: .Some(.Some(accepted_tip)),
+            }) }
+            settle_measured(db, layer, failed, item, 6)?
+            let result = current(read(db, "repo", "main", 7)?, layer, 7)?
+            assert result.revisions[0].get("verification")?.as_str() == .Some("failed")
+            assert result.revisions[0].get("proof")?.is_null() && result.status.get("safeHead")?.is_null()
+        })?
+    }
+}

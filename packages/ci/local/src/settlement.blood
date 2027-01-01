@@ -1,0 +1,49 @@
+namespace ci.local;
+
+// A trusted runner supplies the full measurement after verifying the
+// journal subject and the executed request. Only the active operation
+// may publish it. Failed checks expose attempts but never a public proof.
+priv fn validate_settlement(row: LineRecord, layer: Snapshot, progress: Progress,
+    item: view.Measurement, now: i64) fails { Error } {
+    let .Some(job) = facts_of(row)?.pending else { fail Error.Conflict }
+    if job.method != "verify" || job.operation != progress.operation { fail Error.Conflict }
+    let .Some(request) = job.verification else { fail Error.Invalid }
+    let .Some(start) = request.started else { fail Error.Conflict }
+    let .Some(patch) = progress.patch else { fail Error.Invalid }
+    if item.oid != request.oid || item.at < start.at || item.at > now || item.proof.epoch != start.epoch ||
+        layer.state.epoch != start.epoch || (request.cold && !item.proof.cold) ||
+        !layer.decisions.contains_str(item.oid) || patch.oid != .Some(.Some(item.oid.clone())) ||
+        !layer.measurements.is_empty() { fail Error.Invalid }
+    for entry in layer.state.spine { if entry.oid == item.oid { break } } else { fail Error.Invalid }
+    if item.complete {
+        if patch.state != .Some("done") { fail Error.Invalid }
+    } else if patch.state != .Some("failed") && patch.state != .Some("blocked") { fail Error.Invalid }
+    for previous in row.measurements {
+        if previous.proof.id == item.proof.id { fail Error.Conflict }
+    }
+}
+
+/// Atomically publish one terminal observation, operation and events. A
+/// lost reply is recovered by operation key, never by reinserting a proof.
+/// Receipt validation and the status projection read the inserted row back
+/// under the same lock. A failed projection rolls back the insertion too.
+pub fn settle_measured(db: smithers.sqlite.Connection, layer: Snapshot, progress: Progress,
+    item: view.Measurement, now: i64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let repo = layer.state.repo
+    let line = layer.state.line
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let row = snapshot(db, repo, line, now)?
+    validate_settlement(row, layer, progress, item, now)?
+    measured(db, repo, line, item)?
+    let count = row.measurements.len()
+    row.measurements = measurements(db, repo, line)?
+    let .Some(index) = latest_observation(row, item.oid, layer.state.epoch) else { fail Error.Invalid }
+    if row.measurements.len() != count + 1 || row.measurements[index] != item { fail Error.Conflict }
+    let after = advance_row(row, layer, progress, now)?
+    save(db, repo, line, now, row, after)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}

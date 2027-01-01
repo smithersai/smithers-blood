@@ -13,6 +13,33 @@ pub struct Pending {
     pub history: Option<u64>,
     pub done: u64 = 0,
     @std.Json(omit_empty) pub next: Option<ExpectedStep> = .None,
+    @std.Json(omit_empty) pub verification: Option<Verification> = .None,
+}
+
+/// The revision being measured may be behind the checkout being folded.
+/// The enclosing pending operation points at the original request row.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Verification {
+    pub oid: str, pub cold: bool, pub speculative: bool,
+    @std.Json(omit_empty) pub started: Option<AttemptStart> = .None,
+}
+
+/// The most recent applicable observation at the running transition is a
+/// lower bound, never evidence for this attempt. Timestamps may tie.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AttemptStart { pub at: i64, pub epoch: u64, pub previous: Option<str> }
+
+priv fn verification_of(input: std.json.Value) -> Verification fails { Error } {
+    let .Some(field) = input.get_view("oid") else { fail Error.Invalid }
+    let .Some(oid) = field.as_str() else { fail Error.Invalid }
+    // The command validator already checked the two optional booleans.
+    Verification {
+        oid: move oid,
+        cold: input.get_view("cold") is .Some(cold) && cold.as_bool() == .Some(true),
+        speculative: input.get_view("speculative") is .Some(flag) && flag.as_bool() == .Some(true),
+    }
 }
 
 /// The sole commit allowed to be durable in L1 but absent from L2. Keep
@@ -99,14 +126,28 @@ priv fn resume(facts: Facts, call: Call, mut result: Response) fails { Error } {
     let job = ci.factory.commands.Dispatch {
         operation: op.id.clone(), method: call.method.clone(), input: decode<std.json.Value>(call.input)?,
     }
-    if job.method is "attach" | "sync" {
+    let verifying = job.method == "verify" && (call.target.is_some() || facts.pending.is_some())
+    if verifying || (job.method is "attach" | "sync") {
         let .Some(saved) = facts.pending else { fail Error.Conflict }
-        if saved.operation != op.id || saved.method != job.method || saved.history != history_of(job)? {
-            fail Error.Conflict
-        }
+        if saved.operation != op.id || saved.method != job.method { fail Error.Conflict }
         if !valid_oid(saved.target) { fail Error.Invalid }
         if saved.next is .Some(step) && !valid_step(saved, step) { fail Error.Invalid }
         if saved.done > 0 && saved.done != facts.sync.done { fail Error.Invalid }
+        if verifying {
+            let .Some(check) = saved.verification else { fail Error.Invalid }
+            let expected = verification_of(job.input)?
+            if check.oid != expected.oid || check.cold != expected.cold || check.speculative != expected.speculative ||
+                op.oid != .Some(check.oid.clone()) || saved.history.is_some() ||
+                check.started.is_some() != (op.state == "running") { fail Error.Invalid }
+            // An observer cannot take over execution. A worker can reclaim
+            // an accepted write, but a running one may already have run.
+            if call.target.is_none() { return }
+            if op.state == "running" {
+                result.running = true
+                result.pending = .Some(saved.clone())
+                return
+            }
+        } else if saved.verification.is_some() || saved.history != history_of(job)? { fail Error.Conflict }
         result.pending = .Some(saved.clone())
     } else if facts.pending.is_some() { fail Error.Conflict }
     result.dispatch = .Some(move job)
@@ -135,12 +176,18 @@ priv fn prepare(row: LineRecord, layer: Snapshot, call: Call, now: i64) -> Chang
     if facts.pending is .Some(prior) && live_request(row, prior, now)?.is_some() { fail Error.Conflict }
     facts.pending = .None
     facts.origin = call.origin.clone()
-    if change.result.dispatch is .Some(job) && (job.method is "attach" | "sync") {
+    // An explicit checkout target opts the trusted verification adapter
+    // in. The ordinary unconfigured host still settles build_unavailable
+    // without taking a persistent checkpoint that could block a sync.
+    if change.result.dispatch is .Some(job) && ((job.method is "attach" | "sync") ||
+        (job.method == "verify" && call.target.is_some())) {
         let .Some(target) = call.target else { fail Error.Invalid }
         if call.origin.is_none() || !valid_oid(target) { fail Error.Invalid }
         let pending = Pending {
             operation: job.operation.clone(), method: job.method.clone(), target: target.clone(),
-            base: layer.cursor.clone(), history: history_of(job)?,
+            base: layer.cursor.clone(),
+            history: if job.method == "verify" { .None } else { history_of(job)? },
+            verification: if job.method == "verify" { .Some(verification_of(job.input)?) } else { .None },
         }
         facts.pending = .Some(pending.clone())
         change.result.pending = .Some(move pending)
@@ -154,10 +201,13 @@ priv fn prepare(row: LineRecord, layer: Snapshot, call: Call, now: i64) -> Chang
 
 // The checkpoint moves with its progress events, and is removed only in
 // the transaction that settles the original operation.
-priv fn checkpoint(mut facts: Facts, layer: Snapshot, progress: Progress) fails { Error } {
+priv fn checkpoint(mut facts: Facts, layer: Snapshot, progress: Progress, row: LineRecord, now: i64) fails { Error } {
     let .Some(prior) = facts.pending else { return }
     if prior.operation != progress.operation { fail Error.Conflict }
     let pending = prior.clone()
+    if pending.method == "verify" {
+        verify_checkpoint(mut pending, row, layer, progress, now)?
+    } else if pending.verification.is_some() { fail Error.Invalid }
     if progress.sync.is_some() || progress.decided.is_some() {
         let .Some(sync) = progress.sync else { fail Error.Invalid }
         let .Some(stamp) = progress.decided else { fail Error.Invalid }
@@ -178,11 +228,73 @@ priv fn checkpoint(mut facts: Facts, layer: Snapshot, progress: Progress) fails 
         if !(state is "done" | "blocked" | "failed" | "unknown") { fail Error.Invalid }
         if state == "done" {
             let target: Option<str> = .Some(pending.target.clone())
-            if pending.next.is_some() || patch.oid != .Some(target.clone()) || layer.cursor != target ||
+            if pending.method != "verify" && patch.oid != .Some(target.clone()) { fail Error.Invalid }
+            if pending.next.is_some() || layer.cursor != target ||
                 !layer.decisions.contains_str(pending.target) { fail Error.Invalid }
             if pending.base != target && (pending.done == 0 || facts.sync.done != pending.done ||
                 facts.sync.total != .Some(pending.done) || facts.sync.gap != 0) { fail Error.Invalid }
         }
         facts.pending = .None
     } else { facts.pending = .Some(move pending) }
+}
+
+priv fn latest_observation(row: LineRecord, oid: str, epoch: u64) -> Option<u64> {
+    let i = row.measurements.len()
+    while i > 0 {
+        i -= 1
+        let value = row.measurements[i]
+        if value.oid == oid && value.proof.epoch == epoch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn require_receipt(check: Verification, row: LineRecord, layer: Snapshot,
+    patch: ci.factory.commands.OperationUpdate, now: i64) fails { Error } {
+    let .Some(start) = check.started else { fail Error.Invalid }
+    let .Some(.Some(value)) = patch.proof else { fail Error.Invalid }
+    if patch.oid != .Some(.Some(check.oid.clone())) || patch.issue is .Some(.Some(_)) ||
+        layer.state.epoch != start.epoch || !layer.decisions.contains_str(check.oid) { fail Error.Invalid }
+    for item in layer.state.spine { if item.oid == check.oid { break } } else { fail Error.Invalid }
+    let .Some(index) = latest_observation(row, check.oid, start.epoch) else { fail Error.Invalid }
+    let item = row.measurements[index]
+    let proof = decode<ci.factory.projection.Proof>(value.encode())?
+    if !item.complete || item.proof != proof || proof.oid != check.oid || (check.cold && !proof.cold) ||
+        item.at < start.at || item.at > now || start.previous == .Some(proof.id.clone()) ||
+        layer.state.revoked.contains(proof.id) { fail Error.Invalid }
+    // Use the exact durable observation, never the projected safe head.
+    require_measurement(layer.state.repo, layer.state.line, item)?
+}
+
+priv fn verify_checkpoint(mut pending: Pending, row: LineRecord, layer: Snapshot,
+    progress: Progress, now: i64) fails { Error } {
+    let .Some(check) = pending.verification else { fail Error.Invalid }
+    if progress.detach || pending.history.is_some() || !valid_oid(check.oid) { fail Error.Invalid }
+    let .Some(request) = live_request(row, pending, now)? else { fail Error.Conflict }
+    let op = decode<ci.factory.commands.Operation>(request.operation.encode())?
+    if op.oid != .Some(check.oid.clone()) || check.started.is_some() != (op.state == "running") {
+        fail Error.Invalid
+    }
+    if check.speculative {
+        for event in progress.events { if event.event_type == "head.safe" { fail Error.Invalid } }
+    }
+    let .Some(patch) = progress.patch else {
+        if check.started.is_none() { fail Error.Conflict }
+        return
+    }
+    if patch.oid is .Some(oid) && oid != op.oid { fail Error.Invalid }
+    if check.speculative && patch.repair is .Some(.Some(_)) { fail Error.Invalid }
+    if patch.state == .Some("done") { return require_receipt(check, row, layer, patch, now)? }
+    if patch.proof is .Some(.Some(_)) { fail Error.Invalid }
+    if patch.state == .Some("running") {
+        // Commit this transition exactly once before invoking the runner.
+        if op.state != "accepted" { fail Error.Conflict }
+        if patch.issue is .Some(.Some(_)) || now < request.at { fail Error.Invalid }
+        let epoch = layer.state.epoch
+        let previous: Option<str> = if latest_observation(row, check.oid, epoch) is .Some(i) {
+            .Some(row.measurements[i].proof.id.clone())
+        } else { .None }
+        let active = check.clone()
+        active.started = .Some(AttemptStart { at: now, epoch, previous: move previous })
+        pending.verification = .Some(move active)
+    }
 }

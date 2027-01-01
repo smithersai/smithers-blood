@@ -1,0 +1,356 @@
+namespace ci.local;
+
+priv fn managed() -> Snapshot {
+    let layer = empty_layer("main")
+    layer.cursor = .Some(accepted_tip)
+    layer.state.epoch = 1
+    layer.state.unsafe_head = .Some(accepted_tip)
+    let origin = ci.chain.graph.Origin { source: "test.yml", job: "unit", event: "push", matrix_typed: "m",
+        step: "run", machine: "linux", required_by: [] }
+    let none = ci.chain.graph.Nullable { value: .None }
+    let obligation = ci.chain.graph.Obligation { id: "job", origin, condition: .Yes, condition_proof: none.clone(),
+        units: ["app"], equivalence: none.clone(), blocker: none }
+    layer.state.spine = [view.SpineEntry { oid: accepted_tip, parents: [], obligations: [move obligation] }]
+    layer.decisions.insert(accepted_tip.clone(), ci.factory.projection.CoreDecision {
+        id: "decision", step_id: "step", epoch: 1, generation: std.text.repeat("c", 64),
+        scores: [], abstain: .None, missing: [],
+    })
+    move layer
+}
+
+priv fn attached() -> LineRecord fails { Error } {
+    let row = fresh_row()?
+    row.attached_at = .Some(0)
+    move row
+}
+
+priv fn verify_call() -> Call {
+    Call {
+        principal: ci.factory.commands.Principal { id: "owner", scopes: ["run", "read"] },
+        input: r#"{"key":"work","rev":0,"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","speculative":true,"cold":true}"#,
+        method: "verify", request: "req", origin: .Some(ci.chain.digest("checkout")), target: .Some(accepted_tip),
+    }
+}
+
+priv fn step(id: str, state: str) -> Progress {
+    Progress { operation: id.clone(), patch: .Some(ci.factory.commands.OperationUpdate { state: .Some(state.clone()) }) }
+}
+
+test "a trusted verification has its own recovery key" {
+    let accepted = prepare(attached()?, managed(), verify_call(), 1)?
+    let .Some(row) = accepted.record else { fail Error.Invalid }
+    assert pending_key(row, ci.chain.digest("checkout"), "owner", "verify", 2)? == .Some("work")
+    assert pending_key(row, ci.chain.digest("checkout"), "owner", "sync", 2)?.is_none()
+}
+
+test "reopening a running verification must not dispatch it again" {
+    let accepted = prepare(attached()?, managed(), verify_call(), 1)?
+    let .Some(job) = accepted.result.dispatch else { fail Error.Invalid }
+    let .Some(row) = accepted.record else { fail Error.Invalid }
+    let running = advance_row(row, managed(), step(job.operation, "running"), 2)?
+    let retry = prepare(running, managed(), verify_call(), 3)?
+    assert retry.result.running && retry.result.dispatch.is_none()
+}
+
+priv fn observation(id: str, at: i64, cold: bool = true, complete: bool = true) -> view.Measurement
+    fails { ci.factory.time.RangeError } {
+    let proof = ci.factory.projection.Proof {
+        id: id.clone(), oid: accepted_tip, epoch: 1, plan: std.text.repeat("d", 64),
+        verified_at: ci.factory.time.iso_time(at)?, cold,
+        counts: ci.factory.projection.Counts { required: 1, passed_fresh: 1, reused: 0, failed: 0, incomplete: 0 },
+    }
+    let result = view.MeasuredRow { unit: "app", status: .PassedFresh, attempt: "suite", tries: [.Pass],
+        failure: ci.chain.graph.Nullable { value: .None } }
+    view.Measurement { oid: accepted_tip, proof, rows: [move result], complete, at }
+}
+
+priv fn done_with(id: str, item: view.Measurement) -> Progress fails { Error } {
+    Progress { operation: id.clone(), patch: .Some(ci.factory.commands.OperationUpdate {
+        state: .Some("done"), oid: .Some(.Some(item.oid.clone())),
+        proof: .Some(.Some(decode<std.json.Value>(std.json.encode(item.proof))?)),
+    }) }
+}
+
+priv fn setup(db: smithers.sqlite.Connection)
+    needs { std.Unsafe, smithers.sqlite.Native, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    initialize(db)?
+    let attach = attachment()
+    attach.input = r#"{"key":"setup","rev":0,"history":3}"#
+    let start = answer(db, managed(), attach, 1)?
+    let .Some(job) = start.dispatch else { fail Error.Invalid }
+    let finish = ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(accepted_tip)) }
+    advance(db, managed(), Progress { operation: job.operation.clone(), patch: .Some(move finish) }, 2)?
+}
+
+test "SQLite preserves the frozen verification across accepted, running and terminal restarts" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "verify", |dir| {
+            let path = "$dir/local.db"
+            std.sys.Fs.write(path, [])?
+            let call = verify_call()
+            let layer = managed()
+            let id = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                setup(db)?
+                let first = answer(db, layer, call, 3)?
+                let .Some(job) = first.dispatch else { fail Error.Invalid }
+                job.operation.clone()
+            }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let row = read(db, "repo", "main", 4)?
+                let origin = ci.chain.digest("checkout")
+                assert pending_key(row, origin, "owner", "verify", 4)? == .Some("work")
+                assert pending_key(row, origin, "stranger", "verify", 4)?.is_none()
+                assert pending_key(row, origin, "owner", "sync", 4)?.is_none()
+                let retry = call.clone()
+                retry.target = .Some(later_tip)
+                let again = answer(db, layer, retry, 4)?
+                let .Some(saved) = again.pending else { fail Error.Invalid }
+                assert saved.target == accepted_tip && saved.operation == id && saved.method == "verify"
+                assert saved.verification is .Some(check) && check.oid == accepted_tip && check.cold && check.speculative
+                assert again.outcome.replayed == .Some(true) && again.dispatch is .Some(job) && job.operation == id
+                advance(db, layer, step(id, "running"), 5)?
+                let second = try { advance(db, layer, step(id, "running"), 6)?; true } catch {
+                    Error.Conflict => false, _ => ?,
+                }
+                assert !second
+            }
+            let proof = observation("receipt", 7)?
+            let sequence = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let repeat = answer(db, layer, call, 6)?
+                assert repeat.running && repeat.pending.is_some() && repeat.dispatch.is_none()
+                let patch = done_with(id, proof)?
+                let early = try { advance(db, layer, patch, 7)?; true } catch {
+                    Error.Invalid => false, _ => ?,
+                }
+                assert !early
+                assert facts_of(read(db, "repo", "main", 7)?)?.pending.is_some()
+                measured(db, "repo", "main", proof)?
+                advance(db, layer, patch, 8)?
+                read(db, "repo", "main", 8)?.log.seq
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let result = answer(db, layer, call, 9)?
+            assert result.dispatch.is_none() && result.pending.is_none() && result.outcome.replayed == .Some(true)
+            let .Some(settled) = result.outcome.value else { fail Error.Invalid }
+            assert settled.get("id")?.as_str() == .Some(id.clone()) && settled.get("state")?.as_str() == .Some("done")
+            assert settled.get("proof")?.get("id")?.as_str() == .Some("receipt")
+            let lookup = call.clone()
+            lookup.method = "operation"
+            lookup.input = r#"{"key":"work"}"#
+            lookup.target = .None
+            let outcome = answer(db, layer, lookup, 10)?
+            assert outcome.outcome.value is .Some(value) && value.encode() == settled.encode()
+            let row = read(db, "repo", "main", 10)?
+            assert facts_of(row)?.pending.is_none() && row.log.seq == sequence && row.measurements.len() == 1
+        })?
+    }
+}
+
+test "changed verification modes, caller, line origin and target cannot hijack a pending write" {
+    let layer = managed()
+    let call = verify_call()
+    let accepted = prepare(attached()?, layer, call, 1)?
+    let .Some(row) = accepted.record else { fail Error.Invalid }
+    let .Some(original) = accepted.result.pending else { fail Error.Invalid }
+    for input in [
+        call.input.replace(accepted_tip, later_tip),
+        call.input.replace(r#""cold":true"#, r#""cold":false"#),
+        call.input.replace(r#""speculative":true"#, r#""speculative":false"#),
+        call.input.replace(r#""rev":0"#, r#""rev":1"#),
+    ] {
+        let changed = call.clone()
+        changed.input = input.clone()
+        let rejected = prepare(row, layer, changed, 2)?
+        assert rejected.record.is_none() && rejected.result.dispatch.is_none()
+        assert rejected.result.outcome.error is .Some(error) && error.code == "conflict"
+    }
+    let denied = call.clone()
+    denied.principal.scopes = ["read"]
+    assert prepare(row, layer, denied, 2)?.result.outcome.error is .Some(error) && error.code == "denied"
+    let stranger = call.clone()
+    stranger.principal.id = "other"
+    assert (try prepare(row, layer, stranger, 2)) is .Err(.Conflict)
+    let moved = call.clone()
+    moved.origin = .Some(ci.chain.digest("different"))
+    assert (try prepare(row, layer, moved, 2)) is .Err(.Conflict)
+    let observer = call.clone()
+    observer.target = .None
+    assert prepare(row, layer, observer, 2)?.result.dispatch.is_none()
+    let mixed = row.clone()
+    mixed.facts = decode<std.json.Value>(row.facts.encode().replace(r#""cold":true"#, r#""cold":false"#))?
+    assert (try prepare(mixed, layer, call, 2)) is .Err(.Invalid)
+    let expired = prepare(row, layer, call, idempotency_ttl_ms + 1)?
+    assert expired.result.pending is .Some(replacement) && replacement.operation != original.operation
+}
+
+test "only a new complete matching observation can settle the requested revision" {
+    let layer = managed()
+    let accepted = prepare(attached()?, layer, verify_call(), 1)?
+    let .Some(row) = accepted.record else { fail Error.Invalid }
+    let .Some(pending) = accepted.result.pending else { fail Error.Invalid }
+    let id = pending.operation
+    let saved = row.clone()
+    let previous = observation("old", 2)?
+    saved.measurements.push(previous.clone())
+    let old = done_with(id, previous)?
+    assert (try advance_row(saved, layer, old, 2)) is .Err(.Invalid)
+    let running = advance_row(saved, layer, step(id, "running"), 2)?
+    assert (try advance_row(running, layer, old, 3)) is .Err(.Invalid)
+    let warm = observation("warm", 2, false)?
+    running.measurements.push(warm.clone())
+    let reused = done_with(id, warm)?
+    assert (try advance_row(running, layer, reused, 3)) is .Err(.Invalid)
+    let fresh = observation("fresh", 2)?
+    running.measurements.push(fresh.clone())
+    let done = done_with(id, fresh)?
+    // A same-millisecond observation with a new proof identity is valid.
+    assert facts_of(advance_row(running, layer, done, 3)?)?.pending.is_none()
+    let promoted = done.clone()
+    promoted.events.push(ci.factory.commands.ChangeEvent { event_type: "head.safe", data: .Null })
+    assert (try advance_row(running, layer, promoted, 3)) is .Err(.Invalid)
+    let revoked = layer.clone()
+    revoked.state.revoked.push("fresh")
+    assert (try advance_row(running, revoked, done, 3)) is .Err(.Invalid)
+    let rewound = layer.clone()
+    rewound.state.epoch = 2
+    assert (try advance_row(running, rewound, done, 3)) is .Err(.Invalid)
+    let wrong = fresh.clone()
+    wrong.proof.plan = std.text.repeat("e", 64)
+    let forged = done_with(id, wrong)?
+    assert (try advance_row(running, layer, forged, 3)) is .Err(.Invalid)
+    let missing = step(id, "done")
+    assert (try advance_row(running, layer, missing, 3)) is .Err(.Invalid)
+    running.measurements.push(observation("incomplete", 3, true, false)?)
+    assert (try advance_row(running, layer, done, 4)) is .Err(.Invalid)
+}
+
+test "an interruption settles unknown without a second attempt and a failed run needs no proof" {
+    for state in ["unknown", "failed", "blocked"] {
+        let layer = managed()
+        let call = verify_call()
+        let accepted = prepare(attached()?, layer, call, 1)?
+        let .Some(row) = accepted.record else { fail Error.Invalid }
+        let .Some(pending) = accepted.result.pending else { fail Error.Invalid }
+        let running = advance_row(row, layer, step(pending.operation, "running"), 2)?
+        let issue = decode<std.json.Value>(r#"{"code":"interrupted","message":"Interrupted.","remedy":"Run it again."}"#)?
+        let patch = ci.factory.commands.OperationUpdate { state: .Some(state.clone()), issue: .Some(.Some(move issue)) }
+        let progress = Progress { operation: pending.operation.clone(), patch: .Some(move patch) }
+        let finished = advance_row(running, layer, progress, 3)?
+        assert facts_of(finished)?.pending.is_none()
+        let replay = prepare(finished, layer, call, 4)?
+        assert replay.result.outcome.replayed == .Some(true) && replay.result.dispatch.is_none()
+        let .Some(value) = replay.result.outcome.value else { fail Error.Invalid }
+        assert value.get("state")?.as_str() == .Some(state.clone())
+        assert (try advance_row(finished, layer, progress, 4)) is .Err(.Conflict)
+        let next = call.clone()
+        next.input = call.input.replace("work", "another")
+        assert prepare(finished, layer, next, 4)?.result.dispatch.is_some()
+    }
+}
+
+test "unconfigured verification keeps build_unavailable and never reserves a sync checkpoint" {
+    let layer = managed()
+    let call = verify_call()
+    call.target = .None
+    let accepted = prepare(attached()?, layer, call, 1)?
+    let .Some(row) = accepted.record else { fail Error.Invalid }
+    let .Some(job) = accepted.result.dispatch else { fail Error.Invalid }
+    assert accepted.result.pending.is_none() && facts_of(row)?.pending.is_none()
+    let issue = decode<std.json.Value>(r#"{"code":"build_unavailable","message":"No runner.","remedy":"Inspect."}"#)?
+    let patch = ci.factory.commands.OperationUpdate { state: .Some("blocked"), issue: .Some(.Some(move issue)) }
+    let settled = advance_row(row, layer, Progress { operation: job.operation.clone(), patch: .Some(move patch) }, 2)?
+    let replay = prepare(settled, layer, call, 3)?
+    assert replay.result.outcome.value is .Some(op) && op.encode().contains("build_unavailable")
+    let sync = verify_call()
+    sync.method = "sync"
+    sync.input = r#"{"key":"sync","rev":0}"#
+    for current in [row, settled] {
+        let result = prepare(current, layer, sync, 4)?
+        assert result.result.pending is .Some(work) && work.method == "sync" && work.verification.is_none()
+    }
+}
+
+test "a history fold and verification can share one operation without switching the measured revision" {
+    let before = managed()
+    let call = verify_call()
+    call.input = r#"{"key":"work","rev":0,"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+    call.target = .Some(later_tip)
+    let accepted = prepare(attached()?, before, call, 1)?
+    let .Some(row) = accepted.record else { fail Error.Invalid }
+    let .Some(job) = accepted.result.pending else { fail Error.Invalid }
+    assert job.target == later_tip && job.verification is .Some(v) && v.oid == accepted_tip && !v.speculative && !v.cold
+    let running = advance_row(row, before, step(job.operation, "running"), 2)?
+    let next = ExpectedStep { oid: later_tip, total: 1, boundary: .None }
+    let progress = Progress { operation: job.operation.clone(), next: .Some(move next) }
+    let staged = advance_row(running, before, progress, 3)?
+    let after = before.clone()
+    after.state.unsafe_head = .Some(later_tip)
+    after.cursor = .Some(later_tip)
+    after.state.spine.push(view.SpineEntry { oid: later_tip, parents: [accepted_tip], obligations: [] })
+    after.decisions.insert(later_tip.clone(), ci.factory.projection.CoreDecision {
+        id: "later", step_id: "second", epoch: 1, generation: std.text.repeat("d", 64),
+        scores: [], abstain: .None, missing: [],
+    })
+    let tip = DecisionTime { oid: later_tip, at: 4, history: false }
+    let sync = ci.factory.projection.Sync { done: 1, total: .Some(1), boundary: .None, gap: 0 }
+    let folded = advance_row(staged, after, derived(job.operation, tip, sync)?, 4)?
+    let receipt = observation("earlier", 5, false)?
+    let terminal = done_with(job.operation, receipt)?
+    staged.measurements.push(receipt.clone())
+    assert (try advance_row(staged, after, terminal, 5)) is .Err(.Invalid)
+    folded.measurements.push(receipt.clone())
+    let completed = advance_row(folded, after, terminal, 5)?
+    assert facts_of(completed)?.pending.is_none()
+    let replay = prepare(completed, after, call, 6)?
+    let .Some(answer) = replay.result.outcome.value else { fail Error.Invalid }
+    assert answer.get("oid")?.as_str() == .Some(accepted_tip) && answer.get("state")?.as_str() == .Some("done")
+}
+
+test "SQLite records interrupted work as unknown once and accepts a new key on the same line" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "interrupted", |dir| {
+            let path = "$dir/local.db"
+            std.sys.Fs.write(path, [])?
+            let call = verify_call()
+            let layer = managed()
+            let id = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                setup(db)?
+                let accepted = answer(db, layer, call, 3)?
+                let .Some(job) = accepted.dispatch else { fail Error.Invalid }
+                advance(db, layer, step(job.operation, "running"), 4)?
+                job.operation.clone()
+            }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let recovered = answer(db, layer, call, 5)?
+                assert recovered.running && recovered.dispatch.is_none()
+                let .Some(pending) = recovered.pending else { fail Error.Invalid }
+                let issue = decode<std.json.Value>(r#"{"code":"interrupted","message":"Interrupted.","remedy":"Retry."}"#)?
+                let patch = ci.factory.commands.OperationUpdate { state: .Some("unknown"), issue: .Some(.Some(move issue)) }
+                let progress = Progress { operation: pending.operation.clone(), patch: .Some(move patch) }
+                advance(db, layer, progress, 6)?
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let prior = answer(db, layer, call, 7)?
+            assert prior.dispatch.is_none() && prior.outcome.replayed == .Some(true)
+            let .Some(value) = prior.outcome.value else { fail Error.Invalid }
+            assert value.get("id")?.as_str() == .Some(id.clone()) && value.get("state")?.as_str() == .Some("unknown")
+            assert value.get("issue")?.get("code")?.as_str() == .Some("interrupted")
+            let again = call.clone()
+            again.input = call.input.replace("work", "second")
+            let fresh = answer(db, layer, again, 8)?
+            assert fresh.dispatch is .Some(job) && job.operation != id
+        })?
+    }
+}
