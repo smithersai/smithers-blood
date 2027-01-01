@@ -1,0 +1,147 @@
+namespace smithers.fs;
+
+pub struct Loaded {
+    pub name: str,
+    pub input: Schema,
+    pub output: Schema,
+    pub description: Option<str> = .None,
+    pub model_invocable: bool = true,
+}
+
+pub struct Binding { pub source_path: str, pub flow: Loaded }
+
+@derive(Copy)
+pub enum LoadError { Unavailable, InvalidExport }
+
+/// Bind only trusted, compiled declarations. A source path is a lookup key,
+/// not code. Metadata inspection, construction and listing never call load.
+pub service Modules {
+    fn load(path: str) -> Loaded fails { LoadError };
+}
+
+pub layer Modules.Registered(bindings: Vec<Binding>): Modules {
+    fn load(path: str) -> Loaded fails { LoadError } {
+        let selected: Option<u64> = .None
+        for i in 0..bindings.len() {
+            if bindings[i].source_path != path { continue }
+            if selected.is_some() { fail LoadError.InvalidExport }
+            selected = .Some(i)
+        }
+        let .Some(index) = selected else { fail LoadError.Unavailable }
+        bindings[index].flow.clone()
+    }
+}
+
+priv fn load_failed(description: str) -> FsError { problem(.LoadFailed, "Route.load", description) }
+
+pub fn Route.load(route: Route) -> Loaded needs { Modules } fails { FsError } {
+    let selected = route.snapshot()?
+    if selected.kind != .Module {
+        fail problem(.UnsupportedBody, "Route.load", "Only module routes are executable")
+    }
+    let flow = try { Modules.load(selected.source_path)? } catch {
+        LoadError.Unavailable => fail load_failed("The selected flow module could not be imported"),
+        LoadError.InvalidExport => fail load_failed("The selected flow module has no default flow export"),
+    }
+    if !valid_text(flow.name, maximum_route_name_length) {
+        fail load_failed("The selected flow module has no default flow export")
+    }
+    if selected.model_invocable && !flow.model_invocable {
+        fail load_failed("The selected flow is not model-invocable")
+    }
+    move flow
+}
+
+pub struct Invocation { pub name: str, pub flow: Loaded, pub input: Option<std.json.Value> }
+
+/// Exceptional adapter failures have no public payload. A trusted service may
+/// instead raise a public FsError, which is preserved exactly.
+@derive(Copy)
+pub enum InvocationError { Failed }
+
+pub service FlowInvoker {
+    fn invoke(invocation: Invocation) -> Option<std.json.Value> fails { FsError, InvocationError };
+}
+
+pub layer FlowInvoker.Noop: FlowInvoker {
+    fn invoke(invocation: Invocation) -> Option<std.json.Value> fails { FsError, InvocationError } {
+        fail problem(.InvocationUnavailable, "FlowInvoker.invoke", "No flow invoker is installed")
+    }
+}
+
+priv fn invoke(method: str, move invocation: Invocation) -> Option<std.json.Value>
+    needs { FlowInvoker } fails { FsError } {
+    try { FlowInvoker.invoke(invocation)? } catch {
+        InvocationError.Failed => fail problem(.InvocationUnavailable, method, "The flow invocation failed"),
+        _ => ?,
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct ListedCommand {
+    pub name: str, @std.Json(omit_empty) pub description: Option<str> = .None,
+}
+
+pub struct ParsedCommand { pub route: Route, pub argv: Vec<str>, pub input: Option<std.json.Value> }
+
+pub struct CommandSurface { priv tree: CommandTree }
+
+pub fn CommandSurface.make(routes: Vec<Route>) -> CommandSurface fails { FsError } {
+    let checked = CommandTree.make(routes)?
+    let visible: Vec<Route> = []
+    for route in checked.routes { if route.is_command_route() { visible.push(route.clone()) } }
+    CommandSurface { tree: CommandTree.make(visible)? }
+}
+
+pub fn CommandSurface.list(surface: CommandSurface) -> Vec<ListedCommand> {
+    let listed: Vec<ListedCommand> = []
+    for route in surface.tree.routes {
+        listed.push(ListedCommand { name: route.name.clone(), description: route.description.clone() })
+    }
+    move listed
+}
+
+priv struct Prepared { parsed: ParsedCommand, flow: Loaded }
+
+priv fn prepare(surface: CommandSurface, command: str) -> Prepared needs { Modules } fails { FsError } {
+    let argv = lex(command)?
+    let resolved = surface.tree.resolve(split_name(argv))?
+    let flow = resolved.route.load()?
+    let input = decode_input(resolved.route.input, flow.input, resolved.rest)?
+    let parsed = ParsedCommand { route: move resolved.route, argv: move argv, input: move input }
+    Prepared { parsed: move parsed, flow: move flow }
+}
+
+pub fn CommandSurface.parse(surface: CommandSurface, command: str) -> ParsedCommand needs { Modules } fails { FsError } {
+    let selected = prepare(surface, command)?
+    move selected.parsed
+}
+
+/// Text commands decode argv and return the schema's encoded output.
+pub fn CommandSurface.execute(surface: CommandSurface, command: str) -> Option<std.json.Value>
+    needs { Modules, FlowInvoker } fails { FsError } {
+    let selected = prepare(surface, command)?
+    let output = invoke("Command.execute", Invocation {
+        name: move selected.parsed.route.name, flow: selected.flow.clone(), input: move selected.parsed.input,
+    })?
+    encode_output(selected.flow.output, move output)?
+}
+
+/// Direct calls operate on decoded data and require an exact slash name.
+pub fn CommandSurface.call(surface: CommandSurface, name: str, input: Option<std.json.Value>) -> Option<std.json.Value>
+    needs { Modules, FlowInvoker } fails { FsError } {
+    if input is .Some(item) && !admitted(item) {
+        fail problem(.DecodeFailed, "Command.call", "The decoded flow value did not satisfy the boundary")
+    }
+    let owned = input.clone()
+    let route = surface.tree.resolve_exact(name.split("/"))?
+    let flow = route.load()?
+    if !matches(flow.input, owned) {
+        fail problem(.DecodeFailed, "Command.call", "The decoded flow input did not satisfy its schema")
+    }
+    let output = invoke("Command.call", Invocation { name: move route.name, flow: flow.clone(), input: move owned })?
+    if !matches(flow.output, output) {
+        fail problem(.DecodeFailed, "Command.call", "The decoded flow output did not satisfy its schema")
+    }
+    move output
+}

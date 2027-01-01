@@ -1,0 +1,216 @@
+namespace smithers.fs;
+
+// Keep the plan package as the authority for concrete fields. The command
+// projection additionally supports optional keys in the outer object.
+priv struct Field {
+    name: str, required: bool, shape: std.json.Value, check: smithers.plan.Schema,
+}
+
+pub struct Schema {
+    priv fields: Vec<Field>,
+    priv record: bool,
+    priv number_text: bool = false,
+}
+
+priv fn unsupported() -> FsError {
+    problem(.UnsupportedSchema, "SchemaBridge.toCommandSchema", "The flow input schema cannot be projected into command input")
+}
+
+priv fn decode_error() -> FsError {
+    problem(.DecodeFailed, "SchemaBridge.decodeInput", "The command input did not satisfy the flow schema")
+}
+
+priv fn field(name: str, shape: std.json.Value, required: bool) -> Field fails { FsError } {
+    let check = try { smithers.plan.Schema.make(std.json.encode(shape))? } catch { _ => fail unsupported() }
+    Field { name: name.clone(), required, shape: shape.clone(), check: move check }
+}
+
+priv fn data(text: str) -> std.json.Value fails { FsError } {
+    if text.len() > 1048576 || !smithers.canonical.value_starts_at_most(text, 8192) { fail unsupported() }
+    let doc = try { std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })? }
+        catch { _ => fail unsupported() }
+    if !smithers.canonical.unique_members(doc.root(), 64) { fail unsupported() }
+    let result = try { smithers.canonical.parse(text)? } catch { _ => fail unsupported() }
+    if !admitted(result) { fail unsupported() }
+    move result
+}
+
+priv fn kind_of(shape: std.json.Value) -> str {
+    if shape.get_view("type") is .Some(kind) { kind.as_str() ?? "" } else { "" }
+}
+
+/// Accept only schemas whose complete closed shape can be enforced.
+pub fn Schema.make(source: str) -> Schema fails { FsError } {
+    let shape = data(source)?
+    if kind_of(shape) != "object" {
+        return Schema { fields: [field("input", shape, true)?], record: false }
+    }
+    let .Some(.Object { keys, values }) = shape.get_view("properties") else { fail unsupported() }
+    if !(shape.get_view("additionalProperties") is .Some(extra) && extra.as_bool() == .Some(false)) {
+        fail unsupported()
+    }
+    let required = Set.new<str>()
+    if shape.get_view("required") is .Some(spec) {
+        let .List { items } = spec else { fail unsupported() }
+        if shape.len() != 4 { fail unsupported() }
+        for i in 0..items.len() {
+            let .Some(name) = items[i].as_str() else { fail unsupported() }
+            if !required.insert(move name) { fail unsupported() }
+        }
+    } else if shape.len() != 3 { fail unsupported() }
+    let fields: Vec<Field> = []
+    let count = 0u64
+    for i in 0..keys.len() {
+        let selected = required.contains(keys[i])
+        if selected { count += 1 }
+        fields.push(field(keys[i], values[i], selected)?)
+    }
+    if count != required.len() { fail unsupported() }
+    Schema { fields: move fields, record: true }
+}
+
+/// None represents JavaScript undefined. JSON null remains a value.
+pub fn Schema.void() -> Schema { Schema { fields: [], record: false } }
+
+/// The NumberFromString transform has a numeric decoded type and textual wire.
+pub fn Schema.number_from_string() -> Schema fails { FsError } {
+    let schema = Schema.make(r#"{"type":"number"}"#)?
+    schema.number_text = true
+    move schema
+}
+
+priv fn valid(field: Field, value: std.json.Value) -> bool {
+    (try field.check.check(std.json.encode(value))).is_ok()
+}
+
+priv fn matches(schema: Schema, value: Option<std.json.Value>) -> bool {
+    let .Some(item) = value else { return !schema.record && schema.fields.is_empty() }
+    if !admitted(item) { return false }
+    if !schema.record { return !schema.fields.is_empty() && valid(schema.fields[0], item) }
+    if !item.is_object() { return false }
+    let found = 0u64
+    for spec in schema.fields {
+        if item.get_view(spec.name) is .Some(member) {
+            if !valid(spec, member) { return false }
+            found += 1
+        } else if spec.required { return false }
+    }
+    found == item.len()
+}
+
+priv fn boolean_flags(schema: Schema) -> Vec<str> {
+    let names: Vec<str> = []
+    for spec in schema.fields {
+        if kind_of(spec.shape) == "boolean" { names.push(spec.name.clone()) }
+    }
+    move names
+}
+
+priv fn json_value(value: std.json.Value) -> std.json.Value {
+    if value.as_str_view() is .Some(text) && (try data(text)) is .Ok(parsed) { return move parsed }
+    value.clone()
+}
+
+priv fn string_list(args: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for arg in args { std.buf.push(mut items, .Str(arg.clone())) }
+    .List { items: move items }
+}
+
+// Only named array options may promote a singleton. The scalar positional
+// path does not silently fold an extra argument into the first value.
+priv fn coerce(shape: std.json.Value, value: std.json.Value, named: bool) -> std.json.Value fails { FsError } {
+    match kind_of(shape) {
+        "string" => value.clone(),
+        "array" => {
+            let .Some(item) = shape.get_view("items") else { fail decode_error() }
+            let items = std.buf.new<std.json.Value>()
+            let candidate = if named { json_value(value) } else { value.clone() }
+            if candidate is .List { items: elements } {
+                for i in 0..elements.len() { std.buf.push(mut items, coerce(item, elements[i], false)?) }
+            } else if named && (value.is_str() || value.is_bool()) {
+                std.buf.push(mut items, coerce(item, value, false)?)
+            } else { fail decode_error() }
+            .List { items: move items }
+        },
+        "object" => {
+            let decoded = json_value(value)
+            let .Object { keys, values } = decoded else { fail decode_error() }
+            let .Some(properties) = shape.get_view("properties") else { fail decode_error() }
+            let result = std.json.object()
+            for i in 0..keys.len() {
+                let .Some(spec) = properties.get_view(keys[i]) else { fail decode_error() }
+                result.push(keys[i], coerce(spec, values[i], false)?)
+            }
+            result.finish()
+        },
+        _ => json_value(value),
+    }
+}
+
+priv fn scalar(schema: Schema, flags: ParsedFlags) -> std.json.Value fails { FsError } {
+    if schema.fields.is_empty() || flags.args.len() + flags.options.len() != 1 { fail decode_error() }
+    let named = flags.args.is_empty()
+    let candidate: std.json.Value = if named {
+        let .Some(value) = flags.options.get_view("input") else { fail decode_error() }
+        value.to_owned()
+    } else { .Str(flags.args[0].clone()) }
+    if schema.number_text { return number_from_string(candidate)? }
+    coerce(schema.fields[0].shape, candidate, named)?
+}
+
+priv fn record(schema: Schema, flags: ParsedFlags) -> std.json.Value fails { FsError } {
+    let result = std.json.object()
+    let found = 0u64
+    let positional = !flags.args.is_empty() && flags.options.get_view("args").is_none()
+    for spec in schema.fields {
+        if flags.options.get_view(spec.name) is .Some(value) {
+            result.push(spec.name, coerce(spec.shape, value, true)?)
+            found += 1
+        } else if spec.name == "args" && positional {
+            result.push("args", coerce(spec.shape, string_list(flags.args), false)?)
+            found += 1
+        }
+    }
+    if found != flags.options.len() + (if positional { 1 } else { 0 }) { fail decode_error() }
+    result.finish()
+}
+
+priv fn decode_input(locator: smithers.registry.SchemaRef, schema: Schema, argv: Vec<str>)
+    -> Option<std.json.Value> fails { FsError } {
+    if locator is .MarkdownOutput {
+        fail problem(.UnsupportedSchema, "SchemaBridge.toCommandSchema", "An output locator cannot describe command input")
+    }
+    let ordinary = locator is .Module { .. } || locator is .Inline { .. }
+    let flags = parse_flags(argv, if ordinary { boolean_flags(schema) } else { [] })?
+    let input: Option<std.json.Value> = match locator {
+        .None => {
+            if !flags.args.is_empty() || flags.options.len() != 0 { fail decode_error() }
+            .None
+        },
+        .MarkdownArgs => {
+            let text = if flags.options.len() == 0 { std.text.join(flags.args, " ") } else {
+                let .Some(arg) = flags.options.get_view("args") else { fail decode_error() }
+                let .Some(value) = arg.as_str() else { fail decode_error() }
+                if flags.options.len() != 1 { fail decode_error() }
+                move value
+            }
+            let result = std.json.object()
+            result.push("args", .Str(move text))
+            .Some(result.finish())
+        },
+        _ => if schema.record { .Some(record(schema, flags)?) } else { .Some(scalar(schema, flags)?) },
+    }
+    if !matches(schema, input) { fail decode_error() }
+    move input
+}
+
+priv fn encode_output(schema: Schema, move value: Option<std.json.Value>) -> Option<std.json.Value> fails { FsError } {
+    let error = problem(.EncodeFailed, "SchemaBridge.encodeOutput", "The flow output did not satisfy its schema")
+    if !matches(schema, value) { fail error }
+    if schema.number_text && value is .Some(.Number { value: number }) {
+        let .Ok(text) = try smithers.json_decimal(number.text) else { fail error }
+        return .Some(.Str(move text))
+    }
+    move value
+}

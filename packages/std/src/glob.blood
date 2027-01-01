@@ -1,0 +1,230 @@
+namespace smithers.std;
+
+priv fn unbang(glob: str) -> str { if glob.starts_with("!") { glob[1..].clone() } else { glob.clone() } }
+
+pub fn validate_glob(glob: str) fails { StdError } {
+    let pattern = unbang(glob)
+    let end = pattern.len()
+    while end > 0 && pattern.byte(end - 1) == ' ' { end -= 1 }
+    if end == 0 { fail invalid_pattern(glob, "glob patterns must not be empty") }
+    if !printable(pattern) { fail invalid_pattern(glob, "globs must contain printable ASCII only") }
+    if pattern.contains("\\") || pattern.contains("[") || pattern.contains("]") {
+        fail invalid_pattern(glob, "glob escapes and character classes are not supported")
+    }
+    let open = false
+    let alternatives = 1u64
+    let expanded = 1u64
+    for b in std.bytes.of_str(pattern) {
+        if b == '{' {
+            if open { fail invalid_pattern(glob, "nested brace alternatives are not supported") }
+            open = true
+            alternatives = 1
+        } else if b == ',' && open { alternatives += 1 }
+        else if b == '}' {
+            if !open || alternatives < 2 { fail invalid_pattern(glob, "braces must contain alternatives") }
+            open = false
+            expanded *= alternatives
+            if expanded > 256 { fail invalid_pattern(glob, "glob brace expansion exceeds 256 patterns") }
+        }
+    }
+    if open { fail invalid_pattern(glob, "glob braces must be balanced") }
+    if glob.len() > 4096 { fail invalid_pattern(glob, "glob patterns must not exceed 4096 bytes") }
+}
+
+pub fn canonical_glob(glob: str) -> str {
+    let pattern = unbang(glob)
+    let end = pattern.len()
+    while end > 0 && pattern.byte(end - 1) == ' ' { end -= 1 }
+    let out = if glob.starts_with("!") { "!" } else { "" }
+    let at = if pattern.starts_with("./") { 1u64 } else { 0u64 }
+    let start = at
+    while at + 2 < end {
+        if pattern.byte(at) == '/' && pattern.byte(at + 1) == '.' && pattern.byte(at + 2) == '/' {
+            out.push(pattern[start..at])
+            at += 2
+            start = at
+        } else { at += 1 }
+    }
+    out.push(pattern[start..end])
+    move out
+}
+
+priv struct Group { start: u64, end: u64, parts: Vec<str> }
+
+priv fn group(pattern: str, ignore: bool) -> Option<Group> fails { StdError } {
+    let start: Option<u64> = .None
+    let pieces: Vec<str> = []
+    let segment = 0u64
+    let at = 0u64
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        if ignore && b == '\\' { at += 2; continue }
+        if ignore && b == '[' {
+            let end = std.bytes.find_byte(pattern, at + 1, pattern.len(), ']')
+            if end < pattern.len() { at = end + 1; continue }
+        }
+        if b == '{' {
+            start = .Some(at)
+            segment = at + 1
+            pieces.clear()
+        } else if b == '}' || (b == ',' && start.is_some()) {
+            let .Some(first) = start else { fail invalid_pattern(pattern, "unopened alternatives") }
+            if !ignore || segment < at { pieces.push(pattern[segment..at].clone()) }
+            if b == '}' {
+                if pieces.is_empty() { pieces.push("") }
+                return .Some(Group { start: first, end: at + 1, parts: move pieces })
+            }
+            segment = at + 1
+        }
+        at += 1
+    }
+    if start.is_some() { fail invalid_pattern(pattern, "unclosed alternatives") }
+    .None
+}
+
+priv fn expand(pattern: str, ignore: bool = false) -> Vec<str> fails { StdError } {
+    if pattern.len() > 4096 { fail invalid_pattern(pattern, "glob patterns must not exceed 4096 bytes") }
+    let work: Vec<str> = [pattern.clone()]
+    let result: Vec<str> = []
+    let steps = 0u64
+    while !work.is_empty() {
+        let next = work.pop() ?? ""
+        let .Some(alts) = group(next, ignore)? else { result.push(move next); continue }
+        steps += 1
+        if result.len() + work.len() + alts.parts.len() > 256 || steps > 1024 {
+            fail invalid_pattern(pattern, "glob brace expansion exceeds 256 patterns")
+        }
+        for i in 0..alts.parts.len() {
+            let part = alts.parts[alts.parts.len() - 1 - i]
+            work.push("${next[..alts.start]}$part${next[alts.end..]}")
+        }
+    }
+    move result
+}
+
+priv fn ignore_class(pattern: str, mut at: u64) -> Mask fails { StdError } {
+    let invert = probe(pattern, at) == '!' || probe(pattern, at) == '^'
+    let start = if invert { at + 1 } else { at }
+    let pos = if probe(pattern, start) == ']' { start + 1 } else { start }
+    let end = std.bytes.find_byte(pattern, pos, pattern.len(), ']')
+    if end == pattern.len() { return single('[') }
+    let mask = Mask { invert }
+    let i = start
+    while i < end {
+        let low = pattern.byte(i)
+        if i + 2 < end && pattern.byte(i + 1) == '-' {
+            let high = pattern.byte(i + 2)
+            if low > high { fail invalid_pattern(pattern, "invalid ignore range") }
+            for code in low.to_u64()..high.to_u64() + 1 { mark(mut mask, code.to_u8()) }
+            i += 3
+        } else { mark(mut mask, low); i += 1 }
+    }
+    at = end + 1
+    mask
+}
+
+priv fn glob_machine(pattern: str, ignore: bool) -> Pattern fails { StdError } {
+    let tree = TreeBuilder {}
+    let terms: Vec<u64> = []
+    let at = 0u64
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        at += 1
+        if b == '*' {
+            let recursive = probe(pattern, at) == '*' && (at == 1 || pattern.byte(at - 2) == '/') &&
+                (at + 1 == pattern.len() || probe(pattern, at + 1) == '/')
+            let mask = if recursive { single('\n', true) } else { single('/', true) }
+            if recursive { mark(mut mask, '\r'); at += 1 }
+            let atom = add(mut tree, .Atom { mask })
+            let star = add(mut tree, .Repeat { child: atom, minimum: 0, maximum: .None })
+            if recursive && probe(pattern, at) == '/' {
+                at += 1
+                let slash = add(mut tree, .Atom { mask: single('/') })
+                let path = add(mut tree, .Sequence { terms: [star, slash] })
+                terms.push(add(mut tree, .Repeat { child: path, minimum: 0, maximum: .Some(1) }))
+            } else { terms.push(star) }
+        } else {
+            let mask = if b == '?' { single('/', true) }
+                else if ignore && b == '[' { ignore_class(pattern, mut at)? }
+                else if ignore && b == '\\' {
+                    if at == pattern.len() { fail invalid_pattern(pattern, "dangling escape") }
+                    at += 1
+                    single(pattern.byte(at - 1))
+                } else { single(b) }
+            terms.push(add(mut tree, .Atom { mask }))
+        }
+    }
+    terms.push(add(mut tree, .End))
+    let root = add(mut tree, .Sequence { terms: move terms })
+    machine(tree, root, false, true, pattern)?
+}
+
+priv struct Matcher { directory_only: bool, by_path: bool, expression: Pattern }
+priv struct Rule { excluded: bool, matchers: Vec<Matcher> }
+priv struct Globs { initial: bool = true, rules: Vec<Rule> = [] }
+
+priv fn compile_globs(globs: Vec<str>) -> Globs fails { StdError } {
+    let result = Globs {}
+    let remaining = 262144u64
+    for glob in globs {
+        validate_glob(glob)?
+        let excluded = glob.starts_with("!")
+        if !excluded { result.initial = false }
+        let rule = Rule { excluded, matchers: [] }
+        for expanded in expand(canonical_glob(unbang(glob)))? {
+            let directory_only = expanded.ends_with("/")
+            let text = if directory_only { expanded[..expanded.len() - 1].clone() } else { expanded.clone() }
+            let rooted = text.starts_with("/")
+            let name = if rooted { text[1..].clone() } else { text.clone() }
+            let expression = glob_machine(name, false)?
+            if expression.states.len() > remaining { fail invalid_pattern(glob, "glob set exceeds the compiled state limit") }
+            remaining -= expression.states.len()
+            rule.matchers.push(Matcher { directory_only, by_path: rooted || name.contains("/"), expression: move expression })
+        }
+        result.rules.push(move rule)
+    }
+    move result
+}
+
+priv fn tail(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..].clone()
+}
+
+priv fn applies(rule: Rule, relative: str, name: str, directory: bool) -> bool {
+    for item in rule.matchers {
+        if item.directory_only && !directory { continue }
+        if item.by_path {
+            if item.expression.matches(relative) { return true }
+        } else if item.expression.matches(name) { return true }
+    }
+    false
+}
+
+priv fn included(globs: Globs, relative: str, name: str) -> bool {
+    let keep = globs.initial
+    for rule in globs.rules {
+        if applies(rule, relative, name, false) { keep = !rule.excluded; continue }
+        if !rule.excluded { continue }
+        let at = relative.len()
+        while at > 0 {
+            at -= 1
+            if relative.byte(at) != '/' || at == 0 { continue }
+            if applies(rule, relative[..at], tail(relative[..at]), true) { keep = false; break }
+        }
+    }
+    keep
+}
+
+pub fn matches_glob(pattern: str, relative: str, basename: str) -> bool fails { StdError } {
+    validate_glob(pattern)?
+    // Direct matching keeps any leading ! literal. Only the ordered
+    // include/exclude API consumes that prefix.
+    let globs = compile_globs(["!$pattern"])?
+    applies(globs.rules[0], relative, basename, false)
+}
+
+pub fn included_by_globs(globs: Vec<str>, relative: str, basename: str) -> bool fails { StdError } {
+    included(compile_globs(globs)?, relative, basename)
+}

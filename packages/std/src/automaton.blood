@@ -1,0 +1,146 @@
+namespace smithers.std;
+
+// Byte globs and scalar regular expressions share a bounded Thompson
+// machine. A negated printable-ASCII class also matches non-ASCII scalars.
+@derive(Copy)
+priv struct Mask { words: [u64; 4] = [0, 0, 0, 0], invert: bool = false }
+
+priv fn mark(mut mask: Mask, byte: u8) {
+    let word = byte.to_u64() / 64
+    mask.words[word] |= 1u64 << (byte.to_u64() % 64)
+}
+
+priv fn single(byte: u8, inverted: bool = false) -> Mask {
+    let mask = Mask { invert: inverted }
+    mark(mut mask, byte)
+    mask
+}
+
+priv fn hit(mask: Mask, code: u64) -> bool {
+    code < 256 && (mask.words[code / 64] & (1u64 << (code % 64))) != 0
+}
+
+priv fn accepts(mask: Mask, point: u64, insensitive: bool) -> bool {
+    let code = if insensitive && point == 0x212a { 107u64 } else if insensitive && point == 0x017f { 115u64 } else { point }
+    let alternate = if insensitive && code >= 65 && code <= 90 { code + 32 }
+        else if insensitive && code >= 97 && code <= 122 { code - 32 } else { code }
+    (hit(mask, code) || (alternate != code && hit(mask, alternate))) != mask.invert
+}
+
+priv enum Term {
+    Atom { mask: Mask }, Begin, End, Sequence { terms: Vec<u64> }, Choice { terms: Vec<u64> },
+    Repeat { child: u64, minimum: u64, maximum: Option<u64> },
+}
+
+priv struct TreeBuilder { terms: Vec<Term> = [] }
+
+priv fn add(mut tree: TreeBuilder, move term: Term) -> u64 {
+    let id = tree.terms.len()
+    tree.terms.push(move term)
+    id
+}
+
+priv enum State {
+    Accept, Consume { mask: Mask, next: u64 }, Begin { next: u64 }, End { next: u64 }, Split { targets: Vec<u64> },
+}
+
+pub struct Pattern {
+    priv states: Vec<State>,
+    priv head: u64,
+    priv insensitive: bool,
+    priv bytes: bool,
+    priv literal: Option<str> = .None,
+}
+
+priv fn append_state(mut states: Vec<State>, move state: State) -> u64 fails { StdError } {
+    if states.len() >= 8192 { fail invalid("patterns must not exceed 8192 compiled states") }
+    let id = states.len()
+    states.push(move state)
+    id
+}
+
+priv fn build_states(tree: TreeBuilder, term: u64, next: u64, mut states: Vec<State>) -> u64 fails { StdError } {
+    match tree.terms[term] {
+        .Atom { mask } => append_state(mut states, .Consume { mask, next })?,
+        .Begin => append_state(mut states, .Begin { next })?,
+        .End => append_state(mut states, .End { next })?,
+        .Sequence { terms } => {
+            let head = next
+            for i in 0..terms.len() { head = build_states(tree, terms[terms.len() - 1 - i], head, mut states)? }
+            head
+        },
+        .Choice { terms } => {
+            let targets: Vec<u64> = []
+            for item in terms { targets.push(build_states(tree, item, next, mut states)?) }
+            append_state(mut states, .Split { targets: move targets })?
+        },
+        .Repeat { child, minimum, maximum } => {
+            let head = next
+            if maximum is .Some(bound) {
+                for _ in minimum..bound {
+                    let child_head = build_states(tree, child, head, mut states)?
+                    head = append_state(mut states, .Split { targets: [head, child_head] })?
+                }
+            } else {
+                let loop_at = append_state(mut states, .Split { targets: [] })?
+                let child_head = build_states(tree, child, loop_at, mut states)?
+                states[loop_at] = .Split { targets: [next, child_head] }
+                head = loop_at
+            }
+            for _ in 0..minimum { head = build_states(tree, child, head, mut states)? }
+            head
+        },
+    }
+}
+
+priv fn machine(tree: TreeBuilder, root: u64, insensitive: bool, bytes: bool, pattern: str) -> Pattern fails { StdError } {
+    let states: Vec<State> = [.Accept]
+    let head = try { build_states(tree, root, 0, mut states)? } catch {
+        StdError { message, .. } => fail invalid_pattern(pattern, message),
+    }
+    Pattern { states: move states, head, insensitive, bytes }
+}
+
+// One visited stamp per state and input position terminates epsilon cycles.
+// Byte mode is used for full-path globs and only starts at offset zero.
+pub fn Pattern.matches(pattern: Pattern, text: str) -> bool {
+    if pattern.literal is .Some(literal) { return literal.is_empty() || text.contains(literal) }
+    let seen: Vec<u64> = []
+    for _ in 0..pattern.states.len() { seen.push(0) }
+    let active: Vec<u64> = []
+    let pending: Vec<u64> = []
+    let at = 0u64
+    while at <= text.len() {
+        let last = at == text.len()
+        let width = 1u64
+        let point = 0u64
+        if !last {
+            if pattern.bytes { point = text.byte(at).to_u64() }
+            else {
+                let decoded = std.text.decode_char(text, at)
+                width = decoded.len
+                point = decoded.c.to_u64()
+            }
+        }
+        for id in active { pending.push(id) }
+        active.clear()
+        if at == 0 || !pattern.bytes { pending.push(pattern.head) }
+        while !pending.is_empty() {
+            let id = pending.pop() ?? 0
+            if seen[id] == at + 1 { continue }
+            seen[id] = at + 1
+            match pattern.states[id] {
+                .Accept => return true,
+                .Begin { next } => { if at == 0 { pending.push(next) } },
+                .End { next } => { if last { pending.push(next) } },
+                .Consume { mask, next } => {
+                    if !last && accepts(mask, point, pattern.insensitive) { active.push(next) }
+                },
+                .Split { targets } => { for target in targets { pending.push(target) } },
+            }
+        }
+        if last || (pattern.bytes && active.is_empty()) { return false }
+        at += width
+    }
+    false
+}

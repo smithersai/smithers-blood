@@ -1,0 +1,134 @@
+namespace smithers.fs;
+
+priv fn binding(name: str, input: Schema, output: Schema, visible: bool = true) -> Binding {
+    Binding { source_path: "/flows/$name/flow.ts", flow: Loaded {
+        name: "declared/$name", input: input.clone(), output: output.clone(), model_invocable: visible,
+    } }
+}
+
+priv fn visible_input() -> Schema fails { FsError } {
+    Schema.make(r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"number":{"type":"number"},"tags":{"type":"array","items":{"type":"string"}}},"required":["number"],"additionalProperties":false}"#)?
+}
+
+priv fn visible_output() -> Schema fails { FsError } {
+    Schema.make(r#"{"type":"object","properties":{"accepted":{"type":"boolean"},"number":{"type":"number"}},"required":["accepted","number"],"additionalProperties":false}"#)?
+}
+
+priv layer Echo: FlowInvoker {
+    fn invoke(invocation: Invocation) -> Option<std.json.Value> fails { FsError, InvocationError } {
+        invocation.input.clone()
+    }
+}
+
+priv layer Refuse: FlowInvoker {
+    fn invoke(invocation: Invocation) -> Option<std.json.Value> fails { FsError, InvocationError } {
+        fail InvocationError.Failed
+    }
+}
+
+priv layer Approve: FlowInvoker {
+    fn invoke(invocation: Invocation) -> Option<std.json.Value> fails { FsError, InvocationError } {
+        if invocation.name != "nested/visible" || invocation.flow.name != "declared/nested/visible" {
+            fail InvocationError.Failed
+        }
+        let .Some(input) = invocation.input else { fail InvocationError.Failed }
+        let .Some(number) = input.get_view("number") else { fail InvocationError.Failed }
+        if !number.is_number() { fail InvocationError.Failed }
+        let result = std.json.object()
+        result.push("accepted", .Bool(true))
+        result.push("number", number.to_owned())
+        .Some(result.finish())
+    }
+}
+
+test "lex and parseFlags retain quotes, shell text, empty values, flag order, and literal tails" {
+    let argv = lex("review --title='fix bug' --number=4821 --tag one --tag=two --no-draft -- --literal value\\ with\\ spaces")?
+    assert argv[1] == "--title=fix bug"
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    let parsed = parse_flags(rest)?
+    assert parsed.args[0] == "--literal" && parsed.args[1] == "value with spaces"
+    assert std.json.encode(parsed.options) == r#"{"title":"fix bug","number":"4821","tag":["one","two"],"draft":false}"#
+    let shell = lex(r#"review '$HOME' "$(whoami)" `uname` 'C:\path' "" tail\"#)?
+    assert shell[1] == r#"$HOME"# && shell[2] == r#"$(whoami)"# && shell[3] == "`uname`"
+    assert shell[4] == "C:\\path" && shell[5].is_empty() && shell[6] == "tail\\"
+    assert lex("\u{feff}abc\u{2003}'d e'\u{a0}f")?.len() == 3
+    assert (try lex("abc 'bad")) is .Err(e) && e.code == .ParseFailed
+    for option in ["--constructor=secret", "--__proto__", "--no-constructor", "--prototype", "--=true", "--bad.name=x"] {
+        assert (try parse_flags([option.clone()])) is .Err(e) && e.code == .ParseFailed && !std.json.encode(e).contains("secret")
+    }
+    assert (try parse_flags(["ok", "\0"])) is .Err(e) && e.path == .Some("$[1]")
+}
+
+test "lexer enforces UTF-8 bytes, UTF-16 units and token count as distinct budgets" {
+    let word = std.text.repeat("😀", 8192)
+    assert lex(word)?.len() == 1
+    assert (try lex("${word}a")) is .Err(e) && e.code == .ResourceLimit
+    let token = std.text.repeat("界", 4096)
+    let text = "$token $token $token $token ${std.text.repeat("a", 16380)}"
+    assert text.len() == 65536 && lex(text)?.len() == 5
+    assert (try lex("$text ")) is .Err(e) && e.code == .ResourceLimit
+    let many = std.text.repeat("a ", 4096)
+    assert lex(many)?.len() == 4096
+    assert (try lex("${many}b")) is .Err(e) && e.code == .ResourceLimit
+}
+
+test "only visible modules are listed and even a registered path must pass the loaded visibility gate" {
+    let surface = CommandSurface.make([fixture("hidden", .Module, false), fixture("skill", .Skill),
+        fixture("docs", .Markdown), fixture("review"), fixture("missing")])?
+    let listed = surface.list()
+    assert listed.len() == 2 && listed[0].name == "missing" && listed[1].name == "review"
+    let item = binding("review", visible_input()?, visible_output()?, false)
+    provide { Modules.Registered([item.clone()]), Refuse } {
+        for name in ["hidden", "skill", "docs", "unknown"] {
+            assert (try surface.execute(name)) is .Err(e) && e.code == .UnknownCommand
+        }
+        assert (try surface.execute("review --number 42")) is .Err(e) && e.code == .LoadFailed
+        assert (try surface.parse("missing")) is .Err(e) && e.code == .LoadFailed
+        assert (try fixture("skill", .Skill).load()) is .Err(e) && e.code == .UnsupportedBody
+    }
+    provide { Modules.Registered([item.clone(), item.clone()]) } {
+        assert (try surface.parse("review")) is .Err(e) && e.code == .LoadFailed
+    }
+}
+
+test "schema flags, repeated options, slash selection and decoded invocation match CommandSurface" {
+    let name = "nested/visible"
+    let surface = CommandSurface.make([fixture(name)])?
+    let bindings: Vec<Binding> = [binding(name, visible_input()?, visible_output()?)]
+    provide { Modules.Registered(bindings), Approve } {
+        let parsed = surface.parse("nested/visible --number 42 --enabled --tags one --tags two")?
+        assert parsed.route.name == name && parsed.argv[0] == name
+        assert std.json.encode(parsed.input) == r#"{"enabled":true,"number":42,"tags":["one","two"]}"#
+        assert std.json.encode(surface.parse("nested visible --number=7")?.input) == r#"{"number":7}"#
+        assert std.json.encode(surface.parse("nested visible --number 1 --tags one")?.input) == r#"{"number":1,"tags":["one"]}"#
+        let expected = r#"{"accepted":true,"number":42}"#
+        assert std.json.encode(surface.execute("nested visible --number 42")?) == expected
+        let input = data(r#"{"number":42}"#)?
+        assert std.json.encode(surface.call(name, .Some(input.clone()))?) == expected
+        assert (try surface.call("$name/typo", .Some(input.clone()))) is .Err(e) && e.code == .UnknownCommand
+        for bad in ["--number TOP-SECRET", "--number 3 --typo", "--enabled", "--number=7 extra", "--number 4 --number 5"] {
+            assert (try surface.execute("$name $bad")) is .Err(e) && e.code == .DecodeFailed && !std.json.encode(e).contains("TOP-SECRET")
+        }
+    }
+}
+
+test "invocation failures preserve typed public errors, collapse foreign errors, and validate both result paths" {
+    let surface = CommandSurface.make([fixture("review")])?
+    let bindings: Vec<Binding> = [binding("review", visible_input()?, visible_output()?)]
+    provide { Modules.Registered(bindings) } {
+        provide { FlowInvoker.Noop } {
+            assert (try surface.execute("review --number 1")) is .Err(e) &&
+                e.code == .InvocationUnavailable && e.method == "FlowInvoker.invoke"
+        }
+        provide { Refuse } {
+            assert (try surface.execute("review --number 1")) is .Err(e) &&
+                e.code == .InvocationUnavailable && e.method == "Command.execute"
+        }
+        provide { Echo } {
+            assert (try surface.execute("review --number 1")) is .Err(e) && e.code == .EncodeFailed
+            assert (try surface.call("review", .Some(data(r#"{"number":1}"#)?))) is .Err(e) &&
+                e.code == .DecodeFailed && e.description.contains("output")
+        }
+    }
+}

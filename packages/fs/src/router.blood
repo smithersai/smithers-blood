@@ -1,0 +1,122 @@
+namespace smithers.fs;
+
+pub struct ScanConfig { pub root: str }
+
+@derive(std.Json)
+pub struct ScanResult { pub routes: Vec<Route>, pub warnings: Vec<smithers.registry.Warning> }
+
+@derive(Copy)
+pub enum CompanionError { Unreadable }
+
+/// The host returns true only for an existing companion confined to the root.
+pub service Companions {
+    fn within_root(root: str, path: str) -> bool fails { CompanionError };
+}
+
+pub layer Companions.Recorded(paths: Vec<str>): Companions {
+    fn within_root(root: str, path: str) -> bool fails { CompanionError } {
+        path.starts_with(prefix(root)) && paths.contains(path)
+    }
+}
+
+priv fn prefix(root: str) -> str { if root == "/" { "/" } else { "$root/" } }
+
+priv fn scan_error(code: Code) -> FsError {
+    let reason = match code {
+        .RootMissing => "The flow root does not exist",
+        .InvalidRoot => "The flow root is not a readable directory",
+        .ReadFailed => "The flow root could not be read",
+        _ => "Flow discovery failed",
+    }
+    problem(code, "FileRouter.scan", reason)
+}
+
+priv fn discover(root: str) -> smithers.registry.SourceScan
+    needs { smithers.registry.Discovery } fails { FsError } {
+    let source = smithers.registry.Source {
+        source: "flows", root: root.clone(), naming: .Path, confinement_root: .Some(root.clone()),
+    }
+    match try smithers.registry.Discovery.scan(source) {
+        .Ok(batch) => move batch,
+        .Err(error) => fail scan_error(match error.code {
+            .RootMissing => .RootMissing, .InvalidRoot => .InvalidRoot, .ReadFailed => .ReadFailed,
+            _ => .DiscoveryFailed,
+        }),
+    }
+}
+
+priv fn check_root(root: str) fails { FsError } {
+    if !valid_text(root, maximum_path_length) {
+        fail problem(.InvalidRoot, "FileRouter.scan", "The flow root must be bounded, well-formed text")
+    }
+}
+
+priv fn placement_of(value: smithers.registry.Location) -> Option<smithers.registry.Placement> fails { FsError } {
+    match value {
+        .None { id } => if id == "Option" { .None } else { fail invalid("$.placement") },
+        .Some { id, value: location } => if id == "Option" { .Some(location) } else { fail invalid("$.placement") },
+    }
+}
+
+priv fn as_route(entry: smithers.registry.FlowDescriptor, name: str, ui: Option<str>) -> Route fails { FsError } {
+    let kind: Kind = if entry.body is .Module { .. } { .Module }
+        else if entry.path.ends_with("/SKILL.md") { .Skill } else { .Markdown }
+    let route = Route {
+        name: name.clone(), segments: name.split("/"), kind, source_path: entry.path.clone(),
+        description: if entry.description.is_empty() { .None } else { .Some(entry.description.clone()) },
+        input: locator_of(entry.input), output: locator_of(entry.output), capabilities: entry.capabilities.clone(),
+        effects: entry.effects.clone(), model_invocable: entry.model_invocable, placement: placement_of(entry.placement)?,
+        ui: ui.clone(),
+    }
+    route.snapshot()?
+}
+
+/// Pure, deterministic projection over the registry and companion services.
+/// Derive the name from the path, never from a module's declared name.
+pub fn scan(config: ScanConfig) -> ScanResult
+    needs { smithers.registry.Discovery, Companions } fails { FsError } {
+    check_root(config.root)?
+    if !config.root.starts_with("/") { fail scan_error(.InvalidRoot) }
+    let root = std.path.normalize(config.root)
+    let base = prefix(root)
+    let batch = discover(root)?
+    if batch.entries.len() > maximum_routes {
+        fail problem(.ResourceLimit, "FileRouter.scan", "A scan may return at most 256 routes")
+    }
+    let seen = Set.new<str>()
+    let routes: Vec<Route> = []
+    for entry in batch.entries {
+        if !valid_text(entry.path, maximum_path_length) || !entry.path.starts_with(base) ||
+            std.path.normalize(entry.path) != entry.path || entry.path.ends_with("/") {
+            fail invalid("$.sourcePath")
+        }
+        let directory = std.path.parent(entry.path) ?? "/"
+        if directory == root { continue }
+        if !directory.starts_with(base) { fail invalid("$.sourcePath") }
+        let name = directory[base.len()..].clone()
+        if !seen.insert(normalized(name)?) {
+            fail problem(.DuplicateRoute, "FileRouter.scan", "Distinct source paths collapse to one command name", name)
+        }
+        let companion = "$directory/ui.tsx"
+        let present = try { Companions.within_root(root, companion)? } catch {
+            _ => fail problem(.ReadFailed, "FileRouter.scan", "A route companion could not be inspected"),
+        }
+        let ui: Option<str> = if present { .Some(move companion) } else { .None }
+        routes.push(as_route(entry, name, ui)?)
+    }
+    routes.sort_by { a, b => compare(a.name, b.name) }
+    ScanResult { routes: move routes, warnings: move batch.warnings }
+}
+
+/// Scan an inert inventory. The registry binds native module declarations to
+/// exact source content. Missing or stale declarations produce diagnostics.
+pub fn scan_files(config: ScanConfig, move files: Vec<smithers.registry.File>,
+    modules: Vec<smithers.registry.FlowDescriptor> = [], directories: Vec<str> = []) -> ScanResult fails { FsError } {
+    check_root(config.root)?
+    let ui: Vec<str> = []
+    for file in files { if file.path.ends_with("/ui.tsx") { ui.push(file.path.clone()) } }
+    let tree = try { smithers.registry.tree(move files, directories, modules)? } catch {
+        _ => fail scan_error(.DiscoveryFailed),
+    }
+    provide { smithers.registry.Discovery.Memory(tree), Companions.Recorded(ui) } { scan(config)? }
+}

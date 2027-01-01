@@ -1,0 +1,102 @@
+namespace smithers.std;
+
+test "a nested-quantifier near miss and empty loops terminate without backtracking" {
+    let subject = "${times("a", 100000)}!"
+    assert !compile_pattern("(a+)+$")?.matches(subject)
+    assert !compile_pattern("^(a|aa)*b$")?.matches(subject)
+    assert compile_pattern("((a?)*)*$")?.matches("aaaa")
+    assert compile_pattern("^(|a){2,3}$")?.matches("")
+    assert (try compile_pattern(times("a", 4097), Flags { fixed_strings: true })) is .Err(err) && is_contract_rejection(err)
+    assert (try compile_pattern("(a{1000}){1000}")) is .Err(err) && is_contract_rejection(err)
+}
+
+test "limits count complete evidence while delegating boundary context to the first omitted hit" {
+    let body = "top\nmatch\ncloser to first\ncloser to second\nmatch\ntail\n"
+    let inventory = tree([text_file("report", body)])?
+    provide { Files.Memory(inventory), Search.Portable } {
+        let result = grep(GrepInput { pattern: "match", limit: .Some(1), context: .Some(4) })?
+        assert result.truncated && result.matches.len() == 1 && result.notice == .Some("Showing 1 of 2 matches; output was truncated.")
+        let hit = result.matches[0]
+        assert hit.line == 2 && hit.before.len() == 1 && hit.before[0].line == 1
+        assert hit.after.len() == 1 && hit.after[0].line == 3
+        let capped = grep(GrepInput { pattern: "match", max_count: .Some(1), context: .Some(8) })?
+        assert !capped.truncated && capped.matches.len() == 1 && capped.matches[0].after.len() == 4
+    }
+}
+
+test "line ceilings count UTF-16 units, grep previews count bytes, and symbol extraction respects its own bound" {
+    let source = "class Parent:\n    def child(x):\n        needle = 1\n        return x\n\npass\n"
+    let repo = tree([
+        text_file("unit.py", source), text_file("too-long", times("🦊", 20)), text_file("within", times("🦊", 16)),
+    ])?
+    let low = Limits { max_line_units: 32, max_symbol_source_bytes: source.len() - 1 }
+    provide { Files.Memory(repo), Search.Bounded(low) } {
+        let result = grep(GrepInput { pattern: "needle" })?
+        assert result.files_searched == 3 && result.skipped_binary == 1 && result.matches.len() == 1
+        assert result.matches[0].symbol.is_none()
+        let failure = try grep(GrepInput { pattern: "", root: .Some("too-long") })
+        assert failure is .Err(err) && err.code == .ResponseTooLarge && err.message.contains("32 characters")
+        let within = grep(GrepInput { pattern: "^.{16}$", root: .Some("within") })?
+        assert within.matches.len() == 1
+    }
+    let exact = Limits { max_symbol_source_bytes: source.len() }
+    provide { Files.Memory(repo), Search.Bounded(exact) } {
+        let result = grep(GrepInput { pattern: "needle" })?
+        assert result.matches[0].symbol == .Some(Symbol { kind: "def", name: "child", start_line: 2, end_line: 4 })
+    }
+    let preview_repo = tree([text_file("preview", "a${times("🦊", 130)}")])?
+    provide { Files.Memory(preview_repo), Search.Portable } {
+        let result = grep(GrepInput { pattern: "^a" })?
+        assert result.matches[0].text.len() == 497
+    }
+}
+
+test "the scanner counts a dense tail without retaining it and distinguishes bare CR segments from LF lines" {
+    let repo = tree([text_file("large", times("hit\n", 50000)), text_file("cr", "hit\rhit\r\nx\rhit\ry\nhit\r")])?
+    provide { Files.Memory(repo), Search.Portable } {
+        let dense = grep(GrepInput { pattern: "hit", symbols: .Some(false), root: .Some("large"), limit: .Some(3) })?
+        assert dense.matches.len() == 3 && dense.matches[2].line == 3
+        assert dense.notice == .Some("Showing 3 of 50000 matches; output was truncated.")
+        let cr = grep(GrepInput { pattern: "^hit$", root: .Some("cr") })?
+        assert cr.matches.len() == 3 && cr.matches[0].text == "hit\rhit" && cr.matches[2].text == "hit\r"
+        let negative = grep(GrepInput { pattern: "x.hit", root: .Some("cr") })?
+        assert negative.matches.is_empty()
+    }
+}
+
+test "fixed directory skips, explicit ignored roots, nested overrides and noIgnore stay independent" {
+    let repo = tree([
+        text_file(".gitignore", "*.txt\ncache/\n"), text_file("nested/.gitignore", "!keep.txt\n"),
+        text_file("nested/keep.txt", "ok"), text_file("nested/drop.txt", "no"), text_file("cache/explicit.txt", "direct"),
+        text_file(".hidden/a.txt", "hidden"), text_file("node_modules/a.txt", "skip"),
+    ])?
+    provide { Files.Memory(repo), Search.Portable } {
+        let files = glob(GlobInput { pattern: "*.txt" })?
+        assert files.paths == ["nested/keep.txt"]
+        let expanded = glob(GlobInput { pattern: "*.txt", no_ignore: .Some(true), hidden: .Some(true) })?
+        assert expanded.total == 4 && !expanded.paths.contains("node_modules/a.txt")
+        let explicit_dir = glob(GlobInput { pattern: "*", root: .Some("node_modules") })?
+        assert explicit_dir.paths == ["node_modules/a.txt"]
+        let explicit_file = glob(GlobInput { pattern: "*.ts", root: .Some("nested/drop.txt") })?
+        assert explicit_file.paths == ["nested/drop.txt"]
+        let excluded = Selection { globs: ["*.txt"] }
+        assert unsatisfiable_notice(excluded)? is .Some(note) && note.contains("noIgnore: true")
+        assert unsatisfiable_notice(excluded, .Some(false))?.is_none()
+        assert unsatisfiable_notice(Selection { root: "missing", globs: ["missing/*.ts"] })?.is_none()
+        assert searched(excluded)? == files.paths
+    }
+}
+
+test "grep retries only an empty regular expression result and preserves both literal and truncation disclosures" {
+    let repo = tree([text_file("literal", "a+b\na+b\n"), text_file("regex", "ab\n")])?
+    provide { Files.Memory(repo), Search.Portable } {
+        let query = GrepInput { pattern: "a+b", root: .Some("literal"), limit: .Some(1) }
+        let retried = grep(query)?
+        assert retried.retried_as_literal == .Some(true) && retried.truncated
+        assert retried.notice is .Some(note) && note.contains("fixedStrings: true") && note.contains("Showing 1 of 2")
+        query.fixed_strings = .Some(true)
+        assert grep(query)?.retried_as_literal.is_none()
+        let single = grep(GrepInput { pattern: "a+b" })?
+        assert single.retried_as_literal.is_none() && single.matches.len() == 1 && single.matches[0].file == "regex"
+    }
+}

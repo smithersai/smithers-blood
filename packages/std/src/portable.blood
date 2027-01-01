@@ -1,0 +1,164 @@
+namespace smithers.std;
+
+pub const max_line_units: u64 = 8 * 1024 * 1024
+pub const max_symbol_source_bytes: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+pub struct Limits {
+    pub max_line_units: u64 = 8388608,
+    pub max_symbol_source_bytes: u64 = 67108864,
+}
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+priv fn span_at(text: str, start: u64) -> Span {
+    Span { start, end: std.bytes.find_byte(text, start, text.len(), '\n') }
+}
+
+priv fn previous(text: str, row: Span) -> Span {
+    let end = row.start - 1
+    let start = end
+    while start != 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    Span { start, end }
+}
+
+priv fn line_at(text: str, row: Span) -> view str from { text } {
+    let trim = row.end < text.len() && row.end > row.start && text.byte(row.end - 1) == '\r'
+    text[row.start..if trim { row.end - 1 } else { row.end }]
+}
+
+priv fn preview(text: str) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), 500u64))
+    text[..end].clone()
+}
+
+priv fn units_exceed(text: str, limit: u64) -> bool {
+    if text.len() <= limit { return false }
+    let count = 0u64
+    for point in text.chars() {
+        count += if point > 0xffff { 2 } else { 1 }
+        if count > limit { return true }
+    }
+    false
+}
+
+priv fn line_matches(pattern: Pattern, text: str) -> bool {
+    let at = 0u64
+    while at <= text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\r')
+        if pattern.matches(text[at..end]) { return true }
+        at = end + 1
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Hit { line: u64, row: Span }
+
+priv struct Scanned { matches: Vec<Hit> = [], lines: u64 = 0, count: u64 = 0 }
+
+priv fn scan(text: str, pattern: Pattern, file: str, limit: u64, max_count: Option<u64>, retained: u64) -> Scanned fails { StdError } {
+    let result = Scanned {}
+    let at = 0u64
+    while at < text.len() {
+        let row = span_at(text, at)
+        if units_exceed(line_at(text, row), limit) {
+            fail problem(.ResponseTooLarge, "Cannot search $file: it holds a line longer than $limit characters", file)
+        }
+        if (max_count.is_none() || result.count < (max_count ?? 0)) && line_matches(pattern, line_at(text, row)) {
+            result.count += 1
+            if retained > 0 && result.matches.len() <= retained { result.matches.push(Hit { line: result.lines, row }) }
+        }
+        at = row.end + 1
+        result.lines += 1
+    }
+    move result
+}
+
+// Context belongs to the closest hit, ties going to the earlier hit.
+// Retain one extra match to decide ownership at a truncated page boundary.
+priv fn grouped(mut output: GrepOutput, file: str, text: str, scanned: Scanned,
+    query: GrepQuery, symbols: bool, mut context_left: u64) fails { StdError } {
+    let hits = scanned.matches
+    if hits.is_empty() { return }
+    let first = output.matches.len()
+    let count = std.num.min(hits.len(), std.num.min(query.limit, max_grep_matches) - first)
+    for i in 0..count {
+        let hit = hits[i]
+        output.matches.push(Match {
+            file: file.clone(), line: hit.line + 1, text: preview(line_at(text, hit.row)),
+            symbol: if symbols { enclosing(text, hit) } else { .None },
+        })
+    }
+    if query.before_context == 0 && query.after_context == 0 { return }
+    let next = 0u64
+    let at = 0u64
+    // Revisit the immutable source only when context is requested. Spans
+    // are retained for hits alone, even in a multi-million-line file.
+    for line in 0..scanned.lines {
+        let span = span_at(text, at)
+        at = span.end + 1
+        if next < hits.len() && hits[next].line == line { next += 1; continue }
+        let prev_gap = if next > 0 { line - hits[next - 1].line } else { scanned.lines + 1 }
+        let next_gap = if next < hits.len() { hits[next].line - line } else { scanned.lines + 1 }
+        let selected = (next > 0 && prev_gap <= query.after_context) || (next < hits.len() && next_gap <= query.before_context)
+        if !selected { continue }
+        let owner = if next_gap < prev_gap { next } else { next - 1 }
+        if owner >= count { continue }
+        if context_left == 0 { fail too_large(file) }
+        context_left -= 1
+        let row = ContextLine { line: line + 1, text: preview(line_at(text, span)) }
+        if line < hits[owner].line { output.matches[first + owner].before.push(move row) }
+        else { output.matches[first + owner].after.push(move row) }
+    }
+}
+
+pub fn portable_grep(query: GrepQuery, limits: Limits = Limits {}) -> GrepOutput needs { Files } fails { StdError } {
+    let globs = compile_globs(query.globs)?
+    let walked = walk(query.root, query.hidden, query.no_ignore, globs)?
+    let upper = for b in std.bytes.of_str(query.pattern) { if b >= 'A' && b <= 'Z' { break true } } else { false }
+    let insensitive = query.ignore_case || (query.smart_case && !upper)
+    let regex = compile_pattern(query.pattern, Flags { fixed_strings: query.fixed_strings, insensitive })?
+    let limit = std.num.min(max_grep_matches, query.limit)
+    let output = GrepOutput {}
+    let total = 0u64
+    let context_left = 65536u64
+    for file in walked.files {
+        output.files_searched += 1
+        let raw = try { Files.bytes(file, 128 * 1024 * 1024)? } catch {
+            FileError { code: .ResponseTooLarge, .. } => fail too_large(file),
+            FileError { .. } => continue,
+        }
+        if raw.len() > 128 * 1024 * 1024 { fail too_large(file) }
+        if raw.contains(0) {
+            if walked.explicit_file { fail problem(.BinaryFile, "Cannot search binary file: $file", file) }
+            output.skipped_binary += 1
+            continue
+        }
+        let retain = if query.files_with_matches { 0u64 } else { limit - output.matches.len() }
+        let start = if raw.len() >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191 { 3u64 } else { 0u64 }
+        let text = std.text.from_utf8_lossy(raw[start..])
+        let scanned = try { scan(text, regex, file, limits.max_line_units, query.max_count, retain)? } catch {
+            failure => {
+                if walked.explicit_file { fail failure.clone() }
+                output.skipped_binary += 1
+                continue
+            },
+        }
+        if scanned.count == 0 { continue }
+        if query.files_with_matches {
+            total += 1
+            if output.files.len() < limit { output.files.push(file.clone()) }
+        } else {
+            total += scanned.count
+            grouped(mut output, file, text, scanned, query, query.symbols && raw.len() <= limits.max_symbol_source_bytes, mut context_left)?
+        }
+    }
+    output.truncated = total > limit
+    if output.truncated {
+        let unit = if query.files_with_matches { "files" } else { "matches" }
+        output.notice = .Some(notice(unit, limit, total))
+    } else if total == 0 { output.notice = unsatisfied(query.root, query.globs, query.hidden, walked)? }
+    move output
+}

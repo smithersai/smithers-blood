@@ -1,0 +1,123 @@
+namespace smithers.fs;
+
+priv fn module_entry(name: str, path: str, source: str = "inert text") -> smithers.registry.FlowDescriptor {
+    let route = fixture(name)
+    smithers.registry.FlowDescriptor {
+        name: name.clone(), path: path.clone(), description: "",
+        body: .Module { path: path.clone(), content_digest: .Some(smithers.registry.digest(source)) },
+        input: .Module { path: path.clone(), field: .Input }, output: .Module { path: path.clone(), field: .Output },
+        effects: move route.effects, capabilities: [], model_invocable: true, placement: .Some { value: .Sandbox },
+        provenance: smithers.registry.Provenance { source: "flows", root: "/flows" },
+        frontmatter: std.json.object().finish(),
+    }
+}
+
+priv layer Batch(batch: smithers.registry.SourceScan): smithers.registry.Discovery {
+    fn scan(source: smithers.registry.Source) -> smithers.registry.SourceScan fails { smithers.registry.Error } {
+        batch.clone()
+    }
+}
+
+priv layer Broken(code: smithers.registry.Code): smithers.registry.Discovery {
+    fn scan(source: smithers.registry.Source) -> smithers.registry.SourceScan fails { smithers.registry.Error } {
+        fail smithers.registry.Error { code, component: "Discovery", method: "scan", message: "private-host-text" }
+    }
+}
+
+priv layer Unreadable: Companions {
+    fn within_root(root: str, path: str) -> bool fails { CompanionError } { fail CompanionError.Unreadable }
+}
+
+test "discovery failures map into stable public categories and check resource bounds before UI reads" {
+    let config = ScanConfig { root: "/flows" }
+    let cases: Vec<(smithers.registry.Code, Code)> = [
+        (.RootMissing, .RootMissing), (.ReadFailed, .ReadFailed), (.InvalidRoot, .InvalidRoot), (.Unknown, .DiscoveryFailed),
+    ]
+    for item in cases {
+        provide { Broken(item.0), Unreadable } {
+            assert (try scan(config)) is .Err(error) && error.code == item.1 && !std.json.encode(error).contains("private-host-text")
+        }
+    }
+    let batch = smithers.registry.SourceScan { entries: [module_entry("a", "/flows/a/flow.ts")] }
+    provide { Batch(batch), Unreadable } {
+        assert (try scan(config)) is .Err(e) && e.code == .ReadFailed
+        assert (try scan(ScanConfig { root: "" })) is .Err(e) && e.code == .InvalidRoot
+    }
+    for i in 0..256 { batch.entries.push(module_entry("x$i", "/flows/x$i/flow.ts")) }
+    provide { Batch(batch), Unreadable } {
+        assert (try scan(config)) is .Err(e) && e.code == .ResourceLimit
+    }
+}
+
+test "injected discovery cannot escape the root or conflate POSIX and NFC command paths" {
+    let config = ScanConfig { root: "/flows" }
+    let batch = smithers.registry.SourceScan { entries: [
+        module_entry("root", "/flows/flow.ts"), module_entry("ignored", "/flows/a\\b/flow.ts"),
+        module_entry("ignored", "/flows/a/b/flow.ts"), module_entry("ignored", "/flows/café/flow.ts"),
+    ] }
+    provide { Batch(batch), Companions.Recorded(["/flows/a/b/ui.tsx"]) } {
+        let result = scan(config)?
+        assert result.routes.len() == 3 && result.routes[0].name == "a/b" && result.routes[1].name == "a\\b"
+        assert result.routes[0].ui == .Some("/flows/a/b/ui.tsx") && result.routes[1].ui.is_none()
+        assert result.routes[0].description.is_none() && result.routes[0].placement == .Some(.Sandbox)
+    }
+    for path in ["/flows/a/b/other.ts", "/flows/cafe\u{301}/flow.ts"] {
+        let duplicate = batch.clone()
+        duplicate.entries.push(module_entry("ignored", path))
+        provide { Batch(duplicate), Companions.Recorded([]) } {
+            assert (try scan(config)) is .Err(e) && e.code == .DuplicateRoute
+        }
+    }
+    for path in ["/flows-extra/a/flow.ts", "/flows/../other/flow.ts", "/flows/b/../a/flow.ts", "/other/a/flow.ts"] {
+        let outside = smithers.registry.SourceScan { entries: [module_entry("ignored", path)] }
+        provide { Batch(outside), Unreadable } {
+            assert (try scan(config)) is .Err(e) && e.code == .InvalidRoute
+        }
+    }
+}
+
+test "real registry preserves entry precedence, reports stale declarations, and never evaluates source text" {
+    let config = ScanConfig { root: "/flows" }
+    let path = "/flows/mixed/flow.ts"
+    let files: Vec<smithers.registry.File> = [
+        smithers.registry.File { path: "/flows/flow.mdx", contents: "---\ndescription: root\n---" },
+        smithers.registry.File { path: path.clone(), contents: "inert text" },
+        smithers.registry.File { path: "/flows/mixed/flow.mdx", contents: "---\ndescription: losing\n---" },
+        smithers.registry.File { path: "/flows/mixed/ui.tsx", contents: "never evaluated" },
+        smithers.registry.File { path: "/flows/mixed/flow.test.ts", contents: "not an entry" },
+        smithers.registry.File { path: "/flows/domains/flow.mdx", contents: "---\ndescription: Manage domains.\n---\nbody" },
+        smithers.registry.File { path: "/flows/skills/demo/SKILL.md", contents: "---\ndescription: demo\n---\nbody" },
+    ]
+    let modules: Vec<smithers.registry.FlowDescriptor> = [module_entry("mixed", path)]
+    let result = scan_files(config, files.clone(), modules)?
+    assert result.routes.len() == 3 && result.routes[0].kind == .Markdown && result.routes[2].kind == .Skill
+    assert result.routes[1].kind == .Module && result.routes[1].ui == .Some("/flows/mixed/ui.tsx")
+    assert result.warnings.any { w => w.code == "root_level_entry" }
+    assert result.warnings.any { w => w.code == "multiple_entry_files" }
+    files[1].contents = "changed"
+    let stale = scan_files(config, move files, modules)?
+    assert stale.routes.len() == 2 && stale.warnings.any { w => w.code == "unsupported_module_metadata" }
+}
+
+test "scan_directory reads bounded real files, skips UI links, and refuses symlink entry points" {
+    provide { std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "fs-router", |root| {
+            let config = ScanConfig { root: root.clone() }
+            let empty = scan_directory(config)?
+            assert empty.routes.is_empty() && empty.warnings.is_empty()
+            assert (try scan_directory(ScanConfig { root: "$root/missing" })) is .Err(e) && e.code == .RootMissing
+            std.sys.Fs.make_dir_all("$root/nested/review")?
+            std.sys.Fs.make_dir_all("$root/.hidden")?
+            std.sys.write_text("$root/.hidden/flow.mdx", "---\ndescription: hidden\n---")?
+            let path = "$root/nested/review/flow.ts"
+            std.sys.write_text(path, "inert text")?
+            let modules: Vec<smithers.registry.FlowDescriptor> = [module_entry("nested/review", path)]
+            std.sys.Fs.symlink(path, "$root/nested/review/ui.tsx")?
+            let result = scan_directory(config, modules)?
+            assert result.routes.len() == 1 && result.routes[0].name == "nested/review" && result.routes[0].ui.is_none()
+            assert (try scan_directory(ScanConfig { root: path.clone() })) is .Err(e) && e.code == .InvalidRoot
+            std.sys.Fs.symlink(path, "$root/nested/flow.ts")?
+            assert (try scan_directory(config, modules)) is .Err(e) && e.code == .ReadFailed
+        })?
+    }
+}

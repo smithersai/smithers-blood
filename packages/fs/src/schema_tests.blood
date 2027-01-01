@@ -1,0 +1,100 @@
+namespace smithers.fs;
+
+test "scalar transforms distinguish decoded calls from encoded execute and reject surplus input before dispatch" {
+    let routes: Vec<Route> = [fixture("number"), fixture("text"), fixture("switch")]
+    let surface = CommandSurface.make(routes)?
+    let number = Schema.make(r#"{"type":"number"}"#)?
+    let boolean = Schema.make(r#"{"type":"boolean"}"#)?
+    let text = Schema.number_from_string()?
+    let bindings: Vec<Binding> = [
+        binding("number", number, text), binding("text", text, number), binding("switch", boolean, boolean),
+    ]
+    provide { Modules.Registered(bindings), Echo } {
+        let n = data("42")?
+        assert std.json.encode(surface.execute("number --input 42")?) == "\"42\""
+        assert std.json.encode(surface.call("number", .Some(n.clone()))?) == "42"
+        assert std.json.encode(surface.execute("text 42")?) == "42"
+        assert std.json.encode(surface.execute("text ''")?) == "0"
+        assert std.json.encode(surface.execute("text 0x20000000000003")?) == "9007199254740996"
+        assert std.json.encode(surface.execute("text 0o11")?) == "9"
+        assert std.json.encode(surface.execute("text 0b111")?) == "7"
+        assert (try surface.execute("text 1e309")) is .Err(e) && e.code == .DecodeFailed
+        assert std.json.encode(surface.call("text", .Some(n.clone()))?) == "42"
+        assert (try surface.call("text", .Some(.Str("42")))) is .Err(e) && e.code == .DecodeFailed
+        assert (try surface.call("number", .None)) is .Err(e) && e.code == .DecodeFailed
+        for bad in ["number 1 --typo x", "number 1 2", "number 1 --input 2", "number --input 1 --typo x", "switch --input extra"] {
+            assert (try surface.execute(bad)) is .Err(e) && e.code == .DecodeFailed
+        }
+        assert surface.execute("switch --input")? is .Some(.Bool(true))
+        assert surface.execute("switch --input=false")? is .Some(.Bool(false))
+        assert surface.execute("switch false")? is .Some(.Bool(false))
+    }
+}
+
+test "args, no fields, void, null and markdown locators remain distinct" {
+    let void_route = fixture("void")
+    void_route.input = .None
+    let markdown = fixture("join")
+    markdown.input = .MarkdownArgs
+    let illegal = fixture("illegal")
+    illegal.input = .MarkdownOutput
+    let surface = CommandSurface.make([move void_route, move markdown, move illegal, fixture("empty"), fixture("null")])?
+    let none = Schema.void()
+    let joined = Schema.make(r#"{"type":"object","properties":{"args":{"type":"string"}},"required":["args"],"additionalProperties":false}"#)?
+    let empty = Schema.make(r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
+    let null_type = Schema.make(r#"{"type":"null"}"#)?
+    let bindings: Vec<Binding> = [
+        binding("void", none, none), binding("join", joined, joined), binding("empty", empty, empty),
+        binding("null", null_type, null_type), binding("illegal", empty, empty),
+    ]
+    provide { Modules.Registered(bindings), Echo } {
+        assert surface.execute("void")?.is_none() && surface.call("void", .None)?.is_none()
+        assert (try surface.call("void", .Some(.Null))) is .Err(e) && e.code == .DecodeFailed
+        assert (try surface.execute("void extra")) is .Err(e) && e.code == .DecodeFailed
+        assert surface.execute("null null")? is .Some(.Null)
+        assert surface.execute("empty")? is .Some(item) && item.is_object() && item.len() == 0
+        assert (try surface.execute("empty --bad")) is .Err(e) && e.code == .DecodeFailed
+        assert std.json.encode(surface.execute("join first 'two words'")?) == r#"{"args":"first two words"}"#
+        assert std.json.encode(surface.execute("join old --args new")?) == r#"{"args":"new"}"#
+        assert (try surface.parse("illegal")) is .Err(e) && e.code == .UnsupportedSchema
+    }
+}
+
+test "boolean options leave positional tokens intact and array options decode only named JSON or repetitions" {
+    let input = Schema.make(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"force":{"type":"boolean"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["args"],"additionalProperties":false}"#)?
+    let surface = CommandSurface.make([fixture("deploy")])?
+    provide { Modules.Registered([binding("deploy", input, input)]), Echo } {
+        let wanted = r#"{"args":["prod"],"force":true,"ids":[1,2]}"#
+        assert std.json.encode(surface.execute("deploy --force prod --ids=1 --ids=2")?) == wanted
+        assert std.json.encode(surface.execute("deploy --force prod --ids '[1,2]'")?) == wanted
+        assert std.json.encode(surface.execute("deploy --no-force prod --ids 4")?) == r#"{"args":["prod"],"force":false,"ids":[4]}"#
+        for bad in ["deploy --force", "deploy prod --force=2", "deploy prod --ids 1.2", "deploy prod --ids=9007199254740992"] {
+            assert (try surface.execute(bad)) is .Err(e) && e.code == .DecodeFailed
+        }
+    }
+}
+
+test "unsupported constraints and ambiguous documents fail closed and the JSON budget also checks host results" {
+    for text in [
+        r#"{"type":"object","properties":{},"additionalProperties":true}"#,
+        r#"{"type":"object","properties":{},"required":["ghost"],"additionalProperties":false}"#,
+        r#"{"type":"string","pattern":"unimplemented"}"#,
+        r#"{"type":"boolean","type":"string"}"#,
+        r#"{"type":"array","items":{"type":"integer","minimum":0}}"#,
+        r##"{"$ref":"#/$defs/x"}"##,
+    ] {
+        assert (try Schema.make(text)) is .Err(e) && e.code == .UnsupportedSchema
+    }
+    let duplicate = std.json.object()
+    duplicate.push("n", .Null)
+    duplicate.push("n", .Bool(false))
+    assert !admitted(duplicate.finish())
+    assert admitted(.Str(std.text.repeat("x", 65534)))
+    assert !admitted(.Str(std.text.repeat("x", 65535)))
+    let long_key = std.json.object()
+    long_key.push(std.text.repeat("x", 1023), .Null)
+    assert !admitted(long_key.finish())
+    for bad in ["1e10000", "+1", "01", "1 2", "null"] {
+        assert !admitted(.Number { value: std.json.Number { text: bad.clone() } })
+    }
+}

@@ -1,0 +1,174 @@
+namespace fs_consumer;
+
+@derive(std.Json)
+priv struct Request {
+    name: str,
+    value: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct Input {
+    files: Vec<smithers.registry.File>,
+    discovery: smithers.registry.SourceScan,
+    routes: Vec<smithers.fs.Route>,
+    lines: Vec<str>,
+    lookups: Vec<Vec<str>>,
+    commands: Vec<str>,
+    calls: Vec<Request>,
+    invalid: Vec<Vec<smithers.fs.Route>>,
+    group: Vec<smithers.fs.Route>,
+    runs: Vec<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct Output {
+    scan: smithers.fs.ScanResult,
+    measured: Vec<smithers.fs.Route>,
+    directives: Vec<std.json.Value>,
+    order: Vec<str>,
+    listed: Vec<smithers.fs.ListedCommand>,
+    lines: Vec<std.json.Value> = [],
+    lookups: Vec<std.json.Value> = [],
+    commands: Vec<std.json.Value> = [],
+    executed: Vec<std.json.Value> = [],
+    calls: Vec<std.json.Value> = [],
+    invalid: Vec<std.json.Value> = [],
+    paths: Vec<str>,
+    runs: Vec<std.json.Value> = [],
+}
+
+priv layer Records(batch: smithers.registry.SourceScan): smithers.registry.Discovery {
+    fn scan(source: smithers.registry.Source) -> smithers.registry.SourceScan fails { smithers.registry.Error } {
+        batch.clone()
+    }
+}
+
+priv layer Handler: smithers.fs.FlowInvoker {
+    fn invoke(invocation: smithers.fs.Invocation) -> Option<std.json.Value>
+        fails { smithers.fs.FsError, smithers.fs.InvocationError } {
+        if invocation.flow.name == "visible" || invocation.flow.name == "deploy" {
+            let .Some(input) = invocation.input else { fail smithers.fs.InvocationError.Failed }
+            let output = std.json.object()
+            output.push("accepted", .Bool(true))
+            output.push("number", input.get("number") ?? .Number { value: std.json.Number { text: "0" } })
+            return .Some(output.finish())
+        }
+        invocation.input.clone()
+    }
+}
+
+priv fn register(routes: Vec<smithers.fs.Route>) -> Vec<smithers.fs.Binding> fails { smithers.fs.FsError } {
+    let number = smithers.fs.Schema.make(r#"{"type":"number"}"#)?
+    let boolean = smithers.fs.Schema.make(r#"{"type":"boolean"}"#)?
+    let text = smithers.fs.Schema.number_from_string()?
+    let deploy = smithers.fs.Schema.make(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"force":{"type":"boolean"}},"required":["args"],"additionalProperties":false}"#)?
+    let visible = smithers.fs.Schema.make(r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"number":{"type":"number"},"tags":{"type":"array","items":{"type":"string"}}},"required":["number"],"additionalProperties":false}"#)?
+    let response = smithers.fs.Schema.make(r#"{"type":"object","properties":{"accepted":{"type":"boolean"},"number":{"type":"number"}},"required":["accepted","number"],"additionalProperties":false}"#)?
+    let entries: Vec<smithers.fs.Binding> = []
+    for route in routes {
+        let selected = match route.name {
+            "nested/visible" => ("visible", visible.clone(), response.clone()),
+            "deploy" => ("deploy", deploy.clone(), response.clone()),
+            "switch" => ("scalar", boolean.clone(), boolean.clone()),
+            "number" => ("scalar", number.clone(), number.clone()),
+            "number/text" => ("scalar", number.clone(), text.clone()),
+            "text/number" => ("scalar", text.clone(), number.clone()),
+            "void" => ("scalar", smithers.fs.Schema.void(), smithers.fs.Schema.void()),
+            _ => continue,
+        }
+        entries.push(smithers.fs.Binding { source_path: route.source_path.clone(),
+            flow: smithers.fs.Loaded { name: selected.0.clone(), input: move selected.1, output: move selected.2 } })
+    }
+    move entries
+}
+
+priv fn json<T: std.Json>(value: T) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(std.json.encode(value))?
+}
+
+priv fn lines(text: str) -> (Vec<str>, Vec<str>, smithers.fs.ParsedFlags) fails { smithers.fs.FsError } {
+    let argv = smithers.fs.lex(text)?
+    let expanded = smithers.fs.split_name(argv)
+    let parsed = smithers.fs.parse_flags(argv, ["force", "enabled"])?
+    (move argv, move expanded, move parsed)
+}
+
+priv fn run(input: Input) -> Output fails { smithers.fs.FsError, std.json.Bad } {
+    let config = smithers.fs.ScanConfig { root: "/flows" }
+    let companions: Vec<str> = []
+    for file in input.files { if file.path.ends_with("/ui.tsx") { companions.push(file.path.clone()) } }
+    let scan = provide { Records(input.discovery), smithers.fs.Companions.Recorded(companions) } {
+        smithers.fs.scan(config)?
+    }
+    let modules: Vec<smithers.registry.FlowDescriptor> = []
+    for row in input.discovery.entries { if row.body is .Module { .. } { modules.push(row.clone()) } }
+    let measured = smithers.fs.scan_files(config, input.files.clone(), modules)?
+    let tree = smithers.fs.CommandTree.make(input.routes)?
+    let surface = smithers.fs.CommandSurface.make(input.routes)?
+    let order: Vec<str> = []
+    for route in tree.traverse() { order.push(route.name.clone()) }
+    let cli = smithers.fs.create_cli("flows", input.group)?
+    let bindings = register(input.routes)?
+    let paths = provide { smithers.fs.Modules.Registered(bindings) } { cli.paths() }
+    let output = Output {
+        paths: move paths,
+        scan: move scan, measured: move measured.routes,
+        directives: [json(smithers.fs.directive.compile(.Client))?, json(smithers.fs.directive.compile(.Local))?,
+            json(smithers.fs.directive.compile(.Sandbox))?, json(smithers.fs.directive.compile(.Remote))?],
+        order: move order, listed: surface.list(),
+    }
+    for text in input.lines {
+        match try lines(text) {
+            .Ok(value) => output.lines.push(json(value)?),
+            .Err(e) => output.lines.push(json(e)?),
+        }
+    }
+    for argv in input.lookups {
+        match try tree.resolve(argv) {
+            .Ok(r) => output.lookups.push(json((move r.route.name, move r.rest))?),
+            .Err(e) => output.lookups.push(json(e)?),
+        }
+    }
+    for invalid in input.invalid {
+        match try smithers.fs.CommandTree.make(invalid) {
+            .Ok(_) => output.invalid.push(.Bool(true)),
+            .Err(e) => output.invalid.push(json(e)?),
+        }
+    }
+    provide { smithers.fs.Modules.Registered(bindings), Handler } {
+        for text in input.commands {
+            match try surface.parse(text) {
+                .Ok(p) => output.commands.push(json((move p.route.name, move p.argv, move p.input))?),
+                .Err(e) => output.commands.push(json(e)?),
+            }
+            match try surface.execute(text) {
+                .Ok(value) => output.executed.push(value ?? .Null),
+                .Err(e) => output.executed.push(json(e)?),
+            }
+        }
+        for argv in input.runs {
+            if cli.select(argv)? is .Some(selected) { output.runs.push(selected.execute()? ?? .Null) }
+        }
+        for request in input.calls {
+            match try surface.call(request.name, request.value) {
+                .Ok(value) => output.calls.push(value ?? .Null),
+                .Err(e) => output.calls.push(json(e)?),
+            }
+        }
+    }
+    move output
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        if !routing_example.demo()? { std.sys.Stdio.eprintln("guide example failed"); return 2 }
+        let input = std.json.decode<Input>(std.sys.Stdio.read_all_bytes(4194304)?.into_str()?)?
+        let result = run(input)?
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(std.json.encode(result)))?
+        0
+    } catch {
+        smithers.fs.FsError { code, method, .. } => { std.sys.Stdio.eprintln("$method ${std.json.encode(code)}"); 2 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid test data"); 2 },
+        _ => { std.sys.Stdio.eprintln("consumer IO failed"); 2 },
+    }
+}

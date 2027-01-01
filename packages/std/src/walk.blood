@@ -1,0 +1,149 @@
+namespace smithers.std;
+
+pub fn skipped(name: str) -> bool {
+    match name {
+        ".git" | ".hg" | ".jj" | ".svn" | ".flows" | ".artifacts" | ".backend-go-modcache" |
+        ".pnpm-store" | ".worktrees" | "worktrees" | ".flows-checkpoints" | ".flows-test-base" |
+        "node_modules" | "__pycache__" | ".venv" | ".tox" | ".nox" | ".eggs" | ".mypy_cache" |
+        ".pytest_cache" | ".ruff_cache" | ".gradle" | ".turbo" | ".next" => true,
+        _ => false,
+    }
+}
+
+priv struct IgnoreScope { parent: Option<u64>, prefix: u64, rules: Vec<Rule> }
+priv struct Directory { path: str, relative: str, parent: Option<u64> = .None }
+priv struct Walked { files: Vec<str> = [], ignored: bool = false, explicit_file: bool = false }
+
+priv fn invalid_root(root: str, failure: FileError) -> StdError {
+    match failure.code {
+        .NotFound => problem(.NotFound, "Path not found: $root", root),
+        .PermissionDenied => problem(.PermissionDenied, "Cannot search $root: ${failure.message}", root),
+        _ => problem(.CommandFailed, "Cannot search $root: ${failure.message}", root),
+    }
+}
+
+priv fn ignored_rule(line: str) -> Rule fails { StdError } {
+    let excluded = line.starts_with("!")
+    let body = unbang(line)
+    let rooted = body.starts_with("/")
+    let name = if rooted { body[1..].clone() } else { body.clone() }
+    let directory_only = name.ends_with("/")
+    if directory_only {
+        name = name[..name.len() - 1].clone()
+        if name.ends_with("\\") { name = name[..name.len() - 1].clone() }
+    }
+    let by_path = rooted || name.contains("/")
+    let result = Rule { excluded, matchers: [] }
+    for pattern in expand(name, true)? {
+        let expression = glob_machine(pattern, true)?
+        result.matchers.push(Matcher { directory_only, by_path, expression: move expression })
+    }
+    move result
+}
+
+priv fn too_large(path: str) -> StdError { problem(.ResponseTooLarge, "Search inventory exceeds the host limit: $path", path) }
+
+priv fn ignore_scope(dir: Directory, mut remaining: u64) -> IgnoreScope needs { Files } fails { StdError } {
+    let path = join(dir.path, ".gitignore")
+    let prefix = if dir.relative.is_empty() { 0u64 } else { dir.relative.len() + 1 }
+    let result = IgnoreScope { parent: dir.parent, prefix, rules: [] }
+    // The auxiliary ignore file is subject to the same no-link rule.
+    let .Ok(info) = try Files.stat(path) else { return move result }
+    if info.kind != .File { return move result }
+    if info.size > 1048576 { fail too_large(path) }
+    let raw = try { Files.bytes(path, 1048576)? } catch {
+        FileError { code: .ResponseTooLarge, .. } => fail too_large(path),
+        FileError { .. } => return move result,
+    }
+    if raw.len() > 1048576 { fail too_large(path) }
+    let text = strip_bom(std.text.from_utf8_lossy(raw))
+    let pos = 0u64
+    while pos < text.len() {
+        let start = pos
+        let end = std.bytes.next_line(text, mut pos)
+        let line = text[start..end].clone()
+        if line.starts_with("#") { continue }
+        if !line.ends_with("\\ ") { line = line.trim_end() }
+        if line.is_empty() { continue }
+        if line.len() > 4096 { fail too_large(path) }
+        let .Ok(rule) = try ignored_rule(line) else { continue }
+        for matcher in rule.matchers {
+            if matcher.expression.states.len() > remaining { fail too_large(path) }
+            remaining -= matcher.expression.states.len()
+        }
+        result.rules.push(rule.clone())
+    }
+    move result
+}
+
+// Newer directories win. Inside each directory the last matching rule wins.
+// Pruned directories never contribute rules from below the exclusion.
+priv fn ignored(scopes: Vec<IgnoreScope>, first: Option<u64>, relative: str, name: str, directory: bool) -> bool {
+    let at = first
+    while at is .Some(index) {
+        let current = scopes[index]
+        for i in 0..current.rules.len() {
+            let rule = current.rules[current.rules.len() - 1 - i]
+            if applies(rule, relative[current.prefix..], name, directory) { return !rule.excluded }
+        }
+        at = current.parent
+    }
+    false
+}
+
+priv fn walk(root: str, hidden: bool, no_ignore: bool, globs: Globs) -> Walked needs { Files } fails { StdError } {
+    let .Some(base) = normalize(root) else { fail problem(.PermissionDenied, "Cannot search $root: invalid path", root) }
+    let info = try { Files.stat(base)? } catch { failure => fail invalid_root(root, failure) }
+    if info.kind == .File { return Walked { explicit_file: true, files: [base.clone()] } }
+    if info.kind != .Directory { fail problem(.NotFound, "Path not found: $root", root) }
+    let work: Vec<Directory> = [Directory { path: base.clone(), relative: "" }]
+    let result = Walked {}
+    let scopes: Vec<IgnoreScope> = []
+    let remaining = 262144u64
+    let states = 262144u64
+    while !work.is_empty() {
+        let .Ok(dir) = try work.pop() else { break }
+        let names = try { Files.list(dir.path)? } catch {
+            failure => {
+                if dir.relative.is_empty() { fail invalid_root(root, failure) }
+                continue
+            },
+        }
+        if names.len() > remaining { fail too_large(root) }
+        remaining -= names.len()
+        let parent = dir.parent
+        if !no_ignore && names.contains(".gitignore") {
+            let local = ignore_scope(dir, mut states)?
+            if !local.rules.is_empty() {
+                parent = .Some(scopes.len())
+                scopes.push(move local)
+            }
+        }
+        for name in names {
+            if !segment(name) { fail invalid("Invalid directory entry") }
+            if skipped(name) || (!hidden && name.starts_with(".")) { continue }
+            let path = join(dir.path, name)
+            if path.len() > 4096 { fail too_large(root) }
+            let .Ok(item) = try Files.stat(path) else { continue }
+            if item.kind != .Directory && item.kind != .File { continue }
+            let relative = join(dir.relative, name)
+            let directory = item.kind == .Directory
+            if ignored(scopes, parent, relative, name, directory) {
+                if directory || included(globs, relative, name) { result.ignored = true }
+                continue
+            }
+            if directory { work.push(Directory { path: move path, relative: move relative, parent }) }
+            else if included(globs, relative, name) { result.files.push(move path) }
+        }
+    }
+    result.files.sort_by { a, b => compare(a, b) }
+    move result
+}
+
+pub struct Selection { pub root: str = ".", pub globs: Vec<str> = [], pub hidden: bool = false, pub no_ignore: bool = false }
+
+pub fn searched(selection: Selection)
+    -> Vec<str> needs { Files } fails { StdError } {
+    let result = walk(selection.root, selection.hidden, selection.no_ignore, compile_globs(selection.globs)?)?
+    result.files.clone()
+}

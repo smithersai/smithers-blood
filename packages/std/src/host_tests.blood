@@ -1,0 +1,109 @@
+namespace smithers.std;
+
+priv layer Guarded(inventory: Tree): Files {
+    fn stat(path: str) -> Info fails { FileError } {
+        if path == "denied" || path == "scan/denied" { fail FileError { code: .PermissionDenied, message: "private detail" } }
+        if path == "too-big" { return Info { kind: .File, size: max_read_file_bytes + 1 } }
+        if path == "broken" { fail FileError { code: .CommandFailed, message: "unavailable" } }
+        if path == "pipe" || path == "scan/pipe" { return Info { kind: .Other } }
+        if path == "link" || path == "scan/link" || path == "scan/.gitignore" { return Info { kind: .Link } }
+        inventory.stat(path)?
+    }
+    fn bytes(path: str, limit: u64) -> Vec<u8> fails { FileError } {
+        assert path == "raw" || path == "changed" || path == "binary"
+        inventory.bytes(path, limit)?
+    }
+    fn list(path: str) -> Vec<str> fails { FileError } {
+        assert path == "scan"
+        ["link", "pipe", "denied", ".gitignore"]
+    }
+    fn record(path: str, bytes: [u8]) fails { StdError } {
+        if path == "changed" { fail StdError { code: .StaleRead, message: "changed during read" } }
+        assert path == "raw" && bytes == std.bytes.of_str("\u{feff}a\r\nsecond\n")
+    }
+}
+
+test "refused reads never open special files or list a denied parent, success records all original bytes" {
+    let repo = tree([text_file("raw", "\u{feff}a\r\nsecond\n"), text_file("changed", "x"), text_file("binary", "a\0b")])?
+    provide { Guarded(repo) } {
+        let denied = try read(PageInput { path: "denied" })
+        assert denied is .Err(e) && e.code == .PermissionDenied && e.message == "Permission denied: denied"
+        let broken = try read(PageInput { path: "broken" })
+        assert broken is .Err(e) && e.code == .CommandFailed && e.message == "Could not read broken: unavailable"
+        assert (try read(PageInput { path: "too-big" })) is .Err(err) && err.code == .ResponseTooLarge
+        assert (try read(PageInput { path: "pipe" })) is .Err(err) && err.code == .NotFound
+        assert (try read(PageInput { path: "link" })) is .Err(err) && err.code == .NotFound
+        assert (try read(PageInput { path: "binary" })) is .Err(err) && err.code == .BinaryFile
+        assert (try read(PageInput { path: "changed" })) is .Err(err) && err.code == .StaleRead
+        let raw = read(PageInput { path: "raw", limit: .Some(1) })?
+        assert raw.content == "a\r" && raw.start_line == 1 && raw.end_line == 1 && raw.total_lines == 2
+    }
+}
+
+test "read-only JSON dispatch rejects ambiguous, malformed and unknown requests before host access" {
+    let repo = tree([])?
+    provide { Guarded(repo), Search.None } {
+        for raw in ["null", "{}", "[]", r#"{"path":"bad","offset":0}"#, r#"{"path":"bad","limit":0}"#,
+            r#"{"path":"bad","limit":-1}"#, r#"{"path":"bad","path":"bad"}"#, r#"{"path":"bad","offset":null}"#] {
+            assert (try invoke("read", raw)) is .Err(error) && error.code == .InvalidInput
+        }
+        for name in ["write", "Read", "edit", "apply_patch", ""] {
+            assert (try invoke(name, r#"{"path":"bad"}"#)) is .Err(error) && error.code == .InvalidInput
+        }
+        assert (try invoke("grep", r#"{"pattern":"ok"}"#)) is .Err(error) && error.code == .ProviderUnavailable
+    }
+}
+
+test "memory inventory is closed over exact bytes and refuses duplicate normalized identities" {
+    assert (try tree([text_file("x", "first"), text_file("/x", "second")])) is .Err(_)
+    assert (try tree([text_file("dir", "first"), text_file("dir/f", "second")])) is .Err(_)
+    assert (try tree([text_file("dir/f", "first"), text_file("dir", "second")])) is .Err(_)
+    for name in ["", "/", ".", "../file", "./file", "a/../file", "bad\0name"] {
+        assert (try tree([text_file(name, "value")])) is .Err(_)
+    }
+    let repo = tree([text_file("/a/b", "body")], ["empty"])?
+    assert repo.stat("a/b")?.size == 4
+    assert (try repo.bytes("a/b", 3)) is .Err(err) && err.code == .ResponseTooLarge
+    assert (try repo.list("../")) is .Err(err) && err.code == .PermissionDenied
+    provide { Files.Memory(repo) } {
+        assert ls(PageInput { path: "empty" })?.total == 0
+        assert read(PageInput { path: "./a/b" })?.content == "body"
+    }
+}
+
+test "a traversal never opens a symbolic ignore file or descends into a failed or special entry" {
+    let inventory = tree([], ["scan"])?
+    provide { Guarded(inventory), Search.Portable } {
+        let result = grep(GrepInput { root: .Some("scan"), pattern: "x", hidden: .Some(true) })?
+        assert result.files_searched == 0 && result.matches.is_empty()
+        let paths = glob(GlobInput { root: .Some("scan"), pattern: "**/*", hidden: .Some(true) })?
+        assert paths.total == 0
+    }
+}
+
+test "default pagination is bounded, repeatable and reports the true unpaged size" {
+    let files: Vec<File> = [text_file("pages", times("row\n", 2001))]
+    for i in 0..1005 { files.push(text_file("items/$i", "")) }
+    let inventory = tree(move files)?
+    provide { Files.Memory(inventory) } {
+        let page = read(PageInput { path: "pages" })?
+        assert page.end_line == 2000 && page.total_lines == 2001 && page.notice == .Some("Page complete. Next line 2001.")
+        let next = read(PageInput { path: "pages", offset: .Some(page.end_line + 1) })?
+        assert next.content == "row" && !next.truncated
+        let listing = ls(PageInput { path: "items", limit: .Some(2000) })?
+        assert listing.entries.len() == 1000 && listing.total == 1005 && listing.truncated
+        let final = ls(PageInput { path: "items", offset: .Some(1001) })?
+        assert final.entries.len() == 5 && !final.truncated
+        assert compare(listing.entries[999].name, final.entries[0].name) == .Less
+    }
+}
+
+test "nearest-directory hints rank common prefixes, hide dotfiles and never offer a guess for absolute paths" {
+    let inventory = tree([text_file("dir/top", ""), text_file("dir/.hidden", ""), text_file("dir/Readme", "")])?
+    provide { Files.Memory(inventory) } {
+        let fail_guess = try read(PageInput { path: "dir/rea/file" })
+        assert fail_guess is .Err(err) && err.message == "File not found: dir/rea/file. dir holds: Readme, top."
+        let absolute = try read(PageInput { path: "/dir/missing" })
+        assert absolute is .Err(err) && err.message == "File not found: /dir/missing"
+    }
+}

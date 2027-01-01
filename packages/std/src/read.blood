@@ -1,0 +1,178 @@
+namespace smithers.std;
+
+priv fn rank(text: str, prefix: [u16]) -> u64 {
+    let candidate = std.utf16.utf8_to_utf16(text.lower())
+    let n = 0u64
+    while n < candidate.len() && n < prefix.len() && candidate[n] == prefix[n] { n += 1 }
+    n
+}
+
+priv struct Ranked { name: str, score: u64, index: u64 }
+
+priv fn nearest(path: str) -> str needs { Files } {
+    if path.starts_with("/") || path.len() > 4096 { return "" }
+    let parts: Vec<str> = []
+    for name in path.split("/") {
+        if name == ".." { return "" }
+        if segment(name) { parts.push(name.clone()) }
+    }
+    while !parts.is_empty() {
+        let missing = std.utf16.utf8_to_utf16((parts.pop() ?? "").lower())
+        let dir = if parts.is_empty() { "." } else { std.text.join(parts, "/") }
+        let .Ok(names) = try Files.list(dir) else { continue }
+        let ranked: Vec<Ranked> = []
+        for name in names {
+            if !segment(name) || name.starts_with(".") { continue }
+            let index = ranked.len()
+            ranked.push(Ranked { name: name.clone(), score: rank(name, missing), index })
+        }
+        if ranked.is_empty() { return "" }
+        ranked.sort_by { a, b =>
+            if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+            else if a.index < b.index { .Less } else if a.index == b.index { .Equal } else { .Greater }
+        }
+        let shown: Vec<str> = []
+        for i in 0..std.num.min(12u64, ranked.len()) { shown.push(ranked[i].name.clone()) }
+        let more = if ranked.len() > 12 { " and ${ranked.len() - 12} more" } else { "" }
+        let label = if dir == "." { "The working directory" } else { dir.clone() }
+        return ". $label holds: ${std.text.join(shown, ", ")}$more."
+    }
+    ""
+}
+
+priv fn file_error(path: str, missing: str, failure: FileError) -> StdError {
+    match failure.code {
+        .PermissionDenied => problem(.PermissionDenied, "Permission denied: $path", path),
+        .NotFound => problem(.NotFound, missing, path),
+        .ResponseTooLarge => problem(.ResponseTooLarge, "File exceeds the read limit: $path", path),
+        _ => problem(.CommandFailed, "Could not read $path: ${failure.message}", path),
+    }
+}
+
+priv fn page_check(input: PageInput) fails { StdError } {
+    if input.offset == .Some(0) || input.limit == .Some(0) || (input.offset ?? 1) > 9007199254740991 ||
+        (input.limit ?? 1) > 9007199254740991 { fail invalid("Offset and limit must be positive safe integers") }
+}
+
+priv fn line_count(text: str) -> u64 {
+    let n = 0u64
+    for b in std.bytes.of_str(text) { if b == '\n' { n += 1 } }
+    if !text.is_empty() && !text.ends_with("\n") { n += 1 }
+    n
+}
+
+// Build at most the first 60,000 bytes. Keep counting and checking long
+// lines past that point, because disclosure and pagination use the full page.
+priv fn page(text: str, path: str, offset: u64, limit: u64) -> ReadOutput fails { StdError } {
+    let total = line_count(text)
+    if offset > std.num.max(total, 1u64) {
+        let boundary = if total == 0 { "File is empty." } else { "Last line is $total." }
+        fail problem(.OffsetOutOfRange, "Line offset $offset is outside $path. $boundary", path)
+    }
+    let available = std.num.min(total + 1 - offset, limit)
+    let line = 1u64
+    let start = 0u64
+    let content = ""
+    let shown = 0u64
+    let long = false
+    let clipped = false
+    while start < text.len() && line < offset + available {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        if line >= offset {
+            let cut = end
+            if cut - start > max_line_chars {
+                cut = start
+                let count = 0u64
+                while cut < end && count < max_line_chars {
+                    cut += std.text.decode_char(text, cut).len
+                    count += 1
+                }
+                if cut < end { long = true }
+            }
+            let separator = if shown == 0 { 0u64 } else { 1u64 }
+            if !clipped && content.len() + separator + cut - start > max_output_bytes {
+                // If the LF itself is beyond the cut, the reference drops
+                // the preceding line too, stopping at the last included LF.
+                if content.len() == max_output_bytes && shown > 0 {
+                    let back = content.len()
+                    while back > 0 && content.byte(back - 1) != '\n' { back -= 1 }
+                    if back > 0 { content = content[..back - 1].clone(); shown -= 1 }
+                }
+                clipped = true
+            }
+            if !clipped {
+                if shown > 0 { content.push("\n") }
+                content.push(text[start..cut])
+                shown += 1
+            }
+        }
+        start = end + 1
+        line += 1
+    }
+    let end_line = offset + shown - 1
+    let truncated = long || clipped || end_line < total
+    let message: Option<str> = if long || clipped {
+        let prefix = notice("lines", shown, total)
+        if long { .Some("$prefix Lines longer than 2000 Unicode scalar values are clipped, so such a line is not an edit anchor.") }
+        else { .Some(move prefix) }
+    } else if truncated { .Some("Page complete. Next line ${end_line + 1}.") } else { .None }
+    ReadOutput { content: move content, start_line: offset, end_line, total_lines: total, truncated, notice: move message }
+}
+
+pub fn read(input: PageInput) -> ReadOutput needs { Files } fails { StdError } {
+    page_check(input)?
+    let path = input.path
+    let info = try { Files.stat(path)? } catch {
+        FileError { code: .NotFound, .. } => fail problem(.NotFound, "File not found: $path${nearest(path)}", path),
+        failure => fail file_error(path, "File not found: $path", failure),
+    }
+    if info.kind == .Directory { fail problem(.IsDirectory, "Cannot read a directory: $path", path) }
+    if info.kind != .File { fail problem(.NotFound, "File not found: $path", path) }
+    if info.size > max_read_file_bytes {
+        fail problem(.ResponseTooLarge,
+            "$path is ${info.size} bytes, over the ${max_read_file_bytes}-byte read limit; search it with grep or print a line range with bash", path)
+    }
+    let bytes = try { Files.bytes(path, max_read_file_bytes)? } catch {
+        failure => fail file_error(path, "File not found: $path", failure),
+    }
+    if bytes.len() > max_read_file_bytes { fail problem(.ResponseTooLarge, "File exceeds the read limit: $path", path) }
+    if bytes.contains(0) { fail problem(.BinaryFile, "Cannot read binary file: $path", path) }
+    let .Ok(raw) = try std.text.from_utf8_slice(bytes) else { fail problem(.BinaryFile, "File is not valid UTF-8: $path", path) }
+    let begin = if raw.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let result = page(raw[begin..], path, input.offset ?? 1, input.limit ?? default_read_limit)?
+    Files.record(path, bytes)?
+    move result
+}
+
+pub fn ls(input: PageInput) -> LsOutput needs { Files } fails { StdError } {
+    page_check(input)?
+    let path = input.path
+    let described = try { Files.stat(path)? } catch {
+        failure => fail file_error(path, "Directory not found: $path", failure),
+    }
+    if described.kind != .Directory { fail problem(.NotADirectory, "Cannot list a file: $path", path) }
+    let names = try { Files.list(path)? } catch {
+        failure => fail file_error(path, "Directory not found: $path", failure),
+    }
+    let total = names.len()
+    let start = input.offset ?? 1
+    if start > std.num.max(1u64, total) {
+        fail problem(.OffsetOutOfRange, "Entry offset $start is outside $path, which has $total entries", path)
+    }
+    let entries: Vec<Entry> = []
+    for name in names {
+        if !segment(name) { fail invalid("Invalid directory entry") }
+        if (try Files.stat(join(path, name))) is .Ok(info) && info.kind == .Directory {
+            entries.push(Entry { name: "$name/", kind: .Directory })
+        } else { entries.push(Entry { name: name.clone(), kind: .File }) }
+    }
+    entries.sort_by { a, b =>
+        if a.kind == b.kind { compare(a.name, b.name) }
+        else if a.kind == .Directory { .Less } else { .Greater }
+    }
+    let limit = std.num.min(input.limit ?? default_read_limit, max_entries)
+    let end = std.num.min(start - 1 + limit, total)
+    let shown = entries[start - 1..end].to_vec()
+    let message: Option<str> = if end < total { .Some(notice("entries", shown.len(), total)) } else { .None }
+    LsOutput { entries: move shown, total, truncated: end < total, notice: move message }
+}

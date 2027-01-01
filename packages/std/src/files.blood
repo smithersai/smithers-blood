@@ -1,0 +1,138 @@
+namespace smithers.std;
+
+@derive(Copy, Eq)
+pub enum Kind { File, Directory, Link, Other }
+
+@derive(Copy, Eq)
+pub struct Info { pub kind: Kind, pub size: u64 = 0 }
+
+@derive(Eq)
+pub struct FileError { pub code: Code, pub message: str = "" }
+
+/// A trusted provider exposes only permitted names and bytes. A successful
+/// read registers the complete original bytes, including the BOM and CRLF.
+pub service Files {
+    fn stat(path: str) -> Info fails { FileError };
+    fn list(path: str) -> Vec<str> fails { FileError };
+    fn bytes(path: str, limit: u64) -> Vec<u8> fails { FileError };
+    fn record(path: str, bytes: [u8]) fails { StdError };
+}
+
+pub struct File { pub path: str, pub bytes: Vec<u8> }
+
+pub fn text_file(path: str, text: str) -> File {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(text)
+    File { path: path.clone(), bytes: move bytes }
+}
+
+pub struct Tree {
+    priv files: Vec<File>,
+    priv index: Map<str, u64> = Map.new(),
+    priv directories: Map<str, u64> = Map.new(),
+    priv children: Vec<Vec<str>> = [],
+}
+
+priv fn segment(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+}
+
+priv fn join(root: str, name: str) -> str {
+    if root == "." || root.is_empty() { return name.clone() }
+    if root.ends_with("/") { "$root$name" } else { "$root/$name" }
+}
+
+priv fn normalize(path: str) -> Option<str> {
+    if path.len() > 4096 || path.contains("\0") { return .None }
+    let parts: Vec<str> = []
+    for piece in path.split("/") {
+        if piece == "." || piece.is_empty() { continue }
+        if piece == ".." {
+            if parts.is_empty() { return .None }
+            let _ = parts.pop() ?? ""
+        } else { parts.push(piece.clone()) }
+    }
+    let local = std.text.join(parts, "/")
+    if path.starts_with("/") { .Some("/$local") } else if local.is_empty() { .Some(".") } else { .Some(move local) }
+}
+
+priv fn memory_path(path: str) -> str fails { FileError } {
+    let .Some(key) = normalize(path) else { fail FileError { code: .PermissionDenied } }
+    if key == "." { "/" } else if key.starts_with("/") { key.clone() } else { "/$key" }
+}
+
+priv fn insert_path(mut inventory: Tree, path: str, file: Option<u64>) fails { StdError } {
+    let .Some(name) = normalize(path) else { fail invalid("Invalid inventory path") }
+    if name != path { fail invalid("Use normalized inventory paths") }
+    let key = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    if key.is_empty() || key == "." {
+        if file.is_some() { fail invalid("A file cannot replace the root") }
+        return
+    }
+    let directory = 0u64
+    let current = "/"
+    let pieces = key.split("/")
+    for i in 0..pieces.len() {
+        let child = pieces[i]
+        current = join(current, child)
+        if inventory.index.get_cloned_str(current).is_some() { fail invalid("Duplicate file or directory collision") }
+        let existing = inventory.directories.get_cloned_str(current)
+        if i + 1 == pieces.len() && file is .Some(index) {
+            if existing.is_some() { fail invalid("Directory collision") }
+            inventory.index.insert(current.clone(), index)
+            inventory.children[directory].push(child.clone())
+            return
+        }
+        if existing is .Some(index) { directory = index; continue }
+        if inventory.children.len() >= 65536 { fail invalid("Directory limit") }
+        inventory.children[directory].push(child.clone())
+        directory = inventory.children.len()
+        inventory.directories.insert(current.clone(), directory)
+        inventory.children.push([])
+    }
+}
+
+/// Closed, read-only POSIX tree. Relative names and absolute names use the
+/// same virtual root. The inventory order is the provider's listing order.
+pub fn tree(move files: Vec<File>, directories: Vec<str> = []) -> Tree fails { StdError } {
+    if files.len() + directories.len() > 65536 { fail invalid("Inventory limit") }
+    let inventory = Tree { files: move files, children: [[]] }
+    inventory.directories.insert("/", 0)
+    let remaining = 128u64 * 1024 * 1024
+    for i in 0..inventory.files.len() {
+        let size = inventory.files[i].bytes.len()
+        if size > remaining { fail invalid("Inventory byte limit") }
+        remaining -= size
+        let path = inventory.files[i].path.clone()
+        insert_path(mut inventory, path, .Some(i))?
+    }
+    for path in directories { insert_path(mut inventory, path, .None)? }
+    move inventory
+}
+
+pub fn Tree.stat(inventory: Tree, path: str) -> Info fails { FileError } {
+    let key = memory_path(path)?
+    if inventory.directories.get_cloned_str(key).is_some() { return Info { kind: .Directory } }
+    let .Some(i) = inventory.index.get_cloned_str(key) else { fail FileError { code: .NotFound } }
+    Info { kind: .File, size: inventory.files[i].bytes.len() }
+}
+
+pub fn Tree.list(inventory: Tree, path: str) -> Vec<str> fails { FileError } {
+    let key = memory_path(path)?
+    let .Some(i) = inventory.directories.get_cloned_str(key) else { fail FileError { code: .NotFound } }
+    inventory.children[i].clone()
+}
+
+pub fn Tree.bytes(inventory: Tree, path: str, limit: u64) -> Vec<u8> fails { FileError } {
+    let key = memory_path(path)?
+    let .Some(i) = inventory.index.get_cloned_str(key) else { fail FileError { code: .NotFound } }
+    if inventory.files[i].bytes.len() > limit { fail FileError { code: .ResponseTooLarge } }
+    inventory.files[i].bytes.clone()
+}
+
+pub layer Files.Memory(inventory: Tree): Files {
+    fn stat(path: str) -> Info fails { FileError } { inventory.stat(path)? }
+    fn list(path: str) -> Vec<str> fails { FileError } { inventory.list(path)? }
+    fn bytes(path: str, limit: u64) -> Vec<u8> fails { FileError } { inventory.bytes(path, limit)? }
+    fn record(path: str, bytes: [u8]) fails { StdError } {}
+}
