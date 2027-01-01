@@ -1,0 +1,133 @@
+namespace smithers.views.bridge;
+
+pub const max_values_bytes: u64 = 16 * 1024;
+pub const max_state_bytes: u64 = 16 * 1024;
+pub const max_html_bytes: u64 = 512 * 1024;
+pub const max_interactions_per_second: u64 = 10;
+pub const max_values: u64 = 64;
+pub const inline_min: u64 = 80;
+pub const inline_max: u64 = 480;
+pub const max_reported_height: u64 = 1000000;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Size { Inline, Full }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Theme { Light, Dark }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Refusal { WrongSource, Malformed, TooLarge, Undeclared, RateLimited }
+
+pub enum Value { Text(str), Number(f64), Boolean(bool) }
+
+impl std.Json for Value {
+    fn to_json(value: Value, mut out: [u8], mut at: u64) {
+        match value {
+            .Text(s) => std.Json.to_json(s, mut out, mut at),
+            .Number(n) => std.Json.to_json(n, mut out, mut at),
+            .Boolean(b) => std.Json.to_json(b, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Value fails { std.json.Bad } {
+        std.Json.from_json_at<Value>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Value fails { std.json.Bad } {
+        let value = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        if value.as_f64() is .Some(n) && std.f64.is_finite(n) { return .Number(n) }
+        if value.as_bool() is .Some(b) { return .Boolean(b) }
+        if value.as_str() is .Some(s) { return .Text(s.clone()) }
+        fail std.json.Bad { at, expected: "text, boolean or finite number", found: .Missing }
+    }
+    fn absent() -> Value fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a form value", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct Interaction {
+    pub event: str,
+    @std.Json(omit_empty) pub arg: Option<str> = .None,
+    @std.Json(omit_empty) pub values: Option<Map<str, Value>> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct Resize { pub height: f64 }
+
+@derive(std.Json)
+@std.Json(tag: "method")
+pub enum FrameMessage {
+    @std.Json(rename: "ui/notifications/size-changed") SizeChanged { jsonrpc: str, params: Resize },
+    @std.Json(rename: "smithers/interaction") Interaction { jsonrpc: str, params: Interaction },
+}
+
+@derive(std.Json)
+@std.Json(tag: "_tag")
+pub enum Verdict {
+    Resize { height: f64 },
+    State { event: smithers.views.interactions.Event },
+    Message { event: smithers.views.interactions.Event, label: str, values: Map<str, Value> },
+    Refused { reason: Refusal },
+}
+
+@derive(std.Json)
+pub struct Received { pub verdict: Verdict, pub window: Vec<f64> }
+
+pub fn inline_frame_height(reported: f64) -> u64 {
+    if reported <= inline_min.to_f64() || !std.f64.is_finite(reported) { return inline_min }
+    if reported >= inline_max.to_f64() { return inline_max }
+    std.f64.ceil(reported).to_u64()
+}
+
+priv fn refuse(reason: Refusal, window: Vec<f64>) -> Received {
+    Received { verdict: .Refused { reason }, window: window.clone() }
+}
+
+/// The embedding host supplies the message and its own millisecond clock.
+/// Refused messages and resize notifications do not spend an interaction.
+pub fn receive(message: str, declared: smithers.views.interactions.Declared, window: Vec<f64>, now: f64) -> Received {
+    if !std.f64.is_finite(now) { return refuse(.Malformed, window) }
+    let .Some(doc) = smithers.views.text.document(message) else { return refuse(.Malformed, window) }
+    let .Ok(frame) = try doc.decode<FrameMessage>() else { return refuse(.Malformed, window) }
+    match frame {
+        .SizeChanged { jsonrpc, params } => {
+            if jsonrpc != "2.0" || !std.f64.is_finite(params.height) ||
+                params.height < 0.0 || params.height > max_reported_height.to_f64() { return refuse(.Malformed, window) }
+            Received { verdict: .Resize { height: params.height }, window: window.clone() }
+        },
+        .Interaction { jsonrpc, params } => {
+            if jsonrpc != "2.0" { return refuse(.Malformed, window) }
+            let .Some(fields) = doc.root().get("params") else { return refuse(.Malformed, window) }
+            if smithers.views.text.member_is_null(fields, "arg") || smithers.views.text.member_is_null(fields, "values") {
+                return refuse(.Malformed, window)
+            }
+            let event = smithers.views.interactions.Event { name: params.event.clone(), arg: params.arg.clone() }
+            if !smithers.views.interactions.valid(event) { return refuse(.Malformed, window) }
+            let values = params.values ?? Map.new<str, Value>()
+            if values.len() > max_values { return refuse(.Malformed, window) }
+            for name in values.keys() {
+                if !smithers.views.text.bounded(name, 128) { return refuse(.Malformed, window) }
+            }
+            if fields.get("values") is .Some(node) {
+                // JSON.stringify counts the encoded object, not the original
+                // whitespace, escaped input spelling or source byte count.
+                let .Ok(encoded) = try smithers.canonical.encode(node.to_value()) else { return refuse(.Malformed, window) }
+                if encoded.len() > max_values_bytes { return refuse(.TooLarge, window) }
+            }
+            let .Some(choice) = smithers.views.interactions.lookup(declared, event.name) else {
+                return refuse(.Undeclared, window)
+            }
+            let recent: Vec<f64> = []
+            for at in window { if at <= now && now - at < 1000.0 { recent.push(at) } }
+            if recent.len() >= max_interactions_per_second { return refuse(.RateLimited, recent) }
+            recent.push(now)
+            let verdict: Verdict = match choice {
+                .State => .State { event: move event },
+                .Message { label } => .Message { event: move event, label: label.clone(), values: move values },
+            }
+            Received { verdict: move verdict, window: move recent }
+        },
+    }
+}
