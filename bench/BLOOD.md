@@ -63,6 +63,12 @@ python3 -B bench/blood_benchmark.py bench/blood "$TS" dist/smithers-ci --output 
 python3 -B bench/test_blood_benchmark.py dist/smithers-ci
 ```
 
+The [refit checks](test_blood_benchmark.py) verify the dataset digest,
+column order, fitted weights, first prediction and holdout losses with
+the native CLI. The [Blood unit tests](../packages/blood/src/learning_tests.blood)
+also cover malformed inputs and the boundary between static and trace
+features.
+
 The driver runs both `fit` commands on the chronological holdout, a
 counter-only ablation and three expanding-window splits. It recomputes both
 losses independently. Each `infer` command then scores the other runtime's

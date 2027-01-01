@@ -95,6 +95,23 @@ conflicting event counts, and verifies that listing a changed file twice does
 not alter the score. It also checks that a one-run profile supplies no
 additional per-test observations.
 
+## Evaluate a trace before using it for ranking
+
+The [paired failure benchmark](../../bench/BLOOD.md) holds out entire
+revisions. Compare `predict blood fit` on the static columns and on those
+same columns plus the previous passing VM observation. Check time order
+and inspect the number of truncated histories before interpreting the
+result. The recorded reversal experiment found no reliable gain. None
+of the unchanged forward tests failed, so their results cannot establish
+how often either model catches a real regression.
+
+The installed fixture changes a copy of the implementation after storing
+the passing report. It checks that the proposed edit matches a function
+in that trace and calls `predict blood infer` without executing the edited
+tests. It also runs the [refit checks](../../bench/test_blood_benchmark.py)
+against the frozen dataset. These compare the saved weights, holdout
+losses and the first replayed probability for each model.
+
 ## Profile when attribution matters
 
 Runtime profiling executes the entry. Use a deterministic workload with a known exit status.
