@@ -1,0 +1,104 @@
+namespace ci.execution.plugin;
+
+pub fn baseline() -> Vec<Admission> {
+    [Admission { plugin_id: "coarse", version: "1.0.0", scope: "." }]
+}
+
+priv fn decision(brief: ci.adapters.languages.Brief, move admitted: Vec<Admission>, move refused: Vec<Refusal>,
+    fallback: Option<Fallback>, facts: Vec<str>) -> ToolsetDecision fails { ci.chain.EncodingError } {
+    if fallback.is_some() { admitted = baseline() }
+    // Equivalent to sorting by pluginId + NUL + scope. Neither token permits NUL.
+    admitted.sort_by { a, b =>
+        let order = ci.chain.compare_text(a.plugin_id, b.plugin_id)
+        if order == .Equal { ci.chain.compare_text(a.scope, b.scope) } else { order }
+    }
+    ToolsetDecision {
+        toolset: ci.chain.canonical_digest(("toolset", admitted.clone()))?,
+        admitted: move admitted, refused: move refused, fallback,
+        brief: ci.chain.canonical_digest(brief)?, facts: ci.chain.sorted_unique(facts),
+    }
+}
+
+priv fn scope_prefix(value: str) -> view str from { value } {
+    let .Ok(first) = try std.text.find(value, "*") else { return value }
+    let end = if first > 0 && value.byte(first - 1) == '/' { first - 1 } else { first }
+    value[..end]
+}
+
+priv fn in_scope(value: str, cwd: str) -> bool {
+    if value == "." || value == "**" { return true }
+    let prefix = scope_prefix(value)
+    cwd == prefix || (cwd.starts_with(prefix) && cwd.len() > prefix.len() && cwd.byte(prefix.len()) == '/')
+}
+
+priv fn refusal(item: Candidate, installed: Option<str>, plugins: Vec<ci.adapters.languages.Registered>) -> Option<Fallback> {
+    let .Some(pin) = installed else { return .Some(.Unsigned) }
+    let .Some(plugin) = plugins.find { entry => entry.manifest.id == item.plugin_id && entry.manifest.version == item.version }
+        else { return .Some(.Unsigned) }
+    if pin != plugin.integrity { return .Some(.Unsigned) }
+    for fact in item.expected_fact_kinds {
+        if !plugin.manifest.fact_kinds.contains(fact) { return .Some(.OverPrivileged) }
+    }
+    if item.capabilities is .Some(asked) {
+        for grant in asked {
+            if !plugin.manifest.capabilities.contains(grant) { return .Some(.OverPrivileged) }
+        }
+    }
+    .None
+}
+
+priv fn faithful(item: Candidate, report: ShadowReport, commands: Vec<ci.adapters.languages.Command>) -> bool {
+    if report.facts.is_empty() { return false }
+    for fact in report.facts { if !item.expected_fact_kinds.contains(fact) { return false } }
+    let covered = Set.new<str>()
+    for id in report.covered { covered.insert(id.clone()) }
+    for command in commands {
+        if in_scope(item.scope, command.cwd) && !covered.contains(command.id) { return false }
+    }
+    true
+}
+
+/// Installation checks and shadows run in proposal order. A single refusal
+/// replaces the entire selection with coarse commands. Preserve all refusal
+/// reasons and the facts seen from successful shadows for audit.
+pub fn compose(inventory: ci.adapters.languages.Inventory, previous_toolset: str) -> ToolsetDecision
+    needs { Toolbelt } fails { ci.chain.EncodingError } {
+    let brief = ci.adapters.languages.brief_of(inventory, previous_toolset)?
+    let proposed = try { Toolbelt.propose(brief)? } catch {
+        ToolbeltError { reason } => return decision(brief, [], [], .Some(.Outage), [reason.clone()])?,
+    }
+    let .Some(proposal) = decode_proposal(proposed) else { return decision(brief, [], [], .Some(.Malformed), [])? }
+    if proposal.inventory != brief.inventory { return decision(brief, [], [], .Some(.Malformed), [])? }
+    let plugins = ci.adapters.languages.registry()?
+    let admitted: Vec<Admission> = []
+    let refused: Vec<Refusal> = []
+    let facts: Vec<str> = []
+    let covered = Set.new<str>()
+    for item in proposal.candidates {
+        let installed: Option<str> = try { Toolbelt.installed(item.plugin_id, item.version)? } catch { ToolbeltError { .. } => .None }
+        if refusal(item, installed, plugins) is .Some(reason) {
+            refused.push(Refusal { plugin_id: item.plugin_id.clone(), reason })
+            continue
+        }
+        let report: Option<ShadowReport> = try Toolbelt.shadow(item, inventory)
+        if report is .Some(found) && faithful(item, found, inventory.commands) {
+            for id in found.covered { covered.insert(id.clone()) }
+            for fact in found.facts { facts.push("${item.plugin_id}:$fact") }
+            admitted.push(Admission { plugin_id: item.plugin_id.clone(), version: item.version.clone(), scope: item.scope.clone() })
+        } else {
+            refused.push(Refusal { plugin_id: item.plugin_id.clone(), reason: .ShadowMismatch })
+        }
+    }
+    let missing = inventory.commands.any { command => !covered.contains(command.id) }
+    let fallback: Option<Fallback> = if !refused.is_empty() { .Some(refused[0].reason) }
+        else if admitted.is_empty() || missing { .Some(.ShadowMismatch) } else { .None }
+    decision(brief, move admitted, move refused, fallback, facts)?
+}
+
+pub fn propose_tools(key: str, demand: ci.chain.core.Demand, inventory: ci.adapters.languages.Inventory, issuer: str)
+    -> ci.chain.core.Answer needs { Toolbelt } fails { ci.chain.EncodingError } {
+    let .ProposeTools { inventory: subject, allowed } = demand else { fail ci.chain.EncodingError.Invalid }
+    let result = compose(inventory, allowed)?
+    let .Ok(payload) = try std.json.Value.parse(std.json.encode(result)) else { fail ci.chain.EncodingError.Invalid }
+    ci.chain.evidence.answer(key, subject, issuer, payload)?
+}

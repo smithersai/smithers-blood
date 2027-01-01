@@ -1,0 +1,77 @@
+namespace ci.execution.plugin;
+
+pub const flow_tag: str = "ci/l1/plugins"
+pub const action_tag: str = "ci/l1/PluginStep"
+pub const model_invocable: bool = false
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Input { pub inventory: ci.adapters.languages.Inventory, pub previous_toolset: str }
+
+/// Flow.derived frames the tag and canonical payload key as two JSON strings.
+pub fn execution_id(input: Input) -> str fails { ci.chain.EncodingError } {
+    if input.previous_toolset.is_empty() { fail ci.chain.EncodingError.Invalid }
+    let key = "key1_${ci.chain.canonical_digest(input)?}"
+    ci.chain.digest(std.json.encode((flow_tag, move key)))
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Recorded {
+    pub execution_id: str,
+    pub digest: str,
+    pub decision: ToolsetDecision,
+}
+
+@derive(Copy, Eq)
+pub enum StoreError { Unavailable, InvalidRecord, Full }
+
+/// A trusted host stores only the response, never the inventory or proposal.
+/// commit must atomically return the first durable result for this key.
+pub service StepStore {
+    fn lookup(id: str) -> Option<Recorded> fails { StoreError };
+    fn commit(result: Recorded) -> Recorded fails { StoreError };
+}
+
+pub layer StepStore.Memory(capacity: u64): StepStore {
+    let entries: std.sync.Mutex<Map<str, Recorded>> = std.sync.Mutex.new(Map.new<str, Recorded>())
+    fn lookup(id: str) -> Option<Recorded> fails { StoreError } {
+        entries.with { mut map => map.get_cloned_str(id) }
+    }
+    fn commit(result: Recorded) -> Recorded fails { StoreError } {
+        let saved: Option<Recorded> = entries.with { mut map =>
+            if map.get_cloned_str(result.execution_id) is .Some(first) { return .Some(move first) }
+            if map.len() >= capacity { return .None }
+            map.insert(result.execution_id.clone(), result.clone())
+            .Some(result.clone())
+        }
+        let .Some(record) = saved else { fail StoreError.Full }
+        move record
+    }
+}
+
+priv fn checked(result: Recorded, id: str, input: Input) -> ToolsetDecision
+    fails { StoreError, ci.chain.EncodingError } {
+    if result.execution_id != id || result.digest != ci.chain.canonical_digest(result.decision)? {
+        fail StoreError.InvalidRecord
+    }
+    let brief = ci.adapters.languages.brief_of(input.inventory, input.previous_toolset)?
+    if result.decision.brief != ci.chain.canonical_digest(brief)? ||
+        result.decision.toolset != ci.chain.canonical_digest(("toolset", result.decision.admitted.clone()))? {
+        fail StoreError.InvalidRecord
+    }
+    result.decision.clone()
+}
+
+/// Replay also preserves fallback decisions. A store error never triggers a
+/// second proposal or substitutes a newly computed decision for a recorded one.
+pub fn execute(input: Input) -> ToolsetDecision
+    needs { Toolbelt, StepStore } fails { StoreError, ci.chain.EncodingError } {
+    let id = execution_id(input)?
+    if StepStore.lookup(id)? is .Some(existing) { return checked(existing, id, input)? }
+    let composed = compose(input.inventory, input.previous_toolset)?
+    let result = Recorded {
+        execution_id: id.clone(), digest: ci.chain.canonical_digest(composed)?, decision: move composed,
+    }
+    checked(StepStore.commit(result)?, id, input)?
+}
