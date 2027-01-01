@@ -1,0 +1,146 @@
+namespace ci.adapters.observation;
+
+// Only numeric prefixes are compared. A prerelease suffix is still part of
+// the measured version and prevents Rust's "stable" from matching.
+priv fn numeric_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        if std.text.is_ascii_digit(text.byte(at)) { at += 1; continue }
+        if text.byte(at) == '.' && at + 1 < text.len() && std.text.is_ascii_digit(text.byte(at + 1)) {
+            at += 2
+            continue
+        }
+        break
+    }
+    at
+}
+
+/// The first version a trusted tool reports. A Java probe may put it on stderr.
+pub fn version_in(output: str) -> Option<str> {
+    let at = 0u64
+    while at < output.len() && !std.text.is_ascii_digit(output.byte(at)) { at += 1 }
+    if at == output.len() { return .None }
+    let end = numeric_end(output, at)
+    if end < output.len() && output.byte(end) == '-' {
+        let next = end + 1
+        while next < output.len() && (std.text.is_ascii_alnum(output.byte(next)) || output.byte(next) == '.') {
+            next += 1
+        }
+        if next > end + 1 { end = next }
+    }
+    .Some(output[at..end].clone())
+}
+
+priv fn parts_of(text: str, wildcard: bool) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = []
+    let any = false
+    for piece in text.split(".") {
+        if wildcard && (piece == "x" || piece == "*") { any = true; continue }
+        if any || piece.is_empty() { return .None }
+        for c in std.bytes.of_str(piece) { if !std.text.is_ascii_digit(c) { return .None } }
+        let number: Option<u64> = try std.num.parse_u64(piece)
+        let .Some(n) = number else { return .None }
+        // An inexact component or upper bound cannot discharge a request.
+        if n > 9007199254740990u64 { return .None }
+        parts.push(n)
+    }
+    .Some(move parts)
+}
+
+// Comparators pad missing components with zero. A literal prefix
+// requires every component the author actually wrote.
+priv fn version_order(actual: Vec<u64>, requested: Vec<u64>) -> i64 {
+    let length = if actual.len() > requested.len() { actual.len() } else { requested.len() }
+    for i in 0u64..length {
+        let a = if i < actual.len() { actual[i] } else { 0u64 }
+        let b = if i < requested.len() { requested[i] } else { 0u64 }
+        if a < b { return -1 }
+        if a > b { return 1 }
+    }
+    0
+}
+
+priv fn below_next(actual: Vec<u64>, parts: Vec<u64>, last: u64) -> bool {
+    let limit: Vec<u64> = []
+    for i in 0u64..last { limit.push(parts[i]) }
+    limit.push(parts[last] + 1)
+    version_order(actual, limit) < 0
+}
+
+priv fn comparator_matches(operator: str, text: str, actual: Vec<u64>) -> bool {
+    let start = if text.starts_with("v") { 1u64 } else { 0u64 }
+    if text.len() == start || text.ends_with(".") { return false }
+    let .Some(parts) = parts_of(text[start..], true) else { return false }
+    if parts.is_empty() { return operator is "" | ">=" | "=" }
+    let order = version_order(actual, parts)
+    let last = parts.len() - 1
+    match operator {
+        "" | "=" => {
+            if parts.len() > actual.len() { return false }
+            for i in 0u64..parts.len() { if actual[i] != parts[i] { return false } }
+            true
+        },
+        ">=" => order >= 0,
+        "<" => order < 0,
+        ">" => if parts.len() >= 3 { order > 0 } else { !below_next(actual, parts, last) },
+        "<=" => if parts.len() >= 3 { order <= 0 } else { below_next(actual, parts, last) },
+        "~" => order >= 0 && below_next(actual, parts, if last == 0 { 0 } else { 1 }),
+        "^" => {
+            let first = 0u64
+            while first < last && parts[first] == 0 { first += 1 }
+            order >= 0 && below_next(actual, parts, first)
+        },
+        _ => false,
+    }
+}
+
+priv fn alternatives_match(text: str, actual: Vec<u64>) -> bool {
+    for alternative in text.split("||") {
+        let at = 0u64
+        let matched = false
+        loop {
+            let word = shell_word(alternative, mut at)
+            if word.is_empty() { break }
+            let size = if word.starts_with(">=") || word.starts_with("<=") { 2u64 }
+                else if word.byte(0) is '>' | '<' | '=' | '^' | '~' { 1u64 }
+                else { 0u64 }
+            matched = if size == word.len() {
+                comparator_matches(word, shell_word(alternative, mut at), actual)
+            } else {
+                comparator_matches(word[..size], word[size..], actual)
+            }
+            if !matched { break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn lts_name(major: u64) -> str {
+    match major {
+        4 => "lts/argon", 6 => "lts/boron", 8 => "lts/carbon", 10 => "lts/dubnium",
+        12 => "lts/erbium", 14 => "lts/fermium", 16 => "lts/gallium", 18 => "lts/hydrogen",
+        20 => "lts/iron", 22 => "lts/jod", 24 => "lts/krypton", _ => "",
+    }
+}
+
+/// Match the setup action version grammar. A distribution, floating
+/// "latest", or unknown alias never makes a blocked command runnable.
+pub fn satisfies(tool: str, requested: str, host_version: str) -> bool {
+    let host = smithers.errors.ecma_trim_view(host_version, true)
+    let start = if host.starts_with("v") { 1u64 } else { 0u64 }
+    if start == host.len() || !std.text.is_ascii_digit(host.byte(start)) { return false }
+    let .Some(actual) = parts_of(host[start..numeric_end(host, start)], false) else { return false }
+    if actual.is_empty() { return false }
+    let spec = smithers.errors.ecma_trim_view(requested, true).to_owned().lower()
+    if spec.is_empty() { return false }
+    if tool == "rust" && spec == "stable" { return !host_version.contains("-") }
+    if tool == "node" {
+        if spec == "lts" || spec == "lts/*" { return actual[0] >= 18 && actual[0] % 2 == 0 }
+        if spec == lts_name(actual[0]) { return true }
+    }
+    if tool == "go" && spec.starts_with("go") && spec.len() > 2 && std.text.is_ascii_digit(spec.byte(2)) {
+        return alternatives_match(spec[2..], actual)
+    }
+    alternatives_match(spec, actual)
+}
