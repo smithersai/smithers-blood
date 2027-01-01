@@ -1,0 +1,167 @@
+namespace smithers.repo_view;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum FileStatus { Modified, Added, Deleted, Renamed }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DiffFile {
+    pub path: str,
+    pub add: u64,
+    pub del: u64,
+    pub lines: Vec<DiffLine>,
+    pub status: FileStatus,
+    @std.Json(omit_empty) pub is_binary: Option<bool> = .None,
+    @std.Json(omit_empty) pub size_bytes: Option<u64> = .None,
+    @std.Json(omit_empty) pub old_path: Option<str> = .None,
+    @std.Json(omit_empty) pub mode_changes: Vec<str> = [],
+    @std.Json(omit_empty) pub partial: Option<bool> = .None,
+}
+
+pub struct Overrides {
+    pub path: Option<str> = .None,
+    pub status: Option<FileStatus> = .None,
+    pub is_binary: bool = false,
+    pub size_bytes: Option<u64> = .None,
+}
+
+priv fn mode_change(row: str) -> bool {
+    row.starts_with("old mode ") || row.starts_with("new mode ") ||
+        row.starts_with("deleted file mode ") || row.starts_with("new file mode ") ||
+        row.starts_with("similarity index ") || row.starts_with("dissimilarity index ")
+}
+
+pub fn parse_unified_file(diff_text: str, overrides: Overrides = Overrides {}) -> DiffFile {
+    read_file(diff_text, overrides, false, true)
+}
+
+priv fn read_file(diff_text: str, overrides: Overrides, strict: bool, git: bool) -> DiffFile {
+    let path = ""
+    let renamed = ""
+    let previous = ""
+    let minus = ""
+    let plus = ""
+    let binary = overrides.is_binary
+    let added = false
+    let deleted = false
+    let modes: Vec<str> = []
+    let at = 0u64
+    while at < diff_text.len() {
+        let lf = std.text.find_byte_in(diff_text, at, diff_text.len(), '\n')
+        let end = if lf > at && diff_text.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+        let row = diff_text[at..end].clone()
+        at = lf + 1
+        if row.starts_with("@@") { break }
+        if row.starts_with("diff --git ") { path = git_destination(row[11..].clone()) }
+        if strict && row.starts_with("copy from ") { previous = header_path(row[10..].clone(), false) }
+        if strict && row.starts_with("copy to ") { renamed = header_path(row[8..].clone(), false) }
+        if row.starts_with("rename from ") { previous = header_path(row[12..].clone(), false) }
+        if row.starts_with("rename to ") { renamed = header_path(row[10..].clone(), false) }
+        if row.starts_with("--- ") { minus = header_path(row[4..].clone(), git) }
+        if row.starts_with("+++ ") { plus = header_path(row[4..].clone(), git) }
+        if row.starts_with("new file mode ") || row == "--- /dev/null" { added = true }
+        if row.starts_with("deleted file mode ") || row == "+++ /dev/null" { deleted = true }
+        if row == "GIT binary patch" || row.starts_with("Binary files ") { binary = true }
+        if mode_change(row) { modes.push(row.clone()) }
+    }
+    let status: FileStatus = if !renamed.is_empty() || !previous.is_empty() { .Renamed }
+        else if added { .Added } else if deleted { .Deleted } else { .Modified }
+    if plus == "/dev/null" { plus = "" }
+    if minus == "/dev/null" { minus = "" }
+    if strict && !plus.is_empty() { path = plus.clone() }
+    if path.is_empty() { path = if !renamed.is_empty() { renamed.clone() } else if !plus.is_empty() { plus.clone() } else { minus.clone() } }
+    if previous.is_empty() && !(strict && git) { previous = minus.clone() }
+    if overrides.path is .Some(name) { path = name.clone() }
+    let old_path: Option<str> = if !previous.is_empty() && previous != path { .Some(previous.clone()) } else { .None }
+    let parsed = if binary { Hunks {} } else { read_hunks(diff_text, strict) }
+    DiffFile {
+        path, add: parsed.add, del: parsed.del, lines: parsed.lines, status: overrides.status ?? status,
+        old_path, mode_changes: modes, size_bytes: overrides.size_bytes,
+        is_binary: if binary { .Some(true) } else { .None },
+        partial: if parsed.partial { .Some(true) } else { .None },
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct DiffItem { pub id: str, pub file: DiffFile }
+
+@derive(Copy, Eq)
+pub enum Layout { Split, Inline }
+
+pub fn diff_style_for_layout(layout: Layout) -> str {
+    if layout is .Split { "split" } else { "unified" }
+}
+
+priv fn matching(items: Vec<DiffItem>, name: str) -> Vec<DiffItem> {
+    let result: Vec<DiffItem> = []
+    for item in items { if item.file.path == name { result.push(item.clone()) } }
+    if result.is_empty() {
+        for item in items { if item.file.old_path == .Some(name.clone()) { result.push(item.clone()) } }
+    }
+    move result
+}
+
+/// Resolve literal names before interpreting quotes or a Git-side prefix.
+/// Occurrence numbers always refer to the complete, unfiltered patch.
+pub fn select_items(items: Vec<DiffItem>, selected_path: str) -> Vec<DiffItem> {
+    if selected_path.is_empty() { return items.clone() }
+    let shown = matching(items, selected_path)
+    if !shown.is_empty() { return move shown }
+    let path = selected_path.clone()
+    if unquote(selected_path) is .Some(decoded) {
+        path = decoded.clone()
+        shown = matching(items, path)
+    }
+    if shown.is_empty() && prefixed(path) { return matching(items, drop_prefix(path)) }
+    move shown
+}
+
+// A pair of --- / +++ lines may be the patch body itself. Count down
+// each hunk before looking for the next unprefixed file header.
+priv fn plain_starts(patch: str) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let at = 0u64
+    let old = 0u64
+    let new = 0u64
+    while at < patch.len() {
+        let end = std.text.find_byte_in(patch, at, patch.len(), '\n')
+        let row = patch[at..end].clone()
+        if coordinates(row) is .Some(header) {
+            old = header.old.left
+            new = header.new.left
+        } else if old > 0 || new > 0 {
+            if old > 0 && (row.starts_with("-") || row.starts_with(" ")) { old -= 1 }
+            if new > 0 && (row.starts_with("+") || row.starts_with(" ")) { new -= 1 }
+        } else if row.starts_with("--- ") && end < patch.len() && patch[end + 1..].starts_with("+++ ") {
+            starts.push(at)
+        }
+        at = end + 1
+    }
+    move starts
+}
+
+pub fn patch_to_code_view_items(patch: str, selected_path: str = "") -> Vec<DiffItem> {
+    let starts: Vec<u64> = []
+    let at = 0u64
+    while at < patch.len() {
+        let end = std.text.find_byte_in(patch, at, patch.len(), '\n')
+        if patch[at..end].starts_with("diff --git ") { starts.push(at) }
+        at = end + 1
+    }
+    let git = !starts.is_empty()
+    if !git { starts = plain_starts(patch) }
+    starts.push(patch.len())
+    let occurrences = Map.new<str, u64>()
+    let items: Vec<DiffItem> = []
+    for i in 1u64..starts.len() {
+        let file = read_file(patch[starts[i - 1]..starts[i]].clone(), Overrides {}, true, git)
+        if !git && file.lines.is_empty() { return [] }
+        if file.path.is_empty() || (file.partial ?? false) { return [] }
+        let count = (occurrences.get_cloned_str(file.path) ?? 0) + 1
+        occurrences.insert(file.path.clone(), count)
+        let id = if count == 1 { file.path.clone() } else { "${file.path}//$count" }
+        items.push(DiffItem { id, file })
+    }
+    if selected_path.is_empty() { move items } else { select_items(items, selected_path) }
+}
