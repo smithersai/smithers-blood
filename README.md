@@ -19,15 +19,16 @@ python3 test/opencode_e2e.py dist/smithers-ci
 export BLOODY_CI="$PWD/dist/smithers-ci"
 ```
 
-In an OpenCode Git checkout, preview the previous commit's changes. The first command produces JSON without running tests. The second runs real test code. Use an isolated, trusted checkout with its dependencies installed and no credentials.
+In an OpenCode Git checkout, preview the previous commit's changes. The first three commands preview the plan, render it and search the selection. Only the last runs test code. Use an isolated, trusted checkout with its dependencies installed and no credentials.
 
 ```sh
 "$BLOODY_CI" opencode --base HEAD^1 > ../plan.json
 "$BLOODY_CI" opencode render < ../plan.json > ../selection.html
+"$BLOODY_CI" opencode search plugin < ../plan.json
 "$BLOODY_CI" opencode --base HEAD^1 --targets packages/core --run
 ```
 
-Add `--audit` to the second command to also run the omitted files. A failure in either phase exits 1. Bad input or setup exits 2. If the selection passes and the omissions fail, the report records `falseGreen: true`. A prediction never supplies a verified build result.
+Add `--audit` alongside `--run` to also run the omitted files. A failure in either phase exits 1. Bad input or setup exits 2. If the selection passes and the omissions fail, the report records `falseGreen: true`. A prediction never supplies a verified build result.
 
 Open [the offline selection report](docs/opencode.md#review-a-bun-selection) to see which files crossed the cutoff, simulate a different cutoff, or inspect an audit failure.
 
@@ -41,9 +42,10 @@ In a trusted OpenCode repository, preview the impact on the pure `ai` library. A
 "$BLOODY_CI" opencode blood --base HEAD^1
 "$BLOODY_CI" opencode blood --base HEAD^1 --run > native.json
 "$BLOODY_CI" opencode blood render < native.json > report.html
+"$BLOODY_CI" opencode search --ignore-case video < native.json
 ```
 
-Open [the offline report](docs/opencode.md#explore-the-tests-offline) in a browser to see every test, inspect its relationship to the change, or export filtered results.
+[Search saved results](docs/opencode.md#search-a-saved-run) or open [the offline report](docs/opencode.md#explore-the-tests-offline) in a browser to see every test, inspect its relationship to the change, or export filtered results.
 
 The [Blood profile](docs/opencode.md#check-the-pure-ai-package) reads committed files and creates its own workspace. It needs Blood 0.0.30 on PATH. This path is independent of Bun and the trained OpenCode selector.
 

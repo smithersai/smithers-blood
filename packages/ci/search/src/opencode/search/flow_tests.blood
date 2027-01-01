@@ -1,0 +1,124 @@
+namespace ci.search;
+
+priv const files: str = r#"{
+    "commit":"head","base":"before","selected":3,"total":4,
+    "decisions":[
+        {"file":"a/A.test.ts","project":"a","run":true,"distance":0,"reason":"edited","score":1},
+        {"file":"a/B.test.ts","project":"a","run":false,"distance":-1,"reason":"predicted-skip","score":0},
+        {"file":"b/C.TEST.ts","project":"b","run":true,"distance":-1,"reason":"mandatory","score":0},
+        {"file":"b/Δ.test.ts","project":"b","run":true,"distance":2,"reason":"flagged","score":0.8}
+    ],"metadata":"internal"
+}"#
+
+test "search never exposes omitted decisions even if the host admitted them" {
+    let all = codemode.project_plan(files, true)?
+    assert all.excluded.is_some()
+    let page = find(all, Query { term: ".ts" })?
+    assert page.kind == "files" && page.commit == "head"
+    assert page.matched == 3 && page.hits.len() == 3 && page.next_offset.is_none()
+    assert page.hits[0].target == "a/A.test.ts" && page.hits[0].status == "selected"
+    assert page.hits[1].distance == -1 && page.hits[1].reason == "mandatory"
+    assert page.hits[2].score == 0.8 && page.hits[2].target == "b/Δ.test.ts"
+    for term in ["B.test", "internal", "predicted-skip", ".*"] {
+        let none = find(all, Query { term: term.clone() })?
+        assert none.hits.is_empty() && none.matched == 0 && none.next_offset.is_none()
+    }
+}
+
+test "page offsets count matches and carry over only when another match exists" {
+    let first = run(files, Query { term: ".test", limit: 1 })?
+    assert first.matched == 2 && first.next_offset == .Some(1) && first.hits.len() == 1
+    let last = run(files, Query { term: ".test", offset: 1, limit: 1 })?
+    assert last.matched == 2 && last.hits.len() == 1 && last.next_offset.is_none()
+    assert last.hits[0].target == "b/Δ.test.ts" && last.offset == 1
+    let end = run(files, Query { term: ".test", offset: 9007199254740991 })?
+    assert end.hits.is_empty() && end.matched == 2 && end.next_offset.is_none()
+    assert std.json.encode(end).contains(r#""nextOffset":null"#)
+}
+
+test "exact Unicode and ASCII ignore-case searches preserve spelling and treat punctuation literally" {
+    assert run(files, Query { term: "Δ" })?.matched == 1
+    assert run(files, Query { term: "δ" })?.matched == 0
+    let mixed = run(files, Query { term: ".TEst", ignore_case: true })?
+    assert mixed.matched == 3 && mixed.hits[1].target == "b/C.TEST.ts"
+    assert run(files, Query { term: ".+", ignore_case: true })?.matched == 0
+    assert (try run(files, Query { term: "Δ", ignore_case: true })) is .Err(.InvalidTerm)
+}
+
+test "search refuses malformed queries and invalid rows outside the returned page" {
+    let good = Query { term: "ts", limit: 1 }
+    assert (try run("{}", good)) is .Err(.InvalidReport)
+    assert (try run(files.replace("predicted-skip", "edited"), good)) is .Err(.InvalidReport)
+    assert (try run(files.replace("flagged", "stale"), good)) is .Err(.InvalidReport)
+    assert (try run(files, Query { term: ".", offset: 9007199254740992 })) is .Err(.InvalidPage)
+    for limit in [0u64, 101u64] {
+        assert (try run(files, Query { term: ".", limit })) is .Err(.InvalidPage)
+    }
+    for term in ["", "\t", "x\n", "\0", "\x7f"] {
+        assert (try run(files, Query { term: term.clone() })) is .Err(.InvalidTerm)
+    }
+    let term = ""
+    for _ in 0..64 { term.push("Δ") }
+    assert run(files, Query { term: term.clone() })?.matched == 0
+    term.push("a")
+    assert (try run(files, Query { term: move term })) is .Err(.InvalidTerm)
+}
+
+test "Blood search retains ranked reasons and distinguishes preview from execution" {
+    let report = codemode.Report {
+        commit: "head", base: "base", total: 2, selected: [],
+        suite: .Some(codemode.Suite {
+            package_root: "packages/ai-blood", source_files: 10, base: .Some("base"),
+            executed: .None, failed: .None, passed: .None, tests: [
+                codemode.TestRow { target: "src/a.blood#ai.video", distance: 0, score: 1.0,
+                    reason: "edited", mandatory: true, status: "unrun" },
+                codemode.TestRow { target: "src/b.blood#ai.Video", distance: -1, score: 0.0,
+                    reason: "retained", mandatory: false, status: "unrun" },
+            ],
+        }),
+    }
+    let query = Query { term: "VIDEO", ignore_case: true }
+    let before = find(report, query)?
+    assert before.kind == "tests" && before.hits.len() == 2 && before.hits[1].status == "unrun"
+    let .Some(suite) = report.suite else { assert false; return }
+    suite.tests[0].status = "failed"
+    suite.tests[1].status = "passed"
+    suite.executed = .Some(2)
+    suite.passed = .Some(1)
+    suite.failed = .Some(1)
+    report.suite = .Some(move suite)
+    let after = find(report, query)?
+    assert after.hits[0].status == "failed" && after.hits[0].reason == "edited"
+    assert after.hits[1].status == "passed" && after.hits[1].reason == "retained"
+}
+
+test "search pages partition every visible match exactly once" (seed: u64, mut tape: std.Tape) {
+    let limit = tape.pick(11) + 1
+    let report = codemode.Report { commit: "head", base: "base", total: tape.pick(63) + 1, selected: [] }
+    let hidden: Vec<codemode.Row> = []
+    let expected: Vec<str> = []
+    for i in 0..report.total {
+        let match_name = tape.pick(3) == 0
+        let prefix = if match_name { "VidEo" } else { "other" }
+        let file = "src/$prefix.$i.ts"
+        let row = codemode.Row { file: file.clone(), project: "src", distance: 1, score: 0.5, reason: "flagged" }
+        if tape.pick(4) == 0 {
+            row.reason = "predicted-skip"
+            hidden.push(move row)
+        } else {
+            report.selected.push(move row)
+            if match_name { expected.push(move file) }
+        }
+    }
+    report.excluded = .Some(move hidden)
+    let seen: Vec<str> = []
+    for _ in 0..report.total + 1 {
+        let offset = seen.len()
+        let page = find(report, Query { term: "video", ignore_case: true, limit, offset })?
+        assert page.offset == offset && page.matched == expected.len() && page.hits.len() <= limit
+        for hit in page.hits { seen.push(hit.target.clone()) }
+        if seen.len() == expected.len() { assert page.next_offset.is_none(); break }
+        assert page.hits.len() == limit && page.next_offset == .Some(seen.len())
+    }
+    assert seen == expected
+}

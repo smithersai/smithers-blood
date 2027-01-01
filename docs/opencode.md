@@ -105,6 +105,24 @@ The renderer reads up to 16 MiB from standard input and needs no checkout, provi
 
 At [OpenCode #77922](https://github.com/anomalyco/opencode/pull/77922), comparing `773da677` to its first parent `36d27782` gave 20 tests in the edited file, one related provider test at distance one, and 444 retained tests. The native guard ran all 465 and each passed. The profile included two changed Blood inputs. The documentation change was outside its scope.
 
+## Search a saved run
+
+To find a file or test in a large report, pipe the original JSON to the installed CLI. The [compiled Blood flow](../packages/ci/search/src/opencode/search/flow.blood) runs without a checkout, toolchain, model or provider. This operation reads a report and performs no test execution.
+
+```sh
+smithers-ci opencode search plugin < plan.json
+smithers-ci opencode search --ignore-case --limit 10 video < native.json
+smithers-ci opencode search --ignore-case --limit 10 --offset 10 video < native.json
+```
+
+On OpenCode #77922 the last two commands return the first 20 of 22 matching test names. Read `nextOffset` for the next page. Stop when it is `null`. The offset counts **matches**, starting at zero. The default page size is 50, with a maximum of 100. An empty page is successful. Invalid input exits 2.
+
+- A file plan returns selected paths only. Their status is `selected` even after a successful run, since an aggregate Bun result cannot establish each file’s outcome.
+- A Blood report returns ranked test targets with `unrun`, `passed` or `failed`. Each hit keeps the original distance, score and reason.
+- Search treats 1–128 UTF-8 bytes literally, rejecting ASCII control characters. Use `--` before a leading hyphen. The optional `--ignore-case` accepts printable ASCII terms and uses the same case folding as [Smithers grep](../packages/std/README.md), including the Kelvin sign and long s.
+
+Applications with `caps: []` can depend on `ci.search` and call `ci.search.run(text, query)`. For an already validated Code Mode projection use `ci.search.find(report, query)`. Both paths leave excluded paths out of the results. The [external consumer](../packages/ci/search/test/consumer.py) checks the source digest and invokes that same implementation as `opencode/search` through the [file router](../packages/fs/README.md).
+
 ## Independent cache experiment
 
 The [deterministic utility build](../packages/build-cli) runs one isolated Bun process per uncached pair. The four original source snapshots produced these receipts. A failed execution never populated the cache.
