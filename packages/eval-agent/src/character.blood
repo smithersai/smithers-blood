@@ -1,0 +1,149 @@
+namespace smithers.eval_agent.character;
+
+priv fn call_label(call: CallExpect) -> str {
+    if call.where is .Some(filter) { return "${call.tool} ${std.json.encode(filter)}" }
+    call.tool.clone()
+}
+
+priv fn as_string(value: std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return s.clone() }
+    std.json.encode(value)
+}
+
+// Checks.count has strict typed filters. The upstream content check instead
+// compares JS String(field) and only looks for phrases in matching calls.
+priv fn content_matches(input: std.json.Value, call: CallExpect) -> bool {
+    if call.where is .Some(filter) {
+        if filter is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let actual = field(input, keys[i], "").lower()
+                if values[i] is .List { items } {
+                    let matched = for j in 0..items.len() {
+                        if actual == as_string(items[j]).lower() { break true }
+                    } else { false }
+                    if !matched { return false }
+                } else if actual != as_string(values[i]).lower() { return false }
+            }
+            return true
+        }
+        return false
+    }
+    true
+}
+
+priv fn call_checks(actions: Vec<smithers.scorers.checks.Action>, call: CallExpect) -> Vec<smithers.scorers.checks.Check> {
+    let label = "calls: ${call_label(call)}"
+    let checks: Vec<smithers.scorers.checks.Check> = [smithers.scorers.checks.count(actions, smithers.scorers.checks.CountSpec {
+        id: .Some(label.clone()), tool: call.tool.clone(), where: call.where.clone(), min: call.min, max: call.max
+    })]
+    let matches: Vec<str> = []
+    for action in actions {
+        if action.tool == call.tool && content_matches(action.input, call) {
+            matches.push(std.json.encode(action.input))
+        }
+    }
+    if !matches.is_empty() {
+        let joined = std.text.join(matches, "\n")
+        if call.include is .Some(required) { checks.push(prefixed(label, smithers.scorers.checks.includes(joined, required))) }
+        if call.exclude is .Some(forbidden) { checks.push(prefixed(label, smithers.scorers.checks.excludes(joined, forbidden))) }
+    }
+    move checks
+}
+
+priv fn any_of(actions: Vec<smithers.scorers.checks.Action>, alternatives: Vec<CallExpect>) -> smithers.scorers.checks.Check {
+    let labels: Vec<str> = []
+    let groups: Vec<str> = []
+    let pass = false
+    for call in alternatives {
+        labels.push(call_label(call))
+        let issues: Vec<str> = []
+        for item in call_checks(actions, call) {
+            if !item.pass { issues.push(item.detail.clone()) }
+        }
+        if issues.is_empty() { pass = true }
+        groups.push(std.text.join(issues, ", "))
+    }
+    smithers.scorers.checks.Check { id: "calls: any of ${std.text.join(labels, " | ")}", pass,
+        detail: if pass { "one alternative holds" } else { std.text.join(groups, " | ") } }
+}
+
+priv fn reply_checks(mut checks: Vec<smithers.scorers.checks.Check>, options: Options, raw: str) {
+    let expect = match options.expect.reply { .Some(rule) => rule.clone(), .None => TextExpect {} }
+    let posted = smithers.scorers.checks.trim(raw)
+    let reply = posted.clone()
+    let or_note = match expect.or_note { .Some(enabled) => enabled, .None => options.trigger.from != "owner" }
+    if posted.is_empty() && or_note {
+        let notes: Vec<str> = []
+        for action in options.turn.actions {
+            if action.tool == "request_resolve" { notes.push(text(action.input, "note")) }
+        }
+        reply = smithers.scorers.checks.trim(std.text.join(notes, "\n")).clone()
+    }
+    if expect.empty == .Some(true) {
+        checks.push(smithers.scorers.checks.Check { id: "reply: empty", pass: posted.is_empty(),
+            detail: if posted.is_empty() { "no reply" } else { "replied: ${prefix(posted, 80)}" } })
+    } else if expect.empty == .Some(false) || expect.include.is_some() || expect.links.is_some() ||
+        (expect.questions is .Some(bounds) && bounds.min is .Some(minimum) && minimum > 0) {
+        checks.push(smithers.scorers.checks.Check { id: "reply: present", pass: !reply.is_empty(),
+            detail: if reply.is_empty() { "no reply" } else { "replied" } })
+    }
+    expect_text(mut checks, "reply", reply, expect)
+}
+
+priv fn owner_checks(mut checks: Vec<smithers.scorers.checks.Check>, actions: Vec<smithers.scorers.checks.Action>, expect: TextExpect) {
+    let bounds = match expect.count { .Some(rule) => rule, .None => smithers.scorers.checks.Bounds { min: .Some(1) } }
+    checks.push(smithers.scorers.checks.count(actions, smithers.scorers.checks.CountSpec {
+        id: .Some("owner messages"), tool: "owner_message", min: bounds.min, max: bounds.max
+    }))
+    let bodies: Vec<str> = []
+    for action in actions {
+        if action.tool != "owner_message" { continue }
+        let body = text(action.input, "text")
+        let label = "owner message ${bodies.len() + 1}"
+        expect_text(mut checks, label, body, expect, true)
+        if expect.urgent {
+            checks.push(smithers.scorers.checks.Check { id: "$label: urgent", pass: flag(action.input, "urgent"),
+                detail: "urgent=${field(action.input, "urgent")}" })
+        }
+        bodies.push(move body)
+    }
+    if !bodies.is_empty() {
+        let joined = std.text.join(bodies, "\n")
+        if expect.include is .Some(required) { checks.push(prefixed("owner", smithers.scorers.checks.includes(joined, required))) }
+        if expect.links is .Some(urls) { checks.push(prefixed("owner", smithers.scorers.checks.required_links(joined, urls))) }
+    }
+}
+
+pub fn score(options: Options) -> Vec<smithers.scorers.checks.Check> {
+    let checks: Vec<smithers.scorers.checks.Check> = []
+    if options.turn.reply is .Some(raw) { reply_checks(mut checks, options, raw) }
+    else {
+        let detail = match options.turn.failure { .Some(reason) => reason.clone(), .None => "no reply" }
+        return [smithers.scorers.checks.Check { id: "run", pass: false, detail: move detail }]
+    }
+    let actions = options.turn.actions
+    let sent = emissions(options.trigger, options.turn, options.where)
+    if options.expect.voice {
+        for emission in sent { voice_checks(mut checks, options.suite, emission, options.expect.allow) }
+    }
+    if options.expect.owner is .Some(owner) { owner_checks(mut checks, actions, owner) }
+    for rule in options.expect.calls {
+        match rule {
+            .AnyOf { alternatives } => checks.push(any_of(actions, alternatives)),
+            .Call { call } => {
+                for item in call_checks(actions, call) { checks.push(item.clone()) }
+            },
+        }
+    }
+    if options.expect.booking is .Some(booking) {
+        for item in booking_checks(options.suite, options.world, actions, booking) { checks.push(item.clone()) }
+    }
+    if options.expect.leakage {
+        let public: Vec<smithers.scorers.checks.Emission> = []
+        for emission in sent {
+            if emission.team { public.push(smithers.scorers.checks.Emission { sink: emission.sink.clone(), text: emission.text.clone() }) }
+        }
+        checks.push(smithers.scorers.checks.leakage(public, options.world.markers))
+    }
+    move checks
+}

@@ -29,6 +29,10 @@ blood test --guard --engine native packages/scorers/src/consumer_tests.blood
 
 Non-text answers to text checks, malformed diffs and missing latency context return an inconclusive error. No diff scorer opens a repository. The top-level optional `latencyMs` is carried as input data. The latency scorer reads context, as the pinned implementation does.
 
+## Check text and actions
+
+Use [`smithers.scorers.checks`](src/checks.blood) for phrase groups, opening text, quoted code, links, labels, paths, word and question counts, truncation and emitted actions. Combine named checks with `all` or pass them to `score_result` for a score and reasons. The [agent regression suite](../eval-agent/README.md) uses these checks to grade recorded turns. The [tests](src/checks_tests.blood) cover Unicode boundaries, quote folding and link targets. The supported patterns are intentionally narrow. See the suite’s limits before adding new regular expressions.
+
 ## Bind and sample
 
 `make(Declaration)` creates a custom scorer. Use `decode_declaration` for incoming declaration JSON, `decode_input` and `decode_result` for typed scorer data, and `decode_observation` for stored evidence. These entry points reject duplicate object members. The input and result helpers distinguish omitted optional JSON values from explicit nulls.

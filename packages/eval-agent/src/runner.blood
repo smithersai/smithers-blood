@@ -1,0 +1,201 @@
+namespace smithers.eval_agent;
+
+pub const name: str = "flows-agent";
+pub const target_name: str = "evals/agent/subject";
+pub const scorer_id: str = "evals/agent/suite/behaviour";
+
+pub fn target() -> smithers.evals.Target {
+    smithers.evals.Target { name: target_name, capabilities: .Some([]),
+        description: .Some("One run of the Smithers agent under a scripted provider.") }
+}
+
+pub fn behaviour() -> smithers.scorers.Scorer fails { smithers.scorers.ScorerError } {
+    smithers.scorers.make(smithers.scorers.Declaration {
+        id: scorer_id, version: "1", name: .Some("evals/agent/behaviour"),
+        description: .Some("Deep equality between the run's observation and the case's declared expectation.")
+    })?
+}
+
+pub fn bindings() -> Vec<smithers.evals.Binding> fails { smithers.scorers.ScorerError } {
+    [smithers.evals.Binding { target_id: 1,
+        binding: smithers.scorers.Binding { scorer: behaviour()?, applies_to: target_name } }]
+}
+
+priv fn named_suite(label: str) -> smithers.evals.Suite fails { smithers.evals.EvalError, smithers.scorers.ScorerError } {
+    smithers.evals.make(smithers.evals.SuiteOptions { name: label.clone(), concurrency: 1, bindings: bindings()? }, cases()?)?
+}
+
+/// agent.eval.ts exports "agent". Its run.ts entry uses "flows-agent"
+/// to identify the committed baseline instead.
+pub fn suite() -> smithers.evals.Suite fails { smithers.evals.EvalError, smithers.scorers.ScorerError } {
+    named_suite("agent")?
+}
+
+priv fn stable(value: std.json.Value) -> str fails { smithers.scorers.ScorerError } {
+    try { smithers.canonical.encode(value)? }
+    catch { _ => fail smithers.scorers.ScorerError { code: .InvalidRequest, message: "Invalid observation" } }
+}
+
+pub fn score(input: smithers.scorers.Input) -> smithers.scorers.ScoreResult fails { smithers.scorers.ScorerError } {
+    let observed = stable(input.output)?
+    let expected = match input.ground_truth {
+        .Some(value) => stable(value)?,
+        .None => "undefined",
+    }
+    if observed == expected {
+        return smithers.scorers.ScoreResult { score: 1.0, reason: .Some("the observation matched the declared expectation") }
+    }
+    smithers.scorers.ScoreResult { score: 0.0, reason: .Some("expected $expected, observed $observed") }
+}
+
+pub layer Behaviour: smithers.scorers.Evaluator {
+    fn score(declaration: smithers.scorers.Declaration, input: smithers.scorers.Input)
+        -> smithers.scorers.ScoreResult fails { smithers.scorers.ScorerError, smithers.scorers.Interrupted } {
+        if declaration.id != scorer_id || declaration.version != "1" || !declaration.config.is_null() {
+            fail smithers.scorers.ScorerError { code: .InvalidDeclaration, message: "Unknown agent scorer" }
+        }
+        smithers.eval_agent.score(input)?
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Record {
+    pub scenario: str,
+    pub output: Observation,
+    pub latency_ms: f64 = 0.0,
+}
+
+pub shareable service Subject {
+    fn observe(scenario: str) -> Record fails { smithers.evals.EvalError, smithers.scorers.Interrupted };
+}
+
+priv fn unfinished(scenario: str) -> smithers.evals.EvalError {
+    smithers.evals.EvalError { code: .Executor, message: "Scenario '$scenario' did not finish" }
+}
+
+pub layer Subject.Recorded(move records: Vec<Record>): Subject {
+    fn observe(scenario: str) -> Record fails { smithers.evals.EvalError, smithers.scorers.Interrupted } {
+        let result: Option<Record> = .None
+        for record in records {
+            if record.scenario != scenario { continue }
+            if result.is_some() { fail unfinished(scenario) }
+            result = .Some(record.clone())
+        }
+        if result is .Some(value) { return value.clone() }
+        fail unfinished(scenario)
+    }
+}
+
+pub layer Executor: smithers.evals.CaseExecutor needs { Subject } {
+    fn run(item: smithers.evals.Case, _trial: u64) -> smithers.evals.Executed
+        fails { smithers.evals.EvalError, smithers.scorers.Interrupted } {
+        if item.input.get_view("scenario") is .Some(field) && field.as_str() is .Some(scenario) {
+            for declaration in cases()? {
+                if declaration.name != scenario { continue }
+                let record = Subject.observe(scenario)?
+                if record.scenario != scenario { fail unfinished(scenario) }
+                return smithers.evals.Executed { target_id: 1, execution: smithers.evals.Execution {
+                    output: object(record.output)?, step_key: "evals/agent:${item.name}", latency_ms: record.latency_ms,
+                    target: target()
+                } }
+            }
+        }
+        fail smithers.evals.EvalError { code: .Executor,
+            message: "Case '${item.name}' names no scenario this suite declares" }
+    }
+}
+
+/// Keep comparison and recording on the same pinned sample, runner and binding.
+pub fn execute() -> smithers.evals.RunResult needs { Subject, std.tasks.Tasks }
+    fails { smithers.evals.EvalError, smithers.scorers.ScorerError, smithers.scorers.Interrupted } {
+    provide { Executor, Behaviour, smithers.scorers.Redactor.Conservative, smithers.evals.ScoreBatch.Inline } {
+        smithers.evals.run(named_suite(name)?, smithers.evals.RunOptions {
+            run_id: name, sample_id: "committed", at: "1970-01-01T00:00:00.000Z"
+        })?
+    }
+}
+
+pub struct Regression {
+    pub report: smithers.evals.Report,
+    pub grade: smithers.scorers.Grade,
+}
+
+pub fn gate(run: smithers.evals.RunResult, baseline_text: str) -> Regression
+    fails { smithers.evals.EvalError, smithers.scorers.ScoreGateError } {
+    let baseline = smithers.evals.load(baseline_text)?
+    let report = smithers.evals.compare(baseline, run)?
+    let verdict = smithers.evals.check(report, smithers.evals.GateOptions { mean: .Some(1.0), min: .Some(1.0) })?
+    Regression { report: move report, grade: smithers.evals.ci_grade(verdict) }
+}
+
+pub fn update(run: smithers.evals.RunResult) -> smithers.evals.Baseline fails { smithers.evals.EvalError } {
+    let missing = 0u64
+    for item in run.cases { if item.error.is_some() { missing += 1 } }
+    if missing > 0 {
+        fail smithers.evals.EvalError { code: .Executor,
+            message: "Refusing to record a baseline: $missing case(s) did not finish" }
+    }
+    smithers.evals.from_run(run)?
+}
+
+pub fn scores(run: smithers.evals.RunResult) -> str {
+    let lines: Vec<str> = []
+    for row in run.observations {
+        match row {
+            .Score { source, score, reason, .. } => {
+                let line = "  ${std.text.fmt_f64_fixed(score, 3)}  ${source.case_name}  ${source.scorer}"
+                if score < 1.0 {
+                    let detail = match reason { .Some(text) => text.clone(), .None => "no reason recorded" }
+                    line.push("\n         $detail")
+                }
+                lines.push(move line)
+            },
+            .Inconclusive { source, reason } =>
+                lines.push("  ----   ${source.case_name}  ${source.scorer}\n         inconclusive: $reason"),
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub service EvalRunHost {
+    fn read_baseline() -> str fails { smithers.evals.EvalError };
+    fn write_baseline(text: str) fails { smithers.evals.EvalError };
+    fn stdout(text: str) fails { smithers.evals.EvalError };
+    fn stderr(text: str) fails { smithers.evals.EvalError };
+    fn set_exit_code(code: u64) fails { smithers.evals.EvalError };
+}
+
+priv fn regress(args: Vec<str>, baseline_path: str) -> u64
+    needs { EvalRunHost, Subject, std.tasks.Tasks }
+    fails { smithers.evals.EvalError, smithers.scorers.ScorerError, smithers.scorers.ScoreGateError, smithers.scorers.Interrupted } {
+    let run = execute()?
+    if args.contains("--update") {
+        let baseline = update(run)?
+        EvalRunHost.write_baseline(smithers.evals.write(baseline)?)?
+        EvalRunHost.stdout("${scores(run)}\nrecorded ${baseline.records.len()} baseline record(s)\n")?
+        return 0
+    }
+    let comparison = gate(run, EvalRunHost.read_baseline()?)?
+    let data = comparison.report.data()
+    EvalRunHost.stdout("${scores(run)}\n\n${smithers.evals.markdown(comparison.report)}")?
+    if !data.regressions.is_empty() || !data.nondeterminism.is_empty() || !data.missing.is_empty() {
+        if args.contains("--json") { EvalRunHost.stdout(smithers.evals.report_json(comparison.report)?)? }
+        EvalRunHost.stdout("\nthe run disagrees with $baseline_path\n")?
+    }
+    EvalRunHost.stdout("$name: ${comparison.grade.summary}\n")?
+    comparison.grade.exit_code
+}
+
+pub fn program(args: Vec<str>, baseline_path: str = "baseline.json") -> u64
+    needs { EvalRunHost, Subject, std.tasks.Tasks }
+    fails { smithers.evals.EvalError, smithers.scorers.Interrupted } {
+    let code = try { regress(args, baseline_path)? } catch {
+        smithers.scorers.Interrupted {} => fail smithers.scorers.Interrupted {},
+        smithers.evals.EvalError { message, .. } => { EvalRunHost.stderr("$message\n")?; 5u64 },
+        smithers.scorers.ScorerError { message, .. } => { EvalRunHost.stderr("$message\n")?; 5u64 },
+        smithers.scorers.ScoreGateError { code, .. } => { EvalRunHost.stderr("$code\n")?; 5u64 },
+    }
+    EvalRunHost.set_exit_code(code)?
+    code
+}

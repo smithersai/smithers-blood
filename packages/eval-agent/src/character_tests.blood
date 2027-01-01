@@ -1,0 +1,90 @@
+namespace smithers.eval_agent.character;
+
+priv fn fixture() -> Suite {
+    Suite { voice: Voice { openers: ["sure"], jargon: ["receipt"] },
+        booking: Booking { days: [1, 2, 3, 4, 5], start: "09:00", end: "17:00" } }
+}
+
+priv fn world() -> World {
+    World { now: "2026-10-05T09:00:00-07:00", markers: ["private appointment"], calendar: [
+        Event { id: "busy", start: "2026-10-06T10:00:00Z", end: "2026-10-06T11:00:00Z" }
+    ] }
+}
+
+test "owner notices and private wikis stay private but a channel reply is public" {
+    let owner = Message { from: "owner" }
+    let turn = Turn { reply: .Some("Private appointment"), actions: [
+        smithers.scorers.checks.Action { tool: "wiki_write", input: std.json.Value.parse(r#"{"text":"private appointment","private":true}"#)? },
+        smithers.scorers.checks.Action { tool: "owner_message", input: std.json.Value.parse(r#"{"text":"private appointment","urgent":true}"#)? }
+    ] }
+    let options = Options { suite: fixture(), world: world(), trigger: owner.clone(),
+        expect: Expect { owner: .Some(TextExpect { urgent: true, include: .Some([["appointment"]]) }) }, turn: turn.clone() }
+    assert emissions(owner, turn).len() == 2
+    assert smithers.scorers.checks.all(score(options)).pass
+    options.where = "channel:help"
+    let failures = smithers.scorers.checks.all(score(options)).failed
+    assert failures.len() == 1 && failures[0].detail == "leaked: reply: marker 1"
+}
+
+test "strict call counts, any-of content, and non-owner fallback to a resolution note" {
+    let turn = Turn { reply: .Some(""), actions: [
+        smithers.scorers.checks.Action { tool: "request_resolve", input: std.json.Value.parse(r#"{"id":1,"note":"Closed"}"#)? }
+    ] }
+    let call = CallExpect { tool: "request_resolve", where: .Some(std.json.Value.parse(r#"{"id":1}"#)?),
+        include: .Some([["closed"]]) }
+    let expect = Expect { reply: .Some(TextExpect { include: .Some([["closed"]]) }),
+        calls: [.AnyOf { alternatives: [CallExpect { tool: "post" }, call.clone()] }] }
+    let options = Options { suite: fixture(), world: world(), trigger: Message { from: "engineering" },
+        expect: move expect, turn: move turn }
+    assert smithers.scorers.checks.all(score(options)).pass
+    options.trigger.from = "owner"
+    assert !smithers.scorers.checks.all(score(options)).pass
+    options.trigger.from = "engineering"
+    call.where = .Some(std.json.Value.parse(r#"{"id":"1"}"#)?)
+    options.expect.calls = [.Call { call: move call }]
+    let summary = smithers.scorers.checks.all(score(options))
+    assert summary.failed.len() == 1 && summary.failed[0].detail == "0 request_resolve calls < 1"
+}
+
+test "calendar checks use fixture wall time and exclude only the moved event" {
+    let input = std.json.Value.parse(r#"{"id":"busy","start":"2026-10-06T10:30:00-07:00","end":"2026-10-06T11:00:00-07:00"}"#)?
+    let expect = BookingExpect { minutes: 30 }
+    assert booking_checks(fixture(), world(), [smithers.scorers.checks.Action { tool: "calendar_move", input: input.clone() }], expect)[0].pass
+    let create = smithers.scorers.checks.Action { tool: "calendar_create", input: input.clone() }
+    assert booking_checks(fixture(), world(), [create.clone()], expect)[0].detail == "overlaps busy"
+    create.input = std.json.Value.parse(r#"{"start":"2026-10-11T16:50Z","end":"2026-10-11T17:20Z"}"#)?
+    let weekend = booking_checks(fixture(), world(), [create.clone()], expect)
+    assert weekend[0].detail == "not a booking day; outside booking hours"
+    create.input = std.json.Value.parse(r#"{"start":"🌿🌿🌿","end":"bad"}"#)?
+    assert !booking_checks(fixture(), world(), [create.clone()], expect)[0].pass
+    assert !booking_checks(fixture(), world(), [], expect)[0].pass
+}
+
+priv layer WrongReplay: Replay {
+    fn run(request: Request) -> Turn fails { smithers.scorers.Interrupted } {
+        Turn { reply: .Some(request.transcript.reply.clone()), actions: [] }
+    }
+}
+
+test "each variant changes one turn and an incomplete counterexample cannot pass the gate" {
+    let step = Step {
+        trigger: Message { from: "owner" }, expect: Expect { reply: .Some(TextExpect { include: .Some([["yes"]]) }) },
+        golden: .Some(Transcript { reply: "yes" }), counterexamples: [
+            Transcript { reply: "no", calls: [smithers.scorers.checks.Action { tool: "ask", input: .Null }] }
+        ]
+    }
+    let item = Case { id: "two", where: "dm", turns: [step.clone(), step.clone()] }
+    provide { Replay.Recorded } {
+        let result = gate(fixture(), world(), [item.clone()])?
+        assert result.exit_code == 0 && result.outcomes.len() == 3
+        assert result.outcomes[2].variant == "turn-2-counterexample-1"
+        assert result.outcomes[2].summary.failed[0].id == "turn 2: reply: includes"
+        item.turns[0].counterexamples[0].reply = "yes"
+        assert gate(fixture(), world(), [item.clone()])?.exit_code == 1
+    }
+    provide { WrongReplay } {
+        let result = gate(fixture(), world(), [item.clone()])?
+        assert result.exit_code == 1 && !result.outcomes[2].completed
+        assert result.outcomes[2].summary.failed[0].id == "turn 2: run"
+    }
+}

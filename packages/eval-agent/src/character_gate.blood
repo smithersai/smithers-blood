@@ -1,0 +1,131 @@
+namespace smithers.eval_agent.character;
+
+@derive(std.Json)
+pub struct Transcript {
+    pub reply: str,
+    pub calls: Vec<smithers.scorers.checks.Action> = [],
+}
+
+@derive(std.Json)
+pub struct Step {
+    pub trigger: Message,
+    pub expect: Expect,
+    @std.Json(omit_empty) pub golden: Option<Transcript> = .None,
+    pub counterexamples: Vec<Transcript> = [],
+}
+
+@derive(std.Json)
+pub struct Case {
+    pub id: str,
+    pub where: str,
+    pub turns: Vec<Step>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Outcome {
+    pub case_id: str,
+    pub variant: str,
+    pub completed: bool,
+    pub checks: Vec<smithers.scorers.checks.Check>,
+    pub summary: smithers.scorers.checks.Summary,
+    pub ok: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Gate {
+    pub outcomes: Vec<Outcome>,
+    pub exit_code: u64,
+}
+
+pub struct Request {
+    pub case_id: str,
+    pub variant: str,
+    pub turn: u64,
+    pub transcript: Transcript,
+}
+
+/// Recorded is a fixture scorer. A host can instead return the actual
+/// observed reply and tool calls for this exact case, variant and turn.
+pub service Replay {
+    fn run(request: Request) -> Turn fails { smithers.scorers.Interrupted };
+}
+
+pub layer Replay.Recorded: Replay {
+    fn run(request: Request) -> Turn fails { smithers.scorers.Interrupted } {
+        Turn { reply: .Some(request.transcript.reply.clone()), actions: request.transcript.calls.clone() }
+    }
+}
+
+priv fn names(actions: Vec<smithers.scorers.checks.Action>) -> str {
+    let tools: Vec<str> = []
+    for action in actions { tools.push(action.tool.clone()) }
+    std.text.join(tools, ", ")
+}
+
+pub fn replayed(transcript: Transcript, turn: Turn) -> Turn {
+    if turn.reply is .Some(reply) {
+        let expected = names(transcript.calls)
+        let made = names(turn.actions)
+        if transcript.reply != reply || expected != made {
+            let detail = prefix(std.json.encode(reply), 400)
+            return Turn { actions: turn.actions.clone(), failure: .Some(
+                "the replay did not run its transcript: calls [$made] of [$expected], reply $detail") }
+        }
+    }
+    turn.clone()
+}
+
+@derive(Copy)
+priv struct Variant { step: u64, index: u64 }
+
+priv fn conversation(suite: Suite, world: World, item: Case, change: Option<Variant>) -> Outcome
+    needs { Replay } fails { smithers.scorers.Interrupted } {
+    let variant = match change {
+        .None => "golden",
+        .Some(v) => "turn-${v.step + 1}-counterexample-${v.index + 1}",
+    }
+    let checks: Vec<smithers.scorers.checks.Check> = []
+    let completed = !item.turns.is_empty()
+    for i in 0..item.turns.len() {
+        let step = item.turns[i]
+        let transcript: Option<Transcript> = if change is .Some(v) && i == v.step { .Some(step.counterexamples[v.index].clone()) }
+            else { step.golden.clone() }
+        let turn = match transcript {
+            .None => Turn { failure: .Some("no transcript for this turn") },
+            .Some(script) => {
+                let observed = Replay.run(Request {
+                    case_id: item.id.clone(), variant: variant.clone(), turn: i + 1, transcript: script.clone()
+                })?
+                replayed(script, observed)
+            },
+        }
+        if turn.reply.is_none() { completed = false }
+        let options = Options { suite: suite.clone(), world: world.clone(), where: item.where.clone(),
+            trigger: step.trigger.clone(), expect: step.expect.clone(), turn: move turn }
+        for check in score(options) {
+            checks.push(prefixed("turn ${i + 1}", check))
+        }
+    }
+    let summary = smithers.scorers.checks.all(checks)
+    // A broken replay is not evidence that a counterexample was caught.
+    let ok = completed && summary.pass == change.is_none()
+    Outcome { case_id: item.id.clone(), variant: move variant, completed, checks: move checks, summary: move summary, ok }
+}
+
+pub fn gate(suite: Suite, world: World, cases: Vec<Case>) -> Gate
+    needs { Replay } fails { smithers.scorers.Interrupted } {
+    let outcomes: Vec<Outcome> = []
+    for item in cases {
+        outcomes.push(conversation(suite, world, item, .None)?)
+        for step in 0..item.turns.len() {
+            for index in 0..item.turns[step].counterexamples.len() {
+                outcomes.push(conversation(suite, world, item, .Some(Variant { step, index }))?)
+            }
+        }
+    }
+    let code = if outcomes.is_empty() { 1u64 } else { 0u64 }
+    for item in outcomes { if !item.ok { code = 1; break } }
+    Gate { outcomes: move outcomes, exit_code: code }
+}

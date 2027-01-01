@@ -1,0 +1,94 @@
+namespace smithers.eval_agent;
+
+priv fn completed(output: str, calls: Vec<str> = []) -> Frame {
+    Frame { execution: smithers.code_mode.Execution { status: "completed",
+        transition: .Some(.Complete { output: output.clone() }) }, flow_calls: calls.clone() }
+}
+
+test "structured review answers, correction budget and typed seat refusal" {
+    let valid = completed("Here is my review:\n\n{\"approved\":false,\"issues\":[\"missing test\"]}\n\nHope that helps.")
+    let wrong = completed("Looks fine to me.")
+    let duplicate = completed(r#"{"approved":true,"issues":[],"approved":false}"#)
+    let input = Script { scenario: "structured-output-from-prose", frames: [valid.clone()] }
+    assert replay(input)? is .Answer { value, model_calls: 1, .. } && value.get("approved")?.as_bool() == .Some(false)
+    input.frames = [wrong.clone(), valid.clone()]
+    assert replay(input)? is .Answer { model_calls: 2, .. }
+    input.frames = [duplicate.clone(), wrong.clone(), valid.clone()]
+    assert replay(input)? is .Failure { failure: "/harness/StructuredOutputFailure", model_calls: 2, .. }
+    input.resolvable = false
+    assert replay(input)? is .Failure { failure: "@smthrs/agent/Seat/SeatUnresolved", model_calls: 0, .. }
+}
+
+test "frames cannot invent calls after completion or convert missing evidence into success" {
+    let script = Script { scenario: "cell-calls-a-flow", frames: [
+        completed(r#"{"approved":true,"issues":["pong:one"]}"#, ["echo"]),
+        completed("unreachable", ["probe"]),
+    ] }
+    assert replay(script)? is .Answer { flow_calls: calls, model_calls: 1, .. } && calls == ["echo"]
+    script.frames = [Frame { execution: smithers.code_mode.Execution { status: "completed", transition: .Some(.Continue) } }]
+    assert (try replay(script)) is .Err(missing) && missing.code == .Executor
+    script.max_frames = 1
+    assert replay(script)? is .Failure { failure: "/harness/HarnessError", model_calls: 1, .. }
+    script.frames[0].execution.status = "unknown"
+    assert (try replay(script)) is .Err(bad) && bad.code == .Executor
+}
+
+test "the actual runner binds declared cases to observations and grades drift, missing and duplicate records" {
+    assert suite()?.name() == "agent"
+    let declared = cases()?
+    assert declared.len() == 23 && behaviour()?.scorer_key() == "14ec14c355f99ecd623eebd4a76b9aeac2aceb52497b7582f4ef7118d29abc17"
+    // Synthetic equality vector for the gate only. The differential uses the
+    // independent pinned TypeScript declarations and committed baseline.
+    let records: Vec<Record> = []
+    for item in declared {
+        if item.expected is .Some(value) {
+            records.push(Record { scenario: item.name.clone(), output: std.json.decode<Observation>(std.json.encode(value))? })
+        }
+    }
+    let baseline = provide { std.tasks.PoolTasks, Subject.Recorded(records.clone()) } {
+        let run = execute()?
+        assert run.observations.len() == 23
+        let text = smithers.evals.write(update(run)?)?
+        assert gate(run, text)?.grade.exit_code == 0
+        assert scores(run).starts_with("  1.000  structured-output-decode  14ec")
+        move text
+    }
+    records[1].output = failed("bad", 1)
+    provide { std.tasks.PoolTasks, Subject.Recorded(records.clone()) } {
+        let run = execute()?
+        let drift = gate(run, baseline)?
+        assert drift.grade.exit_code == 1 && drift.report.data().nondeterminism.len() == 1
+        assert scores(run).contains("expected {")
+    }
+    records[1] = records[0].clone()
+    provide { std.tasks.PoolTasks, Subject.Recorded(records.clone()) } {
+        let run = execute()?
+        assert run.observations.len() == 21
+        assert gate(run, baseline)?.grade.exit_code == 5
+        assert (try update(run)) is .Err(error) && error.message == "Refusing to record a baseline: 2 case(s) did not finish"
+    }
+}
+
+priv layer Cancelled: Subject {
+    fn observe(_scenario: str) -> Record fails { smithers.evals.EvalError, smithers.scorers.Interrupted } {
+        fail smithers.scorers.Interrupted {}
+    }
+}
+
+test "interruption cancels execution without fabricating an observation" {
+    provide { std.tasks.PoolTasks, Cancelled } {
+        let cancelled = try { let _ = execute()?; false } catch { smithers.scorers.Interrupted {} => true, _ => ? }
+        assert cancelled
+    }
+}
+
+test "a scripted subject exercises the public runner and reports unplayed cases" {
+    let script = Script { scenario: "correction-reprompt-recovers", frames: [
+        completed("Looks fine to me."), completed(r#"{"approved":true,"issues":[]}"#)
+    ] }
+    provide { std.tasks.PoolTasks, Subject.Scripted([script.clone()]) } {
+        let run = execute()?
+        assert run.observations.len() == 1 && run.observations[0] is .Score { score: measured, .. } && measured == 1.0
+        assert run.cases[2].error.is_none() && run.cases[3].error.is_some()
+    }
+}
