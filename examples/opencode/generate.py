@@ -111,6 +111,8 @@ SNAPSHOTS = {
         "Setup and dependencies", 177, 144, 61, "56a0aeaceedc1721d19d5cfee9a129d3c2cfa3f2cc034103d7ed6753e0df4e3e"),
     "1c159ef487a1283057bf04b3ec0954287572fc97cdf7a83762e3c88fd277890b": (
         "Literal matrices", 348, 315, 99, "a3ad2af05e27e47da2ea85f33d6b01bc14743ae208b63d5c05a2deeb36b2d2b2"),
+    "591e59381769f16c90a243e26c011287a34bedaf662771c238dfcd843fd6bb24": (
+        "Workflow preparation", 346, 313, 99, "c489f1b294affc4bbf60b97def4b586caebd602fb45489ce0ac2b2983c32e2c5"),
 }
 
 
@@ -122,6 +124,7 @@ BLOCKERS = {
     "cd1ccaebd2a0a7ff841b1ffa6da060209f4accddb45d432799b035b4494377ac": ("Setup and dependencies", "live"),
     "cce3548a489f5a3ab988c15b44e50c088a759508598528d3671b046388ba42a3": ("Setup and dependencies", "blocked"),
     "2d8da33d2dd3b42e7b373982f31874da21e781388c2ec1e3e6f0397a721a9912": ("Literal matrices", "blocked"),
+    "6f912569b6c8e72bf4807dedae076d6447e60be926f389b5eb577b10c15a0920": ("Workflow preparation", "blocked"),
 }
 
 

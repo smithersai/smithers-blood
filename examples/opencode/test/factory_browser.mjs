@@ -23,9 +23,10 @@ try {
   for (const file of files) {
     await page.goto(pathToFileURL(resolve(file)).href)
     const { checks, excluded, profile } = JSON.parse(await page.locator("#factory-data").textContent())
-    const matrix = profile === "Literal matrices"
+    const preparation = profile === "Workflow preparation"
+    const matrix = preparation || profile === "Literal matrices"
     assert.equal(excluded.length, matrix ? 99 : 61)
-    assert.equal(checks.length, matrix ? 348 : 177)
+    assert.equal(checks.length, preparation ? 346 : matrix ? 348 : 177)
     await page.locator("#factory-open").focus()
     await page.keyboard.press("Enter")
     assert.ok((await page.locator("#context .eyelabel").textContent()).includes(profile))
@@ -38,7 +39,7 @@ try {
       assert.deepEqual(overflow, [], 'Overflow at ' + width)
     }
     await click('[data-check-scope="blocked"]')
-    await count(matrix ? 315 : 144)
+    await count(preparation ? 313 : matrix ? 315 : 144)
     await page.locator("#check-reason").selectOption("matrix")
     await count(matrix ? 3 : 8)
     await click('[data-check-scope="pending"]')

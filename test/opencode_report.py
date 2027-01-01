@@ -74,16 +74,21 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         factory = json.loads(args.factory.read_text())
         page = generate(recorded, factory)
         view = embedded(page, "factory-data")
-        original = len(factory["checks"]) == 280
-        matrix = len(factory["checks"]) == 348
-        if matrix:
-            assert view["profile"] == "Literal matrices"
-        total, held = (348, 315) if matrix else (280, 1) if original else (177, 144)
+        # Required, blocked, excluded, unknown, distinct current remedies.
+        total, held, excluded, unknown, distinct = {
+            "Original inspection": (280, 1, 0, 0, None),
+            "Workflow conditions": (177, 144, 61, 78, None),
+            "Setup and dependencies": (177, 144, 61, 78, 61),
+            "Literal matrices": (348, 315, 99, 86, 77),
+            "Workflow preparation": (346, 313, 99, 85, 75),
+        }[view["profile"]]
+        original = view["profile"] == "Original inspection"
+        matrix = view["profile"] in ("Literal matrices", "Workflow preparation")
         current = not original and factory["status"]["phase"] == "blocked"
         if current:
             assert factory["status"]["blockers"] == factory["revision"]["blockers"]
             remedies = {b["message"]: b["remedy"] for b in factory["status"]["blockers"]}
-            assert len(remedies) == (77 if matrix else 61)
+            assert len(remedies) == distinct
             assert all(c["remedy"] == remedies[c["reason"]] for c in view["checks"] if c["status"] == "blocked")
         assert all(("remedy" in c) == (current and c["status"] == "blocked") for c in view["checks"])
         assert len(view["checks"]) == total
@@ -129,19 +134,26 @@ with TemporaryDirectory(prefix="offline-report-") as scratch:
         if args.inventory:
             inventory = json.loads(args.inventory.read_text())
             detailed = embedded(generate(recorded, factory, inventory=inventory), "factory-data")
-            assert len(detailed["excluded"]) == (99 if matrix else 61)
+            assert len(detailed["excluded"]) == excluded
             assert all(r["condition"] == "no" and r["conditionProof"] for r in detailed["excluded"])
             required = detailed["checks"]
-            assert sum(r["condition"] == "unknown" for r in required) == (86 if matrix else 78)
+            assert sum(r["condition"] == "unknown" for r in required) == unknown
             assert not {r["id"] for r in detailed["excluded"]} & {r["id"] for r in required}
             assert detailed["inspection"] == inventory["inspectionDigest"]
             entries = {r["id"]: r for r in [*required, *detailed["excluded"]]}
-            assert len(entries) == len(inventory["current"]) == (447 if matrix else 238)
+            assert len(entries) == len(inventory["current"]) == total + excluded
             for row in inventory["current"]:
                 rendered = entries[row["obligation"]]
                 for key in ("matrix", "condition", "conditionProof", "event", "step", "machine"):
                     assert rendered[key] == row[key]
                 assert (rendered["status"] == "excluded") == (row["condition"] == "no")
+            if view["profile"] == "Workflow preparation":
+                assert not any("unsupported_action:actions/download-artifact" in (r["blocker"] or "")
+                               for r in inventory["current"])
+                assert all(r["blocker"] is None for r in inventory["current"] if r["condition"] == "no")
+                stale = deepcopy(inventory)
+                next(r for r in stale["current"] if r["condition"] == "no")["blocker"] = "stale"
+                generate(recorded, factory, error="does not match", inventory=stale)
             if matrix:
                 # Preserve individual cells even for otherwise identical jobs.
                 cells = {}
