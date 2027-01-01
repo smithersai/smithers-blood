@@ -779,6 +779,18 @@ assert "tools" not in request and request["stream"]
 mode = request["messages"][0]["content"][0]["text"]
 with (root / "provider-calls").open("a") as calls:
     calls.write(mode + "\n")
+if mode.startswith("drive-"):
+    calls = (root / "provider-calls").read_text().splitlines().count(mode)
+    if mode == "drive-auth" or mode == "drive-limit" or (mode == "drive-rate" and calls == 1):
+        status = 401 if mode == "drive-auth" else 429
+        sys.stdout.buffer.write(f"HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\n\r\n{{}}".encode())
+        sys.exit(0)
+    if mode == "drive-network" and calls == 1:
+        sys.exit(1)
+    if mode == "drive-rate" and calls == 2:
+        mode = "invalid"
+    else:
+        mode = "complete"
 if mode == "held-provider":
     (root / "provider-issued").touch()
     deadline = time.monotonic() + 12
@@ -897,15 +909,64 @@ sys.stdout.buffer.flush()
         writer.execute("UPDATE code_agent_model_attempts SET deadline_ms=1 WHERE session='author-rollback'")
     assert model_step("author-rollback", 0, 1, "complete")["frame"]["phase"] == "completed"
 
-    def drive(session, mode):
+    def drive(session, mode, *, error=None, reasks=2):
         request = {"modelId": "fixture", "params": {}, "system": [], "tools": [],
                    "messages": [{"role": "user", "content": [{"type": "text", "text": mode}]}]}
-        args = [binary, "agent-session", "drive", ledger, session, "4", "2", driver, socket, image, provider]
+        args = [binary, "agent-session", "drive", ledger, session, "4", str(reasks), driver, socket, image, provider]
         response = subprocess.run(args, input=json.dumps(request).encode(), capture_output=True, timeout=30,
                                   env=dict(os.environ, ANTHROPIC_API_KEY="fixture-agent-key"))
+        if error:
+            assert response.returncode != 0 and not response.stdout, response
+            assert json.loads(response.stderr)["error"] == error, response
+            return
         assert response.returncode == 0 and not response.stderr, response
         return json.loads(response.stdout)
 
+    def check_drive_recovery():
+        # A retry requires a fresh drive call. Provider failures do not spend
+        # the author's correction allowance or change the request fingerprint.
+        for mode, reason, turns in (("drive-rate", "rate_limited", 3), ("drive-network", "transport", 2)):
+            failed = drive(mode, mode, reasks=1)
+            assert failed["error"] == reason and failed["modelTurns"] == 1, failed
+            assert (root / "provider-calls").read_text().splitlines().count(mode) == 1
+            recovered = drive(mode, mode, reasks=1)
+            assert recovered["phase"] == "completed" and recovered["modelTurns"] == turns, recovered
+            assert drive(mode, mode, reasks=1) == recovered
+            assert (root / "provider-calls").read_text().splitlines().count(mode) == turns
+            with sqlite3.connect(ledger) as reader:
+                ids = reader.execute("SELECT fingerprint FROM code_agent_model_attempts WHERE session=? ORDER BY attempt",
+                                     (mode,)).fetchall()
+                assert ids[0] == ids[1] and (turns == 2 or ids[1] != ids[2]), ids
+
+        denied = drive("drive-auth", "drive-auth")
+        assert denied["error"] == "authentication", denied
+        assert drive("drive-auth", "drive-auth") == denied
+        assert (root / "provider-calls").read_text().splitlines().count("drive-auth") == 1
+        for issued in range(1, 10):
+            rejected = drive("drive-limit", "drive-limit", reasks=0)
+            assert rejected["error"] == "rate_limited" and rejected["modelTurns"] == min(issued, 8), rejected
+        assert (root / "provider-calls").read_text().splitlines().count("drive-limit") == 8
+
+        # Leave an unanswered attempt by rolling back settlement. A live lease
+        # fences an exact repeat. An expired attempt never gets overwritten.
+        with sqlite3.connect(ledger) as writer:
+            writer.execute("""CREATE TRIGGER interrupt_drive BEFORE UPDATE ON code_agent_model_attempts
+                WHEN OLD.session = 'lost-drive' BEGIN SELECT RAISE(ABORT, 'drive rollback'); END""")
+        drive("lost-drive", "drive-lease", error="agent_session_journal_unavailable")
+        drive("lost-drive", "drive-lease", error="agent_model_attempt_pending")
+        with sqlite3.connect(ledger) as writer:
+            writer.execute("DROP TRIGGER interrupt_drive")
+            writer.execute("UPDATE code_agent_model_attempts SET deadline_ms=1 WHERE session='lost-drive'")
+        drive("lost-drive", "complete", error="replay_divergence")
+        resumed = drive("lost-drive", "drive-lease")
+        assert resumed["phase"] == "completed" and resumed["modelTurns"] == 2, resumed
+        assert drive("lost-drive", "drive-lease") == resumed
+        assert (root / "provider-calls").read_text().splitlines().count("drive-lease") == 2
+        with sqlite3.connect(ledger) as reader:
+            assert reader.execute("SELECT attempt,phase FROM code_agent_model_attempts WHERE session='lost-drive' ORDER BY attempt").fetchall() == [
+                (0, "issued"), (1, "accepted")]
+
+    check_drive_recovery()
     count_before_drive = len((root / "provider-calls").read_text().splitlines())
     waiting_drive = drive("automatic", "drive")
     assert waiting_drive["phase"] == "parked" and waiting_drive["nextFrame"] == 2 and waiting_drive["modelTurns"] == 3
