@@ -68,11 +68,38 @@ env -u BLOOD_RT_SCRUB -u BLOOD_RT_NOCACHE blood --json test --trace --replay "$T
 BLOOD_RT_SCRUB=1 blood --json test --engine native --release --guard edges
 ```
 
-- **VM traces.** Trace one resolved case, adding `--seed N` for a seeded test. Keep engine, tier, cone, stop reason, steps, event count and history length. History retains at most the last 256 events. Count observed calls and distinct `(symbol, Branch.to_bb)` destinations within the same build. Missing spans and truncated history preclude complete line or branch coverage.
+- **VM traces.** Trace one resolved case, adding `--seed N` for a seeded test. Keep engine, tier, cone, stop reason, steps, event count and history length. History retains at most the last 256 events. Count observed calls and distinct `(symbol, Branch.to_bb)` destinations within the same build. On the stock compiler, missing spans and truncated history preclude complete line or branch coverage.
 - **Example.** The `edges` trace completed in 40 steps with 43 events. Two calls to `sample:twice` reached four distinct branch destinations. All spans were null and `observation.edges` was zero. Use the event history for this measurement.
 - **Search.** Use a suitable seeded property for the sweep and VM fuzzing. `--fuzz 50` budgets candidates per target, while `--fuzz 30s` budgets time. Keep cases run, budget exhaustion, corpus, milestones, probes and confirmations separate. Replay a runner `bt1_` token alone. Keep failure inputs and replay tokens out of features.
 - **Verification.** With `pkg/verify`, distinguish property and differential checks, reachability assertions, mutation checks and model exploration. Preserve the model, bounds and verdict category (`Proved`, `Bounded`, `Sampled`, `Violated`, `Unknown`). `try_*` and simulation results require explicit assertions. Use the library's own replay interfaces for its tokens.
 - **Native checks.** Run `--asan`, `--tsan` or `--ubsan` separately from each other and `--guard`. UBSan covers C/Objective-C. Keep engine refusals, skipped cases, cached results and timeouts distinct from executed passes.
+
+### Whole-run counters
+
+The optional [instrumented compiler](README.md#collect-whole-run-coverage)
+counts events before the history ring overwrites its oldest entry. Counters
+are enabled on traced VM runs. Memory for counters scales with the number
+of compiled functions and distinct visited edges. The JSON also enumerates
+unvisited successors of each Blood intermediate representation (BIR)
+block. It includes library code and compiler helpers in the compiled test,
+so coverage of this inventory describes that test's program.
+
+- Count functions with positive event counts. Distinct IDs can share a
+  displayed symbol. The ID space includes constant initializers.
+- Count directed edges by function ID, source block and target block.
+  Branches include jumps and loop back edges. Switch arms reaching the
+  same block from the same source share one edge. Unreachable blocks can
+  have successors. Positive hits indicate execution. A zero does not
+  establish that the edge is reachable.
+- For comparisons with older traces, merge destinations by symbol and
+  target. The same destination can have several predecessors. Never join
+  IDs or block numbers across builds. Source spans may still be absent.
+
+Both adapters check unique IDs and edges, total events, available counts
+for every saved symbol and branch destination, and a call to the selected
+test. A short history must balance exactly. Long runs preserve counts
+without retaining the order of evicted events. These checks establish
+internal consistency. Use a trusted compiler to establish completeness.
 
 ### Check the trace before using it
 
@@ -91,7 +118,7 @@ unknown stop reason cannot establish a fresh completed observation.
 Blood 0.0.30 may drop the entry call in a long run. On success the last
 test return before `entry.report` still names the test. An assertion that
 stops in a helper can identify the test through its frame next to the
-wrapper. Keep only the history in v1. Without those frames, a truncated
+wrapper. Keep frame data out of v1. Without those frames, a truncated
 failure lacking the matching return contributes no prior symbol overlap.
 The recorded calls and destinations describe one execution and cannot
 establish a percentage of source lines or branches covered.

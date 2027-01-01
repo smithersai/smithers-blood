@@ -41,7 +41,9 @@ def verify_replay(root):
     name = "observer 雪🚀 # long"
     (root / "src" / "probe.blood").write_text(
         'pub fn probe() -> u8 { 0 }\n'
+        'priv fn early(n: u64) -> u64 { if n > 0 { return 1 }; 0 }\n'
         f'test "{name}" {{\n'
+        '    assert early(42) == 1\n'
         '    let n = 0u64\n'
         '    while n < 100 { n += 1 }\n'
         '    assert n == 100 && probe() == 0\n'
@@ -82,6 +84,18 @@ def verify_replay(root):
     assert [(e["step"], e["symbol"]) for e in long["history"]] == [
         (e["step"], e["symbol"]) for e in source["history"]
     ]
+    if "coverage" in long or os.getenv("REQUIRE_BLOOD_COVERAGE"):
+        assert sum(f["events"] for f in long["coverage"]) == long["events"]
+        early, = [f for f in long["coverage"] if f["symbol"] == "fixture:early"]
+        assert all(e["symbol"] != early["symbol"] for e in long["history"])
+        assert early["calls"] == 1
+        assert {e["hits"] for e in early["edges"]} == {0, 1}
+        test, = [f for f in long["coverage"] if f["symbol"] == "fixture:" + name]
+        assert max(e["hits"] for e in test["edges"]) == 100
+        assert sum(f["events"] for f in short["coverage"]) == len(short["history"])
+        assert sum(e["hits"] for f in short["coverage"] for e in f["edges"]) == sum(
+            e["kind"] == "Branch" for e in short["history"]
+        )
     duplicate = deepcopy(report)
     duplicate["changed"] *= 3
     repeated = run(root, "analyze", request=duplicate)

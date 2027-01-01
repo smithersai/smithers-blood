@@ -34,6 +34,39 @@ Either allocator flag can cause the compiler to refuse the trace. The CLI
 reports that conflict on stderr and exits 2 without a plan. It never
 disables allocator checks on behalf of the caller.
 
+## Collect whole-run coverage
+
+Build a separate compiler with the [VM patch](compiler/blood-0.0.30.patch).
+The script reads the pinned [Blood 0.0.30 source](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309)
+from a local Git repository. It stages its own copy, builds the compiler
+and seals a matching standard library. Keep the stock compiler on PATH
+for the initial build and use a fresh output directory.
+
+```sh
+git clone --depth 1 --branch v0.0.30 https://github.com/anomalyco/blood.git dist/blood-upstream
+sh packages/blood/compiler/build.sh dist/blood-upstream dist/coverage
+export PATH="$PWD/dist/coverage/bin:$PATH"
+REQUIRE_BLOOD_COVERAGE=1 python3 -B test/blood_e2e.py dist/smithers-ci
+```
+
+Run the same `predict blood collect` commands below with this PATH.
+Use this compiler for both the prior report and the later change. A
+different compiler hash invalidates the prior. The TypeScript collector
+also reads this compiler's JSON. A report with many tests can reach the
+collector's byte limit. Collect fewer tests per request in that case.
+
+Each `evidence.traces[].coverage` entry reports one compiled function or
+constant initializer. Read `events` to count all VM events in that function
+and `calls` to count call events. The entry wrapper may execute without a
+call. Each `edges` entry has a `source`, `target` and `hits`. A zero is
+an observed absence in this run. An absent inventory means only the older
+history is available. See the [counting rules](ANALYSIS.md#whole-run-counters).
+
+The `truncated` flag still describes ordered history, which holds up to
+256 events. With coverage present the plugin uses all prior calls for
+overlap, including helpers last seen before that window. Neither the
+coverage nor the outcome of the current run affects its own ranking.
+
 ## Verify an entire native test list
 
 The [OpenCode ai profile](../../docs/opencode.md#check-the-pure-ai-package) calls `blood.workspace_plan` with an explicit private directory and compiler environment. The API takes a commit, time, changed paths and an execution flag. The planner gathers check, symbol and listing evidence before any native test runs. With execution enabled it requires a complete guarded workspace result. Each test must match the original workspace listing exactly once. An assertion failure remains a test result. An incomplete or contradictory run returns a collection error and no report.
@@ -125,9 +158,9 @@ from per-test scores.
   consistency checks cannot authenticate a supplied report. Use trusted
   sources for prior evidence.
 - Calls and branch destinations are observations from one executed case.
-  Static reachability describes possible dependencies. Neither supplies
-  a percentage of lines or branches covered. A missing call in a truncated
-  trace is inconclusive. Definitions include complexity, fan-in, fan-out
+  Static reachability describes possible dependencies. Use the inventory
+  for compiled edge counts. A missing call in a truncated history alone
+  is inconclusive. Definitions include complexity, fan-in, fan-out
   and signature markers. These markers describe declarations. They cannot establish
   runtime effects or identify a particular change.
 - Reports include paths, test names, symbols and revision identifiers. Store
