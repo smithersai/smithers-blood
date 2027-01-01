@@ -54,6 +54,8 @@ dist/hello-flow Ada
 
 The interpreter logs the action to stderr and prints `Hello, Ada!` to stdout. An empty name exercises a typed failure. [Declaration, planning and execution](packages/flows/README.md)
 
+For work that spans processes, [run a durable workflow](packages/flows/README.md#durable-execution-with-sqlite) with the optional SQLite adapter. The example saves a draft, waits for approval and resumes from a new process. Its journal records one accepted signal and two action attempts, even when you repeat approval and resume.
+
 ## Query a plan in Code Mode
 
 [Anomaly Code Mode](packages/codemode) is the default provider for both CLIs. Install it once alongside the binary. Run from the Bloody Smithers checkout with the selector built above.

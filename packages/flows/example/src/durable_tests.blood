@@ -1,0 +1,278 @@
+namespace durable_flow;
+
+// These short, synchronous actions need no external lease renewals. Pin
+// the helper to a failing system command so the fixture can never grant
+// a synthetic renewal, even on an unusually slow host.
+priv const no_renewal: str = "/usr/bin/false"
+
+priv layer Worker(move version_id: str, allow_draft: bool): flows.Interpreter {
+    fn version(action: str) -> Option<str> {
+        if action == "draft" { return .Some("v1") }
+        if action != "publish" || version_id.is_empty() { return .None }
+        .Some(version_id.clone())
+    }
+
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        let input = try { call.decode<str>()? } catch { std.json.Bad { .. } => return flows.Outcome.fail_with("bad input") }
+        if call.action == "draft" {
+            if !allow_draft { return flows.Outcome.fail_with("draft invoked again") }
+            if input.is_empty() { return flows.Outcome.fail_with("missing name") }
+            return flows.Outcome.succeed("Hello, $input!")
+        }
+        flows.Outcome.succeed("Approved: $input")
+    }
+}
+
+test "SQLite submission, named wait and restart replay only unfinished work" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let path = std.path.join(dir, "run ☃.db")
+            let runtime = flows.Runtime.make([letter()?])?
+            let plan = runtime.plan("letter", "run-1", Request { recipient: "東京" })?
+            let host = flows.sqlite(runtime, path, "first", no_renewal)?
+            assert host.observe("run-1")?.is_none()
+            provide { Worker("v1", true) } {
+                let receipt = host.submit(plan)?
+                assert receipt.status == "pending" && receipt.workflow_key == plan.key() && receipt.run_id == "run-1"
+                assert host.submit(plan)?.status == "pending"
+                assert host.signal("run-1", "review", true)? == .NotWaiting
+                let paused = host.resume("run-1")?
+                assert paused.status() == "suspended" && paused.waiting_token().is_some()
+                assert paused.value<str>("draft")? == "Hello, 東京!"
+            }
+            let reopened = flows.sqlite(flows.Runtime.make([letter()?])?, path, "second", no_renewal)?
+            let waiting = reopened.observe("run-1")?
+            assert waiting is .Some(row) && row.status == "suspended" && row.result.is_none()
+            assert reopened.signal("run-1", "wrong", true)? == .NotWaiting
+            assert reopened.signal("run-1", "review", true)? == .Completed
+            assert reopened.signal("run-1", "review", false)? == .Existing
+            provide { Worker("v1", false) } {
+                let result = reopened.resume("run-1")?
+                assert result.status() == "completed"
+                assert result.value<bool>("approval")? && result.value<str>("publish")? == "Approved: Hello, 東京!"
+                assert reopened.resume("run-1")?.json() == result.json()
+                assert host.run(plan)?.json() == result.json()
+                assert host.submit(plan)?.status == "completed"
+                assert host.signal("run-1", "review", false)? == .NotWaiting
+                let current = host.observe("run-1")?
+                assert current is .Some(row) && row.result is .Some(saved) && saved.json() == result.json()
+            }
+        })?
+    }
+}
+
+test "admission rejects stale inputs, action versions, unknown actions and a foreign plan before dispatch" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let runtime = flows.Runtime.make([letter()?])?
+            let host = flows.sqlite(runtime, path, "first", no_renewal)?
+            let plan = runtime.plan("letter", "stable", Request { recipient: "Grace" })?
+            let revised = runtime.plan("letter", "stable", Request { recipient: "Ada" })?
+            for version in ["", "v2"] {
+                let rejected = provide { Worker(version.clone(), false) } {
+                    try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                }
+                assert rejected == if version.is_empty() { "unknown_action" } else { "plan_changed" }
+                assert host.observe("stable")?.is_none()
+            }
+            let other = flows.Flow.make("letter", [flows.Node.input("changed")])?
+            let changed = flows.sqlite(flows.Runtime.make([other.clone()])?, path, "other", no_renewal)?
+            let missing = flows.sqlite(flows.Runtime.make([flows.Flow.make("other", [flows.Node.input("a")])?])?,
+                path, "other", no_renewal)?
+            provide { Letters } {
+                let foreign = try { let _ = changed.submit(plan)?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert foreign == "plan_changed" && host.observe("stable")?.is_none()
+                let absent = try { let _ = host.resume("stable")?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert absent == "run_not_found" && host.observe("stable")?.is_none()
+                assert host.submit(plan)?.status == "pending"
+                let mismatch = try { let _ = host.run(revised)?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert mismatch == "plan_changed"
+                let drift = try { let _ = changed.resume("stable")?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert drift == "plan_changed"
+                let unknown = try { let _ = missing.resume("stable")?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert unknown == "unknown_flow"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
+            provide { Worker("v2", false) } {
+                let stale = try { let _ = host.resume("stable")?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert stale == "plan_changed"
+            }
+            let pending = host.observe("stable")?
+            assert pending is .Some(row) && row.status == "pending" && row.workflow_key == plan.key() && row.result.is_none()
+        })?
+    }
+}
+
+test "identical run IDs in isolated stores retain either a domain failure or a successful negative decision" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let runtime = flows.Runtime.make([letter()?])?
+            let one = std.path.join(dir, "one.db")
+            let failed = flows.sqlite(runtime, one, "first", no_renewal)?
+            let accepted = flows.sqlite(runtime, std.path.join(dir, "two.db"), "first", no_renewal)?
+            let bad = failed.run(runtime.plan("letter", "id", Request { recipient: "" })?)?
+            assert bad.status() == "failed" && bad.failed_step() == .Some("draft")
+            assert bad.cause_json() is .Some(cause) && cause.contains("recipient required")
+            assert accepted.observe("id")?.is_none()
+            let first = accepted.run(runtime.plan("letter", "id", Request { recipient: "Ada" })?)?
+            assert first.status() == "suspended"
+            assert accepted.signal("id", "review", false)? == .Completed
+            let result = accepted.resume("id")?
+            assert result.status() == "completed" && !result.value<bool>("approval")?
+            assert result.skipped().contains("publish")
+            assert (try result.value<str>("publish")) is .Err(flows.Error { code: "missing_output" })
+            let reopened = flows.sqlite(runtime, one, "next", no_renewal)?
+            assert reopened.resume("id")?.json() == bad.json()
+            assert accepted.resume("id")?.json() == result.json()
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning draft\n"
+        })?
+    }
+}
+
+test "timers retain their original deadline across handles instead of sleeping in the worker" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, Worker("", false) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let flow = flows.Flow.make("nap", [flows.Node.sleep("timer", 600000)])?
+            let runtime = flows.Runtime.make([move flow])?
+            let first = flows.sqlite(runtime, path, "first", no_renewal)?
+            let pending = first.run(runtime.plan("nap", "nap-1", true)?)?
+            assert pending.status() == "suspended" && pending.wake_at().is_some() && pending.waiting_token().is_none()
+            let next = flows.sqlite(runtime, path, "second", no_renewal)?
+            assert next.signal("nap-1", "timer", true)? == .NotWaiting
+            let parked = next.resume("nap-1")?
+            assert parked.status() == "suspended" && parked.wake_at() == pending.wake_at()
+        })?
+    }
+}
+
+test "invalid host configuration fails before migration and a foreign database stays untouched" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let path = std.path.join(dir, "foreign.db")
+            let runtime = flows.Runtime.make([letter()?])?
+            let helper = try { let _ = flows.sqlite(runtime, path, "me", "unqualified")?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            let directory = try { let _ = flows.sqlite(runtime, path, "worker", dir)?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            assert directory == "invalid_lease_executable"
+            let host = try { let _ = flows.sqlite(runtime, path, "", no_renewal)?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            assert helper == "invalid_lease_executable" && host == "invalid_host" && !std.sys.Fs.exists(path)?
+            std.sys.Fs.write(path, [])?
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, "CREATE TABLE notes (body TEXT)")?
+            }
+            let before = std.sys.Fs.read(path)?
+            let foreign = try { let _ = flows.sqlite(runtime, path, "me", no_renewal)?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            assert foreign == "unsupported_database" && std.sys.Fs.read(path)? == before
+        })?
+    }
+}
+
+test "a directory alias resolves once but a database symlink is never followed" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        Worker("v1", true) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let runtime = flows.Runtime.make([letter()?])?
+            let real = std.path.join(dir, "real")
+            std.sys.Fs.create_dir_mode(real, 0o700)?
+            std.sys.Fs.symlink(real, "$dir/alias")?
+            let host = flows.sqlite(runtime, "$dir/alias/data.db", "me", no_renewal)?
+            let receipt = host.submit(runtime.plan("letter", "id", Request { recipient: "Ada" })?)?
+            let direct = flows.sqlite(runtime, "$dir/real/data.db", "me", no_renewal)?
+            assert direct.observe("id")? is .Some(row) && row.workflow_key == receipt.workflow_key
+            std.sys.Fs.symlink("$dir/real/data.db", "$dir/link.db")?
+            let refused = try { let _ = flows.sqlite(runtime, "$dir/link.db", "me", no_renewal)?; false } catch {
+                flows.Error { .. } | std.sys.IoError { .. } => true,
+            }
+            assert refused && host.observe("id")?.is_some()
+        })?
+    }
+}
+
+test "fresh starts are independent and ensure uses the upstream execution ID without dropping input conflicts" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let runtime = flows.Runtime.make([letter()?])?
+            let host = flows.sqlite(runtime, "$dir/ids.db", "first", no_renewal)?
+            let request = Request { recipient: "Ada" }
+            let first = host.start("letter", request)?
+            let second = host.start("letter", request)?
+            assert first.run_id != second.run_id && first.workflow_key == second.workflow_key
+            assert first.run_id.len() == 36 && second.run_id.len() == 36
+            let key = "request/東京"
+            let planned = runtime.keyed_plan("letter", key, request)?
+            // SHA-256 of JSON.stringify(["letter", "request/東京"]).
+            assert planned.run_id() == "8c1e961b9147d73f9262580c40a7d470b32ee66957cfeef3f1d9b01caabc70ca"
+            let receipt = host.ensure("letter", key, request)?
+            assert receipt.run_id == planned.run_id() && receipt.workflow_key == first.workflow_key
+            assert host.ensure("letter", key, request)?.run_id == receipt.run_id
+            let conflict = try { let _ = host.ensure("letter", key, Request { recipient: "Eve" })?; false } catch {
+                flows.Error { code } => code == "plan_changed", _ => ?,
+            }
+            assert conflict && std.sys.Stdio.Capture.stderr_text()? == ""
+            let observed = host.observe(receipt.run_id)?
+            assert observed is .Some(row) && row.status == "pending" && row.started_at_ms.is_none() && row.finished_at_ms.is_none()
+        })?
+    }
+}
+
+test "a stored definition inconsistent with its workflow key cannot be observed, resumed or readmitted" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "flows", |dir| {
+            let path = std.path.join(dir, "drift.db")
+            let runtime = flows.Runtime.make([letter()?])?
+            let host = flows.sqlite(runtime, path, "first", no_renewal)?
+            let plan = runtime.plan("letter", "id", Request { recipient: "Ada" })?
+            let _ = host.submit(plan)?
+            // Keep the stored key and payload. Only the graph has drifted.
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, r#"UPDATE flows_runs SET state_json=json_set(state_json, '$.definition.name', 'other')"#)?
+            }
+            let observed = try { let _ = host.observe("id")?; false } catch {
+                flows.Error { code } => code == "plan_changed", _ => ?,
+            }
+            let resumed = try { let _ = host.resume("id")?; false } catch {
+                flows.Error { code } => code == "plan_changed", _ => ?,
+            }
+            let readmitted = try { let _ = host.submit(plan)?; false } catch {
+                flows.Error { code } => code == "plan_changed", _ => ?,
+            }
+            assert observed && resumed
+            assert readmitted
+            let driven = try { let _ = host.run(plan)?; false } catch {
+                flows.Error { code } => code == "plan_changed", _ => ?,
+            }
+            assert driven && std.sys.Stdio.Capture.stderr_text()? == ""
+        })?
+    }
+}

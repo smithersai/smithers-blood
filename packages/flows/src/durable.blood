@@ -1,0 +1,220 @@
+namespace flows;
+
+/// Submission does not start a worker. Reusing a run ID returns its current
+/// status only when the workflow and canonical input are unchanged.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Receipt {
+    pub run_id: str,
+    pub workflow_key: str,
+    pub status: str,
+}
+
+pub struct Observation {
+    pub run_id: str,
+    pub flow_name: str,
+    pub workflow_key: str,
+    pub status: str,
+    pub created_at_ms: u64,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub result: Option<Run>,
+}
+
+pub fn Run.waiting_token(run: Run) -> Option<str> { run.raw.waiting_token.clone() }
+
+pub fn Run.wake_at(run: Run) -> Option<u64> { run.raw.wake_at }
+
+/// The top-level run document is an engine wire format. Read status and
+/// result from the same snapshot. In particular a parked run has no final
+/// result, even if the driver returned a partial set of outputs.
+@derive(std.Json)
+priv struct Stored {
+    @std.Json(rename: "flowName")
+    flow_name: str,
+    @std.Json(rename: "bloodWorkflow")
+    workflow_key: str,
+    definition: smithers.workflow.Definition,
+    @std.Json(raw: true)
+    payload: str,
+    result: Option<smithers.workflow.RunResult> = .None,
+}
+
+priv struct Saved { observation: Observation, plan: Plan }
+
+// Only a locally registered graph can be driven. A foreign Plan, or a
+// stored document with a different declaration, cannot select host code.
+priv fn Runtime.checked(runtime: Runtime, flow_name: str, run_id: str, payload: str,
+    definition: smithers.workflow.Definition, key: str) -> Plan
+    needs { std.sys.Random, smithers.keys.Digest } fails { Error, std.sys.IoError } {
+    let flow = registered(runtime, flow_name)?
+    let plan = try { flow.raw.plan(run_id, payload)? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+        error => fail failure(error),
+    }
+    if plan.identity.workflow_key != key || std.json.encode(plan.submission.definition) != std.json.encode(definition) {
+        fail Error { code: "plan_changed" }
+    }
+    Plan { raw: move plan }
+}
+
+priv fn terminal_result(status: str, result: Option<smithers.workflow.RunResult>) -> Option<Run> fails { Error } {
+    if result is .Some(raw) {
+        if raw.status != status || (status != "completed" && status != "failed" && status != "cancelled") {
+            fail Error { code: "persistence_failed" }
+        }
+        return .Some(Run { raw: raw.clone() })
+    }
+    // Cancellation can complete without ever acquiring a driver.
+    if status == "cancelled" { return .Some(Run { raw: smithers.workflow.RunResult { status: "cancelled", outputs: [] } }) }
+    if status == "completed" || status == "failed" { fail Error { code: "persistence_failed" } }
+    .None
+}
+
+priv fn Runtime.load(runtime: Runtime, run_id: str) -> Option<Saved>
+    needs { smithers.run_store.RunStore, std.sys.Random, smithers.keys.Digest } fails { Error, std.sys.IoError } {
+    let row = try { smithers.run_store.RunStore.document(run_id)? } catch { error => fail Error { code: error.label() } }
+    let .Some(record) = move row else { return .None }
+    if record.metadata.run_id != run_id || record.metadata.parent_run_id.is_some() { fail Error { code: "invalid_run" } }
+    let stored = try { std.json.decode<Stored>(record.state)? } catch { _ => fail Error { code: "decode_failed" } }
+    let plan = runtime.checked(stored.flow_name, run_id, stored.payload, stored.definition, stored.workflow_key)?
+    let observation = Observation { run_id: run_id.clone(), flow_name: stored.flow_name.clone(),
+        workflow_key: stored.workflow_key.clone(), status: record.metadata.status.clone(),
+        created_at_ms: record.metadata.created_at_ms, started_at_ms: record.metadata.started_at_ms,
+        finished_at_ms: record.metadata.finished_at_ms, result: terminal_result(record.metadata.status, stored.result)? }
+    .Some(Saved { observation: move observation, plan: move plan })
+}
+
+/// Observe without requiring a live interpreter, changing ownership or
+/// replaying actions. Unknown IDs return None. Unregistered graphs fail.
+pub fn Runtime.observe(runtime: Runtime, run_id: str) -> Option<Observation>
+    needs { smithers.run_store.RunStore, std.sys.Random } fails { Error, std.sys.IoError } {
+    provide { smithers.keys.Digest.Native } {
+        let .Some(saved) = runtime.load(run_id)? else { return .None }
+        .Some(move saved.observation)
+    }
+}
+
+priv fn Runtime.admission(runtime: Runtime, plan: Plan) -> Plan
+    needs { smithers.run_store.RunStore, std.sys.Random, smithers.keys.Digest } fails { Error, std.sys.IoError } {
+    // The engine arbitrates concurrent submissions by identity. Also
+    // validate the stored graph and final result before reusing that ID.
+    if runtime.load(plan.run_id())? is .Some(saved) {
+        if saved.plan.key() != plan.key() { fail Error { code: "plan_changed" } }
+        return saved.plan.clone()
+    }
+    let input = plan.raw.submission
+    runtime.checked(input.definition.name, input.run_id, input.payload, input.definition, plan.key())?
+}
+
+priv fn verify(plan: Plan)
+    needs { smithers.workflow.Actions, smithers.keys.Digest, std.sys.Random } fails { Error, std.sys.IoError } {
+    try { plan.raw.verify()? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+        error => fail failure(error),
+    }
+}
+
+priv fn admit(plan: Plan) -> Receipt
+    needs { smithers.workflow.Actions, smithers.keys.Digest, smithers.run_store.RunStore, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    let receipt = try { smithers.workflow.submit(plan.raw.submission)? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+        smithers.run_store.RunStoreError.InvalidRun => fail Error { code: "invalid_run" },
+        smithers.run_store.RunStoreError.NotFoundRow => fail Error { code: "run_not_found" },
+        smithers.run_store.RunStoreError.DecodeFailed => fail Error { code: "decode_failed" },
+        smithers.run_store.RunStoreError.Constraint { .. } => fail Error { code: "constraint" },
+        smithers.run_store.RunStoreError.PersistenceFailed { .. } => fail Error { code: "persistence_failed" },
+        error => fail failure(error),
+    }
+    Receipt { run_id: move receipt.run_id, workflow_key: move receipt.workflow_key, status: move receipt.status }
+}
+
+pub fn Runtime.submit(runtime: Runtime, plan: Plan) -> Receipt
+    needs { Interpreter, smithers.run_store.RunStore, std.sys.Random } fails { Error, std.sys.IoError } {
+    provide { smithers.keys.Digest.Native } {
+        let checked = runtime.admission(plan)?
+        let versions = bindings(checked)?
+        provide { Interpreted(move versions) } {
+            verify(checked)?
+            admit(checked)?
+        }
+    }
+}
+
+/// A run may admit a new plan. A resume must find an existing submission
+/// and recover its saved input without accepting a replacement payload.
+pub enum Execution { Run { plan: Plan }, Resume { run_id: str } }
+
+pub fn Runtime.drive(runtime: Runtime, request: Execution, owner: smithers.run_store.Owner) -> Run
+    needs { Interpreter, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait,
+        smithers.workflow.ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    provide { smithers.keys.Digest.Native } {
+        let checked = match request {
+            .Run { plan } => runtime.admission(plan)?,
+            .Resume { run_id } => {
+                let .Some(saved) = runtime.load(run_id)? else { fail Error { code: "run_not_found" } }
+                move saved.plan
+            },
+        }
+        let versions = bindings(checked)?
+        provide { Interpreted(move versions) } {
+            verify(checked)?
+            if request is .Run { .. } { let _ = admit(checked)? }
+            let input = checked.raw.submission
+            try {
+                let result = smithers.workflow.run(smithers.workflow.RunRequest {
+                    run_id: input.run_id.clone(), owner: owner.clone(), evidence: .None,
+                    definition: input.definition.clone(), payload: input.payload.clone(), resume_existing: true,
+                })?
+                Run { raw: move result }
+            } catch {
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+                smithers.run_store.RunStoreError.InvalidRun => fail Error { code: "invalid_run" },
+                smithers.run_store.RunStoreError.NotFoundRow => fail Error { code: "run_not_found" },
+                smithers.run_store.AttemptStoreError.InvalidAttempt => fail Error { code: "invalid_attempt" },
+                smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.AttemptStoreError.DecodeFailed =>
+                    fail Error { code: "decode_failed" },
+                smithers.run_store.RunStoreError.Constraint { .. } | smithers.run_store.AttemptStoreError.Constraint { .. } =>
+                    fail Error { code: "constraint" },
+                smithers.run_store.RunStoreError.PersistenceFailed { .. } |
+                smithers.run_store.AttemptStoreError.PersistenceFailed { .. } => fail Error { code: "persistence_failed" },
+                error => fail failure(error),
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Delivery { Completed, Existing, NotWaiting }
+
+/// Complete only the named active wait on this run. The store checks the
+/// token and cancellation atomically. Resume remains an explicit operation.
+pub fn Runtime.signal<T: std.Json>(runtime: Runtime, run_id: str, name: str, value: T) -> Delivery
+    needs { smithers.run_store.RunStore, smithers.deferred.DeferredStore, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    let .Some(run) = runtime.observe(run_id)? else { fail Error { code: "run_not_found" } }
+    try {
+        let token = smithers.deferred.encode_token(smithers.deferred.Address {
+            flow: run.flow_name.clone(), run_id: run_id.clone(), name: "WaitFor/$name",
+        })?
+        let result = smithers.deferred.DeferredStore.complete_if_waiting(smithers.deferred.Signal {
+            token: move token, value: std.json.encode(value),
+        })?
+        match result.tag {
+            "Completed" => .Completed,
+            "Existing" => .Existing,
+            "NotWaiting" => .NotWaiting,
+            _ => fail Error { code: "invalid_delivery" },
+        }
+    } catch {
+        smithers.deferred.DeferredError.TokenInvalid => fail Error { code: "invalid_signal_name" },
+        smithers.deferred.DeferredError.InvalidInput => fail Error { code: "invalid_signal_value" },
+        smithers.deferred.DeferredError.DecodeFailed => fail Error { code: "decode_failed" },
+        smithers.deferred.DeferredError.PersistenceError { .. } => fail Error { code: "persistence_failed" },
+        _ => ?,
+    }
+}

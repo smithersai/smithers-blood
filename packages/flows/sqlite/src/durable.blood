@@ -1,0 +1,141 @@
+namespace flows;
+
+/// A runtime and a database are scoped together. No connection or worker
+/// survives an operation. Only the executable supplied by the host may
+/// renew leases for long-running actions.
+pub struct Durable {
+    priv runtime: Runtime,
+    priv path: str,
+    priv host_id: str,
+    priv lease_executable: str,
+}
+
+// Fail before creating a database if the configured helper cannot run.
+// The application is still responsible for trusting the installed binary.
+priv fn resolve_helper(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !path.starts_with("/") || path.contains("\0") { fail Error { code: "invalid_lease_executable" } }
+    try {
+        let executable = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.lstat(executable)?
+        if !(stat.kind is .File) || stat.mode & 0o111u16 == 0 { fail Error { code: "invalid_lease_executable" } }
+        move executable
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Error { code: "invalid_lease_executable" },
+        _ => ?,
+    }
+}
+
+/// Apply the engine migrations before the first submission or recovery.
+/// Use absolute paths so a later change of directory cannot change stores.
+pub fn sqlite(runtime: Runtime, path: str, host_id: str, lease_executable: str) -> Durable
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    let leaf = std.path.file_name(path) ?? ""
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("\0") ||
+        parent.is_empty() || leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail Error { code: "invalid_database_path" }
+    }
+    let helper = resolve_helper(lease_executable)?
+    if !smithers.run_store.durable_identifier(host_id) { fail Error { code: "invalid_host" } }
+    // macOS aliases /tmp and /var. Resolve only the existing parent so
+    // SQLite's no-follow policy still rejects a symlink at the database.
+    let database = std.path.join(std.sys.Fs.resolve(parent)?, leaf)
+    provide { std.mem.Arena, smithers.keys.Digest.Native } {
+        try {
+            let _ = smithers.migrations.run(database, .Engine)?
+        } catch {
+            std.sys.IoError { path: source, kind } => fail std.sys.IoError { path: source.clone(), kind },
+            smithers.sqlite.Error { .. } => fail Error { code: "persistence_failed" },
+            smithers.migrations.MigrationError.UnsupportedDatabase => fail Error { code: "unsupported_database" },
+            _ => fail Error { code: "migration_failed" },
+        }
+    }
+    Durable { runtime: runtime.clone(), path: move database, host_id: host_id.clone(),
+        lease_executable: move helper }
+}
+
+priv layer RunJournals = {
+    smithers.run_store.Consensus.Sqlite, smithers.journal.Redaction.Durable,
+    smithers.journal.OwnershipJournal.Sqlite, smithers.journal.ClockJournal.Sqlite,
+    smithers.journal.WorkflowDecisionJournal.Sqlite,
+}
+
+pub fn Durable.submit(host: Durable, plan: Plan) -> Receipt
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    provide { std.mem.Arena, RunJournals, smithers.run_store.RunStore.Sqlite(host.path.clone(), .Writer) } {
+        host.runtime.submit(plan)?
+    }
+}
+
+/// Like Flow.start, allocate a fresh execution ID on each submission.
+pub fn Durable.start<T: std.Json>(host: Durable, name: str, payload: T) -> Receipt
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    host.submit(host.runtime.plan(name, std.Uuid.v4()?.text(), payload)?)?
+}
+
+/// Like Flow.ensure, repeat admissions with a stable flow-scoped key.
+pub fn Durable.ensure<T: std.Json>(host: Durable, name: str, key: str, payload: T) -> Receipt
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    host.submit(host.runtime.keyed_plan(name, key, payload)?)?
+}
+
+pub fn Durable.observe(host: Durable, run_id: str) -> Option<Observation>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    provide { std.mem.Arena, RunJournals, smithers.run_store.RunStore.Sqlite(host.path.clone(), .Live) } {
+        host.runtime.observe(run_id)?
+    }
+}
+
+pub fn Durable.signal<T: std.Json>(host: Durable, run_id: str, name: str, value: T) -> Delivery
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    provide { std.mem.Arena, RunJournals, smithers.run_store.RunStore.Sqlite(host.path.clone(), .Live),
+        smithers.journal.DeferredJournal.Sqlite, smithers.deferred.DeferredStore.Sqlite(host.path.clone()) } {
+        host.runtime.signal(run_id, name, value)?
+    }
+}
+
+// Use the same ownership and attempt services as the compiled workflow
+// host. A fresh nonce fences attempts even on a repeated drive by one PID.
+priv fn drive(host: Durable, request: Execution) -> Run
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    let owner = smithers.run_store.Owner { host_id: host.host_id.clone(),
+        pid: std.sys.Process.pid().to_u64(), nonce: std.Uuid.v4()?.text() }
+    provide {
+        std.mem.Arena, smithers.keys.Digest.Native, RunJournals, smithers.journal.AttemptJournal.Sqlite,
+        smithers.journal.DeferredJournal.Sqlite, smithers.journal.HumanTaskJournal.Sqlite,
+        smithers.journal.ChildSpawnJournal.Sqlite, smithers.run_store.RaceDecision.Workflow,
+        smithers.run_store.RunStore.Sqlite(host.path.clone(), .Writer),
+        smithers.run_store.AttemptStore.Sqlite(host.path.clone(), .Live, smithers.run_store.AttemptPolicy {}),
+        smithers.run_store.AttemptAdmission.Sqlite(host.path.clone()),
+        smithers.run_store.EventWait.Sqlite(host.path.clone()),
+        smithers.run_store.TimerWait.Sqlite(host.path.clone()),
+        smithers.run_store.ReviewWait.Sqlite(host.path.clone()),
+        smithers.run_store.ChildWait.Sqlite(host.path.clone()),
+        smithers.run_store.RaceWait.Sqlite(host.path.clone()),
+        smithers.workflow.ActionLease.Process(host.lease_executable.clone(), host.path.clone()),
+    } {
+        host.runtime.drive(request, owner)?
+    }
+}
+
+pub fn Durable.run(host: Durable, plan: Plan) -> Run
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    drive(host, .Run { plan: plan.clone() })?
+}
+
+pub fn Durable.resume(host: Durable, run_id: str) -> Run
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    drive(host, .Resume { run_id: run_id.clone() })?
+}

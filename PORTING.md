@@ -7,7 +7,7 @@ The package split follows [Smithers bf3be09](https://github.com/smithersai/smith
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
 | [flow](packages/flow), [patterns](packages/patterns) | Planned bindings, nested calls, branching, timers, approvals, race/quorum, bounded composition and replay | Complete TypeScript schema and authoring parity |
-| [flows](packages/flows) | Single-package typed declarations, registry, plan preflight, local execution, submission export and bounded Bun batches | Local host runs one attempt. Durable submission requires a store and action registry |
+| [flows](packages/flows) | Typed declarations, plan preflight, local execution, bounded Bun batches and an optional SQLite host for start, ensure, submit, wait, signal, observe and resume | Local execution uses one attempt. SQLite supports registered, top-level replayable workflows and requires an explicit lease helper |
 | [core](packages/core) | Strict skill and Markdown metadata, model seats, placement, budgets and discovery | Markdown graph execution and enforcement on a remote host |
 | [kernel](packages/kernel/GRANTS.md), [capability](packages/capability) | Monotone permission ceilings, scoped in-memory grants, request handling, tagged events | Durable grants, asynchronous replies and dispatch integration |
 | [crypto](packages/crypto) | Native and injected SHA-256, prefix reuse and name-based UUIDs | JavaScript closure identities and browser backend |
