@@ -1,0 +1,142 @@
+namespace durable_flow;
+
+// The hosted driver arms a deadline. An early invocation must not claim
+// the run again just to learn the same deadline.
+test "hosted drive admits a long timer, honors its original wake across hosts, then settles once" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "hosted", |dir| {
+            let runtime = flows.Runtime.make([flows.Flow.make("nap", [flows.Node.sleep("timer", 600000)])?])?
+            let plan = runtime.plan("nap", "nap-1", true)?
+            let host = flows.sqlite(runtime, "$dir/nap.db", "first", no_renewal)?
+            assert host.next_wake("missing")?.is_none()
+            let missing = try { let _ = host.next_wake("")?; "" } catch {
+                flows.Error { code } => code.clone(),
+            }
+            assert missing == "invalid_run"
+            let receipt = host.submit(plan)?
+            assert host.next_wake(receipt.run_id)? == .Some(0)
+            let waiting = host.drive(plan)?
+            assert waiting == .Parked { wake_at_ms: .Some(600000) }
+            assert std.json.encode(waiting) == "{\"_tag\":\"Parked\",\"wakeAtMs\":600000}"
+            let second = flows.sqlite(runtime, "$dir/nap.db", "second", no_renewal)?
+            std.sys.Clock.Test.advance(std.time.millis(300000))
+            assert second.next_wake("nap-1")? == .Some(600000)
+            assert second.drive(plan)? == waiting
+            assert std.sys.Clock.now() == 300000000000
+            std.sys.Clock.Test.advance(std.time.millis(300000))
+            assert second.next_wake("nap-1")? == .Some(600000)
+            assert second.drive(plan)? == .Settled { status: "completed" }
+            assert host.next_wake("nap-1")?.is_none()
+            assert host.drive(plan)? == .Settled { status: "completed" }
+            assert host.poll("nap", "nap-1")? is .Some(done) && done.status() == "completed"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        })?
+    }
+}
+
+test "hosted short wakes use the injected clock, the exact hold boundary and immutable IDs" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "hosted", |dir| {
+            let runtime = flows.Runtime.make([
+                flows.Flow.make("short", [flows.Node.sleep("timer", 1000)])?,
+                flows.Flow.make("boundary", [flows.Node.sleep("timer", 5000)])?,
+                flows.Flow.make("later", [flows.Node.sleep("timer", 6000)])?,
+            ])?
+            let host = flows.sqlite(runtime, "$dir/hold.db", "worker", no_renewal)?
+            let unheld = runtime.plan("short", "nap-1b", true)?
+            assert host.drive(unheld, 0)? == .Parked { wake_at_ms: .Some(1000) }
+            assert host.drive(unheld, 999)? == .Parked { wake_at_ms: .Some(1000) }
+            let later = runtime.plan("later", "nap-6", true)?
+            assert host.drive(later)? == .Parked { wake_at_ms: .Some(6000) }
+            let refusal = try { let _ = host.drive(runtime.plan("later", "nap-6", false)?)?; "" } catch {
+                flows.Error { code } => code.clone(), _ => ?,
+            }
+            assert refusal == "plan_changed" && std.sys.Clock.now() == 0
+            assert host.drive(runtime.plan("short", "blink", true)?)? == .Settled { status: "completed" }
+            assert std.sys.Clock.now() == 1000000000
+            assert host.drive(runtime.plan("boundary", "edge", true)?)? == .Settled { status: "completed" }
+            assert std.sys.Clock.now() == 6000000000
+            assert host.drive(later)? == .Settled { status: "completed" }
+            assert host.next_wake("nap-1b")? == .Some(6000)
+            assert host.drive(unheld, 0)? == .Settled { status: "completed" }
+            assert std.sys.Clock.now() == 6000000000
+        })?
+    }
+}
+
+test "hosted external completions, cancellations and saved failures drive exactly once" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "hosted", |dir| {
+            let runtime = flows.Runtime.make([letter()?])?
+            let host = flows.sqlite(runtime, "$dir/inbox.db", "worker", no_renewal)?
+            let plan = runtime.plan("letter", "wait", Request { recipient: "Jules" })?
+            let waiting = host.drive(plan)?
+            assert waiting == .Parked { wake_at_ms: .None }
+            assert std.json.encode(waiting) == "{\"_tag\":\"Parked\"}"
+            assert host.next_wake("wait")?.is_none()
+            assert host.drive(plan)? == waiting
+            std.sys.Clock.Test.advance(std.time.millis(101))
+            assert host.signal("wait", "review", true)? == .Completed
+            assert host.next_wake("wait")? == .Some(101)
+            let done = host.drive(plan)?
+            assert done == .Settled { status: "completed" } && host.drive(plan)? == done
+            assert std.json.encode(done) == "{\"_tag\":\"Settled\",\"status\":\"completed\"}"
+            let failed = runtime.plan("letter", "failed", Request { recipient: "" })?
+            assert host.drive(failed)? == .Settled { status: "failed" }
+            assert host.drive(failed)? == .Settled { status: "failed" }
+            let stopped = runtime.plan("letter", "stopped", Request { recipient: "Ada" })?
+            assert host.drive(stopped)? == waiting
+            assert host.interrupt("letter", "stopped")? is .CancelRequested { .. }
+            assert host.next_wake("stopped")? == .Some(101)
+            assert host.drive(stopped)? == .Settled { status: "cancelled" }
+            assert host.next_wake("stopped")?.is_none()
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning publish\nrunning draft\nrunning draft\n"
+        })?
+    }
+}
+
+test "hosted frozen hold refuses to spin and leaves the original deadline available to a fresh host" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemProcess,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "hosted", |dir| {
+            let runtime = flows.Runtime.make([flows.Flow.make("nap", [flows.Node.sleep("timer", 1000)])?])?
+            let plan = runtime.plan("nap", "clock", true)?
+            let host = flows.sqlite(runtime, "$dir/nap.db", "fixed", no_renewal)?
+            provide { std.sys.Clock.Fixed } {
+                let refusal = try { let _ = host.drive(plan)?; "" } catch {
+                    flows.Error { code } => code.clone(), _ => ?,
+                }
+                assert refusal == "clock_unavailable"
+                assert host.next_wake("clock")? == .Some(1000)
+            }
+            provide { std.sys.Clock.Test } {
+                let live = flows.sqlite(runtime, "$dir/nap.db", "awake", no_renewal)?
+                assert live.drive(plan)? == .Settled { status: "completed" }
+                assert std.sys.Clock.now() == 1000000000
+            }
+        })?
+    }
+}
+
+test "hosted approval wakes promptly on a valid answer before its original deadline" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture, Letters, LocalReviewer } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "hosted", |dir| {
+            let runtime = flows.Runtime.make([reviewed_letter()?])?
+            let host = flows.sqlite(runtime, "$dir/review.db", "operator", no_renewal)?
+            let plan = runtime.plan("reviewed-letter", "review-1", Request { recipient: "Mia" })?
+            assert host.drive(plan)? == .Parked { wake_at_ms: .Some(300000) }
+            let .Some(prompt) = host.question("review-1")? else { assert false; return }
+            std.sys.Clock.Test.advance(std.time.millis(105))
+            assert host.next_wake("review-1")? == .Some(300000)
+            let _ = host.answer(prompt.token, true)?
+            assert host.next_wake("review-1")? == .Some(105)
+            assert host.drive(plan)? == .Settled { status: "completed" }
+            assert host.next_wake("review-1")?.is_none()
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning publish\n"
+        })?
+    }
+}

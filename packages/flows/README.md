@@ -155,6 +155,8 @@ Choose an absolute database path in an existing, trusted directory and a stable 
 | `host.start(name, payload)` | Submits a fresh UUID for each call. |
 | `host.ensure(name, key, payload)` | Uses the same flow-scoped execution ID as Smithers `Flow.ensure`. Preview it with `runtime.keyed_plan(name, key, payload)?.run_id()`. Reusing a key with different input fails. |
 | `host.run(plan)` | Admits and drives the plan until it suspends or finishes. |
+| `host.drive(plan, hold_ms)` | Drives work that is due, waits for short deadlines and reports what to schedule next. |
+| `host.next_wake(id)` | Reads the next wake time, if any, in Unix milliseconds. |
 | `host.observe(id)` | Reads status, timestamps and any final result from one snapshot without an interpreter. Returns `.None` for an unknown ID. |
 | `host.poll(name, id)` | Reads the named execution's result without driving it. |
 | `host.interrupt(name, id)` | Requests durable cancellation and returns an `InterruptOutcome`. |
@@ -167,6 +169,33 @@ For a suspended run, `waiting_token()` identifies an event wait and `wake_at()` 
 This adapter drives top-level, replayable workflows. The engine can repeat an interrupted action, so use idempotent handlers and change the declared version when semantics change. The host creates a fresh owner nonce for every drive. Ordinary `run` and `resume` calls supply no takeover evidence. They return `busy` when another worker owns the run, even if its heartbeat is old. A domain failure is a saved failed `Run`. Authorization, identity and storage errors remain failures of the operation.
 
 For hosts with their own stores, `Runtime.submit`, `Runtime.drive`, `Runtime.observe`, `Runtime.poll`, `Runtime.interrupt` and `Runtime.signal` take explicit engine services. The [SQLite adapter](sqlite/src/durable.blood) shows the complete wiring.
+
+### Drive a hosted execution
+
+Use `host.drive(plan)?` to run a workflow from a job queue or alarm. Each call verifies the original input and registered action versions, then lets the ordinary engine claim any due work. An early call on a parked run reads the schedule without acquiring the lease. Duplicate calls return the saved status after settlement.
+
+| `flows.Driven` | Host action |
+| --- | --- |
+| `.Settled { status }` | Stop scheduling. Read the terminal run with `observe`. |
+| `.Parked { wake_at_ms: .Some(at) }` | Schedule another drive at the absolute Unix millisecond deadline. |
+| `.Parked { wake_at_ms: .None }` | Wait for an external signal, answer or cancellation and schedule a drive when it arrives. |
+| `.Unfinished` | Work is due but this drive could not finish it. Back off and check ownership before retrying. |
+
+The default `flows.default_hold_ms` is 5,000 ms. If the workflow itself parks for a shorter or equal delay, the host releases ownership, waits on the supplied clock and resumes when due. Each drive can do this at most 64 times. Pass `host.drive(plan, 0)?` to hand future wakes back immediately. A clock that cannot advance fails with `clock_unavailable` and leaves the durable deadline in place.
+
+`host.next_wake(id)?` reads the store's current wake estimate without an interpreter. It returns `.None` for an unknown ID, a settled run, a quarantined wait or an unanswered event with no deadline. A pending admission, a due completion or an unowned cancellation is ready now. Active claims and owners take precedence. Their estimated wake is a time to check again. It never permits a takeover on its own. The normal recovery checks still apply.
+
+```sh
+db="$(mktemp -d)/hosted.db"
+dist/durable-flow "$db" "$helper" drive Cora  # Parked
+dist/durable-flow "$db" "$helper" wake        # null
+dist/durable-flow "$db" "$helper" approve
+dist/durable-flow "$db" "$helper" wake        # due now
+dist/durable-flow "$db" "$helper" drive Cora  # Settled
+python3 -B packages/flows/example/check_hosted.py
+```
+
+The [process test](example/check_hosted.py) counts real claims, releases, successful attempts and consumed events. The [clock tests](example/src/hosted_tests.blood) use virtual time for deadline and restart behavior. The [ownership test](sqlite/src/hosted_tests.blood) acquires real SQLite claims and checks both sides of the lease deadline. This implements the local, unbudgeted `EngineStore.drive` contract. There is no background scheduler, step budget or `Yielded` result. Storage and preflight errors still propagate.
 
 ### Interrupt a registered execution
 

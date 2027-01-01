@@ -1,0 +1,94 @@
+namespace flows;
+
+/// The execution's state after a host invocation. This driver does not
+/// impose a step budget, so it never reports a budget yield.
+@derive(Eq, std.Json)
+@std.Json(tag: "_tag", deny_unknown_fields: true)
+pub enum Driven {
+    Settled { status: str },
+    Parked { @std.Json(rename: "wakeAtMs", omit_empty: true) wake_at_ms: Option<u64> },
+    Unfinished,
+}
+
+pub const default_hold_ms: u64 = 5000;
+priv const max_held_drives: u64 = 64;
+
+/// EngineStore.nextWake. No scheduled wake includes unknown or terminal
+/// executions and external waits that have no completion or deadline.
+pub fn Durable.next_wake(host: Durable, run_id: str) -> Option<u64>
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock }
+    fails { Error } {
+    provide { std.mem.Arena, smithers.run_store.WakeInventory.Sqlite(host.path.clone()) } {
+        try { smithers.run_store.WakeInventory.next(run_id)? } catch { error => fail Error { code: error.label() } }
+    }
+}
+
+priv fn drive_now_ms() -> u64 needs { std.sys.Clock } fails { Error } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail Error { code: "clock_unavailable" } }
+    ns.to_u64() / 1000000
+}
+
+priv fn wait_for_wake(at: u64) needs { std.sys.Clock } fails { Error } {
+    if at > std.i64.MAX.to_u64() / 1000000 { fail Error { code: "clock_unavailable" } }
+    let deadline = (at * 1000000).to_i64()
+    let before = std.sys.Clock.wall().ns
+    if before < 0 { fail Error { code: "clock_unavailable" } }
+    while before < deadline {
+        std.sys.Clock.sleep(std.time.Duration { ns: deadline - before })
+        let now = std.sys.Clock.wall().ns
+        if now <= before { fail Error { code: "clock_unavailable" } }
+        before = now
+    }
+}
+
+priv fn drive_row(host: Durable, run_id: str) -> smithers.run_store.Metadata
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { std.mem.Arena, RunJournals, smithers.run_store.RunStore.Sqlite(host.path.clone(), .Live) } {
+        try { smithers.run_store.RunStore.get(run_id)? } catch { error => fail Error { code: error.label() } }
+    }
+}
+
+/// Admit a typed plan, drive work that is due, and report what its host
+/// should schedule next. Never hold a lease while sleeping between drives.
+/// Every resume still verifies the stored plan and competes for ownership.
+pub fn Durable.drive(host: Durable, plan: Plan, hold_ms: u64 = default_hold_ms) -> Driven
+    needs { Interpreter, smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    let receipt = host.submit(plan)?
+    let id = receipt.run_id
+    let first = true
+    let held = 0u64
+    let parked = true
+    loop {
+        let row = drive_row(host, id)?
+        if row.status == "completed" || row.status == "failed" || row.status == "cancelled" {
+            return .Settled { status: move row.status }
+        }
+        let wake = host.next_wake(id)?
+        let .Some(at) = wake else { return .Parked { wake_at_ms: .None } }
+        let now = drive_now_ms()?
+        let free = row.claim.is_none() && row.owner.is_none() && row.status != "running"
+        let due = at <= now
+        if !(first && free && due) {
+            // Only a parked wait can be driven again inside this call.
+            // A live owner, a lost fence or a release is the host's job.
+            if !free || !parked || held == max_held_drives || row.status != "suspended" ||
+                row.cancel_requested_at_ms.is_some() || (!due && at - now > hold_ms) {
+                if due { return .Unfinished }
+                return .Parked { wake_at_ms: wake }
+            }
+            if !due { wait_for_wake(at)? }
+            held += 1
+        }
+        first = false
+        parked = try {
+            let result = host.resume(id)?
+            result.status() == "suspended" && (result.wake_at().is_some() || result.waiting_token().is_some())
+        } catch {
+            Error { code: "busy" } | Error { code: "fence_lost" } => false,
+            _ => ?,
+        }
+    }
+}
