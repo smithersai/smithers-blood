@@ -2,6 +2,8 @@
 
 For an OpenCode pull request, start with [the selector](../../docs/opencode.md). It ranks Bun tests, shows the reason for each choice and can run the selection. A passing selection does not certify the entire commit.
 
+For workspace scripts and file checks, [plan the affected checks](WORKSPACE.md) from a manifest snapshot and all changed paths. Shared configuration widens the result to the full check.
+
 For a local Git branch, start with [the factory CLI](local/CLI.md). It inspects the committed tree and records its history in a private directory. `check --unsafe` previews the decision and exits 3 when no tests ran. An unconfigured `verify` reports `build_unavailable`.
 
 To see the CLI actually measure a commit, run the [trusted comparison demo](../../examples/ci/comparison/README.md). Its [Blood runner](local/CHECK.md) accepts two known fixture commits. The demo exercises a real pass, a real failure and recovery after two interrupted writes.

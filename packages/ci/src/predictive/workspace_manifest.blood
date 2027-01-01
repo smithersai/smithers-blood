@@ -1,0 +1,119 @@
+namespace ci.predictive;
+
+priv struct Workspace {
+    owners: Map<str, str> = Map.new(),
+    consumers: Map<str, Vec<str>> = Map.new(),
+    checks: Set<str> = Set.new(),
+    names: Set<str> = Set.new(),
+}
+
+// Blood retains source members. JSON.parse uses the last occurrence of a key.
+priv fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    let names = std.buf.view_of(keys)
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if names[i] == key { return .Some(std.buf.view_of(values)[i].clone()) }
+    }
+    .None
+}
+
+priv fn workspace_patterns(text: str) -> Option<Vec<str>> {
+    let .Ok(root) = try std.json.Value.parse(text) else { return .None }
+    let .Some(declared) = member(root, "workspaces") else { return .None }
+    let patterns = if declared is .Object { .. } {
+        member(declared, "packages") ?? std.json.Value.Null
+    } else { move declared }
+    let .List(items) = patterns else { return .None }
+    let result: Vec<str> = []
+    for value in std.buf.view_of(items) {
+        let .Str(pattern) = value else { return .None }
+        if global_input(pattern) { return .None }
+        for c in std.bytes.of_str(pattern) {
+            if !std.text.is_ascii_alnum(c) && c != '_' && c != '@' && c != '*' && c != '.' && c != '/' && c != '-' {
+                return .None
+            }
+        }
+        result.push(pattern.clone())
+    }
+    .Some(move result)
+}
+
+priv fn name_part(part: str) -> bool {
+    if part.is_empty() || !std.text.is_ascii_alnum(part.byte(0)) { return false }
+    for c in std.bytes.of_str(part) {
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn valid_name(name: str) -> bool {
+    if !name.starts_with("@") { return name_part(name) }
+    let .Ok(sep) = try std.text.find(name, "/") else { return false }
+    name_part(name[1..sep]) && name_part(name[sep + 1..])
+}
+
+priv fn ambiguous(version: str) -> bool {
+    if version.starts_with("file:") || version.starts_with("link:") || version.starts_with("portal:") ||
+        version.starts_with(".") { return true }
+    if !version.starts_with("workspace:") { return false }
+    // JS dot stops at the first line terminator.
+    for i in 10..version.len() {
+        let c = version.byte(i)
+        if c == '@' || c == '/' { return !line_break(version[..i]) }
+    }
+    false
+}
+
+priv fn dependencies(mut graph: Workspace, name: str, fields: std.json.Value) -> bool {
+    let .Object { keys, values } = fields else { return false }
+    let names = std.buf.view_of(keys)
+    let versions = std.buf.view_of(values)
+    let seen = Set.new<str>()
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if !seen.insert(names[i].clone()) { continue }
+        let .Str(version) = versions[i] else { return false }
+        if ambiguous(version) { return false }
+        let known = graph.consumers.modify(names[i]) { mut children => children.push(name.clone()) }
+        if !known { graph.consumers.insert(names[i].clone(), [name.clone()]) }
+    }
+    true
+}
+
+// Validate every matched workspace, including packages outside the affected
+// subgraph. An unrelated broken entry can hide a consuming dependency.
+priv fn register(mut graph: Workspace, dir: str, text: str, script: str) -> bool {
+    let .Ok(pkg) = try std.json.Value.parse(text) else { return false }
+    let .Some(.Str(name)) = member(pkg, "name") else { return false }
+    if !valid_name(name) || !graph.names.insert(name.clone()) { return false }
+    graph.owners.insert(dir.clone(), name.clone())
+    if member(pkg, "scripts") is .Some(scripts) {
+        if !(scripts is .Object { .. }) { return false }
+        if member(scripts, script) is .Some(command) {
+            if !(command is .Str(_)) { return false }
+            let _ = graph.checks.insert(name.clone())
+        }
+    }
+    for key in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        if member(pkg, key) is .Some(fields) && !dependencies(mut graph, name, fields) { return false }
+    }
+    true
+}
+
+priv fn workspace(files: Map<str, str>, script: str) -> Option<Workspace> {
+    let .Some(text) = files.get_view_str("package.json") else { return .None }
+    let .Some(globs) = workspace_patterns(text) else { return .None }
+    let graph = Workspace {}
+    let paths = files.keys_view()
+    let texts = files.values_view()
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if !path.ends_with("/package.json") { continue }
+        let dir = path[..path.len() - "/package.json".len()].clone()
+        if matches_any(globs, dir) && !register(mut graph, dir, texts[i], script) { return .None }
+    }
+    .Some(move graph)
+}

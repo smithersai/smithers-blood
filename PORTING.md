@@ -8,6 +8,7 @@ The [CI host guide](packages/ci/README.md) follows one revision from the API to 
 
 | Package | Exercised here | Remaining boundary |
 | --- | --- | --- |
+| [Workspace checks](packages/ci/WORKSPACE.md) | Blood file and package planners, shared input invalidation and a literal glob matcher | Advisory only. Supply the full manifest graph and both sides of a rename. |
 | [Line signing](packages/ci/chain/SIGNING.md) | Persist public issuer IDs across checkpoints, intersect them with host keys and check resumed measurements | Verifier material stays with the trusted host. Summary-only replay is refused. |
 | [Local store compatibility](packages/ci/local/README.md) | Migrates unstamped factory stores and checks schema versions on open and in transactions | Refuses newer databases before writer access. Incomplete SQLite copies require recovery. |
 | [Replay diagnostics](packages/ci/REPLAY.md) | Step output, printed failures, replay history and no-progress explanations | Pure Blood projections plus a bounded, offline CLI. Inputs and results remain local. |
