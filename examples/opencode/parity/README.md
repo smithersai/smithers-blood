@@ -19,17 +19,30 @@ Run from the Bloody Smithers root with Blood 0.0.30 and Python 3.10 or newer.
 blood pkg fetch
 mkdir -p dist
 blood build opencode.parity.main -o dist/opencode-parity
-python3 -B examples/opencode/parity/test/check.py dist/opencode-parity
+python3 -B examples/opencode/parity/test/check.py dist/opencode-parity --report requests.html
 ```
 
 The [offline check](test/check.py) verifies the saved [TypeScript answers](test/reference.json) and [parent answers](test/parent.json), changes each answer separately, and checks refusal of ambiguous and incomplete records. The saved merge answers are identical to the reference, so the test reuses the same file. This command succeeds only when both the expected failure and the expected pass reproduce.
+
+## Inspect the changes
+
+Open `requests.html` offline. Each column in the chart is one request. Use the arrow keys on the chart or select a case in the list. **Fields** shows what changed, **Input** shows the shared request and **Bodies** shows both native answers. The merge matched TypeScript on every field. An unsupported result means the encoder refused the input before sending a request.
+
+Choose **Export data** to save the three recorded answer sets. The renderer rechecks the case matrix, reference, parent and merge before displaying commit names. Reordered JSON object keys leave the output unchanged. These commands reproduce the page and exercise the optional [browser checks](test/browser.mjs) with local Node, Playwright and an installed Chromium browser.
+
+```sh
+dist/opencode-parity render < opencode-77922-requests.json > restored.html
+cmp requests.html restored.html
+node examples/opencode/parity/test/browser.mjs dist/opencode-parity restored.html
+```
 
 ## Run the actual encoders
 
 Use two trusted, unmodified OpenCode trees. Set `BASE` to the first parent and `MERGE` to the merge above. The latter must have its original `packages/ai` dependencies installed. Run in a private environment without provider credentials. The test uses Bun 1.4.5 with package installation and dotenv loading disabled.
 
 ```sh
-python3 -B examples/opencode/parity/test/replay.py dist/opencode-parity "$BASE" "$MERGE"
+python3 -B examples/opencode/parity/test/replay.py dist/opencode-parity "$BASE" "$MERGE" --report live.html
+cmp requests.html live.html
 ```
 
 [Replay](test/replay.py) verifies the Git tree IDs of both Blood libraries and the TypeScript encoder and checks the AI package manifest. It builds two private workspaces and calls the original Blood submission function in each. The merge introduced a fallible return. The adapter preserves only the documented unsupported error and rejects other errors. The [reference adapter](test/reference.ts) calls the original Effect implementation. Neither adapter contains model rules. The replay trusts the installed dependencies and the host.

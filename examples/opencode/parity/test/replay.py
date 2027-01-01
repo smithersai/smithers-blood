@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-from check import HERE, invoke, verify
+from check import HERE, invoke, render, verify
 
 TS_TREE = "608f35fcab4c270ea134f5468fb447f62ea6b429"
 BASE_TREE = "df4b57c61ebbdc4fc95c1bd5a4fbf4af28955f8e"
@@ -81,6 +81,7 @@ def main():
     parser.add_argument("program", type=Path, help="path to opencode-parity")
     parser.add_argument("base", type=Path, help="trusted OpenCode first parent")
     parser.add_argument("merge", type=Path, help="trusted OpenCode merge with packages/ai dependencies")
+    parser.add_argument("--report", type=Path, help="write a standalone HTML comparison")
     args = parser.parse_args()
     program = args.program.resolve(strict=True)
     ai = args.merge.resolve(strict=True) / "packages/ai"
@@ -90,7 +91,9 @@ def main():
                                     str(ai)], HERE, json.dumps(cases)))
     parent = probe(args.base, BASE_TREE, "direct")
     merge = probe(args.merge, HEAD_TREE, "fallible")
-    print(json.dumps(verify(program, reference, parent, merge), ensure_ascii=False, indent=2))
+    report = verify(program, reference, parent, merge)
+    render(program, dict(reference=reference, parent=parent, merge=merge), args.report)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
