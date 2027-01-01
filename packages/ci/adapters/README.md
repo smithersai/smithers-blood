@@ -37,6 +37,12 @@ The three-argument `observe_checkout` is for plans explicitly inspected as `loca
 
 [Lower-level projections](src/build_replies.blood) accept a trusted input map via `measure_observed`. The diagnostic `measurement` path can retain disagreeing engine inputs for the checker. If an engine input coincides with a planned value without an independent observation, issuing a measurement fails with `Error.Lost`. Direct callers of `proof_of` also get an encoding refusal for an ambiguous match or a foreign label aliasing a planned unit. These helpers do not verify a checkout. Missing outputs and missing witnesses have distinct constant digests.
 
+### Cache evidence
+
+`decode_evidence` accepts the engine's optional integer `cacheReads`. A cold run must have zero reads when counted. A warm run cannot claim a cold bypass. A stored publication requires an actual output. Both a fenced publication and a refusal to store require a reason and its fingerprint. The lookup outcome describes the read, independently of whether publication was fenced.
+
+Use `lookup_records(evidence, context, obligation_of)?` with the generation observed when the host started the run. The call is fallible and requires internally consistent evidence. Bind each output by the exact target label. An expected reuse with cause `not_reused` supplies a non-catastrophic unexpected-miss signal. A deliberate bypass, a first run or changed inputs supply none. The [reference vectors](src/build_tests.blood) exercise 32 combinations from [Build.ts at ab9230be](https://github.com/smithersai/smithers/blob/ab9230be5db134584945d7306f01fb7b9ed36cc0/packages/ci/src/adapters/Build.ts).
+
 The [recorder](src/recorder.blood) interprets a transcript from a trusted sensor. Supply a real VM guard result separately. Relative trace paths require an absolute POSIX working directory. Unknown, incomplete and out-of-scope observations cannot establish confinement.
 
 The host must authenticate the evidence and supply the authoritative line state. The adapters do not launch a sensor or turn on CLI promotion. [Proof migration](../journal/README.md) explains how to handle older stored proofs.

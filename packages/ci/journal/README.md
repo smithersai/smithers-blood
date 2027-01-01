@@ -12,6 +12,8 @@ let current = ci.journal.load(db, directory, lineage)?
 let decisions = ci.journal.decisions(db, lineage)?
 ```
 
+[Cache projection tests](src/projection_tests.blood) reopen the writer and compare both the state digest and the projected record. Older lookup records retain their original bytes. Fenced publications, the observed generation and explicit null outputs remain in the ledger. The writer rejects records for another lineage and invalid nullable fields before publishing a checkpoint.
+
 The caller provides `std.sys.Fs`, `std.Unsafe`, `smithers.sqlite.Native` and `std.mem.Arena`. Calls borrow the connection. Keep transactions outside one another. SQLite and filesystem failures retain their native types. `ci.journal.Error` distinguishes conflicts, corrupt records, corrupt writes, rejected inputs, resource limits, unavailable WAL mode and unsafe paths.
 
 * `commit(db, directory, Committed { before, state, verdict, decision, requests, facts })` publishes the canonical state blob and then atomically compares the line digest, appends the step, replaces the head, enqueues requests and projects proof uses, incidents and cache records. Optional verdict and decision default to null. The two lists default to empty. Replay of an already committed transition to the current head is a no-op when the supplied prior digest is stale.

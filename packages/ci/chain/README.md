@@ -49,6 +49,8 @@ Drive [reduce](src/derive_v4_reduce.blood) from trusted typed events or [reduce_
 
 [Reconciliation cases](src/derive_v4_reconcile_tests.blood) exercise fencing, probes, repair and cold recovery. [Cache cases](src/derive_v4_triage_tests.blood) cover suppression, independent validation and revocation. [Reduction cases](src/derive_v4_reduce_tests.blood) include late training, mismatched commits and malformed event data.
 
+A lookup may carry the actual and planned cache keys, a cause, publication outcome, output digest, storage refusal fingerprint and generation. The final three fields distinguish an omitted property in an older checkpoint from a known null. In Blood the corresponding `*_json` fields use empty text for absence and `std.json.encode(option)` for a present nullable value. The reducer rejects other shapes before appending to the ledger. Those exact wire values participate in duplicate detection.
+
 [State encoding](src/model_state_checkpoint.blood) permits up to 8 MiB and 750,000 values for a trusted typed checkpoint. The existing per-record limits still apply to external observations and command inputs. The [pending-window test](src/model_state_checkpoint_tests.blood) compares its digest with the reference after crossing 100,000 values.
 
 ## Replay a reconciliation probe
