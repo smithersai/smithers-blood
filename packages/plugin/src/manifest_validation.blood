@@ -1,0 +1,186 @@
+namespace smithers.plugin;
+
+priv fn nonempty(text: str, n: u64) -> bool { !text.is_empty() && within(text, n) }
+
+priv fn relative(path: str, max: u64 = 256) -> bool {
+    if path.is_empty() || path.len() > max { return false }
+    let parts = path.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        for c in std.bytes.of_str(part) {
+            if !letter(c) && !digit(c) && c != '.' && c != '_' && c != '@' && c != '+' && c != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn versioned(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in std.bytes.of_str(part) { if !digit(c) { return false } }
+    }
+    true
+}
+
+priv fn args_valid(value: std.json.Value) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    for i in 0..keys.len() { if !field_name(keys[i]) { return false } }
+    true
+}
+
+priv fn validate_render(render: Render, reads: Option<Vec<str>>, events: Vec<Event>, at: str) fails { Refusal } {
+    let allowed = match render {
+        .Blocks { blocks } => blocks.len() <= 32,
+        .View { module } | .App { module } => relative(module),
+        .Component { export } => !export.is_empty(),
+    }
+    if !allowed { fail refusal("$at.render", "invalid renderer") }
+    if reads is .Some(names) {
+        if names.len() > 16 { fail refusal("$at.reads", "too many queries") }
+        for i in 0..names.len() {
+            let parts = names[i].split("/")
+            if parts.len() != 2 || !plugin_id(parts[0]) || !label(parts[1], 64) {
+                fail refusal("$at.reads[$i]", "invalid query reference")
+            }
+        }
+    }
+    if events.len() > 32 { fail refusal("$at.events", "too many events") }
+    for i in 0..events.len() {
+        let event = events[i]
+        let valid = if event.local.is_some() {
+            event.local == .Some(true) && event.flow.is_none() && event.args.is_none() && event.payload.is_none()
+        } else {
+            event.flow is .Some(tag) && flow_tag(tag) && event.args is .Some(args) && args_valid(args)
+        }
+        if !label(event.name) || !valid || event.person_only.is_some() { fail refusal("$at.events[$i]", "invalid event") }
+    }
+}
+
+priv fn validate_entries(c: Contributes) fails { Refusal } {
+    for count in [c.views.len(), c.slots.len(), c.commands.len(), c.keybindings.len(), c.cards.len(), c.settings.len(),
+        c.triggers.len(), c.hooks.len(), c.taps.len()] {
+        if count > maximum_entries_per_point { fail refusal("contributes", "too many contributions") }
+    }
+    if c.model_roles.len() > 8 || c.records.len() > 16 { fail refusal("contributes", "too many entries") }
+    extension_shapes(c)?
+    for i in 0..c.views.len() {
+        let v = c.views[i]
+        let at = "contributes.views[$i]"
+        if !qualified(v.id) || !nonempty(v.title, 80) || (v.scope != "app" && v.scope != "repository") ||
+            (!v.path.is_empty() && !relative(v.path, 128)) { fail refusal(at, "invalid view") }
+        check_sizes(v.sizes, at)?
+        validate_render(v.render, v.reads, v.events, at)?
+    }
+    for i in 0..c.slots.len() {
+        let s = c.slots[i]
+        let at = "contributes.slots[$i]"
+        if !(s.slot is "shell.header" | "shell.nav" | "app.home" | "repo.tabs" | "branch.pane" | "item.pane") ||
+            !qualified(s.id) || !within(s.when.clone() ?? "", 256) { fail refusal(at, "invalid slot") }
+        if s.order is .Some(rank) && (rank > 9007199254740991 || rank < -9007199254740991) {
+            fail refusal("$at.order", "invalid slot order")
+        }
+        validate_render(s.render, s.reads, s.events, at)?
+    }
+    for i in 0..c.commands.len() {
+        let command = c.commands[i]
+        let at = "contributes.commands[$i]"
+        if !qualified(command.id) || !flow_tag(command.flow) || !nonempty(command.title, 80) ||
+            (command.args is .Some(args) && !args_valid(args)) { fail refusal(at, "invalid command") }
+        if command.slash is .Some(slash) && (!label(slash.name, 32, true) ||
+            (slash.fields is .Some(fields) && fields.len() > 16) || (slash.hidden is .Some(hidden) && hidden.len() > 16)) {
+            fail refusal("$at.slash", "invalid slash command")
+        }
+    }
+    for i in 0..c.keybindings.len() {
+        let key = c.keybindings[i]
+        let ok = if key.command is .Some(command) {
+            qualified(command) && key.event.is_none() && key.fields.is_none()
+        } else {
+            key.event is .Some(event) && label(event) && key.when.is_some() &&
+                (key.fields.is_none() || (key.fields is .Some(fields) && args_valid(fields)))
+        }
+        if !ok || !within(key.key, 32) || !within(key.when.clone() ?? "", 256) {
+            fail refusal("contributes.keybindings[$i]", "invalid keybinding")
+        }
+    }
+}
+
+priv fn validate_manifest(m: Manifest) fails { Refusal } {
+    if m.api_version != 1 { fail refusal("apiVersion", "expected version 1") }
+    if !plugin_id(m.id) { fail refusal("id", "invalid plugin id") }
+    if !versioned(m.version) { fail refusal("version", "expected three numeric version components") }
+    if !nonempty(m.title, 80) { fail refusal("title", "invalid title") }
+    if !nonempty(m.description, 1024) { fail refusal("description", "invalid description") }
+    if !nonempty(m.requirements.api, 64) { fail refusal("requires.api", "invalid API range") }
+    if m.requirements.plugins is .Some(deps) {
+        let .Object { keys, values } = deps else { fail refusal("requires.plugins", "expected a dependency record") }
+        for i in 0..keys.len() {
+            if !plugin_id(keys[i]) || !nonempty(values[i].as_str() ?? "", 64) {
+                fail refusal(appended("requires.plugins", keys[i], i), "invalid dependency")
+            }
+        }
+    }
+    if m.capabilities.len() > 64 || m.uses.len() > 64 || m.owns.len() > 64 ||
+        m.flows.len() > 16 || m.skills.len() > 16 { fail refusal("", "too many entries") }
+    for capability in m.capabilities { if !nonempty(capability, 128) { fail refusal("capabilities", "invalid capability") } }
+    for tag in m.uses { if !flow_tag(tag) { fail refusal("uses", "invalid flow tag") } }
+    for name in m.owns { if !label(name) { fail refusal("owns", "invalid name") } }
+    for path in m.flows { if !relative(path) { fail refusal("flows", "invalid flow path") } }
+    for path in m.skills { if !relative(path) { fail refusal("skills", "invalid skill path") } }
+    if m.user_only is .Some(names) {
+        let .Object { keys, values } = names else { fail refusal("userOnly", "expected a record") }
+        for i in 0..keys.len() {
+            if !flow_tag(keys[i]) || !nonempty(values[i].as_str() ?? "", 1024) { fail refusal("userOnly", "invalid note") }
+        }
+    }
+    if m.defs is .Some(defs) {
+        let .Object { keys, .. } = defs else { fail refusal("$$defs", "expected a schema record") }
+        for i in 0..keys.len() {
+            if !field_name(keys[i]) || !letter(keys[i].byte(0)) { fail refusal("$$defs", "invalid definition name") }
+        }
+    }
+    if m.egress is .Some(e) {
+        if e.secrets.len() > 64 || e.origins.len() > 64 { fail refusal("egress", "too many entries") }
+        for name in e.secrets { if name.is_empty() { fail refusal("egress.secrets", "missing name") } }
+        for name in e.origins { if name.is_empty() { fail refusal("egress.origins", "missing name") } }
+    }
+    if m.contributes is .Some(c) { validate_entries(c)? }
+}
+
+// The output adds owner fields via JSON flattening. The three flattened
+// entry types must still be closed on input, before typed decoding.
+priv fn closed(value: std.json.Value, at: str, fields: Vec<str>) fails { Refusal } {
+    let .Object { keys, values } = value else { fail refusal(at, "expected an object") }
+    for i in 0..keys.len() {
+        if (!fields.is_empty() && !fields.contains(keys[i])) || values[i].is_null() {
+            fail refusal(appended(at, keys[i], i), "unknown or null property")
+        }
+    }
+}
+
+priv fn manifest_shape(value: std.json.Value) fails { Refusal } {
+    closed(value, "", [])?
+    if value.get_view("requires") is .Some(req) { closed(req, "requires", [])? }
+    let .Some(c) = value.get_view("contributes") else { return }
+    for point in ["views", "slots", "commands", "keybindings"] {
+        let .Some(.List { items }) = c.get_view(point) else { continue }
+        let fields: Vec<str> = match point {
+            "views" => ["id", "title", "scope", "path", "sizes", "minimum", "render", "reads", "events"],
+            "slots" => ["slot", "id", "order", "when", "minimum", "render", "reads", "events"],
+            "commands" => ["id", "flow", "title", "minimum", "args", "slash", "palette"],
+            _ => ["key", "when", "event", "fields", "command"],
+        }
+        for i in 0..items.len() {
+            let at = "contributes.$point[$i]"
+            closed(items[i], at, fields)?
+            if items[i].get_view("slash") is .Some(slash) { closed(slash, "$at.slash", [])? }
+            if items[i].get_view("events") is .Some(.List { items: events }) {
+                for j in 0..events.len() {
+                    closed(events[j], "$at.events[$j]", ["name", "payload", "flow", "args", "local"])?
+                }
+            }
+        }
+    }
+}

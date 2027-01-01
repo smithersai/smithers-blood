@@ -1,0 +1,91 @@
+namespace smithers.plugin;
+
+test "a digit key drives the guarded queue event through both bindings without evaluating data as code" {
+    let key = Keys.parse("mod+digit")?
+    let result = key.matches([Pressed { key: "2", meta: true }], true)
+    assert result.matched && result.index == .Some(1)
+    let context = Context { view: .Some("queue/queue"), item: .Some(std.json.Value.parse(
+        r#"{"question":true,"options":[false,{"approved":true}],"id":0,"empty":[]}"#)?) }
+    let condition = When.parse("view == queue/queue && item.question && !focus.input && !item.id && item.empty")?
+    assert condition.view() == .Some("queue/queue") && condition.evaluate(context)
+    context.focus_input = true
+    assert !condition.evaluate(context)
+    let fields = std.json.Value.parse(r#"{"index":"$key.index"}"#)?
+    let payload = bind(fields, Scope { key_index: result.index })?
+    let args = std.json.Value.parse(r#"{"value":"$item.options[$event.index]","position":"$event.index","copy":"$item.id"}"#)?
+    let refs = references(args)?
+    assert refs.len() == 3 && refs[0].at == "value" && refs[0].root == .Item
+    assert refs[0].path[1] is .Event { field: "index" }
+    let input = bind(args, Scope { item: context.item.clone(), event: .Some(move payload) })?
+    assert std.json.encode(input) == r#"{"value":{"approved":true},"position":1,"copy":0}"#
+    for event in [r#"{"index":"1"}"#, r#"{"index":0.5}"#, r#"{"index":2}"#, r#"{"index":-1}"#, "{}"] {
+        let scope = Scope { item: context.item.clone(), event: .Some(std.json.Value.parse(event)?) }
+        assert (try bind(args, scope)) is .Err(Refusal { reason: "invalid", .. })
+    }
+}
+
+test "binding paths preserve nested keys, index limits and null independently from missing" {
+    let malformed = std.json.Value.parse(r#"{"x":[{"name":"$item.a.b.c.d.e"}]}"#)?
+    assert (try references(malformed, "command.args")) is .Err(Refusal { path: .Some("command.args.x[0].name"), .. })
+    let item = std.json.Value.parse(r#"{"val":null,"other":"$event.ignored"}"#)?
+    let args = std.json.Value.parse(r#"{"data":["$item.val","$item.other"]}"#)?
+    assert std.json.encode(bind(args, Scope { item: .Some(move item) })?) == r#"{"data":[null,"$event.ignored"]}"#
+    for text in ["$$item[]", "$$event[1234567]", "$$key[0x1]", "$$item[user]", "$$item.a[1].b.c.d", "$$x"] {
+        let object = std.json.object()
+        object.push("key", .Str { value: text.clone() })
+        assert (try references(object.finish())) is .Err(_)
+    }
+}
+
+test "modifier checks distinguish platform shortcuts, partial chords, shifted slash and digit zero" {
+    let chord = Keys.parse("mod+k digit")?
+    assert chord.matches([Pressed { key: "K", ctrl: true }], false).partial
+    assert !chord.matches([Pressed { key: "K", ctrl: true }], true).partial
+    let result = chord.matches([Pressed { key: "k", meta: true }, Pressed { key: "9" }], true)
+    assert result == Match { matched: true, index: .Some(8) }
+    assert !Keys.parse("digit")?.matches([Pressed { key: "0" }], false).matched
+    assert Keys.parse("/")?.matches([Pressed { key: "/", shift: true }], false).matched
+    assert !Keys.parse("shift+/")?.matches([Pressed { key: "/" }], false).matched
+    for text in ["  ", "p r q", "+k", "ctrl+ctrl+x", "meta+k", "g ", "a  b"] { assert (try Keys.parse(text)) is .Err(_) }
+    for text in ["!!item.ready", "view=queue/queue", "view == core", "focus.input || item.x", "item.x &&"] {
+        assert (try When.parse(text)) is .Err(_)
+    }
+}
+
+test "schema references are local, bounded and reusable without leaking titles across call sites" {
+    let defs = std.json.Value.parse(r#"{"Action":{"type":"string","title":"default","maxLength":1}}"#)?
+    let value = std.json.Value.parse(r##"{"$ref":"#/$defs/Action","title":"override"}"##)?
+    let schema = JsonSchema.resolve(value, .Some(defs.clone()))?
+    assert schema.value().get("title")?.as_str() == .Some("override")
+    assert defs.get("Action")?.get("title")?.as_str() == .Some("default")
+    assert schema.validate(.Str { value: "🧪" }).is_none()
+    assert schema.validate(.Str { value: "é" }) == .Some("$")
+    let cyclic = std.json.Value.parse(r##"{"Action":{"$ref":"#/$defs/Action"}}"##)?
+    assert (try JsonSchema.resolve(value, .Some(move cyclic))) is .Err(Refusal { reason: "schema_unresolved", .. })
+    for bad in [r#"{"format":"password"}"#, r#"{"writeOnly":true}"#, r#"{"properties":{"apiToken":{}}}"#] {
+        let raw = std.json.Value.parse(bad)?
+        assert (try JsonSchema.resolve(raw)) is .Err(Refusal { reason: "secret_field", .. })
+    }
+    for bad in [r#"{"pattern":".*"}"#, r#"{"$ref":"https://invalid.test/example"}"#, r#"{"items":[]}"#] {
+        let raw = std.json.Value.parse(bad)?
+        assert (try JsonSchema.resolve(raw)) is .Err(Refusal { reason: "schema_unresolved", .. })
+    }
+}
+
+test "literal validation traverses unions, closed records, arrays and numeric constraints" {
+    let schema = JsonSchema.resolve(std.json.Value.parse(r#"{"oneOf":[
+        {"type":"object","properties":{"value":{"type":"array","items":{"type":"integer","minimum":1}}},
+          "required":["value"],"additionalProperties":false},
+        {"type":"object","properties":{"value":{"enum":["none","other"]}},"required":["value"]}
+    ]}"#)?)?
+    let .Some(field) = schema.property("value") else { assert false; return }
+    assert field.validate(.Str { value: "none" }).is_none()
+    assert field.validate(std.json.Value.parse("[1,2]")?).is_none()
+    assert field.validate(std.json.Value.parse("[0,2]")?).is_some()
+    for valid in [r#"{"value":[1,2]}"#, r#"{"value":"other"}"#] {
+        assert schema.validate(std.json.Value.parse(valid)?).is_none()
+    }
+    for invalid in [r#"{"value":[1.2]}"#, r#"{"value":"bad"}"#, "{}", r#"{"value":[],"extra":true}"#] {
+        assert schema.validate(std.json.Value.parse(invalid)?).is_some()
+    }
+}

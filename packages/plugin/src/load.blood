@@ -1,0 +1,212 @@
+namespace smithers.plugin;
+
+priv struct LoadState {
+    owners: Map<str, str>,
+    catalog: Map<str, FlowFacts>,
+    versions: Map<str, str>,
+    slash: Set<str>,
+    headers: u64 = 0,
+}
+
+// Stage a whole plugin. Even a rejection of the last keybinding must
+// leave its earlier flow claims, slot capacity and slash names untouched.
+priv struct Staged {
+    taken: Set<str>,
+    slash: Set<str>,
+    flows: Map<str, FlowFacts>,
+    remaining: u64 = maximum_inlined_bytes,
+    headers: u64 = 0,
+    views: Vec<LoadedView> = [],
+    slots: Vec<LoadedSlot> = [],
+    commands: Vec<LoadedCommand> = [],
+    keybindings: Vec<LoadedKeybinding> = [],
+}
+
+priv fn validate_points(host: HostFacts, entry: Decoded, c: Contributes) fails { Refusal } {
+    let points = ["views", "slots", "commands", "keybindings", "cards", "settings", "triggers", "hooks", "taps", "modelRoles", "records"]
+    let counts = [c.views.len(), c.slots.len(), c.commands.len(), c.keybindings.len(), c.cards.len(), c.settings.len(),
+        c.triggers.len(), c.hooks.len(), c.taps.len(), c.model_roles.len(), c.records.len()]
+    for i in 0..counts.len() {
+        if counts[i] > 0 && (i >= 4 || !host.points.contains(points[i])) {
+            fail refusal("contributes.${points[i]}", "unsupported contribution point", "unsupported_point")
+        }
+    }
+    if !(entry.manifest.flows.is_empty() && entry.manifest.owns.is_empty() && entry.owned.is_empty()) &&
+        !host.points.contains("flows") { fail refusal("flows", "host does not load flows", "unsupported_point") }
+    if !entry.manifest.skills.is_empty() { fail refusal("skills", "host does not load skills", "unsupported_point") }
+}
+
+priv fn minimum_rank(value: Minimum) -> u64 {
+    match value { .Anyone => 0, .Guest => 1, .Member => 2, .Maintainer => 3, .Admin => 4 }
+}
+
+priv fn claim(mut stage: Staged, id: str, owner: str, path: str) fails { Refusal } {
+    if !id.starts_with("$owner/") {
+        if reserved(id.split("/")[0]) { fail refusal(path, "reserved namespace", "reserved") }
+        fail refusal(path, "contribution id outside the plugin namespace")
+    }
+    if !stage.taken.insert(id.clone()) { fail refusal(path, "duplicate contribution id", "conflict") }
+}
+
+priv fn check_minimum(minimum: Minimum, flow: FlowFacts, path: str) fails { Refusal } {
+    if minimum_rank(minimum) < minimum_rank(flow.minimum) {
+        fail refusal(path, "contribution minimum below the flow minimum", "minimum_below_flow")
+    }
+}
+
+priv fn prepare_flows(host: HostFacts, entry: Decoded, state: LoadState, mut stage: Staged) fails { Refusal } {
+    let manifest = entry.manifest
+    for flow in entry.owned {
+        let tag = flow.facts.tag
+        if !flow_tag(tag) { fail refusal("flows", "invalid owned flow tag") }
+        if reserved(tag.split("/")[0]) { fail refusal("flows", "reserved flow namespace", "reserved") }
+        if state.catalog.contains_str(tag) || stage.flows.contains_str(tag) {
+            fail refusal("flows", "flow already has an owner", "conflict")
+        }
+        stage.flows.insert(tag.clone(), flow.facts.clone())
+    }
+    for i in 0..manifest.uses.len() {
+        let tag = manifest.uses[i]
+        let system = for fact in host.catalog { if fact.tag == tag { break true } } else { false }
+        if !system && state.owners.get_view_str(tag) is .Some(owner) && owner != manifest.id {
+            let declared = for dep in entry.deps { if dep.id == owner { break true } } else { false }
+            if !declared { fail refusal("uses[$i]", "missing owning dependency", "missing_dependency") }
+        }
+        if !stage.flows.contains_str(tag) {
+            let .Some(facts) = state.catalog.get_cloned_str(tag) else {
+                fail refusal("uses[$i]", "unknown flow", "undeclared_use")
+            }
+            stage.flows.insert(tag.clone(), move facts)
+        }
+    }
+    for i in 0..manifest.capabilities.len() {
+        let granted = for grant in host.grants {
+            if grant.tier == entry.tier && grant.capability == manifest.capabilities[i] { break true }
+        } else { false }
+        if !granted { fail refusal("capabilities[$i]", "capability exceeds tier", "capability_exceeded") }
+    }
+    for i in 0..(entry.owned.len() + manifest.uses.len()) {
+        let owned = i < entry.owned.len()
+        let tag = if owned { entry.owned[i].facts.tag.clone() } else { manifest.uses[i - entry.owned.len()].clone() }
+        let .Some(facts) = stage.flows.get_view_str(tag) else { fail refusal("flows", "missing flow", "undeclared_use") }
+        for cap in facts.capabilities {
+            if !manifest.capabilities.contains(cap) {
+                let path = if owned { "flows" } else { "uses[${i - entry.owned.len()}]" }
+                fail refusal(path, "capability outside the plugin ceiling", "capability_exceeded")
+            }
+        }
+    }
+    let exclusions = manifest.user_only.clone() ?? std.json.object().finish()
+    let count = 0u64
+    for flow in entry.owned {
+        if !flow.model_invocable {
+            if exclusions.get_view(flow.facts.tag).is_none() { fail refusal("userOnly", "missing person-only flow") }
+            count += 1
+        }
+    }
+    if count != exclusions.len() { fail refusal("userOnly", "unexpected flow") }
+}
+
+priv fn stage_command(command: Command, entry: Decoded, state: LoadState, mut stage: Staged, at: str) fails { Refusal } {
+    claim(mut stage, command.id, entry.manifest.id, "$at.id")?
+    let .Some(facts) = stage.flows.get_view_str(command.flow) else {
+        fail refusal("$at.flow", "flow is neither owned nor declared", "undeclared_use")
+    }
+    if facts.person_only && entry.tier != .BuiltIn { fail refusal("$at.flow", "person-only flow requires built-in command") }
+    check_minimum(command.minimum, facts, "$at.minimum")?
+    let args = command.args.clone() ?? std.json.object().finish()
+    if !references(args, "$at.args")?.is_empty() { fail refusal("$at.args", "command arguments are fixed") }
+    if facts.payload is .Some(schema) && schema.validate(args).is_some() {
+        fail refusal("$at.args", "invalid command payload")
+    }
+    if command.slash is .Some(slash) && (state.slash.contains(slash.name) || !stage.slash.insert(slash.name.clone())) {
+        fail refusal("$at.slash.name", "slash command taken", "conflict")
+    }
+    stage.commands.push(LoadedCommand { plugin: entry.manifest.id.clone(), tier: entry.tier, command: command.clone() })
+}
+
+priv fn prepare_entry(host: HostFacts, entry: Decoded, state: LoadState) -> Staged fails { Refusal } {
+    for dependency in entry.deps {
+        if !state.versions.contains_str(dependency.id) {
+            fail refusal("requires.plugins.${dependency.id}", "${dependency.id} is not active", "missing_dependency")
+        }
+    }
+    for dep in entry.deps {
+        require_range(dep.range, state.versions.get_cloned_str(dep.id) ?? "", .Some(dep.id.clone()))?
+    }
+    let manifest = entry.manifest
+    if reserved(manifest.id) { fail refusal("id", "the id is reserved for the core", "reserved") }
+    let c = manifest.contributes.clone() ?? Contributes {}
+    validate_points(host, entry, c)?
+    let stage = Staged { taken: Set.new(), slash: Set.new(), flows: Map.new() }
+    prepare_flows(host, entry, state, mut stage)?
+    let defs = manifest.defs.clone() ?? std.json.object().finish()
+    if defs is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let _ = inline_schema(values[i], defs, "$$defs.${keys[i]}", mut stage.remaining)?
+        }
+    }
+    stage_surfaces(host, entry, c, defs, state.headers, mut stage)?
+    for i in 0..c.commands.len() {
+        stage_command(c.commands[i], entry, state, mut stage, "contributes.commands[$i]")?
+    }
+    for i in 0..c.keybindings.len() {
+        let binding = load_binding(entry, c.keybindings[i], stage, "contributes.keybindings[$i]")?
+        stage.keybindings.push(move binding)
+    }
+    move stage
+}
+
+priv fn publish(entry: Decoded, move stage: Staged, mut state: LoadState, mut out: Contributions) {
+    let manifest = entry.manifest
+    state.versions.insert(manifest.id.clone(), manifest.version.clone())
+    state.headers += stage.headers
+    let owns: Vec<str> = []
+    for flow in entry.owned {
+        state.catalog.insert(flow.facts.tag.clone(), flow.facts.clone())
+        owns.push(flow.facts.tag.clone())
+    }
+    for view in move stage.views { out.views.push(move view) }
+    for slot in move stage.slots { out.slots.push(move slot) }
+    for command in move stage.commands {
+        if command.command.slash is .Some(slash) { let _ = state.slash.insert(slash.name.clone()) }
+        out.commands.push(move command)
+    }
+    for key in move stage.keybindings { out.keybindings.push(move key) }
+    out.plugins.push(Active { id: manifest.id.clone(), version: manifest.version.clone(), title: manifest.title.clone(),
+        tier: entry.tier, capabilities: manifest.capabilities.clone(), uses: manifest.uses.clone(), owns: move owns })
+}
+
+priv fn compare_slots(a: LoadedSlot, b: LoadedSlot) -> Ordering {
+    if a.slot.slot != b.slot.slot { return std.text.cmp(a.slot.slot, b.slot.slot) }
+    let x = a.slot.order ?? 0
+    let y = b.slot.order ?? 0
+    if x < y { .Less } else if x > y { .Greater } else { std.text.cmp(a.slot.id, b.slot.id) }
+}
+
+/// No manifest can install executable code. The supplied grants, query
+/// shapes, ownership facts and flow signatures come from the trusted host.
+pub fn load(host: HostFacts, candidates: Vec<Candidate>) -> Loaded {
+    let refused: Vec<Refusal> = []
+    let decoded = decode_candidates(host, candidates, mut refused)
+    let unique = conflicts(move decoded, false, mut refused)
+    let entries = conflicts(move unique, true, mut refused)
+    let sorted = order(entries, mut refused)
+    let state = LoadState { catalog: Map.new(), owners: Map.new(), versions: Map.new(), slash: Set.new() }
+    for name in host.slash { let _ = state.slash.insert(name.clone()) }
+    for facts in host.catalog { state.catalog.insert(facts.tag.clone(), facts.clone()) }
+    for entry in entries {
+        for flow in entry.owned { state.owners.insert(flow.facts.tag.clone(), entry.manifest.id.clone()) }
+    }
+    let out = Contributions {}
+    for index in sorted {
+        let entry = entries[index]
+        let stage = try { prepare_entry(host, entry, state)? } catch {
+            error => { reject(mut refused, entry.manifest.id, error.clone()); continue },
+        }
+        publish(entry, move stage, mut state, mut out)
+    }
+    out.slots.sort_by(|a, b| compare_slots(a, b))
+    refused.sort_by_key(|error| error.plugin.clone() ?? "")
+    Loaded { contributions: move out, refused: move refused }
+}

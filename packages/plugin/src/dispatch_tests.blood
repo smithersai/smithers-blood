@@ -1,0 +1,105 @@
+namespace smithers.plugin;
+
+priv fn fixture(name: str, enforce: Order, rank: Order) -> FlowsPlugin {
+    FlowsPlugin { name: name.clone(), version: .Some("v1"), enforce, hooks: [
+        HookEntry { name: "config", order: rank }, HookEntry { name: "configResolved" },
+        HookEntry { name: "steps" }, HookEntry { name: "choose" }, HookEntry { name: "chain", order: rank },
+    ] }
+}
+
+priv fn catalog() -> Vec<Hook> {
+    let hooks = engine_hooks()
+    hooks.push(Hook { name: "steps", kind: .Sequential })
+    hooks.push(Hook { name: "choose", kind: .First })
+    hooks.push(Hook { name: "chain", kind: .Waterfall })
+    move hooks
+}
+
+priv layer Enabled: Selection {
+    fn applies(plugin: str, config: std.json.Value) -> bool fails { PluginError } {
+        if plugin == "throws" { fail invalid("$", "failed") }
+        config.get_view("on") is .Some(value) && value.as_bool() == .Some(true)
+    }
+}
+
+priv layer Example: Handlers {
+    fn invoke(handler: HandlerRecord, input: std.json.Value) -> HookResult fails { PluginError } {
+        let name = handler.plugin
+        match handler.hook {
+            "config" => {
+                if name == "invalid" { return .Value { value: .Null } }
+                let text = if name == "post" { r#"{"a":{"count":3,"list":[3]}}"# }
+                    else if name == "normal" { r#"{"a":{"count":2,"list":[2],"nest":true}}"# }
+                    else { r#"{"a":{"count":1,"list":[1]}}"# }
+                .Value { value: Config.parse(text)?.value() }
+            },
+            "configResolved" => {
+                assert input.get_view("a").is_some()
+                if name != "normal" { fail invalid("$", "observer failed") }
+                .Void
+            },
+            "steps" | "chain" => .Value { value: .Str { value: name.clone() } },
+            "choose" => {
+                if name == "invalid" { return .Void }
+                if name == "pre" { return .First { value: .None } }
+                if name == "post" { fail invalid("$", "first should stop") }
+                .First { value: .Some(.Null) }
+            },
+            _ => fail invalid("$", "unregistered handler"),
+        }
+    }
+}
+
+test "startup and all hook kinds share stable ordering and immutable snapshots" {
+    provide { std.tasks.PoolTasks, Enabled, Example } {
+        let options = Options { hooks: .Some(catalog()), parallel_concurrency: 2 }
+        let plugins: Vec<FlowsPlugin> = [fixture("post", .Post, .Pre), fixture("normal", .Normal, .Normal),
+            fixture("pre", .Pre, .Post), FlowsPlugin { name: "normal", apply: .Harness }]
+        plugins[1].apply = .Predicate
+        let initial = Config.parse(r#"{"on":true,"a":{"keep":null,"list":[0,1]}}"#)?
+        let kernel = Kernel.make(plugins, initial, options)?
+        assert std.json.encode(kernel.config.value()) == r#"{"on":true,"a":{"keep":null,"list":[1],"count":1,"nest":true}}"#
+        assert std.json.encode(initial.value()) == r#"{"on":true,"a":{"keep":null,"list":[0,1]}}"#
+        assert kernel.observer_errors.len() == 2 && kernel.observer_errors[0].plugin == .Some("pre")
+        assert kernel.observer_errors[1].plugin == .Some("post") && kernel.observer_errors[0].code == "hook_failed"
+        let dispatcher = kernel.plugins
+        let steps = dispatcher.sequential("steps", .Null)?
+        assert steps.len() == 3 && steps[0] is .Value { value: .Str { value: "pre" } }
+        assert steps[2] is .Value { value: .Str { value: "post" } }
+        assert dispatcher.first("choose", .Null)? is .Some(.Null)
+        let chain = dispatcher.waterfall("chain", .Str { value: "" }, |a, b| {
+            let value = a.as_str() ?? ""
+            value.push(b.as_str() ?? "")
+            .Ok(.Str { value: move value })
+        })?
+        assert chain.as_str() == .Some("postnormalpre")
+        assert dispatcher.sequential("missing", .Null)?.is_empty()
+        assert dispatcher.parallel("steps", .Null)[0].code == "hook_kind_mismatch"
+        assert (try dispatcher.first("steps", .Null)) is .Err(PluginError { code: "hook_kind_mismatch", .. })
+    }
+}
+
+test "invalid hooks fail with attributed errors and predicate failure cannot select" {
+    provide { std.tasks.PoolTasks, Enabled, Example } {
+        let options = Options { hooks: .Some(catalog()) }
+        let bad: Vec<FlowsPlugin> = [fixture("invalid", .Pre, .Normal)]
+        let resolved = resolve(bad, Config.empty(), options)?
+        assert (try resolved.first("choose", .Null)) is .Err(PluginError { code: "invalid_hook_result", .. })
+        assert (try Kernel.make(bad, Config.empty(), options)) is .Err(PluginError { code: "config_invalid",
+            plugin: .Some("invalid"), hook: .Some("config"), .. })
+        bad[0].apply = .Predicate
+        bad[0].name = "throws"
+        assert (try resolve(bad, Config.empty(), options)) is .Err(PluginError { code: "apply_failed", .. })
+    }
+}
+
+test "empty dispatcher preserves configuration and an absent handler cannot report success" {
+    provide { std.tasks.PoolTasks, Static, NoHandlers } {
+        let config = Config.parse(r#"{"feature":{"enabled":true}}"#)?
+        let kernel = Kernel.start(Resolved.noop(), config)?
+        assert kernel.observer_errors.is_empty() && kernel.plugins.plugins().is_empty()
+        assert std.json.encode(kernel.config.value()) == std.json.encode(config.value())
+        let entry = FlowsPlugin { name: "unknown", hooks: [HookEntry { name: "config" }] }
+        assert (try Kernel.make([move entry], config)) is .Err(PluginError { code: "hook_failed", .. })
+    }
+}

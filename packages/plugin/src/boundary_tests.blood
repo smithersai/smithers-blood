@@ -1,0 +1,117 @@
+namespace smithers.plugin;
+
+priv fn long_list(count: u64) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..count { std.buf.push(mut items, std.json.Value.from_u64(i)) }
+    .List { items: move items }
+}
+
+test "configuration admission enforces reserved root keys, unique members and aggregate patch limits" {
+    for text in ["null", "[]", r#"{"engine":{}}"#, r#"{"retry":false}"#, r#"{"plugins":[]}"#,
+        r#"{"store":"x"}"#, r#"{"ok":{"constructor":null}}"#, r#"{"__proto__":1}"#,
+        r#"{"nested":[{"prototype":"x"}]}"#, r#"{"x":1,"\u0078":2}"#] {
+        assert (try Config.parse(text)) is .Err(PluginError { code: "config_invalid", .. })
+    }
+    let base = std.json.object()
+    base.push("first", long_list(2047))
+    let snapshot = Config.snapshot(base.finish())?
+    let patch = std.json.object()
+    patch.push("second", long_list(2047))
+    let full = snapshot.merge(patch.finish())?
+    assert full.value().len() == 2 && snapshot.value().len() == 1
+    let one_more = std.json.Value.parse(r#"{"third":null}"#)?
+    assert (try full.merge(one_more)) is .Err(PluginError { code: "config_invalid", .. })
+    let nested = std.json.Value.Null
+    for _ in 0..maximum_config_depth {
+        let next = std.json.object()
+        next.push("nested", nested)
+        nested = next.finish()
+    }
+    let _ = Config.snapshot(nested)?
+    let wrapped = std.json.object()
+    wrapped.push("extra", nested)
+    assert (try Config.snapshot(wrapped.finish())) is .Err(PluginError { code: "config_invalid", .. })
+}
+
+test "selection checks valid names before filtering but unknown hooks and duplicate identities after filtering" {
+    provide { Static } {
+        let config = Config.empty()
+        let one = FlowsPlugin { name: "one" }
+        let ignored = FlowsPlugin { name: "one", apply: .Harness, hooks: [HookEntry { name: "misspelled" }] }
+        assert resolve([one.clone(), ignored.clone()], config)?.plugins().len() == 1
+        assert (try resolve([one.clone(), ignored.clone()], config, Options { target: .Harness }))
+            is .Err(PluginError { code: "unknown_hook", .. })
+        assert (try resolve([one.clone(), one.clone()], config)) is .Err(PluginError { code: "duplicate_name", .. })
+        for bad in ["", "　", "\n", "a\0b", "\u{0085}"] {
+            ignored.name = bad.clone()
+            assert (try resolve([ignored.clone()], config)) is .Err(PluginError { code: "invalid_plugin", .. })
+        }
+        let text = ""
+        for _ in 0..128 { text.push("🧪") }
+        assert resolve([FlowsPlugin { name: text.clone() }], config)?.plugins().len() == 1
+        text.push("x")
+        assert (try resolve([FlowsPlugin { name: move text }], config)) is .Err(PluginError { code: "invalid_plugin", .. })
+        assert (try resolve([FlowsPlugin { name: "unknown", apply: .Predicate }], config))
+            is .Err(PluginError { code: "apply_failed", .. })
+        let bad_hook = Hook { name: "config", kind: .Parallel }
+        assert (try resolve([], config, Options { hooks: .Some([move bad_hook]) }))
+            is .Err(PluginError { code: "hook_kind_mismatch", .. })
+        assert (try resolve([], config, Options { parallel_concurrency: 0 })) is .Err(_)
+        assert (try resolve([], config, Options { parallel_concurrency: 257 })) is .Err(_)
+        assert (try resolve([], config, Options { handler_timeout: 600001 })) is .Err(_)
+    }
+}
+
+test "preset arrays cap depth, entries and disabled nodes before any predicate" {
+    provide { Static } {
+        let config = Config.empty()
+        let item = PluginInput.Single { plugin: FlowsPlugin { name: "enabled" } }
+        for _ in 0..maximum_plugin_depth { item = .Preset { members: [.Disabled, move item] } }
+        assert resolve_preset(item, config)?.plugins().len() == 1
+        item = .Preset { members: [move item] }
+        assert (try resolve_preset(item, config)) is .Err(PluginError { code: "resource_limit", .. })
+        let members: Vec<PluginInput> = []
+        for _ in 0..maximum_plugin_input_nodes { members.push(.Disabled) }
+        assert (try resolve_preset(.Preset { members: move members }, config)) is .Err(PluginError { code: "resource_limit", .. })
+        let plugins: Vec<FlowsPlugin> = []
+        for i in 0..(maximum_plugins + 1) { plugins.push(FlowsPlugin { name: "p$i", apply: .Predicate }) }
+        assert (try resolve(plugins, config)) is .Err(PluginError { code: "resource_limit", .. })
+    }
+}
+
+test "cache identity needs a version, escaped name, stable layer order and complete capability groups" {
+    provide { Static } {
+        let config = Config.empty()
+        let options = Options { cache_environment: .Some(CacheEnvironment {
+            layers: ["runtime"], capabilities: std.json.Value.parse(r#"{"reader":["repo:read"]}"#)?,
+        }) }
+        let p = FlowsPlugin { name: "x@%40" }
+        assert (try resolve([p.clone()], config, options)) is .Err(PluginError { code: "cache_environment_invalid", .. })
+        p.version = .Some("y%@")
+        let result = resolve([p.clone()], config, options)?
+        let .Some(env) = result.cache_environment() else { assert false; return }
+        assert env.layers.len() == 2 && env.layers[0] == "x%40%2540@y%25%40" && env.layers[1] == "runtime"
+        options.cache_environment = .Some(CacheEnvironment { layers: [], capabilities: std.json.Value.parse(r#"{"x":[""]}"#)? })
+        assert (try resolve([p.clone()], config, options)) is .Err(PluginError { code: "cache_environment_invalid", .. })
+    }
+}
+
+priv layer Blocking: Handlers needs { std.tasks.Tasks } {
+    fn invoke(handler: HandlerRecord, _input: std.json.Value) -> HookResult fails { PluginError } {
+        assert handler.plugin == "before"
+        scope { let _ = std.tasks.scope_token().wait_timeout(250000000) }
+        .Void
+    }
+}
+
+test "a timed out sequential handler stops the chain with plugin and hook attribution" {
+    provide { Static, std.tasks.PoolTasks, Blocking } {
+        let hooks: Vec<Hook> = [Hook { name: "run", kind: .Sequential }]
+        let options = Options { handler_timeout: 2, hooks: .Some(move hooks) }
+        let before = FlowsPlugin { name: "before", hooks: [HookEntry { name: "run" }] }
+        let after = FlowsPlugin { name: "after", hooks: [HookEntry { name: "run" }] }
+        let resolved = resolve([move before, move after], Config.empty(), options)?
+        assert (try resolved.sequential("run", .Null)) is .Err(PluginError { code: "hook_failed",
+            plugin: .Some("before"), hook: .Some("run"), .. })
+    }
+}

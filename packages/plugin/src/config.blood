@@ -1,0 +1,156 @@
+namespace smithers.plugin;
+
+pub const maximum_config_bytes: u64 = 1048576
+pub const maximum_config_depth: u64 = 64
+pub const maximum_config_members: u64 = 4096
+pub const maximum_config_nodes: u64 = 8192
+
+priv fn space(c: std.text.Char) -> bool {
+    c == 0xfeff || c == 11 || (c != 0x85 && std.text.is_whitespace(c))
+}
+
+priv fn trimmed(text: str) -> view str from { text } {
+    let start = 0u64
+    let end = text.len()
+    while start < end {
+        let ch = std.text.decode_char(text, start)
+        if !space(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let last = text.floor_char_boundary(end - 1)
+        if !space(std.text.decode_char(text, last).c) { break }
+        end = last
+    }
+    text[start..end]
+}
+
+priv fn units(text: str) -> u64 { std.utf16.utf8_to_utf16(text).len() }
+
+priv fn within(text: str, limit: u64) -> bool { text.len() <= 4 * limit && units(text) <= limit }
+
+priv fn config_error(path: str, message: str) -> PluginError {
+    PluginError { code: "config_invalid", message: message.clone(), path: .Some(path.clone()) }
+}
+
+@derive(Copy)
+priv struct Budget {
+    bytes: u64 = maximum_config_bytes,
+    members: u64 = maximum_config_members,
+    nodes: u64 = maximum_config_nodes,
+    key_bytes: u64 = 1024,
+    text_bytes: u64 = 65536,
+    strict: bool = true,
+}
+
+priv fn debit(mut limits: Budget, path: str, bytes: u64, members: u64 = 0) fails { PluginError } {
+    if bytes > limits.bytes || members > limits.members { fail config_error(path, "JSON exceeds admission limits") }
+    limits.bytes -= bytes
+    limits.members -= members
+}
+
+priv fn child_path(path: str, key: str, index: u64) -> str {
+    if key.len() > 64 || path.len() > 192 { return "${path}[key:$index]" }
+    if key.is_empty() { return "$path[\"\"]" }
+    for c in std.bytes.of_str(key) {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || (c >= '0' && c <= '9')) {
+            return "$path[${std.json.encode(key)}]"
+        }
+    }
+    "$path.$key"
+}
+
+priv fn admit(value: std.json.Value, mut limits: Budget, depth: u64, path: str) fails { PluginError } {
+    if !limits.strict && depth == 0 { fail config_error(path, "JSON exceeds the depth limit") }
+    if limits.nodes == 0 { fail config_error(path, "JSON exceeds the node limit") }
+    limits.nodes -= 1
+    if value.is_array() || value.is_object() {
+        if depth == 0 { fail config_error(path, "JSON exceeds the depth limit") }
+        let n = value.len()
+        debit(mut limits, path, 2 + (if n > 0 { n - 1 } else { 0 }), n)?
+    }
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { fail config_error(path, "invalid record") }
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let child = child_path(path, key, i)
+                let size = smithers.canonical.encoded_text_bytes(key)
+                if size > limits.key_bytes || !seen.insert(key.clone()) ||
+                    (limits.strict && (key == "__proto__" || key == "prototype" || key == "constructor")) {
+                    fail config_error(child, "invalid or repeated property name")
+                }
+                debit(mut limits, child, size + 1)?
+                admit(values[i], mut limits, depth - 1, child)?
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() { admit(items[i], mut limits, depth - 1, "$path[$i]")? }
+        },
+        .Str { value: text } => {
+            let bytes = smithers.canonical.encoded_text_bytes(text)
+            if bytes > limits.text_bytes { fail config_error(path, "string exceeds admission limits") }
+            debit(mut limits, path, bytes)?
+        },
+        _ => {
+            let encoded = try { smithers.canonical.encode(value)? } catch { _ => fail config_error(path, "invalid scalar") }
+            debit(mut limits, path, encoded.len())?
+        },
+    }
+}
+
+pub struct Config { priv body: std.json.Value }
+
+pub fn Config.empty() -> Config { Config { body: std.json.object().finish() } }
+
+pub fn Config.snapshot(value: std.json.Value) -> Config fails { PluginError } {
+    let .Object { keys, .. } = value else { fail config_error("$", "expected a configuration record") }
+    let limits = Budget {}
+    admit(value, mut limits, maximum_config_depth, "$")?
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "engine" || key == "retry" || key == "store" || key == "plugins" {
+            fail config_error("$.$key", "configuration key belongs to runtime policy")
+        }
+    }
+    Config { body: value.clone() }
+}
+
+pub fn Config.parse(text: str) -> Config fails { PluginError } {
+    let value = try { smithers.canonical.parse(text)? } catch { _ => fail config_error("$", "invalid JSON") }
+    Config.snapshot(value)?
+}
+
+pub fn Config.value(config: Config) -> std.json.Value { config.body.clone() }
+
+pub fn Config.decode<T: std.Json>(config: Config) -> T fails { std.json.Bad } {
+    std.json.decode<T>(std.json.encode(config.body))?
+}
+
+priv fn overlay(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = base else { return patch.clone() }
+    let .Object { keys: names, values: additions } = patch else { return patch.clone() }
+    let out = std.json.object()
+    let used = Set.new<str>()
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..names.len() { by_name.insert(names[i].clone(), i) }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if by_name.get_cloned_str(key) is .Some(at) {
+            let _ = used.insert(key.clone())
+            out.push(key, overlay(values[i], additions[at]))
+        } else { out.push(key, values[i].clone()) }
+    }
+    for i in 0..names.len() {
+        if !used.contains(names[i]) { out.push(names[i], additions[i].clone()) }
+    }
+    out.finish()
+}
+
+/// Arrays, scalars and null replace their predecessor. Validate each
+/// operand and the complete merged record, including cumulative bounds.
+pub fn Config.merge(config: Config, patch: std.json.Value) -> Config fails { PluginError } {
+    let right = Config.snapshot(patch)?
+    Config.snapshot(overlay(config.body, right.body))?
+}

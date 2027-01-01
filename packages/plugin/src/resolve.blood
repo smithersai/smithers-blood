@@ -1,0 +1,208 @@
+namespace smithers.plugin;
+
+pub struct Resolved {
+    priv selected: Vec<FlowsPlugin>,
+    priv catalog: Vec<Hook>,
+    priv records: Vec<HandlerRecord>,
+    priv concurrency: u64,
+    priv timeout: u64,
+    priv environment: Option<CacheEnvironment>,
+}
+
+pub fn Resolved.plugins(resolved: Resolved) -> Vec<FlowsPlugin> { resolved.selected.clone() }
+pub fn Resolved.cache_environment(resolved: Resolved) -> Option<CacheEnvironment> { resolved.environment.clone() }
+pub fn Resolved.handlers(resolved: Resolved, hook: str) -> Vec<HandlerRecord> {
+    let handlers: Vec<HandlerRecord> = []
+    for record in resolved.records {
+        if record.hook == hook { handlers.push(record.clone()) }
+    }
+    move handlers
+}
+
+priv fn invalid(path: str, message: str, code: str = "invalid_plugin") -> PluginError {
+    PluginError { code: code.clone(), path: .Some(path.clone()), message: message.clone() }
+}
+
+priv fn valid_name(name: str) -> bool {
+    if !within(name, maximum_plugin_name_length) || trimmed(name).is_empty() { return false }
+    let i = 0u64
+    while i < name.len() {
+        let c = std.text.decode_char(name, i)
+        if c.c < 32 || (c.c >= 127 && c.c <= 159) { return false }
+        i += c.len
+    }
+    true
+}
+
+priv struct Entry { plugin: FlowsPlugin, path: str }
+
+priv fn add_entry(mut entries: Vec<Entry>, plugin: FlowsPlugin, path: str) fails { PluginError } {
+    if entries.len() >= maximum_plugins { fail invalid(path, "plugin count exceeded", "resource_limit") }
+    if !valid_name(plugin.name) { fail invalid("$path.name", "invalid plugin name") }
+    if plugin.version is .Some(version) && !valid_name(version) { fail invalid("$path.version", "invalid plugin version") }
+    let hooks = Set.new<str>()
+    for entry in plugin.hooks {
+        if !valid_name(entry.name) || !hooks.insert(entry.name.clone()) {
+            fail invalid("$path.hooks", "invalid or repeated hook name")
+        }
+    }
+    entries.push(Entry { plugin: plugin.clone(), path: path.clone() })
+}
+
+priv fn flatten(input: PluginInput, path: str, depth: u64, mut nodes: u64, mut output: Vec<Entry>) fails { PluginError } {
+    if nodes == maximum_plugin_input_nodes { fail invalid(path, "too many preset nodes", "resource_limit") }
+    nodes += 1
+    match input {
+        .Disabled => (),
+        .Single { plugin } => add_entry(mut output, plugin, path)?,
+        .Preset { members } => {
+            if depth >= maximum_plugin_depth || members.len() > maximum_plugin_input_nodes - nodes {
+                fail invalid(path, "preset limit exceeded", "resource_limit")
+            }
+            for i in 0..members.len() { flatten(members[i], "$path[$i]", depth + 1, mut nodes, mut output)? }
+        },
+    }
+}
+
+priv fn validate_options(options: Options) -> Vec<Hook> fails { PluginError } {
+    if options.parallel_concurrency == 0 || options.parallel_concurrency > maximum_parallel_concurrency {
+        fail invalid("$$options.parallelConcurrency", "invalid concurrency")
+    }
+    if options.handler_timeout == 0 || options.handler_timeout > maximum_handler_timeout {
+        fail invalid("$$options.handlerTimeout", "invalid timeout")
+    }
+    let catalog = options.hooks.clone() ?? engine_hooks()
+    let known = Set.new<str>()
+    for hook in catalog {
+        if !valid_name(hook.name) || !known.insert(hook.name.clone()) {
+            fail invalid("$$options.hooks", "invalid or repeated hook name")
+        }
+        if (hook.name == "config" && hook.kind != .Waterfall) ||
+            (hook.name == "configResolved" && hook.kind != .Parallel) {
+            fail PluginError { code: "hook_kind_mismatch", message: "invalid shared hook kind",
+                path: .Some("$$options.hooks.${hook.name}"), hook: .Some(hook.name.clone()) }
+        }
+    }
+    move catalog
+}
+
+priv fn cache_part(text: str) -> str {
+    std.text.replace(std.text.replace(text, "%", "%25"), "@", "%40")
+}
+
+priv fn environment_for(entries: Vec<Entry>, environment: CacheEnvironment) -> CacheEnvironment fails { PluginError } {
+    let layers: Vec<str> = []
+    for entry in entries {
+        let .Some(version) = entry.plugin.version else {
+            fail PluginError { code: "cache_environment_invalid", message: "cache identity requires a version",
+                path: .Some("${entry.path}.version"), plugin: .Some(entry.plugin.name.clone()) }
+        }
+        layers.push("${cache_part(entry.plugin.name)}@${cache_part(version)}")
+    }
+    let rejected = invalid("$$options.cacheEnvironment", "invalid cache identity", "cache_environment_invalid")
+    let limits = Budget {}
+    let data = try { std.json.Value.parse(std.json.encode(environment))? } catch { _ => fail rejected }
+    try { admit(data, mut limits, maximum_config_depth, "$")? } catch { _ => fail rejected }
+    let .Object { keys, values } = environment.capabilities else { fail rejected }
+    for i in 0..keys.len() {
+        if keys[i].is_empty() { fail rejected }
+        let .List { items } = values[i] else { fail rejected }
+        for j in 0..items.len() {
+            if !items[j].is_str() || (items[j].as_str() ?? "").is_empty() { fail rejected }
+        }
+    }
+    for name in environment.layers {
+        if name.is_empty() { fail rejected }
+        layers.push(name.clone())
+    }
+    CacheEnvironment { layers: move layers, capabilities: environment.capabilities.clone() }
+}
+
+/// For fixed target selection only. Never guess a predicate's result.
+pub layer Static: Selection {
+    fn applies(plugin: str, _config: std.json.Value) -> bool fails { PluginError } {
+        fail PluginError { code: "apply_failed", message: "predicate not registered", plugin: .Some(plugin.clone()) }
+    }
+}
+
+priv fn choose(entry: Entry, target: Target, config: Config) -> bool needs { Selection } fails { PluginError } {
+    match entry.plugin.apply {
+        .Always => true,
+        .Engine => target == .Engine,
+        .Harness => target == .Harness,
+        .Predicate => try { Selection.applies(entry.plugin.name, config.body)? } catch {
+            _ => fail PluginError { code: "apply_failed", message: "selection predicate failed",
+                path: .Some("${entry.path}.apply"), plugin: .Some(entry.plugin.name.clone()) },
+        },
+    }
+}
+
+priv fn resolve_entries(entries: Vec<Entry>, config: Config, options: Options, move catalog: Vec<Hook>)
+    -> Resolved needs { Selection } fails { PluginError } {
+    let selected: Vec<Entry> = []
+    for entry in entries {
+        if choose(entry, options.target, config)? { selected.push(entry.clone()) }
+    }
+    let names = Set.new<str>()
+    let allowed = Set.new<str>()
+    for key in catalog { let _ = allowed.insert(key.name.clone()) }
+    let count = 0u64
+    for entry in selected {
+        for hook in entry.plugin.hooks {
+            let path = child_path("${entry.path}.hooks", hook.name, count)
+            if !allowed.contains(hook.name) {
+                fail PluginError { code: "unknown_hook", message: "unknown plugin hook", path: .Some(move path),
+                    plugin: .Some(entry.plugin.name.clone()), hook: .Some(hook.name.clone()) }
+            }
+            count += 1
+            if count > maximum_handlers { fail invalid(path, "handler count exceeded", "resource_limit") }
+        }
+    }
+    for entry in selected {
+        if !names.insert(entry.plugin.name.clone()) {
+            fail PluginError { code: "duplicate_name", message: "duplicate plugin name", path: .Some("${entry.path}.name"),
+                plugin: .Some(entry.plugin.name.clone()) }
+        }
+    }
+    let ordered: Vec<Entry> = []
+    let order: Vec<Order> = [.Pre, .Normal, .Post]
+    for enforce in order {
+        for entry in selected {
+            if entry.plugin.enforce == enforce { ordered.push(entry.clone()) }
+        }
+    }
+    let records: Vec<HandlerRecord> = []
+    for rank in order {
+        for entry in ordered {
+            for hook in entry.plugin.hooks {
+                if hook.order == rank {
+                    records.push(HandlerRecord { plugin: entry.plugin.name.clone(), hook: hook.name.clone() })
+                }
+            }
+        }
+    }
+    let environment: Option<CacheEnvironment> = if options.cache_environment is .Some(input) {
+        .Some(environment_for(ordered, input)?)
+    } else { .None }
+    let plugins: Vec<FlowsPlugin> = []
+    for entry in move ordered { plugins.push(move entry.plugin) }
+    Resolved { selected: move plugins, records: move records, catalog: move catalog, environment: move environment,
+        concurrency: options.parallel_concurrency, timeout: options.handler_timeout }
+}
+
+pub fn resolve(plugins: Vec<FlowsPlugin>, config: Config, options: Options = Options {}) -> Resolved
+    needs { Selection } fails { PluginError } {
+    let catalog = validate_options(options)?
+    let entries: Vec<Entry> = []
+    for i in 0..plugins.len() { add_entry(mut entries, plugins[i], "$[$i]")? }
+    resolve_entries(entries, config, options, move catalog)?
+}
+
+pub fn resolve_preset(input: PluginInput, config: Config, options: Options = Options {}) -> Resolved
+    needs { Selection } fails { PluginError } {
+    let catalog = validate_options(options)?
+    let nodes = 0u64
+    let entries: Vec<Entry> = []
+    flatten(input, "$", 0, mut nodes, mut entries)?
+    resolve_entries(entries, config, options, move catalog)?
+}

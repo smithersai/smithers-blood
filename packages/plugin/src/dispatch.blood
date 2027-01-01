@@ -1,0 +1,124 @@
+namespace smithers.plugin;
+
+priv fn check_kind(resolved: Resolved, name: str, expected: HookKind) fails { PluginError } {
+    for hook in resolved.catalog {
+        if hook.name == name && hook.kind != expected {
+            fail PluginError { code: "hook_kind_mismatch", message: "hook dispatched with the wrong kind",
+                hook: .Some(name.clone()) }
+        }
+    }
+}
+
+priv fn hook_error(record: HandlerRecord, message: str, code: str = "hook_failed") -> PluginError {
+    PluginError { code: code.clone(), message: message.clone(),
+        plugin: .Some(record.plugin.clone()), hook: .Some(record.hook.clone()) }
+}
+
+priv fn invoke(record: HandlerRecord, input: std.json.Value, timeout: u64) -> HookResult
+    needs { Handlers, std.tasks.Tasks } fails { PluginError } {
+    try {
+        with_timeout(std.time.millis(timeout.to_i64())) { Handlers.invoke(record, input)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail hook_error(record, "handler timed out"),
+        PluginError { .. } => fail hook_error(record, "handler failed"),
+    }
+}
+
+pub fn Resolved.sequential(resolved: Resolved, hook: str, input: std.json.Value) -> Vec<HookResult>
+    needs { Handlers, std.tasks.Tasks } fails { PluginError } {
+    check_kind(resolved, hook, .Sequential)?
+    let results: Vec<HookResult> = []
+    for record in resolved.records {
+        if record.hook == hook { results.push(invoke(record, input, resolved.timeout)?) }
+    }
+    move results
+}
+
+/// Return every observer failure in handler order, regardless of completion
+/// order. Errors in this channel are diagnostics and never cancel siblings.
+pub fn Resolved.parallel(resolved: Resolved, hook: str, input: std.json.Value) -> Vec<PluginError>
+    needs { Handlers, std.tasks.Tasks } {
+    try { check_kind(resolved, hook, .Parallel)? } catch { error => return [error.clone()] }
+    let records = resolved.handlers(hook)
+    let outcomes = std.tasks.for_n_bounded<Option<PluginError>>(records.len(), resolved.concurrency) { i =>
+        try { let _ = invoke(records[i], input, resolved.timeout)?; .None } catch {
+            error => .Some(error.clone()),
+        }
+    }
+    let errors: Vec<PluginError> = []
+    for outcome in move outcomes {
+        if outcome is .Some(error) { errors.push(error.clone()) }
+    }
+    move errors
+}
+
+pub fn Resolved.first(resolved: Resolved, hook: str, input: std.json.Value) -> Option<std.json.Value>
+    needs { Handlers, std.tasks.Tasks } fails { PluginError } {
+    check_kind(resolved, hook, .First)?
+    for record in resolved.records {
+        if record.hook != hook { continue }
+        let .First { value } = invoke(record, input, resolved.timeout)? else {
+            fail hook_error(record, "first hook must return an option", "invalid_hook_result")
+        }
+        if value.is_some() { return move value }
+    }
+    .None
+}
+
+pub fn Resolved.waterfall(resolved: Resolved, hook: str, initial: std.json.Value,
+    merge: |std.json.Value, std.json.Value| -> Result<std.json.Value, PluginError> from {}) -> std.json.Value
+    needs { Handlers, std.tasks.Tasks } fails { PluginError } {
+    check_kind(resolved, hook, .Waterfall)?
+    let current = initial.clone()
+    for record in resolved.records {
+        if record.hook != hook { continue }
+        match invoke(record, current, resolved.timeout)? {
+            .Void => (),
+            .First { .. } => fail hook_error(record, "waterfall expects a patch or void", "invalid_hook_result"),
+            .Value { value } => {
+                current = match merge(current, value) {
+                    .Ok(next) => move next,
+                    .Err(PluginError { code, message, path, .. }) => fail PluginError { code: code.clone(),
+                        message: message.clone(), path: path.clone(), plugin: .Some(record.plugin.clone()),
+                        hook: .Some(hook.clone()) },
+                }
+            },
+        }
+    }
+    move current
+}
+
+pub fn run_config(plugins: Resolved, initial: Config) -> Config
+    needs { Handlers, std.tasks.Tasks } fails { PluginError } {
+    let merged = plugins.waterfall("config", initial.body, |base, patch| {
+        try { .Ok(Config.snapshot(base)?.merge(patch)?.value()) } catch { error => .Err(error.clone()) }
+    })?
+    Config.snapshot(merged)?
+}
+
+pub struct Kernel { pub plugins: Resolved, pub config: Config, pub observer_errors: Vec<PluginError> }
+
+pub fn Kernel.start(move plugins: Resolved, config: Config) -> Kernel
+    needs { Handlers, std.tasks.Tasks } fails { PluginError } {
+    let frozen = run_config(plugins, config)?
+    let errors = plugins.parallel("configResolved", frozen.body)
+    Kernel { plugins: move plugins, config: move frozen, observer_errors: move errors }
+}
+
+pub fn Kernel.make(plugins: Vec<FlowsPlugin>, config: Config, options: Options = Options {}) -> Kernel
+    needs { Selection, Handlers, std.tasks.Tasks } fails { PluginError } {
+    Kernel.start(resolve(plugins, config, options)?, config)?
+}
+
+/// Empty dispatcher for applications that do not install plugins.
+pub fn Resolved.noop() -> Resolved {
+    Resolved { selected: [], records: [], catalog: engine_hooks(), concurrency: default_parallel_concurrency,
+        timeout: default_handler_timeout, environment: .None }
+}
+
+/// Use with the empty dispatcher. Unexpected invocations fail closed.
+pub layer NoHandlers: Handlers {
+    fn invoke(handler: HandlerRecord, _input: std.json.Value) -> HookResult fails { PluginError } {
+        fail hook_error(handler, "handler not installed")
+    }
+}

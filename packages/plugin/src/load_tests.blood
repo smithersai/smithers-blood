@@ -1,0 +1,164 @@
+namespace smithers.plugin;
+
+priv fn minimal(id: str) -> Manifest {
+    Manifest { api_version: 1, id: id.clone(), version: "1.0.0", title: "fixture", description: "test plugin",
+        requirements: Requires { api: "^1" }, capabilities: [] }
+}
+
+priv fn needs_plugin(id: str, tier: Tier, deps: str) -> Candidate fails { Refusal, std.json.Bad } {
+    let input = minimal(id)
+    input.requirements.plugins = .Some(std.json.Value.parse(deps)?)
+    Candidate.declare(tier, input)?
+}
+
+priv fn results(loaded: Loaded) -> Vec<str> {
+    let ids: Vec<str> = []
+    for active in loaded.contributions.plugins { ids.push(active.id.clone()) }
+    for error in loaded.refused { ids.push("${error.plugin.clone() ?? ""}/${error.reason}") }
+    move ids
+}
+
+test "loading respects prerequisites before rank, marks actual cycles and rejects their dependents separately" {
+    let group: Vec<Candidate> = [
+        needs_plugin("aa", .BuiltIn, r#"{"pp":"1"}"#)?,
+        needs_plugin("pp", .Personal, "{}")?,
+        needs_plugin("rr", .Repository, "{}")?,
+        needs_plugin("zz", .Personal, "{}")?,
+        needs_plugin("ii", .Personal, r#"{"pp":"^0.1"}"#)?,
+        needs_plugin("bb", .BuiltIn, r#"{"cc":"*"}"#)?,
+        needs_plugin("cc", .BuiltIn, r#"{"bb":"1"}"#)?,
+        needs_plugin("dd", .BuiltIn, r#"{"bb":"*"}"#)?,
+        needs_plugin("ee", .Personal, r#"{"ee":"*"}"#)?,
+        needs_plugin("ff", .BuiltIn, r#"{"mm":"1"}"#)?,
+    ]
+    let expected: Vec<str> = ["rr", "pp", "aa", "zz", "bb/cycle", "cc/cycle", "dd/missing_dependency", "ee/cycle",
+        "ff/missing_dependency", "ii/incompatible"]
+    let loaded = load(HostFacts {}, group)
+    assert results(loaded) == expected
+    group.reverse()
+    assert std.json.encode(load(HostFacts {}, group)) == std.json.encode(loaded)
+}
+
+test "a malformed or incompatible plugin reserves its id against a lower tier, and tied owners both lose" {
+    let inputs: Vec<Candidate> = [
+        Candidate { tier: .BuiltIn, manifest: std.json.Value.parse(r#"{"id":"xx","unknown":1}"#)? },
+        Candidate.declare(.Repository, minimal("xx"))?,
+        Candidate.declare(.Personal, minimal("yy"))?,
+        Candidate.declare(.Repository, minimal("yy"))?,
+        Candidate.declare(.Repository, minimal("yy"))?,
+        Candidate.declare(.Personal, minimal("system"))?,
+    ]
+    let report = load(HostFacts {}, inputs)
+    let expected: Vec<str> = ["system/reserved", "xx/invalid", "xx/conflict", "yy/conflict", "yy/conflict", "yy/conflict"]
+    assert results(report) == expected
+}
+
+test "late keybinding rejection rolls back all claims before the next plugin" {
+    let host = HostFacts { points: loadable_points(), catalog: [
+        FlowFacts { tag: "system/read", minimum: .Member, person_only: false, system: true },
+    ] }
+    let first = minimal("aa")
+    first.uses = ["system/read"]
+    let cmd = Command { id: "aa/read", flow: "system/read", title: "Read", minimum: .Member,
+        slash: .Some(Slash { name: "read" }) }
+    first.contributes = .Some(Contributes { commands: [cmd.clone()],
+        keybindings: [Keybinding { key: "g r", command: .Some("aa/other") }] })
+    let second = minimal("bb")
+    second.uses = ["system/read"]
+    cmd.id = "bb/read"
+    second.contributes = .Some(Contributes { commands: [move cmd] })
+    let output = load(host, [Candidate.declare(.Repository, first)?, Candidate.declare(.Repository, second)?])
+    assert output.refused.len() == 1 && output.refused[0].plugin == .Some("aa")
+    assert output.refused[0].path == .Some("contributes.keybindings[0].command")
+    assert output.contributions.commands.len() == 1 && output.contributions.commands[0].command.id == "bb/read"
+    assert output.contributions.plugins.len() == 1 && output.contributions.plugins[0].id == "bb"
+}
+
+test "flow ceilings and userOnly are derived from the trusted catalog before any contributions publish" {
+    let flow = OwnedFlow { facts: FlowFacts { tag: "demo/run", minimum: .Member,
+        capabilities: ["read:repo"], person_only: true, system: false }, model_invocable: false }
+    let host = HostFacts { points: loadable_points() }
+    let plugin = minimal("demo")
+    plugin.capabilities = ["read:repo"]
+    let candidate = Candidate.declare(.Repository, plugin, [flow.clone()])?
+    assert load(host, [candidate.clone()]).refused[0].reason == "capability_exceeded"
+    host.grants.push(Grant { tier: .Repository, capability: "read:repo" })
+    assert load(host, [candidate.clone()]).refused[0].path == .Some("userOnly")
+    plugin.user_only = .Some(std.json.Value.parse(r#"{"demo/run":"person approval"}"#)?)
+    let allowed = Candidate.declare(.Repository, plugin, [flow.clone()])?
+    let reader = minimal("reader")
+    reader.capabilities = ["read:repo"]
+    reader.uses = ["demo/run"]
+    let initial = load(host, [allowed.clone(), Candidate.declare(.Repository, reader)?])
+    assert initial.refused[0].reason == "missing_dependency"
+    reader.requirements.plugins = .Some(std.json.Value.parse(r#"{"demo":"1"}"#)?)
+    reader.capabilities = []
+    assert load(host, [allowed.clone(), Candidate.declare(.Repository, reader)?]).refused[0].reason == "capability_exceeded"
+    reader.capabilities = ["read:repo"]
+    assert load(host, [move allowed, Candidate.declare(.Repository, reader)?]).refused.is_empty()
+}
+
+test "the 1024-entry cap admits built-ins first and iterative cycle classification handles a full dependency chain" {
+    let candidates: Vec<Candidate> = []
+    for i in 0..maximum_candidates {
+        let next = if i + 1 < maximum_candidates { i + 1 } else { i - 1 }
+        candidates.push(needs_plugin("p$i", .Personal, "{\"p$next\":\"*\"}")?)
+    }
+    let blocked = load(HostFacts {}, candidates)
+    assert blocked.contributions.plugins.is_empty() && blocked.refused.len() == maximum_candidates
+    let cycles = 0u64
+    for error in blocked.refused {
+        if error.reason == "cycle" {
+            cycles += 1
+            assert error.plugin == .Some("p1022") || error.plugin == .Some("p1023")
+        } else { assert error.reason == "missing_dependency" }
+    }
+    assert cycles == 2
+    candidates.push(Candidate.declare(.BuiltIn, minimal("important"))?)
+    let loaded = load(HostFacts {}, candidates)
+    assert loaded.contributions.plugins.len() == 1 && loaded.contributions.plugins[0].id == "important"
+    assert loaded.refused.len() == maximum_candidates
+    let dropped = for error in loaded.refused {
+        if error.plugin == .Some("p1023") && error.reason == "invalid" { break true }
+    } else { false }
+    assert dropped
+}
+
+test "malformed cards, reserved ids, traversal paths and undeclared manifest members cannot reach the loader" {
+    let card = std.json.Value.parse(r#"{"kind":"demo/card","payload":{},"sizes":["inline","inline"],
+        "render":{"kind":"blocks","blocks":[]}}"#)?
+    let manifest = minimal("demo")
+    manifest.contributes = .Some(Contributes { cards: [move card] })
+    assert (try Candidate.declare(.BuiltIn, manifest)) is .Err(Refusal { reason: "invalid", .. })
+    let valid = std.json.Value.parse(r#"{"kind":"demo/card","payload":{},"sizes":["inline"],
+        "render":{"kind":"blocks","blocks":[]}}"#)?
+    manifest.contributes = .Some(Contributes { cards: [move valid] })
+    let item = Candidate.declare(.BuiltIn, manifest)?
+    assert load(HostFacts { points: ["cards"] }, [move item]).refused[0].reason == "unsupported_point"
+    manifest.contributes = .None
+    for text in ["../flow", "/file", "a//b", "./a", "a/./b", "log/..", "https://invalid.test/x", "a\\b"] {
+        manifest.flows = [text.clone()]
+        assert (try Candidate.declare(.BuiltIn, manifest)) is .Err(Refusal { reason: "invalid", .. })
+    }
+    for field in [r#""unknown":true"#, r#""requires":null"#, r#""contributes":{"views":[{"ignored":true}]}"#] {
+        let text = "{\"apiVersion\":1,\"id\":\"demo\",\"title\":\"title\",\"version\":\"1.0.0\",\"description\":\"d\",\"requires\":{\"api\":\"*\"},\"capabilities\":[],$field}"
+        assert (try Manifest.parse(text)) is .Err(Refusal { reason: "invalid", .. })
+    }
+}
+
+test "slots sort by location, numeric order and id, and real header capacity counts only admitted entries" {
+    let candidates: Vec<Candidate> = []
+    for i in 0..7u64 {
+        let manifest = minimal("p$i")
+        let slot = Slot { slot: "shell.header", id: "p$i/menu", minimum: .Anyone,
+            order: .Some(if i < 2 { -1 } else { 7 - i.to_i64() }), render: .Blocks { blocks: [] } }
+        manifest.contributes = .Some(Contributes { slots: [move slot] })
+        candidates.push(Candidate.declare(.Repository, manifest)?)
+    }
+    candidates.reverse()
+    let loaded = load(HostFacts { points: ["slots"] }, candidates)
+    assert loaded.refused.len() == 1 && loaded.refused[0].plugin == .Some("p6") && loaded.refused[0].reason == "conflict"
+    let names: Vec<str> = []
+    for slot in loaded.contributions.slots { names.push(slot.plugin.clone()) }
+    assert std.text.join(names, ",") == "p0,p1,p5,p4,p3,p2"
+}

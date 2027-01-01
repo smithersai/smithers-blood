@@ -1,0 +1,153 @@
+namespace smithers.plugin;
+
+pub const maximum_segments: u64 = 4
+@derive(Copy, Eq)
+pub enum Root { Item, Event, Key }
+@derive(Eq)
+pub enum Segment { Field { name: str }, Index { index: u64 }, Event { field: str } }
+@derive(Eq)
+pub struct Reference { pub root: Root, pub path: Vec<Segment>, pub at: str }
+pub struct Scope {
+    pub item: Option<std.json.Value> = .None,
+    pub event: Option<std.json.Value> = .None,
+    pub key_index: Option<u64> = .None,
+}
+
+priv fn read_reference(text: str, at: str) -> Option<Reference> {
+    let root: Root = if text.starts_with("$$item") { .Item } else if text.starts_with("$$event") { .Event }
+        else if text.starts_with("$$key") { .Key } else { return .None }
+    let start = match root { .Item => 5u64, .Event => 6u64, .Key => 4u64 }
+    let path: Vec<Segment> = []
+    while start < text.len() {
+        if path.len() == maximum_segments { return .None }
+        if text.byte(start) == '.' {
+            start += 1
+            let end = start
+            while end < text.len() && text.byte(end) != '.' && text.byte(end) != '[' { end += 1 }
+            if !field_name(text[start..end]) { return .None }
+            path.push(.Field { name: text[start..end].clone() })
+            start = end
+        } else if text.byte(start) == '[' {
+            start += 1
+            let end = start
+            while end < text.len() && text.byte(end) != ']' { end += 1 }
+            if end == text.len() || start == end { return .None }
+            let part = text[start..end]
+            if part.starts_with("$$event.") && field_name(part[7..]) {
+                path.push(.Event { field: part[7..].clone() })
+            } else {
+                if part.len() > 6 { return .None }
+                let index = 0u64
+                for c in std.bytes.of_str(part) {
+                    if !digit(c) { return .None }
+                    index = index * 10 + (c - '0').to_u64()
+                }
+                path.push(.Index { index })
+            }
+            start = end + 1
+        } else { return .None }
+    }
+    .Some(Reference { root, path: move path, at: at.clone() })
+}
+
+priv fn descend(node: std.json.Value, reference: Reference, index: u64, scope: Scope, mut budget: Budget)
+    -> std.json.Value fails { Refusal } {
+    if index == reference.path.len() {
+        try { admit(node, mut budget, 65, "$")? } catch { _ => fail refusal(reference.at, "binding exceeds its budget") }
+        return node.clone()
+    }
+    let missing = refusal(reference.at, "binding target is missing")
+    let next = match reference.path[index] {
+        .Field { name } => node.get_view(name),
+        .Index { index: offset } => node.at_view(offset),
+        .Event { field } => {
+            let .Some(event) = scope.event else { fail missing }
+            let .Some(selected) = event.get_view(field) else { fail missing }
+            let .Some(offset) = selected.as_u64() else { fail missing }
+            node.at_view(offset)
+        },
+    }
+    let .Some(selected) = next else { fail missing }
+    descend(selected, reference, index + 1, scope, mut budget)?
+}
+
+priv fn lookup(reference: Reference, scope: Scope, mut budget: Budget) -> std.json.Value fails { Refusal } {
+    let missing = refusal(reference.at, "binding target is missing")
+    match reference.root {
+        .Item => {
+            let .Some(item) = scope.item else { fail missing }
+            descend(item, reference, 0, scope, mut budget)?
+        },
+        .Event => {
+            let .Some(event) = scope.event else { fail missing }
+            descend(event, reference, 0, scope, mut budget)?
+        },
+        .Key => {
+            let .Some(index) = scope.key_index else { fail missing }
+            let data = std.json.object()
+            data.push("index", std.json.Value.from_u64(index))
+            descend(data.finish(), reference, 0, scope, mut budget)?
+        },
+    }
+}
+
+priv fn fill(node: std.json.Value, at: str, scope: Option<Scope>, mut found: Vec<Reference>,
+    mut budget: Budget, depth: u64) -> std.json.Value fails { Refusal } {
+    if depth == 0 { fail refusal(at, "arguments are too deep") }
+    match node {
+        .Str { value } => {
+            if !value.starts_with("$") { return node.clone() }
+            let .Some(ref) = read_reference(value, at) else { fail refusal(at, "the reference is outside the binding grammar") }
+            if scope is .Some(context) { return lookup(ref, context, mut budget)? }
+            found.push(move ref)
+            .Null
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { std.buf.push(mut out, fill(items[i], "$at[$i]", scope, mut found, mut budget, depth - 1)?) }
+            .List { items: move out }
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                out.push(keys[i], fill(values[i], appended(at, keys[i], i), scope, mut found, mut budget, depth - 1)?)
+            }
+            out.finish()
+        },
+        _ => node.clone(),
+    }
+}
+
+priv fn arguments(value: std.json.Value) fails { Refusal } {
+    let budget = Budget { strict: false }
+    try { admit(value, mut budget, 65, "$")? } catch { _ => fail refusal("", "invalid binding data") }
+}
+
+pub fn references(args: std.json.Value, at: str = "") -> Vec<Reference> fails { Refusal } {
+    if !args.is_object() { fail refusal(at, "expected an argument record") }
+    arguments(args)?
+    let found: Vec<Reference> = []
+    let budget = Budget { strict: false }
+    try { let _ = fill(args, "", .None, mut found, mut budget, 65)? } catch {
+        Refusal { path, detail, .. } => {
+            let suffix = path.clone() ?? ""
+            let location = if at.is_empty() { suffix.clone() } else if suffix.starts_with("[") {
+                "$at$suffix"
+            } else { "$at.$suffix" }
+            fail refusal(location, detail)
+        },
+    }
+    move found
+}
+
+pub fn bind(args: std.json.Value, scope: Scope) -> std.json.Value fails { Refusal } {
+    if !args.is_object() { fail refusal("", "expected an argument record") }
+    arguments(args)?
+    if scope.item is .Some(item) { arguments(item)? }
+    if scope.event is .Some(event) { arguments(event)? }
+    let unused: Vec<Reference> = []
+    let budget = Budget { strict: false }
+    let result = fill(args, "", .Some(scope.clone()), mut unused, mut budget, 65)?
+    arguments(result)?
+    move result
+}

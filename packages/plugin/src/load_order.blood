@@ -1,0 +1,215 @@
+namespace smithers.plugin;
+
+priv struct Dependency { id: str, range: str }
+priv struct Decoded { manifest: Manifest, tier: Tier, owned: Vec<OwnedFlow>, deps: Vec<Dependency> }
+
+priv fn priority(tier: Tier) -> u64 {
+    match tier { .BuiltIn => 0, .Repository => 1, .Personal => 2 }
+}
+
+priv fn reject(mut refused: Vec<Refusal>, id: str, move error: Refusal) {
+    if !id.is_empty() { error.plugin = .Some(id.clone()) }
+    refused.push(move error)
+}
+
+priv fn require_range(range: str, version: str, dependency: Option<str> = .None) fails { Refusal } {
+    let at = if dependency is .Some(id) { "requires.plugins.$id" } else { "requires.api" }
+    let what = dependency.clone() ?? "plugin API"
+    match smithers.registry.check_compatible(range, version) {
+        .RangeUnreadable => fail refusal(at, "the $what range is unreadable", "range_unreadable"),
+        .Incompatible => fail refusal(at, "the $what version is outside the range", "incompatible"),
+        .Compatible => (),
+    }
+}
+
+priv fn decode_entry(candidate: Candidate) -> Decoded fails { Refusal } {
+    let manifest = Manifest.decode(candidate.manifest)?
+    let deps: Vec<Dependency> = []
+    if manifest.requirements.plugins is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { deps.push(Dependency { id: keys[i].clone(), range: values[i].as_str() ?? "" }) }
+    }
+    Decoded { manifest: move manifest, tier: candidate.tier, owned: candidate.flows.clone(), deps: move deps }
+}
+
+// Invalid or incompatible higher-trust declarations still hold their names.
+// A fallback with the same id must not quietly acquire an existing identity.
+priv fn decode_candidates(host: HostFacts, candidates: Vec<Candidate>, mut refused: Vec<Refusal>) -> Vec<Decoded> {
+    let held: Map<str, u64> = Map.new()
+    let accepted = Set.new<u64>()
+    for tier in [Tier.BuiltIn, Tier.Repository, Tier.Personal] {
+        for i in 0..candidates.len() {
+            if accepted.len() == maximum_candidates { break }
+            if candidates[i].tier == tier { let _ = accepted.insert(i) }
+        }
+    }
+    let valid: Vec<Decoded> = []
+    for i in 0..candidates.len() {
+        let raw = candidates[i]
+        let item = try {
+            if !accepted.contains(i) { fail refusal("", "one load considers at most 1024 plugins") }
+            let d = decode_entry(raw)?
+            require_range(d.manifest.requirements.api, host.api)?
+            move d
+        } catch {
+            error => {
+                let id = if raw.manifest.get_view("id") is .Some(value) && value.as_str_view() is .Some(name) &&
+                    plugin_id(name) { name.to_owned() } else { "" }
+                if !id.is_empty() && priority(raw.tier) < (held.get_cloned_str(id) ?? 3) {
+                    held.insert(id.clone(), priority(raw.tier))
+                }
+                reject(mut refused, id, error.clone())
+                continue
+            },
+        }
+        let prefix = "${item.manifest.id}/"
+        let outside = for flow in item.owned {
+            if item.tier != .BuiltIn && !flow.facts.tag.starts_with(prefix) { break true }
+        } else { false }
+        if outside {
+            reject(mut refused, item.manifest.id, refusal("flows", "an owned flow tag must start with $prefix"))
+        } else { valid.push(move item) }
+    }
+    let result: Vec<Decoded> = []
+    for entry in move valid {
+        if (held.get_cloned_str(entry.manifest.id) ?? 3) <= priority(entry.tier) {
+            reject(mut refused, entry.manifest.id, refusal("id", "the id belongs to a refused plugin", "conflict"))
+        } else { result.push(move entry) }
+    }
+    move result
+}
+
+priv struct Group { key: str, members: Vec<u64> = [] }
+
+priv fn conflicts(move entries: Vec<Decoded>, by_flow: bool, mut refused: Vec<Refusal>) -> Vec<Decoded> {
+    let groups: Vec<Group> = []
+    let offsets: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let keys: Vec<str> = []
+        if by_flow {
+            for flow in entries[i].owned { keys.push(flow.facts.tag.clone()) }
+        } else { keys.push(entries[i].manifest.id.clone()) }
+        for key in keys {
+            let pos = offsets.ensure_str(key, groups.len())
+            if pos == groups.len() { groups.push(Group { key: key.clone() }) }
+            let members = groups[pos].members.len()
+            if members == 0 || groups[pos].members[members - 1] != i { groups[pos].members.push(i) }
+        }
+    }
+    let rejected = Set.new<u64>()
+    for group in move groups {
+        if group.members.len() < 2 { continue }
+        let indices = move group.members
+        indices.sort_by_key(|index| priority(entries[index].tier))
+        let tied = entries[indices[0]].tier == entries[indices[1]].tier
+        for i in indices {
+            if !tied && i == indices[0] { continue }
+            if rejected.insert(i) {
+                reject(mut refused, entries[i].manifest.id, refusal(if by_flow { "flows" } else { "id" },
+                    "conflicting ownership of ${group.key}", "conflict"))
+            }
+        }
+    }
+    let remaining: Vec<Decoded> = []
+    let i = 0u64
+    for entry in move entries {
+        if !rejected.contains(i) { remaining.push(move entry) }
+        i += 1
+    }
+    move remaining
+}
+
+priv struct Vertex {
+    deps: Vec<u64> = [],
+    dependents: Vec<u64> = [],
+    remaining: u64 = 0,
+    done: bool = false,
+}
+
+@derive(Copy)
+priv struct Frame { index: u64, child: u64 = 0 }
+
+// Two iterative graph walks separate the actual cycles from their blocked
+// dependents. Untrusted depth never determines the native call stack.
+priv fn cycle_members(nodes: Vec<Vertex>) -> Set<u64> {
+    let seen = Set.new<u64>()
+    let finish: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].done || !seen.insert(i) { continue }
+        let stack: Vec<Frame> = [Frame { index: i }]
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let node = stack[last]
+            if node.child < nodes[node.index].deps.len() {
+                let next = nodes[node.index].deps[node.child]
+                stack[last].child += 1
+                if !nodes[next].done && seen.insert(next) { stack.push(Frame { index: next }) }
+            } else {
+                finish.push(node.index)
+                let _ = stack.pop() ?? node
+            }
+        }
+    }
+    let assigned = Set.new<u64>()
+    let cyclic = Set.new<u64>()
+    while !finish.is_empty() {
+        let root = finish.pop() ?? 0
+        if !assigned.insert(root) { continue }
+        let component: Vec<u64> = [root]
+        let cursor = 0u64
+        while cursor < component.len() {
+            for next in nodes[component[cursor]].dependents {
+                if !nodes[next].done && assigned.insert(next) { component.push(next) }
+            }
+            cursor += 1
+        }
+        if component.len() > 1 || nodes[root].deps.contains(root) {
+            for member in component { let _ = cyclic.insert(member) }
+        }
+    }
+    move cyclic
+}
+
+priv fn order(entries: Vec<Decoded>, mut refused: Vec<Refusal>) -> Vec<u64> {
+    let ids: Map<str, u64> = Map.new()
+    let nodes: Vec<Vertex> = []
+    let priority_order: Vec<u64> = []
+    for i in 0..entries.len() {
+        ids.insert(entries[i].manifest.id.clone(), i)
+        nodes.push(Vertex {})
+        priority_order.push(i)
+    }
+    priority_order.sort_by(|a, b| {
+        let left = priority(entries[a].tier)
+        let right = priority(entries[b].tier)
+        if left < right { .Less } else if left > right { .Greater }
+            else { std.text.cmp(entries[a].manifest.id, entries[b].manifest.id) }
+    })
+    for i in 0..entries.len() {
+        for dependency in entries[i].deps {
+            if ids.get_cloned_str(dependency.id) is .Some(dep) {
+                nodes[i].deps.push(dep)
+                nodes[i].remaining += 1
+                nodes[dep].dependents.push(i)
+            }
+        }
+    }
+    let result: Vec<u64> = []
+    loop {
+        let available: Option<u64> = for index in priority_order {
+            if !nodes[index].done && nodes[index].remaining == 0 { break .Some(index) }
+        } else { .None }
+        let .Some(index) = available else { break }
+        nodes[index].done = true
+        result.push(index)
+        for dependent in nodes[index].dependents { nodes[dependent].remaining -= 1 }
+    }
+    if result.len() < nodes.len() {
+        let cyclic = cycle_members(nodes)
+        for i in 0..nodes.len() {
+            if nodes[i].done { continue }
+            let reason = if cyclic.contains(i) { "cycle" } else { "missing_dependency" }
+            reject(mut refused, entries[i].manifest.id, refusal("requires.plugins", "dependency cycle", reason))
+        }
+    }
+    move result
+}

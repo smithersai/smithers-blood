@@ -1,0 +1,190 @@
+namespace smithers.plugin;
+
+pub const maximum_schema_bytes: u64 = 16384
+pub const maximum_inlined_bytes: u64 = 65536
+
+/// Only locally resolved schemas can be used as payload or query facts.
+/// No URLs, pattern engines, executable refinements or remote references.
+pub struct JsonSchema { priv data: std.json.Value }
+
+priv struct SchemaWalk {
+    stack: Vec<str> = [],
+    nodes: u64 = 0,
+    literals: u64 = 0,
+}
+
+priv fn type_name(name: str) -> bool {
+    name is "object" | "array" | "integer" | "number" | "string" | "boolean" | "null"
+}
+
+priv fn secret(key: str) -> bool {
+    let text = key.lower()
+    text.contains("secret") || text.contains("password") || text.contains("token") || text.contains("credential")
+}
+
+priv fn valid_schema_value(key: str, value: std.json.Value) -> bool {
+    match key {
+        "type" => {
+            if value is .List { items } {
+                for i in 0..items.len() { if !type_name(items[i].as_str() ?? "") { return false } }
+                return items.len() != 0
+            }
+            type_name(value.as_str() ?? "")
+        },
+        "required" => {
+            let .List { items } = value else { return false }
+            for i in 0..items.len() { if !items[i].is_str() { return false } }
+            true
+        },
+        "additionalProperties" => value.is_bool(),
+        "enum" => value.is_array() && value.len() > 0,
+        "minimum" | "maximum" => value.is_number(),
+        "minLength" | "maxLength" | "minItems" | "maxItems" => value.as_u64().is_some(),
+        "title" | "description" => value.is_str(),
+        "const" | "default" => true,
+        _ => false,
+    }
+}
+
+priv fn expand_ref(schema: std.json.Value, raw: std.json.Value, defs: std.json.Value, path: str,
+    depth: u64, mut walk: SchemaWalk) -> std.json.Value fails { Refusal } {
+    let at = appended(path, "$$ref")
+    let text = raw.as_str() ?? ""
+    if !text.starts_with("#/$$defs/") { fail refusal(at, "only local definitions can be inlined", "schema_unresolved") }
+    let name = text[8..]
+    if !field_name(name) || !letter(name.byte(0)) || walk.stack.contains(name) {
+        fail refusal(at, "invalid or recursive schema reference", "schema_unresolved")
+    }
+    let .Some(target) = defs.get_view(name) else { fail refusal(at, "missing definition", "schema_unresolved") }
+    let labels = std.json.object()
+    let .Object { keys, values } = schema else { fail refusal(path, "expected a schema") }
+    for i in 0..keys.len() {
+        if keys[i] == "$$ref" { continue }
+        if !(keys[i] is "title" | "description") {
+            fail refusal(at, "a reference allows only title and description", "schema_unresolved")
+        }
+        if !values[i].is_str() { fail refusal(appended(path, keys[i]), "invalid label") }
+        labels.push(keys[i], values[i])
+    }
+    walk.stack.push(name.clone())
+    let value = schema_node(target, defs, "$$defs.$name", depth + 1, mut walk)?
+    let _ = walk.stack.pop() ?? ""
+    overlay(value, labels.finish())
+}
+
+priv fn schema_node(schema: std.json.Value, defs: std.json.Value, path: str, depth: u64,
+    mut walk: SchemaWalk) -> std.json.Value fails { Refusal } {
+    let .Object { keys, values } = schema else { fail refusal(path, "a schema is a JSON object") }
+    walk.nodes += 1
+    if depth >= 32 || walk.nodes > maximum_schema_bytes / 2 { fail refusal(path, "schema expansion limit exceeded") }
+    if (schema.get_view("format") is .Some(format) && format.as_str() == .Some("password")) ||
+        (schema.get_view("writeOnly") is .Some(write) && write.as_bool() == .Some(true)) {
+        fail refusal(path, "a plugin schema never collects a secret", "secret_field")
+    }
+    for i in 0..keys.len() {
+        if !(keys[i] is "type" | "properties" | "required" | "additionalProperties" | "items" | "enum" | "const" |
+            "minimum" | "maximum" | "minLength" | "maxLength" | "minItems" | "maxItems" | "oneOf" | "anyOf" |
+            "title" | "description" | "default" | "$$ref") {
+            fail refusal(appended(path, keys[i], i), "unrecognized schema keyword", "schema_unresolved")
+        }
+    }
+    if schema.get_view("$$ref") is .Some(raw) { return expand_ref(schema, raw, defs, path, depth, mut walk)? }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        let at = appended(path, key, i)
+        let part: std.json.Value = match key {
+            "properties" => {
+                let .Object { keys: names, values: children } = value else { fail refusal(at, "expected schema properties") }
+                let object = std.json.object()
+                for j in 0..names.len() {
+                    let where = appended(at, names[j], j)
+                    if secret(names[j]) { fail refusal(where, "a plugin schema never collects a secret", "secret_field") }
+                    object.push(names[j], schema_node(children[j], defs, where, depth + 1, mut walk)?)
+                }
+                object.finish()
+            },
+            "items" => {
+                if value.is_array() { fail refusal(at, "tuple items are unsupported", "schema_unresolved") }
+                schema_node(value, defs, at, depth + 1, mut walk)?
+            },
+            "oneOf" | "anyOf" => {
+                let .List { items } = value else { fail refusal(at, "expected a schema array") }
+                if items.len() == 0 { fail refusal(at, "empty union") }
+                let list = std.buf.new<std.json.Value>()
+                for j in 0..items.len() {
+                    std.buf.push(mut list, schema_node(items[j], defs, "$at[$j]", depth + 1, mut walk)?)
+                }
+                .List { items: move list }
+            },
+            _ => {
+                if !valid_schema_value(key, value) {
+                    fail refusal(at, "invalid schema keyword value", if key == "additionalProperties" { "schema_unresolved" } else { "invalid" })
+                }
+                walk.literals += std.json.encode(value).len()
+                if walk.literals > maximum_schema_bytes { fail refusal(at, "schema expansion limit exceeded") }
+                value.clone()
+            },
+        }
+        out.push(key, part)
+    }
+    out.finish()
+}
+
+priv fn inline_schema(value: std.json.Value, defs: std.json.Value, at: str, mut remaining: u64)
+    -> JsonSchema fails { Refusal } {
+    if std.json.encode(value).len() > maximum_schema_bytes { fail refusal(at, "schema exceeds 16384 bytes") }
+    let walk = SchemaWalk {}
+    let resolved = schema_node(value, defs, at, 0, mut walk)?
+    let size = std.json.encode(resolved).len()
+    if size > maximum_schema_bytes || size > remaining { fail refusal(at, "inlined schema exceeds admission limits") }
+    remaining -= size
+    JsonSchema { data: move resolved }
+}
+
+pub fn JsonSchema.resolve(value: std.json.Value, definitions: Option<std.json.Value> = .None)
+    -> JsonSchema fails { Refusal } {
+    arguments(value)?
+    let defs = definitions.clone() ?? std.json.object().finish()
+    arguments(defs)?
+    let remaining = maximum_inlined_bytes
+    inline_schema(value, defs, "", mut remaining)?
+}
+
+pub fn JsonSchema.value(schema: JsonSchema) -> std.json.Value { schema.data.clone() }
+
+priv fn schema_step(node: std.json.Value, segment: Segment) -> Option<std.json.Value> {
+    if segment is .Field { name } {
+        if node.get_view("properties") is .Some(properties) && properties.get_view(name) is .Some(value) {
+            return .Some(value.to_owned())
+        }
+    } else if node.get_view("items") is .Some(child) { return .Some(child.to_owned()) }
+    let found = std.buf.new<std.json.Value>()
+    for key in ["oneOf", "anyOf"] {
+        if node.get_view(key) is .Some(.List { items }) {
+            for i in 0..items.len() {
+                if schema_step(items[i], segment) is .Some(result) { std.buf.push(mut found, move result) }
+            }
+        }
+    }
+    if found.len() == 0 { return .None }
+    if found.len() == 1 { return .Some(found[0].clone()) }
+    let union = std.json.object()
+    union.push("anyOf", .List { items: move found })
+    .Some(union.finish())
+}
+
+pub fn JsonSchema.property(schema: JsonSchema, name: str) -> Option<JsonSchema> {
+    let .Some(value) = schema_step(schema.data, .Field { name: name.clone() }) else { return .None }
+    .Some(JsonSchema { data: move value })
+}
+
+pub fn JsonSchema.at(schema: JsonSchema, path: Vec<Segment>) -> Option<JsonSchema> {
+    let data = schema.data.clone()
+    for segment in path {
+        let .Some(next) = schema_step(data, segment) else { return .None }
+        data = move next
+    }
+    .Some(JsonSchema { data: move data })
+}

@@ -1,0 +1,172 @@
+namespace smithers.plugin;
+
+priv fn read_shapes(host: HostFacts, owner: str, render: Render, tier: Tier, reads: Option<Vec<str>>, at: str)
+    -> Vec<JsonSchema> fails { Refusal } {
+    if render is .Component { .. } && tier != .BuiltIn {
+        fail refusal("$at.render", "only built-in plugins can use components", "unsupported_point")
+    }
+    let schemas: Vec<JsonSchema> = []
+    if reads is .Some(names) {
+        for i in 0..names.len() {
+            let found = for query in host.queries {
+                if query.name == names[i] { schemas.push(query.schema.clone()); break true }
+            } else { false }
+            if !found && !names[i].starts_with("$owner/") { fail refusal("$at.reads[$i]", "unknown query") }
+        }
+    }
+    move schemas
+}
+
+priv fn key_index(reference: Reference) -> bool {
+    reference.root == .Key && reference.path.len() == 1 && reference.path[0] is .Field { name: "index" }
+}
+
+priv fn event_reference(reference: Reference, rows: Vec<JsonSchema>, payload: Option<JsonSchema>, slot: bool, at: str)
+    fails { Refusal } {
+    let location = "$at.${reference.at}"
+    let named = match reference.root {
+        .Key => key_index(reference),
+        .Item => for schema in rows { if schema.at(reference.path).is_some() { break true } } else { false },
+        .Event => payload is .Some(schema) && schema.at(reference.path).is_some(),
+    }
+    if !named || reference.path.is_empty() || (slot && reference.root != .Event) {
+        fail refusal(location, "reference does not reach a declared field")
+    }
+    for segment in reference.path {
+        if segment is .Event { field } && !(payload is .Some(schema) && schema.property(field).is_some()) {
+            fail refusal(location, "unknown event index field")
+        }
+    }
+}
+
+priv fn check_event_fields(schema: JsonSchema, args: std.json.Value, literal: bool, at: str) fails { Refusal } {
+    let .Object { keys, values } = args else { fail refusal(at, "expected args object") }
+    for i in 0..keys.len() {
+        let field = appended(at, keys[i], i)
+        let .Some(target) = schema.property(keys[i]) else { fail refusal(field, "unknown payload field") }
+        let single = std.json.object()
+        single.push(keys[i], values[i])
+        if references(single.finish())?.is_empty() && target.validate(values[i]).is_some() {
+            fail refusal(field, "literal does not satisfy the payload")
+        }
+    }
+    if schema.data.get_view("required") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if args.get_view(items[i].as_str() ?? "").is_none() { fail refusal(at, "missing required field") }
+        }
+    }
+    if literal && schema.validate(args).is_some() { fail refusal(at, "invalid payload") }
+}
+
+priv fn prepare_events(mut events: Vec<Event>, rows: Vec<JsonSchema>, minimum: Minimum, defs: std.json.Value,
+    slot: bool, slot_enabled: bool, at: str, mut stage: Staged) fails { Refusal } {
+    let names = Set.new<str>()
+    for i in 0..events.len() {
+        let event = events[i]
+        let location = "$at.events[$i]"
+        if !names.insert(event.name.clone()) { fail refusal("$location.name", "duplicate event", "conflict") }
+        if slot && !slot_enabled { fail refusal(location, "only built-in component slots dispatch", "unsupported_point") }
+        if event.local.is_some() {
+            if slot { fail refusal(location, "slot events must run a flow") }
+            continue
+        }
+        let payload: Option<JsonSchema> = if event.payload is .Some(raw) {
+            .Some(inline_schema(raw, defs, "$location.payload", mut stage.remaining)?)
+        } else { .None }
+        let tag = event.flow.clone() ?? ""
+        let .Some(facts) = stage.flows.get_view_str(tag) else {
+            fail refusal("$location.flow", "flow neither owned nor declared", "undeclared_use")
+        }
+        check_minimum(minimum, facts, "$at.minimum")?
+        let .Some(args) = event.args else { fail refusal("$location.args", "missing event arguments") }
+        let refs = references(args, "$location.args")?
+        for ref in refs { event_reference(ref, rows, payload, slot, "$location.args")? }
+        if facts.payload is .Some(schema) { check_event_fields(schema, args, refs.is_empty(), "$location.args")? }
+        events[i].person_only = .Some(facts.person_only)
+        if payload is .Some(resolved) { events[i].payload = .Some(resolved.value()) }
+    }
+}
+
+priv fn stage_surfaces(host: HostFacts, entry: Decoded, c: Contributes, defs: std.json.Value, occupied: u64, mut stage: Staged)
+    fails { Refusal } {
+    let owner = entry.manifest.id
+    let routes = Set.new<str>()
+    for i in 0..c.views.len() {
+        let view = c.views[i].clone()
+        let at = "contributes.views[$i]"
+        claim(mut stage, view.id, owner, "$at.id")?
+        if !routes.insert("${view.scope}:${view.path}") { fail refusal("$at.path", "duplicate route", "conflict") }
+        let rows = read_shapes(host, owner, view.render, entry.tier, view.reads, at)?
+        prepare_events(mut view.events, rows, view.minimum, defs, false, false, at, mut stage)?
+        stage.views.push(LoadedView { plugin: owner.clone(), tier: entry.tier, view: move view })
+    }
+    for i in 0..c.slots.len() {
+        let slot = c.slots[i].clone()
+        let at = "contributes.slots[$i]"
+        claim(mut stage, slot.id, owner, "$at.id")?
+        let _ = read_shapes(host, owner, slot.render, entry.tier, slot.reads, at)?
+        let enabled = entry.tier == .BuiltIn && slot.render is .Component { .. }
+        prepare_events(mut slot.events, [], slot.minimum, defs, true, enabled, at, mut stage)?
+        if slot.when is .Some(text) && (try When.parse(text)) is .Err(_) {
+            fail refusal("$at.when", "the condition is outside the when grammar")
+        }
+        if slot.slot == "shell.header" {
+            if occupied + stage.headers >= maximum_header_entries { fail refusal("$at.slot", "header full", "conflict") }
+            stage.headers += 1
+        }
+        stage.slots.push(LoadedSlot { plugin: owner.clone(), tier: entry.tier, slot: move slot })
+    }
+}
+
+priv fn check_fields(fields: std.json.Value, event: Event, keys: Keys, at: str) fails { Refusal } {
+    let .Object { keys: names, .. } = fields else { fail refusal(at, "expected a record") }
+    let targets: Vec<JsonSchema> = []
+    for i in 0..names.len() {
+        let .Some(payload) = event.payload else { fail refusal(appended(at, names[i]), "no event payload") }
+        let .Some(target) = schema_step(payload, .Field { name: names[i].clone() }) else {
+            fail refusal(appended(at, names[i]), "unknown event field")
+        }
+        targets.push(JsonSchema { data: move target })
+    }
+    let refs = references(fields, at)?
+    let digit_key = for stroke in keys.strokes { if stroke.key == "digit" { break true } } else { false }
+    for reference in refs {
+        if !key_index(reference) || !digit_key { fail refusal("$at.${reference.at}", "expected a digit key index") }
+    }
+    let count = if refs.is_empty() { 1u64 } else { 9u64 }
+    for index in 0..count {
+        let filled = bind(fields, Scope { key_index: .Some(index) })?
+        for i in 0..names.len() {
+            let .Some(value) = filled.get_view(names[i]) else { fail refusal(at, "missing bound field") }
+            if targets[i].validate(value).is_some() { fail refusal(appended(at, names[i]), "invalid event field") }
+        }
+    }
+}
+
+priv fn load_binding(entry: Decoded, binding: Keybinding, stage: Staged, at: str) -> LoadedKeybinding fails { Refusal } {
+    let keys = try { Keys.parse(binding.key)? } catch { Refusal { detail, .. } => fail refusal("$at.key", detail) }
+    let condition = try { When.parse(binding.when.clone() ?? "")? } catch {
+        Refusal { detail, .. } => fail refusal("$at.when", detail),
+    }
+    let result = LoadedKeybinding { plugin: entry.manifest.id.clone(), tier: entry.tier, key: binding.key.clone(),
+        keys: move keys, when: move condition, command: binding.command.clone(), event: binding.event.clone() }
+    if binding.command is .Some(id) {
+        for command in stage.commands { if command.command.id == id { return move result } }
+        fail refusal("$at.command", "command is not owned by this plugin")
+    }
+    let .Some(id) = result.when.view() else { fail refusal("$at.when", "event binding must name a view") }
+    for v in stage.views {
+        if v.view.id != id { continue }
+        for event in v.view.events {
+            if binding.event != .Some(event.name.clone()) { continue }
+            let fields = binding.fields.clone() ?? std.json.object().finish()
+            check_fields(fields, event, result.keys, "$at.fields")?
+            result.view = .Some(id.clone())
+            result.fields = .Some(move fields)
+            result.person_only = .Some(event.person_only ?? false)
+            return move result
+        }
+        fail refusal("$at.event", "unknown view event")
+    }
+    fail refusal("$at.when", "view is not owned by this plugin")
+}
