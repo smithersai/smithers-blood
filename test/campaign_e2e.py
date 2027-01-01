@@ -54,15 +54,17 @@ def example():
 def check(binary, cwd):
     args = [binary, "factory", "evaluate"]
 
-    def run(snapshot, expected):
+    def run(snapshot, expected, profile=None):
         data = snapshot if isinstance(snapshot, bytes) else compact(snapshot).encode()
-        proc = subprocess.run(args, input=data, capture_output=True, cwd=cwd, timeout=45)
+        command = args if profile is None else [*args, "--profile", profile]
+        proc = subprocess.run(command, input=data, capture_output=True, cwd=cwd, timeout=45)
         assert proc.returncode == expected and not proc.stderr, (proc.returncode, proc.stderr[:200], proc.stdout[:300])
         verdict = json.loads(proc.stdout)
         assert verdict["exit"] == expected
         assert verdict["outcome"] == ["floors_met", "failed", "incomplete"][expected]
         if expected == 2:
             assert verdict["missing"] and not verdict["floors"] and verdict["funnel"] is None
+            assert verdict["passed"] == 0 and verdict["failed"] == []
         return verdict
 
     snapshot = example()
@@ -79,9 +81,73 @@ def check(binary, cwd):
     run(snapshot, 2)
     for malformed in (b"", b"\xff", b'{"manifest":"{}","manifest":"{}","files":[]}', b'{}' + b' ' * (8 << 20)):
         run(malformed, 2)
+    profile_cases(run)
+    for extra in (["--profile"], ["--profile", "unknown"], ["--profile", "release", "--profile", "mechanics"],
+                  ["--profile=release"], ["--profile", "release", "junk"]):
+        proc = subprocess.run([*args, *extra], input=b"", capture_output=True, cwd=cwd, timeout=45)
+        assert proc.returncode == 2 and not proc.stdout and b"--profile" in proc.stderr
     assert not list(cwd.iterdir())
     assert b"factory evaluate" in subprocess.check_output([binary, "--help"], cwd=cwd)
     print("Synthetic campaign passed all 14 floors at 850, failed one at 849, rejected inconsistent snapshots.")
+
+
+def profile_cases(run):
+    # Every value including the attestation is invented. Even the branch
+    # that states simulated:false exercises wire semantics, never custody.
+    snapshot = example()
+    assert run(snapshot, 0, "mechanics") == run(snapshot, 0)
+    missing = run(snapshot, 2, "release")["missing"]
+    assert len(missing) == 2 and "simulated: false" in missing[0] and "no evidence digest" in missing[1]
+    manifest = json.loads(snapshot["manifest"])
+    files = {doc["path"]: doc for doc in snapshot["files"]}
+
+    def update(path, **patch):
+        doc = files[path]
+        doc["body"] = compact({**json.loads(doc["body"]), **patch}) + "\r\n"
+
+    def attest(flag=False):
+        lines = []
+        for pin in manifest["pins"]:
+            i = pin["index"]
+            lines.append(f"{i} {digest(files[f'rows/{i}.json']['body'])}")
+        update("sandbox", evidence=digest("\n".join(lines)), simulated=flag)
+
+    attest()
+    snapshot["files"].reverse()
+    run(snapshot, 2)  # Added fields are inadmissible in the original contract.
+    assert run(snapshot, 0, "release")["passed"] == 14
+    files["rows/1.json"]["body"] += " "
+    for mode in ("mechanics", "release"):
+        assert run(snapshot, 2, mode)["missing"] == [
+            "sandbox attestation names other evidence than these pin receipts"
+        ]
+    update("rows/1.json", cleanAttach=False)
+    attest()
+    assert run(snapshot, 1, "release")["passed"] == 13
+    update("rows/1.json", cleanAttach=True, simulated=True)
+    update("rows/11.json", simulated=True)
+    for path in ["audit", "performance", "recovery", "a", "b"]:
+        update(path, simulated=True)
+    attest(True)
+    run(snapshot, 0, "mechanics")
+    gaps = run(snapshot, 2, "release")["missing"]
+    assert gaps[0].startswith("2 simulated pin") and len(gaps) == 8
+    assert "review 2" in gaps[6] and "simulated: false" in gaps[7]
+    update("audit", simulated=None)
+    assert "hack audit" in run(snapshot, 2, "mechanics")["missing"][0]
+    update("audit", simulated=False)
+    update("sandbox", simulated="false")
+    run(snapshot, 2, "release")
+    update("sandbox", simulated=False, evidence=None)
+    run(snapshot, 2, "mechanics")
+    attest()
+    body = files["rows/1.json"]["body"]
+    files["rows/1.json"]["body"] = body.replace('"simulated":true', r'"simulated":true,"simulat\u0065d":false')
+    attest()
+    run(snapshot, 2, "mechanics")
+    for raw in (b"\xff", b"{}", b'{}' + b' ' * (8 << 20)):
+        run(raw, 2, "release")
+    print("Both evaluation profiles checked with synthetic data only. No release attested.")
 
 
 if __name__ == "__main__":

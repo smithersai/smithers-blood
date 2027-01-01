@@ -12,11 +12,11 @@ priv struct Snapshot { manifest: str, files: Vec<Document> }
 
 /// Preserve original UTF-8 bytes across transport, including final newlines.
 /// This adapter has no filesystem authority, even for absolute manifest paths.
-pub fn evaluate_json(raw: str) -> Verdict {
+pub fn evaluate_json(raw: str, profile: Option<ci.chain.evaluation.Profile> = .None) -> Verdict {
     let .Ok(snapshot) = try decode<Snapshot>(raw, "snapshot") else {
         return incomplete(["Expected one UTF-8 JSON snapshot up to 8 MiB with manifest and files."])
     }
-    evaluate(snapshot.manifest, snapshot.files)
+    evaluate(snapshot.manifest, snapshot.files, profile)
 }
 
 @derive(std.Json)
@@ -57,6 +57,7 @@ priv struct Receipt {
     // Required, even when null. Option by itself admits absence.
     exclusion: ci.chain.graph.Nullable, clean_attach: bool, internal_error: bool,
     false_greens: u64, checkout_writes: u64, sandbox: Container,
+    @std.Json(omit_empty) simulated: std.FieldPatch<bool> = .Unchanged,
 }
 
 @derive(std.Json)
@@ -64,11 +65,16 @@ priv struct Receipt {
 priv struct Sandbox {
     v: u64, kind: str, provider: str, pins: str, count: u64,
     host_secrets: u64, shared_caches: u64, clone_inside_container: bool,
+    @std.Json(omit_empty) evidence: std.FieldPatch<str> = .Unchanged,
+    @std.Json(omit_empty) simulated: std.FieldPatch<bool> = .Unchanged,
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase", deny_unknown_fields: true)
-priv struct Audit { v: u64, kind: str, candidate: str, pins: str, per_repo_hacks: u64 }
+priv struct Audit {
+    v: u64, kind: str, candidate: str, pins: str, per_repo_hacks: u64,
+    @std.Json(omit_empty) simulated: std.FieldPatch<bool> = .Unchanged,
+}
 
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -79,6 +85,7 @@ priv struct Interval { lower95: f64, upper95: f64, repositories: u64 }
 priv struct Performance {
     v: u64, kind: str, candidate: str, pins: str, wall_time: Interval,
     runner_ms: Interval, unexplained_cohort_regressions: u64,
+    @std.Json(omit_empty) simulated: std.FieldPatch<bool> = .Unchanged,
 }
 
 @derive(std.Json)
@@ -86,11 +93,15 @@ priv struct Performance {
 priv struct Recovery {
     v: u64, kind: str, candidate: str, pins: str, incidents: u64,
     recovered: u64, safe_halted: u64, unrecovered: u64, lost_valid_patches: u64,
+    @std.Json(omit_empty) simulated: std.FieldPatch<bool> = .Unchanged,
 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct Review { v: u64, kind: str, candidate: str, pins: str, reviewer: str, verdict: str }
+priv struct Review {
+    v: u64, kind: str, candidate: str, pins: str, reviewer: str, verdict: str,
+    @std.Json(omit_empty) simulated: std.FieldPatch<bool> = .Unchanged,
+}
 
 priv struct Reports { sandbox: Sandbox, audit: Audit, performance: Performance, recovery: Recovery, reviews: Vec<Review> }
 priv struct Gap { message: str }
@@ -98,16 +109,20 @@ priv const max_count: u64 = 9007199254740991
 priv const rows: u64 = 1000
 priv const roster_rows: u64 = 10000
 
-priv fn decode<T: std.Json>(raw: str, label: str) -> T fails { Gap } {
+priv fn decode<T: std.Json>(raw: str, label: str, profile: Option<ci.chain.evaluation.Profile> = .None) -> T fails { Gap } {
     try { ci.chain.decode_wire<T>(raw)? } catch {
         ci.chain.EncodingError.ResourceLimit => fail Gap { message: "$label exceeds the document limit" },
-        _ => fail Gap { message: "$label has invalid JSON, ambiguous fields or the wrong schema" },
+        _ => fail rejection(raw, label, profile),
     }
 }
 
-priv fn read<T: std.Json>(files: Vec<Document>, paths: Map<str, u64>, path: str, label: str) -> T fails { Gap } {
-    let .Some(i) = paths.get_cloned_str(path) else { fail Gap { message: "$label is missing" } }
-    decode<T>(files[i].body, label)?
+priv fn read<T: std.Json>(files: Vec<Document>, paths: Map<str, u64>, path: str, label: str,
+    profile: Option<ci.chain.evaluation.Profile> = .None) -> T fails { Gap } {
+    let .Some(i) = paths.get_cloned_str(path) else {
+        if profile.is_some() { fail Gap { message: "$label: not found" } }
+        fail Gap { message: "$label is missing" }
+    }
+    decode<T>(files[i].body, label, profile)?
 }
 
 // Match JavaScript trim for identifiers. The BOM is whitespace, NEL is not.
@@ -133,9 +148,9 @@ priv fn trimmed(text: str) -> view str from { text } {
 
 priv fn nonempty(text: str) -> bool { !trimmed(text).is_empty() && !text.contains("\0") }
 
-priv fn identity(text: str) -> str {
-    // Blood's simple lowercasing does not expand dotted capital I.
-    std.text.lower(text.replace("İ", "i̇"))
+priv fn identity(text: str, profiled: bool) -> str {
+    // Retain the original snapshot contract for unprofiled callers.
+    if profiled { smithers.unicode.lowercase(text) } else { std.text.lower(text.replace("İ", "i̇")) }
 }
 
 priv fn valid_interval(interval: Interval) -> bool {
@@ -144,19 +159,47 @@ priv fn valid_interval(interval: Interval) -> bool {
         interval.lower95 > 0.0 && interval.lower95 <= interval.upper95
 }
 
-priv fn reports(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, pins: str) -> Reports fails { Gap } {
-    let sandbox = read<Sandbox>(files, paths, m.sandbox_receipt, "sandbox attestation")?
+priv struct Binding { pins: str, candidate: str }
+
+priv fn binding(expected: Binding, label: str, pins: str, candidate: Option<str> = .None) fails { Gap } {
+    if pins != expected.pins { fail Gap { message: "$label: names other pins than this manifest" } }
+    if candidate is .Some(actual) && actual != expected.candidate {
+        fail Gap { message: "$label: is for candidate ${safe_name(actual)}, not ${safe_name(expected.candidate)}" }
+    }
+}
+
+priv fn check_interval(value: Interval, label: str) fails { Gap } {
+    if value.repositories == 0 { fail Gap { message: "$label: no repository was paired" } }
+    if value.lower95 <= 0.0 { fail Gap { message: "$label.lower95: expected a number > 0" } }
+    if value.upper95 <= 0.0 { fail Gap { message: "$label.upper95: expected a number > 0" } }
+    if value.lower95 > value.upper95 { fail Gap { message: "$label: lower95 exceeds upper95" } }
+}
+
+priv fn reports(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, pins: str,
+    profile: Option<ci.chain.evaluation.Profile> = .None) -> Reports fails { Gap } {
+    let expected = Binding { pins: pins.clone(), candidate: m.frozen.candidate.clone() }
+    let sandbox = read<Sandbox>(files, paths, m.sandbox_receipt, "sandbox attestation", profile)?
+    check_extensions(sandbox, profile)?
+    if profile.is_some() { binding(expected, "sandbox attestation", sandbox.pins)? }
     if sandbox.v != 1 || sandbox.kind != "sandbox-attestation" || sandbox.pins != pins ||
         !nonempty(sandbox.provider) || sandbox.count > max_count ||
         sandbox.host_secrets > max_count || sandbox.shared_caches > max_count {
         fail Gap { message: "sandbox attestation is invalid or names different pins" }
     }
-    let audit = read<Audit>(files, paths, m.audit, "hack audit")?
+    let audit = read<Audit>(files, paths, m.audit, "hack audit", profile)?
+    check_marker(audit.simulated, "hack audit", profile)?
+    if profile.is_some() { binding(expected, "hack audit", audit.pins, .Some(audit.candidate.clone()))? }
     if audit.v != 1 || audit.kind != "hack-audit" || audit.pins != pins ||
         audit.candidate != m.frozen.candidate || audit.per_repo_hacks > max_count {
         fail Gap { message: "hack audit is invalid or names another candidate or pin set" }
     }
-    let perf = read<Performance>(files, paths, m.performance, "paired performance")?
+    let perf = read<Performance>(files, paths, m.performance, "paired performance", profile)?
+    check_marker(perf.simulated, "paired performance", profile)?
+    if profile.is_some() {
+        check_interval(perf.wall_time, "paired performance.wallTime")?
+        check_interval(perf.runner_ms, "paired performance.runnerMs")?
+        binding(expected, "paired performance", perf.pins, .Some(perf.candidate.clone()))?
+    }
     if perf.v != 1 || perf.kind != "paired-performance" || perf.pins != pins ||
         perf.candidate != m.frozen.candidate || perf.unexplained_cohort_regressions > max_count {
         fail Gap { message: "paired performance is invalid or names another candidate or pin set" }
@@ -164,7 +207,9 @@ priv fn reports(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, pins: s
     if !valid_interval(perf.wall_time) || !valid_interval(perf.runner_ms) {
         fail Gap { message: "each speedup needs positive ordered bounds over 1..1000 repositories" }
     }
-    let recovery = read<Recovery>(files, paths, m.recovery, "incident recovery")?
+    let recovery = read<Recovery>(files, paths, m.recovery, "incident recovery", profile)?
+    check_marker(recovery.simulated, "incident recovery", profile)?
+    if profile.is_some() { binding(expected, "incident recovery", recovery.pins, .Some(recovery.candidate.clone()))? }
     if recovery.v != 1 || recovery.kind != "incident-recovery" || recovery.pins != pins ||
         recovery.candidate != m.frozen.candidate || recovery.incidents > max_count ||
         recovery.recovered > max_count || recovery.safe_halted > max_count ||
@@ -172,11 +217,22 @@ priv fn reports(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, pins: s
         fail Gap { message: "incident recovery is invalid or names another candidate or pin set" }
     }
     if recovery.incidents == 0 || recovery.recovered + recovery.safe_halted + recovery.unrecovered != recovery.incidents {
+        if profile.is_some() {
+            if recovery.incidents == 0 { fail Gap { message: "incident recovery: no incident was exercised" } }
+            fail Gap { message: "incident recovery: recovered + safeHalted + unrecovered is not the incident count" }
+        }
         fail Gap { message: "at least one incident and an exact partition of its outcomes are required" }
     }
     let reviews: Vec<Review> = []
     for i in 0..m.reviews.len() {
-        let review = read<Review>(files, paths, m.reviews[i], "review ${i + 1}")?
+        let review = read<Review>(files, paths, m.reviews[i], "review ${i + 1}", profile)?
+        check_marker(review.simulated, "review ${i + 1}", profile)?
+        if profile.is_some() {
+            if !(review.verdict is "RELEASE_APPROVED" | "RELEASE_BLOCKED") {
+                fail Gap { message: "review ${i + 1}.verdict: expected \"RELEASE_APPROVED\" or \"RELEASE_BLOCKED\"" }
+            }
+            binding(expected, "review ${i + 1}", review.pins, .Some(review.candidate.clone()))?
+        }
         if review.v != 1 || review.kind != "R0" || review.pins != pins ||
             review.candidate != m.frozen.candidate || !nonempty(review.reviewer) ||
             !(review.verdict is "RELEASE_APPROVED" | "RELEASE_BLOCKED") {

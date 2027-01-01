@@ -178,6 +178,6 @@ at 13 widths in both palettes.
 node packages/views/test/dashboard.mjs dashboard.html
 ```
 
-`test/word_tables.ts` regenerates `src/docs_word_tables.blood` with Bun
-1.4.5. The generated Unicode ranges supplement Blood's built-in simple
-lowercasing and mark categories for contextual sigma and word boundaries.
+Search uses the [shared Unicode helpers](../canonical/CASE.md) in
+`canonical` for contextual sigma, dotted I and word boundaries. With Bun
+1.4.5, `test/word_tables.ts` regenerates `../canonical/src/unicode_word_tables.blood`.

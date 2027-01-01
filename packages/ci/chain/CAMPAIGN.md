@@ -6,6 +6,8 @@ Run the installed command in any directory. It reads one UTF-8 JSON document fro
 smithers-ci factory evaluate < snapshot.json
 ```
 
+This command uses the original receipt format. For the Stage 7 draft, choose [the mechanics or release profile](EVALUATION.md). The same end-to-end fixture exercises both profiles and checks that release mode rejects simulated evidence.
+
 The snapshot has two fields. `manifest` is the original manifest as a string. `files` is an array of objects with string fields `path` and `body`. Keep original whitespace and line endings in each body. Encode the original strings once as JSON, without first reformatting their contents. The CLI never opens a path from the input. A malformed or oversized stream returns an incomplete verdict.
 
 To test the complete transport with simulated receipts, run `python3 test/campaign_e2e.py dist/smithers-ci` from the workspace root. The [fixture builder](../../../test/campaign_e2e.py) demonstrates the full envelope, two reviewer records and exact threshold behavior. All repositories and measurements in that example are invented.

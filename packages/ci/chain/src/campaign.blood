@@ -61,8 +61,10 @@ priv fn valid_path(path: str) -> bool {
     true
 }
 
-priv fn index_files(files: Vec<Document>, m: Manifest) -> Map<str, u64> fails { Gap } {
+priv fn index_files(files: Vec<Document>, m: Manifest, profiled: bool = false) -> Map<str, u64> fails { Gap } {
+    if profiled && m.reviews.len() != 2 { fail Gap { message: "${m.reviews.len()}/2 review receipts" } }
     if m.reviews.len() != 2 { fail Gap { message: "two independent review receipts are required" } }
+    if profiled && m.reviews[0] == m.reviews[1] { fail Gap { message: "a review is listed twice" } }
     let fixed = [m.frozen.roster.path.clone(), m.frozen.groups.path.clone(), m.sandbox_receipt.clone(),
         m.audit.clone(), m.performance.clone(), m.recovery.clone(), m.reviews[0].clone(), m.reviews[1].clone()]
     let names = Set.new<str>()
@@ -73,7 +75,9 @@ priv fn index_files(files: Vec<Document>, m: Manifest) -> Map<str, u64> fails { 
             fail Gap { message: "the manifest must name eight distinct files outside the evidence directory" }
         }
     }
-    if files.len() != rows + fixed.len() {
+    // An incomplete profiled inventory will be rejected by the individual
+    // lookups below, which can name the missing reports or count absent pins.
+    if files.len() > rows + fixed.len() || (!profiled && files.len() != rows + fixed.len()) {
         fail Gap { message: "received ${files.len()}/1008 documents, including the required 1000 terminal receipts" }
     }
     let paths = Map.new<str, u64>()
@@ -104,22 +108,25 @@ priv fn valid_row(row: RosterRow) -> bool {
     slashes == 1
 }
 
-priv fn frozen_index(file: FrozenFile, files: Vec<Document>, paths: Map<str, u64>, label: str) -> u64 fails { Gap } {
+priv fn frozen_index(file: FrozenFile, files: Vec<Document>, paths: Map<str, u64>, label: str, profiled: bool) -> u64 fails { Gap } {
     let .Some(i) = paths.get_cloned_str(file.path) else { fail Gap { message: "missing frozen $label" } }
-    if ci.chain.digest(files[i].body) != file.sha256 { fail Gap { message: "frozen $label digest mismatch" } }
+    if ci.chain.digest(files[i].body) != file.sha256 {
+        if profiled { fail Gap { message: "frozen $label digest does not match the supplied bytes" } }
+        fail Gap { message: "frozen $label digest mismatch" }
+    }
     i
 }
 
-priv fn validate_pins(m: Manifest, files: Vec<Document>, paths: Map<str, u64>) fails { Gap } {
-    let _ = frozen_index(m.frozen.groups, files, paths, "groups")?
-    let at = frozen_index(m.frozen.roster, files, paths, "roster")?
+priv fn validate_pins(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, profiled: bool = false) fails { Gap } {
+    let _ = frozen_index(m.frozen.groups, files, paths, "groups", profiled)?
+    let at = frozen_index(m.frozen.roster, files, paths, "roster", profiled)?
     let roster = decode<Vec<RosterRow>>(files[at].body, "roster")?
     if roster.len() != roster_rows { fail Gap { message: "expected exactly 10000 roster rows" } }
     let positions = Vec.filled(roster_rows + 1, roster_rows)
     let repos = Set.new<str>()
     for i in 0..roster.len() {
         let row = roster[i]
-        if !valid_row(row) || positions[row.index] != roster_rows || !repos.insert(identity(row.repo)) {
+        if !valid_row(row) || positions[row.index] != roster_rows || !repos.insert(identity(row.repo, profiled)) {
             fail Gap { message: "invalid or repeated roster index or repository at row ${i + 1}" }
         }
         positions[row.index] = i
@@ -128,14 +135,21 @@ priv fn validate_pins(m: Manifest, files: Vec<Document>, paths: Map<str, u64>) f
     let original = 0u64
     for pin in m.pins {
         if pin.index <= previous || pin.index > roster_rows {
+            if profiled { fail Gap { message: "pin ${pin.index} repeats or is out of index order, or is outside the roster" } }
             fail Gap { message: "pin ${pin.index} repeats, is out of order or lies outside the roster" }
         }
         previous = pin.index
         let row = roster[positions[pin.index]]
         if row.repo != pin.repo || row.sha != pin.sha {
+            if profiled { fail Gap { message: "pin ${pin.index} is not roster row ${pin.index}" } }
             fail Gap { message: "pin ${pin.index} does not match the frozen roster" }
         }
         let stratum = if pin.index <= 1000 { "original" } else { "extension" }
+        if profiled && !(pin.stratum is "original" | "extension") { fail Gap { message: "expected original or extension stratum" } }
+        if profiled && pin.stratum != stratum {
+            let indices = if pin.stratum == "original" { "1..1000" } else { "1001..10000" }
+            fail Gap { message: "pin ${pin.index} is outside the ${pin.stratum} stratum (index $indices)" }
+        }
         if pin.stratum != stratum { fail Gap { message: "pin ${pin.index} belongs to the $stratum stratum" } }
         if stratum == "original" { original += 1 }
     }
@@ -160,10 +174,13 @@ priv fn pins_digest(pins: Vec<Pin>) -> str {
     ci.chain.digest(body.finish())
 }
 
-priv fn terminal_receipt(files: Vec<Document>, paths: Map<str, u64>, dir: str, pin: Pin) -> Receipt fails { Gap } {
+priv fn terminal_receipt(files: Vec<Document>, paths: Map<str, u64>, dir: str, pin: Pin,
+    profile: Option<ci.chain.evaluation.Profile> = .None) -> Receipt fails { Gap } {
     let label = "receipt ${pin.index}"
-    let r = read<Receipt>(files, paths, "$dir/${pin.index}.json", label)?
+    let r = read<Receipt>(files, paths, "$dir/${pin.index}.json", label, profile)?
+    check_marker(r.simulated, label, profile)?
     if r.v != 1 || r.index != pin.index || r.repo != pin.repo || r.sha != pin.sha {
+        if profile.is_some() && r.v == 1 { fail Gap { message: "$label: describes ${r.index} with different pin identity" } }
         fail Gap { message: "$label does not match its version, index, repository or commit" }
     }
     if !nonempty(r.sandbox.provider) || !nonempty(r.sandbox.container) ||
@@ -179,24 +196,36 @@ priv fn terminal_receipt(files: Vec<Document>, paths: Map<str, u64>, dir: str, p
     }
     let excluded = r.exclusion.value.is_some()
     if r.baseline_runnable == excluded || (r.terminal == "excluded") != excluded {
+        if profile.is_some() {
+            if r.baseline_runnable == excluded {
+                fail Gap { message: "$label: an adjudicated exclusion is required exactly when the baseline is not runnable" }
+            }
+            let exclusion = r.exclusion.value.clone() ?? "null"
+            fail Gap { message: "$label: terminal ${r.terminal} contradicts exclusion $exclusion" }
+        }
         fail Gap { message: "$label contradicts its baseline eligibility or exclusion" }
     }
     if r.clean_attach && !attached {
+        if profile.is_some() { fail Gap { message: "$label: cleanAttach is true but terminal is ${r.terminal}, not completed or slower" } }
         fail Gap { message: "$label claims a clean attach with terminal ${r.terminal}" }
     }
     if r.internal_error && (attached || excluded) {
+        if profile.is_some() { fail Gap { message: "$label: internalError is true but terminal is ${r.terminal}" } }
         fail Gap { message: "$label claims an internal error with terminal ${r.terminal}" }
     }
     move r
 }
 
-priv fn collect(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, reports: Reports) -> Verdict {
+priv fn collect(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, reports: Reports,
+    profile: Option<ci.chain.evaluation.Profile>) -> Verdict {
     let funnel = Funnel { all: empty_tally(), sealed: empty_tally() }
     let gaps: Vec<str> = []
     let count = 0u64
+    let simulated = 0u64
     for pin in m.pins {
-        match try terminal_receipt(files, paths, m.evidence, pin) {
+        match try terminal_receipt(files, paths, m.evidence, pin, profile) {
             .Ok(r) => {
+                if r.simulated is .Set { value: true } { simulated += 1 }
                 tally(mut funnel.all, r)
                 if pin.sealed { tally(mut funnel.sealed, r) }
             },
@@ -209,27 +238,32 @@ priv fn collect(m: Manifest, files: Vec<Document>, paths: Map<str, u64>, reports
     if count > 0 {
         let missing: Vec<str> = ["$count/1000 pin receipts missing or undecodable"]
         for gap in gaps { missing.push(gap.clone()) }
+        if profile.is_some() && count > gaps.len() { missing.push("... and ${count - gaps.len()} more") }
         return incomplete(move missing)
     }
-    score(m.frozen.seed, move funnel, reports)
+    if profile is .Some(mode) {
+        let missing = profile_gaps(m, files, paths, reports, mode, simulated)
+        if !missing.is_empty() { return incomplete(move missing) }
+    }
+    score(m.frozen.seed, move funnel, reports, profile.is_some())
 }
 
-priv fn campaign(raw: str, files: Vec<Document>) -> Verdict fails { Gap } {
-    let m = decode<Manifest>(raw, "manifest")?
+priv fn campaign(raw: str, files: Vec<Document>, profile: Option<ci.chain.evaluation.Profile>) -> Verdict fails { Gap } {
+    let m = decode<Manifest>(raw, "manifest", profile)?
     if m.v != 1 || m.campaign != "rrg-1000" || m.frozen.seed > max_count ||
         !nonempty(m.frozen.candidate) || !nonempty(m.frozen.bundle) ||
         !nonempty(m.frozen.sampler) || !nonempty(m.frozen.hardware_class) {
         fail Gap { message: "invalid rrg-1000 manifest version or frozen configuration" }
     }
     if m.pins.len() != rows { fail Gap { message: "${m.pins.len()}/1000 terminal rows" } }
-    let paths = index_files(files, m)?
-    validate_pins(m, files, paths)?
-    let bound = reports(m, files, paths, pins_digest(m.pins))?
-    collect(m, files, paths, bound)
+    let paths = index_files(files, m, profile.is_some())?
+    validate_pins(m, files, paths, profile.is_some())?
+    let bound = reports(m, files, paths, pins_digest(m.pins), profile)?
+    collect(m, files, paths, bound, profile)
 }
 
 /// Supply the exact manifest bytes and every named document, including
 /// every entry of the evidence directory. Never prefilter failed rows.
-pub fn evaluate(manifest: str, files: Vec<Document>) -> Verdict {
-    try { campaign(manifest, files)? } catch { Gap { message } => incomplete([message.clone()]) }
+pub fn evaluate(manifest: str, files: Vec<Document>, profile: Option<ci.chain.evaluation.Profile> = .None) -> Verdict {
+    try { campaign(manifest, files, profile)? } catch { Gap { message } => incomplete([message.clone()]) }
 }
