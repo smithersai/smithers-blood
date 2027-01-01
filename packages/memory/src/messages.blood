@@ -1,0 +1,120 @@
+namespace smithers.memory;
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Message { pub thread_id: str, pub id: str, pub role: str, pub text: str, pub at: u64 }
+
+pub struct AppendMessage {
+    pub thread_id: str, pub id: str, pub role: str, pub text: str, pub at: Option<u64> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Cursor { pub at: u64, pub id: str }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Stats { pub messages: u64, pub code_points: u64, pub bytes: u64 }
+
+priv const message_columns: str = "thread_id,id,role,text,at_ms"
+
+priv fn decode_message(stmt: smithers.sqlite.Statement) -> Message
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let row = Message {
+        thread_id: text(stmt, 0)?, id: text(stmt, 1)?, role: text(stmt, 2)?, text: text(stmt, 3)?, at: number(stmt, 4)?,
+    }
+    if row.id.is_empty() || row.thread_id.is_empty() || row.role.is_empty() { fail store_error() }
+    move row
+}
+
+priv fn message_at(db: smithers.sqlite.Connection, space: Namespace, thread: str, id: str) -> Option<Message> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = query(db, "SELECT $message_columns FROM memory_messages
+        WHERE namespace_kind=? AND namespace_id=? AND thread_id=? AND id=?", space,
+        [.Text(thread.clone()), .Text(id.clone())])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(decode_message(stmt)?)
+}
+
+priv fn insert_message(db: smithers.sqlite.Connection, space: Namespace, row: Message) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    execute(db, "INSERT INTO memory_messages(namespace_kind,namespace_id,$message_columns) VALUES (?,?,?,?,?,?,?)",
+        space, [.Text(row.thread_id.clone()), .Text(row.id.clone()), .Text(row.role.clone()), .Text(row.text.clone()), .Time(row.at)])?
+}
+
+// Serialize before looking up the original timestamp. A retry without a
+// timestamp returns the original even after the clock or process changes.
+pub fn append_message_once(db: smithers.sqlite.Connection, space: Namespace, input: AppendMessage)
+    -> Message needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    check_scope(space)?
+    plain(input.thread_id, "threadId")?
+    plain(input.id, "id")?
+    plain(input.role, "role")?
+    plain(input.text, "text", true)?
+    if input.at is .Some(t) && t > max_safe { fail bad("at") }
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let row = if message_at(db, space, input.thread_id, input.id)? is .Some(existing) {
+        let field = if existing.role != input.role { "role" } else if existing.text != input.text { "text" }
+            else if input.at.is_some() && input.at != .Some(existing.at) { "at" } else { "" }
+        if !field.is_empty() { fail Error { code: "idempotency_conflict", path: [move field] } }
+        existing.clone()
+    } else {
+        let at = if input.at is .Some(explicit) { explicit } else { now()? }
+        execute(db, "INSERT INTO memory_threads(namespace_kind,namespace_id,thread_id,created_at_ms,updated_at_ms)
+            VALUES (?,?,?,?,?) ON CONFLICT(namespace_kind,namespace_id,thread_id)
+            DO UPDATE SET updated_at_ms=max(updated_at_ms,excluded.updated_at_ms)",
+            space, [.Text(input.thread_id.clone()), .Time(at), .Time(at)])?
+        let message = Message {
+            thread_id: input.thread_id.clone(), id: input.id.clone(), role: input.role.clone(), text: input.text.clone(), at,
+        }
+        insert_message(db, space, message)?
+        move message
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move row
+}
+
+pub fn append_message(db: smithers.sqlite.Connection, space: Namespace, message: Message) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    if message.at > max_safe { fail bad("at") }
+    let _ = append_message_once(db, space, AppendMessage {
+        thread_id: message.thread_id.clone(), id: message.id.clone(), role: message.role.clone(),
+        text: message.text.clone(), at: .Some(message.at),
+    })?
+}
+
+pub fn list_messages(db: smithers.sqlite.Connection, space: Namespace, thread: str,
+    limit: u64 = max_rows, cursor: Option<Cursor> = .None) -> Vec<Message> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    check_scope(space)?
+    plain(thread, "threadId")?
+    if limit > max_rows { fail bad("limit") }
+    if limit == 0 { return [] }
+    let after = cursor ?? Cursor { at: 0, id: "" }
+    if cursor.is_some() {
+        if after.at > max_safe { fail Error { code: "invalid_argument", path: ["cursor", "at"] } }
+        if after.id.is_empty() { fail Error { code: "invalid_argument", path: ["cursor", "id"] } }
+    }
+    let stmt = query(db, "SELECT $message_columns FROM memory_messages
+        WHERE namespace_kind=?1 AND namespace_id=?2 AND thread_id=?3
+        AND (at_ms>?4 OR (at_ms=?4 AND id COLLATE BINARY>?5))
+        ORDER BY at_ms,id COLLATE BINARY LIMIT ?6", space,
+        [.Text(thread.clone()), .Time(after.at), .Text(after.id.clone()), .Time(limit)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    let rows: Vec<Message> = []
+    let remaining = max_list_bytes
+    while smithers.sqlite.next(stmt)? { collect(mut rows, decode_message(stmt)?, mut remaining)? }
+    move rows
+}
+
+pub fn message_stats(db: smithers.sqlite.Connection, space: Namespace, thread: str) -> Stats needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    plain(thread, "threadId")?
+    let stmt = query(db, "SELECT count(*), coalesce(sum(length(text)),0), coalesce(sum(length(CAST(text AS BLOB))),0)
+        FROM memory_messages WHERE namespace_kind=? AND namespace_id=? AND thread_id=?", space, [.Text(thread.clone())])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail store_error() }
+    Stats { messages: number(stmt, 0)?, code_points: number(stmt, 1)?, bytes: number(stmt, 2)? }
+}
+
+pub fn count_messages(db: smithers.sqlite.Connection, space: Namespace, thread: str) -> u64 needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    message_stats(db, space, thread)?.messages
+}

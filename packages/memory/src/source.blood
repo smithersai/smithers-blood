@@ -1,0 +1,130 @@
+namespace smithers.memory;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Origin { Primer, Recall }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Row { pub origin: Origin, pub bank: str, pub key: str, pub text: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Declared { pub rows: Vec<Row>, pub digest: str }
+
+pub struct SourceInput {
+    pub lineage_id: str, pub iteration: u64, pub query: Query, pub primer_banks: Option<Vec<str>> = .None,
+    pub max_bytes: u64 = 16384,
+}
+
+priv const opening: str = "<flows_memory_context>"
+priv const closing: str = "</flows_memory_context>"
+
+priv fn escaped(point: u32, label: bool) -> bool {
+    point == 92 || point == 60 || point == 91 || point == 13 || point == 10 ||
+        point == 0x85 || point == 0x2028 || point == 0x2029 ||
+        (label && (point == 93 || point == 58 || point == 47))
+}
+
+priv fn escape(value: str, label: bool) -> str {
+    let out = ""
+    for point in value.chars() {
+        if escaped(point, label) {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, point.to_u64(), 4)
+        } else { std.text.push_scalar(mut out, point) }
+    }
+    move out
+}
+
+priv fn label(row: Row) -> str {
+    let bank = escape(row.bank, true)
+    if row.origin == .Primer { "[primer:$bank] " } else { "[$bank/${escape(row.key, true)}] " }
+}
+
+pub fn render(rows: Vec<Row>) -> str {
+    if rows.is_empty() { return "" }
+    let content = opening.clone()
+    for row in rows {
+        content.push("\n")
+        content.push(label(row))
+        content.push(escape(row.text, false))
+    }
+    content.push("\n")
+    content.push(closing)
+    move content
+}
+
+pub fn of_rows(move rows: Vec<Row>) -> Declared {
+    let fingerprint = smithers.crypto.digest_sync(render(rows))
+    Declared { rows: move rows, digest: move fingerprint }
+}
+
+priv struct Window { remaining: u64, rows: Vec<Row> = [], full: bool = false, storage: u64 = max_text }
+
+priv fn add_row(mut window: Window, move row: Row) fails { Error } {
+    if window.full { return }
+    let fixed = label(row).len() + (if window.rows.is_empty() { 0u64 } else { 1u64 })
+    if fixed > window.remaining { window.full = true; return }
+    window.remaining -= fixed
+    let text = ""
+    for point in row.text.chars() {
+        let width = if escaped(point, false) { 6u64 } else if point < 128 { 1u64 }
+            else if point < 2048 { 2u64 } else if point < 65536 { 3u64 } else { 4u64 }
+        if width > window.remaining { window.full = true; break }
+        std.text.push_scalar(mut text, point)
+        window.remaining -= width
+    }
+    if text.is_empty() && !row.text.is_empty() { return }
+    row.text = move text
+    // A primer key is hidden by the label, but is still stored in the snapshot.
+    collect(mut window.rows, move row, mut window.storage)?
+}
+
+priv struct Context { query: Query, primer: Vec<Bank>, bytes: u64 }
+
+priv fn requested(policy: Option<Policy>, input: SourceInput) -> Option<Context> fails { Error } {
+    let .Some(query) = checked_query(policy, input.query)? else { return .None }
+    if input.max_bytes > 65536 { fail bad("maxBytes") }
+    let names = input.primer_banks ?? query.banks.clone()
+    let primer = resolve_banks(names)?
+    let .Some(effective) = policy else { fail invalid_bank() }
+    let allowed_banks = allowed(effective)?
+    for bank in primer {
+        if !(allowed_banks.any { item => item.space == bank.space }) { fail invalid_bank() }
+    }
+    .Some(Context { query: query.clone(), primer: move primer, bytes: input.max_bytes })
+}
+
+// Primer notes are accepted, current and newest first, independently of
+// keyword matches. They consume the same escaped byte budget as recall.
+priv fn read_context(db: smithers.sqlite.Connection, context: Context) -> Declared needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    let shell = opening.len() + closing.len() + 2
+    let window = Window { remaining: if context.bytes >= shell { context.bytes - shell } else { 0 } }
+    for bank in context.primer {
+        if window.full { break }
+        let stmt = recent(db, bank.space, .Note, 0, NoteFilter {}, .None)?
+        defer smithers.sqlite.finalize(move stmt)?
+        while !window.full && smithers.sqlite.next(stmt)? {
+            let note = decode_note(stmt, bank.space)?
+            add_row(mut window, Row { origin: .Primer, bank: bank.name.clone(), key: move note.id, text: move note.text })?
+        }
+    }
+    // A failed recall is an error even when a primer already filled the window.
+    for row in keyword_in(db, context.query)? {
+        if window.full { break }
+        add_row(mut window, Row { origin: .Recall, bank: row.bank.clone(), key: row.key.clone(), text: row.text.clone() })?
+    }
+    of_rows(move window.rows)
+}
+
+pub fn read_rows(db: smithers.sqlite.Connection, policy: Option<Policy>, input: SourceInput) -> Declared needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    let .Some(context) = requested(policy, input)? else { return of_rows([]) }
+    smithers.sqlite.execute(db, "BEGIN")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let result = read_context(db, context)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move result
+}

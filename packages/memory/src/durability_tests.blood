@@ -1,0 +1,148 @@
+namespace smithers.memory;
+
+test "fact update preserves creation, resets TTL and keeps SQL metacharacters literal across restart" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-facts", |dir| {
+            let path = create_file(dir)?
+            let space = namespace_for_bank("private")?
+            let other = namespace_for_bank("user-private")?
+            let entry = PutFact {
+                space: space.clone(), key: "%_' OR 1=1 --", value: parse<std.json.Value>(r#"{"ok":true}"#)?,
+                ttl_ms: .Some(10), provenance: Provenance { run_id: .Some("run-1"), iteration: .Some(3) },
+            }
+            provide { Time.Fixed(10) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                put_fact(db, entry)?
+                let foreign = entry.clone()
+                foreign.space = other.clone()
+                put_fact(db, foreign)?
+                put_fact(db, PutFact { space: space.clone(), key: "z", value: .Null })?
+                assert list_facts(db, space, "%_")?.len() == 1
+                assert list_facts(db, space, "", 0)?.is_empty()
+            }
+            provide { Time.Fixed(19) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                initialize(db)?
+                entry.tags = .Some(["branch:x"])
+                put_fact(db, entry)?
+                let .Some(stored) = get_fact(db, space, entry.key)? else { fail store_error() }
+                assert stored.created_at_ms == 10 && stored.updated_at_ms == 19
+                assert stored.tags == entry.tags && stored.provenance == entry.provenance
+                // Closing a connection with an uncommitted write rolls it back.
+                smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+                assert delete_fact(db, space, entry.key)?
+            }
+            provide { Time.Fixed(20) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                assert get_fact(db, other, entry.key)?.is_none() && get_fact(db, space, entry.key)?.is_some()
+                assert delete_expired_facts(db)? == 1
+            }
+            provide { Time.Fixed(29) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                assert get_fact(db, space, entry.key)?.is_none()
+                assert delete_expired_facts(db)? == 1
+                assert delete_fact(db, space, "z")? && !delete_fact(db, space, "z")?
+                entry.ttl_ms = .Some(0)
+                put_fact(db, entry)?
+                assert get_fact(db, space, entry.key)?.is_none()
+            }
+        })?
+    }
+}
+
+test "a missing edge rolls back an entire note and accepted superseders alone hide their targets" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(45) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-notes", |dir| {
+            let path = create_file(dir)?
+            let space = namespace_for_bank("team")?
+            let other = namespace_for_bank("agent-team")?
+            let input = PutNote { space: space.clone(), id: "b", text: "new", status: .Pending, supersedes: ["a", "c"] }
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let _ = put_note(db, PutNote { space: space.clone(), id: "a", text: "old" })?
+                let _ = put_note(db, PutNote { space: other.clone(), id: "c", text: "elsewhere" })?
+                let refused = try { let _ = put_note(db, input)?; "" } catch { Error { code, .. } => code.clone(), _ => ? }
+                assert refused == "supersede_conflict" && get_note(db, space, "b")?.is_none()
+                input.supersedes = ["a", "a"]
+                let _ = put_note(db, input)?
+                assert list_notes(db, space)?[0].id == "a"
+                set_note_status(db, space, "b", .Accepted, .Some("task-1"))?
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let same = put_note(db, input)?
+            assert same.status == .Accepted && same.accepted_todo == .Some("task-1")
+            let current = list_notes(db, space)?
+            assert current.len() == 1 && current[0].id == "b"
+            assert list_notes(db, space, NoteFilter { include_superseded: true })?.len() == 2
+            let blocked = try { set_note_status(db, space, "b", .Rejected)?; "" }
+                catch { Error { code, .. } => code.clone(), _ => ? }
+            assert blocked == "idempotency_conflict"
+            input.text = "changed"
+            let changed = try { let _ = put_note(db, input)?; "" } catch { Error { code, .. } => code.clone(), _ => ? }
+            assert changed == "supersede_conflict"
+            let _ = put_note(db, PutNote { space: space.clone(), id: "c", text: "third" })?
+            supersede(db, space, "c", "b")?
+            supersede(db, space, "c", "b")?
+            let cycle = try { supersede(db, space, "a", "c")?; "" } catch { Error { code, .. } => code.clone(), _ => ? }
+            assert cycle == "supersede_conflict"
+            assert list_notes(db, space)?[0].id == "c" && list_notes(db, other)?[0].text == "elsewhere"
+            set_note_status(db, space, "c", .Rejected)?
+            assert list_notes(db, space)?[0].id == "b"
+        })?
+    }
+}
+
+test "initialization refuses unrelated schemas and stored ambiguous JSON cannot enter recall" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(5) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-corrupt", |dir| {
+            let file = "$dir/other.sqlite"
+            std.sys.Fs.write(file, b"")?
+            let other = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move other)?
+            smithers.sqlite.execute(other, "CREATE TABLE memory_facts(fact_key TEXT)")?
+            let adoption = try { initialize(other)?; "" } catch { Error { code, .. } => code.clone(), _ => ? }
+            assert adoption == "store"
+            let db = smithers.sqlite.open(create_file(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let space = namespace_for_bank("work")?
+            put_fact(db, PutFact { space: space.clone(), key: "remember", value: .Null })?
+            smithers.sqlite.execute(db, r#"UPDATE memory_facts SET value_json='{"content":"a","content":"b"}'"#)?
+            let corrupted = try { let _ = keyword(db, Query { banks: ["work"], query: "a" })?; "" }
+                catch { Error { code, .. } => code.clone(), _ => ? }
+            assert corrupted == "store"
+            assert delete_fact(db, space, "remember")?
+        })?
+    }
+}
+
+test "exclusive creation cannot erase an existing store and a missing index cannot silently pass migration" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(1) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-migration", |dir| {
+            let path = create_file(dir)?
+            let space = namespace_for_bank("work")?
+            {
+                let db = connect(path)?
+                defer smithers.sqlite.close(move db)?
+                put_fact(db, PutFact { space: space.clone(), key: "original", value: .Null })?
+            }
+            let refused = try {
+                let duplicate = connect(path, true)?
+                defer smithers.sqlite.close(move duplicate)?
+                false
+            } catch { std.sys.IoError { .. } => true, _ => ? }
+            assert refused
+            let db = connect(path)?
+            defer smithers.sqlite.close(move db)?
+            assert get_fact(db, space, "original")?.is_some()
+            smithers.sqlite.execute(db, "DROP INDEX memory_facts_recent_idx")?
+            let damaged = try { initialize(db)?; "" } catch { Error { code, .. } => code.clone(), _ => ? }
+            assert damaged == "store"
+        })?
+    }
+}

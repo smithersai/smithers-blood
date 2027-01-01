@@ -1,0 +1,108 @@
+namespace smithers.memory;
+
+test "append once keeps the original clock, metadata and first mismatch path across connections" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-replay", |dir| {
+            let path = create_file(dir)?
+            let space = namespace_for_bank("work")?
+            let other = namespace_for_bank("user-work")?
+            let row = AppendMessage { thread_id: "log", id: "one", role: "assistant", text: "unchanged" }
+            let input = CreateThread {
+                space: space.clone(), id: "log", title: .Some("session"),
+                metadata: .Some(parse<std.json.Value>(r#"{"b":2,"a":1}"#)?),
+            }
+            provide { Time.Fixed(40) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let thread = create_thread(db, input)?
+                assert thread.created_at_ms == 40 && thread.updated_at_ms == 40
+                assert append_message_once(db, space, row)?.at == 40
+            }
+            provide { Time.Fixed(80) } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                input.metadata = .Some(parse<std.json.Value>(r#"{"a":1,"b":2}"#)?)
+                assert create_thread(db, input)?.updated_at_ms == 40
+                input.title = .Some("rename")
+                let title = try { let _ = create_thread(db, input)?; "" }
+                    catch { Error { code, .. } => code.clone(), _ => ? }
+                assert title == "idempotency_conflict"
+                assert append_message_once(db, space, row)?.at == 40
+                assert append_message_once(db, other, row)?.at == 80
+                row.at = .Some(80)
+                row.text = "differing"
+                row.role = "user"
+                for expected in ["role", "text", "at"] {
+                    let reason = try { let _ = append_message_once(db, space, row)?; "" }
+                        catch { Error { code, path: fields } => { assert fields == [expected.clone()]; code.clone() }, _ => ? }
+                    assert reason == "idempotency_conflict"
+                    if expected == "role" { row.role = "assistant" } else { row.text = "unchanged" }
+                }
+                assert list_threads(db, space)?[0].updated_at_ms == 40
+                assert list_threads(db, other)?[0].updated_at_ms == 80
+                assert delete_messages(db, other, "log", ["one", "one", "other"])? == 1
+                assert delete_thread(db, other, "log")? && !delete_thread(db, other, "log")?
+                assert count_messages(db, space, "log")? == 1
+                assert delete_thread(db, space, "log")? && count_messages(db, space, "log")? == 0
+            }
+        })?
+    }
+}
+
+test "failed and stale compactions leave the original source set intact through restart" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(2) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-compact", |dir| {
+            let space = namespace_for_bank("main")?
+            let path = create_file(dir)?
+            let summary = Message { thread_id: "log", id: "summary", role: "system", at: 2, text: "saved" }
+            let original = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                for id in ["a", "b", "c"] {
+                    append_message(db, space, Message {
+                        thread_id: "log", id: id.clone(), role: "user", text: "line-$id", at: 1,
+                    })?
+                }
+                let originals = list_messages(db, space, "log")?
+                smithers.sqlite.execute(db, "CREATE TRIGGER deny_delete BEFORE DELETE ON memory_messages
+                    WHEN OLD.id='b' BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+                let failure: Option<u64> = try compact_messages(db, space, "log", summary, originals)
+                assert failure.is_none()
+                move originals
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            assert list_messages(db, space, "log")? == original
+            smithers.sqlite.execute(db, "DROP TRIGGER deny_delete")?
+            assert delete_messages(db, space, "log", ["b"])? == 1
+            append_message(db, space, Message { thread_id: "log", id: "b", role: "user", text: "later", at: 3 })?
+            let stale = try { let _ = compact_messages(db, space, "log", summary, original)?; "" }
+                catch { Error { code, .. } => code.clone(), _ => ? }
+            assert stale == "compaction_conflict" && count_messages(db, space, "log")? == 3
+            let current = list_messages(db, space, "log")?
+            append_message(db, space, Message { thread_id: "log", id: "d", role: "user", text: "recent", at: 4 })?
+            assert compact_messages(db, space, "log", summary, current)? == 3
+            let retry = try { let _ = compact_messages(db, space, "log", summary, current)?; "" }
+                catch { Error { code, .. } => code.clone(), _ => ? }
+            assert retry == "idempotency_conflict"
+            let after = list_messages(db, space, "log")?
+            assert after.len() == 2 && after[0] == summary && after[1].id == "d"
+        })?
+    }
+}
+
+test "recall scans beyond page 512 and puts the best older result before a full first page" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(101) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-pages", |dir| {
+            let db = smithers.sqlite.open(create_file(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, "WITH RECURSIVE nums(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM nums WHERE x<540)
+                INSERT INTO memory_facts(namespace_kind,namespace_id,fact_key,value_json,provenance_json,created_at_ms,updated_at_ms)
+                SELECT 'flow','work','k'||x,'\"future\"','{}',99,99 FROM nums")?
+            smithers.sqlite.execute(db, "INSERT INTO memory_facts(namespace_kind,namespace_id,fact_key,value_json,
+                provenance_json,created_at_ms,updated_at_ms) VALUES('flow','work','old','\"future fit\"','{}',1,1)")?
+            let result = keyword(db, Query { banks: ["work"], query: "future fit", max_tokens: .Some(95) })?
+            assert result.len() == 1 && result[0].key == "old" && result[0].score == 2
+        })?
+    }
+}

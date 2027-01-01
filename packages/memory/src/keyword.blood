@@ -1,0 +1,113 @@
+namespace smithers.memory;
+
+// Accepted as a scheduling hint, as in the upstream keyword strategy.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Budget { Low, Mid, High }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Query {
+    pub banks: Vec<str> = [], pub query: str,
+    @std.Json(omit_empty) pub budget: Option<Budget> = .None,
+    @std.Json(omit_empty) pub max_tokens: Option<u64> = .None,
+    @std.Json(omit_empty) pub tag_groups: Vec<std.json.Value> = [],
+}
+
+priv struct Bank { name: str, space: Namespace }
+
+priv fn resolve_banks(banks: Vec<str>) -> Vec<Bank> fails { Error } {
+    if banks.len() > 16 { fail invalid_bank() }
+    let resolved: Vec<Bank> = []
+    for bank in banks {
+        if bank.len() > 512 || std.utf16.utf8_to_utf16(bank).len() > 128 { fail invalid_bank() }
+        let space = namespace_for_bank(bank)?
+        if (resolved.any { item => item.space == space }) { continue }
+        resolved.push(Bank { name: bank.clone(), space: move space })
+    }
+    move resolved
+}
+
+priv fn searchable_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) { return text.clone() }
+    if value.get_view("content") is .Some(content) && content.as_str() is .Some(text) { return text.clone() }
+    std.json.encode(value)
+}
+
+priv fn retained_tags(fact: Fact) -> Vec<str> {
+    if fact.tags is .Some(tags) { return tags.clone() }
+    let retained: Vec<str> = []
+    if fact.value.get_view("tags") is .Some(raw) && raw is .List(items) {
+        for item in std.buf.view_of(items) {
+            if item.as_str() is .Some(tag) { retained.push(tag.clone()) }
+        }
+    }
+    move retained
+}
+
+priv struct Search {
+    groups: Vec<Filter>, terms: Vec<str>, budget: u64, at: u64,
+}
+
+priv fn candidate(search: Search, bank: str, key: str, value: str, at: u64) -> Option<Result> fails { Error } {
+    if value.is_empty() { return .None }
+    let score = score_row(search.terms, key, value)?
+    if score == 0 { return .None }
+    let row = Result { bank: bank.clone(), key: key.clone(), text: value.clone(), score, updated_at_ms: at }
+    if std.json.encode(head(row)).len() + 2 > search.budget { return .None }
+    .Some(move row)
+}
+
+// A read transaction covers all namespaces and both kinds. The SQLite
+// cursor keeps the full order even when many rows have the same timestamp.
+priv fn scan(db: smithers.sqlite.Connection, search: Search, bank: Bank, notes: bool)
+    -> Vec<Result> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let kind: RecordKind = if notes { .Note } else { .Fact }
+    let stmt = recent(db, bank.space, kind, search.at, NoteFilter {}, .None)?
+    defer smithers.sqlite.finalize(move stmt)?
+    let kept: Vec<Result> = []
+    let count = 0u64
+    let bytes = 0u64
+    while smithers.sqlite.next(stmt)? {
+        let record = project(stmt, bank, kind)?
+        if !passes(search.groups, record.tags) { continue }
+        if candidate(search, bank.name, record.key, record.text, record.updated_at_ms)? is .Some(row) {
+            bytes += row.key.len() + row.text.len()
+            kept.push(row.clone())
+        }
+        count += 1
+        if count == 512 || bytes >= 1048576 {
+            kept = retain(move kept, search.budget)
+            count = 0
+            bytes = 0
+        }
+    }
+    retain(move kept, search.budget)
+}
+
+priv fn keyword_in(db: smithers.sqlite.Connection, input: Query) -> Vec<Result> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    let banks = resolve_banks(input.banks)?
+    let terms = normalize_query_terms(input.query)?
+    let budget = input.max_tokens ?? 2048
+    if budget > 65536 { fail bad("maxTokens") }
+    let groups = tag_filters(input.tag_groups)?
+    if budget == 0 || banks.is_empty() || terms.is_empty() { return [] }
+    let search = Search { groups: move groups, terms: move terms, budget, at: now()? }
+    let rows: Vec<Result> = []
+    for bank in banks {
+        for notes in [false, true] { rows.append_cloned(scan(db, search, bank, notes)?) }
+    }
+    rows.sort_by { a, b => compare_results(a, b) }
+    cap_recall_results(rows, budget)
+}
+
+pub fn keyword(db: smithers.sqlite.Connection, input: Query) -> Vec<Result>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    smithers.sqlite.execute(db, "BEGIN")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let result = keyword_in(db, input)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move result
+}

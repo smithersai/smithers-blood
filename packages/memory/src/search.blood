@@ -1,0 +1,113 @@
+namespace smithers.memory;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum RecordKind { Fact, Note }
+
+@derive(Eq, std.Json)
+pub struct Record { pub kind: RecordKind, pub id: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct After { pub key: str, pub updated_at_ms: u64 }
+
+pub struct SearchRows {
+    pub bank: str, pub kinds: Vec<RecordKind> = [.Fact, .Note], pub after: Option<After> = .None,
+    pub records: Option<Vec<Record>> = .None, pub filter: NoteFilter = NoteFilter {},
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SearchRow {
+    pub id: str, pub kind: RecordKind, pub bank: str,
+    @std.Json(rename: "namespace") pub space: Namespace,
+    pub key: str, pub text: str, pub tags: Vec<str>, pub updated_at_ms: u64,
+    @std.Json(omit_empty) pub status: Option<Status> = .None,
+}
+
+priv fn recent(db: smithers.sqlite.Connection, space: Namespace, kind: RecordKind, at: u64,
+    filter: NoteFilter, after: Option<After>) -> smithers.sqlite.Statement needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let cursor = after ?? After { key: "", updated_at_ms: 0 }
+    let args: Vec<Param> = [
+        .Text(filter.prefix.clone()), flag(after.is_none()), .Time(cursor.updated_at_ms), .Text(cursor.key.clone()),
+    ]
+    if kind == .Fact {
+        args.push(.Time(at))
+        return query(db, "SELECT $fact_columns FROM memory_facts WHERE namespace_kind=?1 AND namespace_id=?2
+            AND substr(fact_key,1,length(?3))=?3 AND (?4 OR updated_at_ms<?5 OR (updated_at_ms=?5 AND fact_key>?6))
+            AND (ttl_ms IS NULL OR updated_at_ms+ttl_ms>?7) ORDER BY updated_at_ms DESC,fact_key", space, args)?
+    }
+    args.push(flag(filter.include_superseded))
+    for status in [Status.Accepted, .Pending, .Rejected] { args.push(flag(filter.statuses.contains(status))) }
+    query(db, "SELECT $note_columns FROM memory_notes n WHERE namespace_kind=?1 AND namespace_id=?2
+        AND substr(id,1,length(?3))=?3 AND (?4 OR created_at_ms<?5 OR (created_at_ms=?5 AND id>?6))
+        AND (?7 OR $current_note)
+        AND ((?8 AND status='accepted') OR (?9 AND status='pending') OR (?10 AND status='rejected'))
+        ORDER BY created_at_ms DESC,id", space, args)?
+}
+
+priv fn project(stmt: smithers.sqlite.Statement, bank: Bank, kind: RecordKind) -> SearchRow
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    if kind == .Note {
+        let note = decode_note(stmt, bank.space)?
+        return SearchRow {
+            id: note.id.clone(), kind, bank: bank.name.clone(), space: move note.space,
+            key: move note.id, text: move note.text, tags: move note.tags, updated_at_ms: note.created_at_ms,
+            status: .Some(note.status),
+        }
+    }
+    let fact = decode_fact(stmt, bank.space)?
+    let tags = retained_tags(fact)
+    SearchRow {
+        id: fact.key.clone(), kind, bank: bank.name.clone(), space: move fact.space,
+        key: move fact.key, text: searchable_text(fact.value), tags: move tags, updated_at_ms: fact.updated_at_ms,
+    }
+}
+
+priv fn newest(a: SearchRow, b: SearchRow) -> Ordering {
+    if a.updated_at_ms != b.updated_at_ms { return if a.updated_at_ms > b.updated_at_ms { .Less } else { .Greater } }
+    if a.key != b.key { return compare_text(a.key, b.key) }
+    if a.kind == b.kind { .Equal } else if a.kind == .Fact { .Less } else { .Greater }
+}
+
+/// Single-kind cursors use the store's binary ordering, while a merged
+/// page orders equal timestamps by JavaScript code units, then fact first.
+pub fn search_rows(db: smithers.sqlite.Connection, input: SearchRows) -> Vec<SearchRow> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    let limit = input.filter.limit
+    if limit > max_rows { fail bad("limit") }
+    if limit == 0 { return [] }
+    let bank = Bank { space: namespace_for_bank(input.bank)?, name: input.bank.clone() }
+    if input.records is .Some(records) {
+        if records.len() > 64 { fail Error { code: "invalid_argument" } }
+        for record in records {
+            if record.id.is_empty() { fail Error { code: "invalid_argument", path: ["records", "id"] } }
+        }
+    }
+    if input.after.is_some() && input.kinds.len() != 1 { fail bad("after") }
+    let groups = tag_filters(input.filter.tag_groups)?
+    let remaining = max_list_bytes
+    let rows: Vec<SearchRow> = []
+    let at = now()?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    for kind in [RecordKind.Fact, .Note] {
+        if !input.kinds.contains(kind) { continue }
+        let stmt = recent(db, bank.space, kind, at, input.filter, input.after)?
+        defer smithers.sqlite.finalize(move stmt)?
+        let start = rows.len()
+        while rows.len() - start < limit && smithers.sqlite.next(stmt)? {
+            if input.records is .Some(records) {
+                let id = text(stmt, 0)?
+                if !(records.any { item => item.kind == kind && item.id == id }) { continue }
+            }
+            let row = project(stmt, bank, kind)?
+            if passes(groups, row.tags) { collect(mut rows, move row, mut remaining)? }
+        }
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    if input.kinds.len() != 1 { rows.sort_by { a, b => newest(a, b) } }
+    if rows.len() > limit { rows.truncate(limit) }
+    move rows
+}

@@ -1,0 +1,164 @@
+namespace smithers.memory;
+
+// Use a dedicated store. Mixing writers with an upstream FTS or vector
+// schema could leave projections stale. Never adopt existing memory tables.
+priv const schema: [str; 13] = [
+    "CREATE TABLE memory_blood (version INTEGER PRIMARY KEY CHECK (version=1)) STRICT",
+    "INSERT INTO memory_blood VALUES (1)",
+    "CREATE TABLE memory_facts (
+        namespace_kind TEXT NOT NULL, namespace_id TEXT NOT NULL, fact_key TEXT NOT NULL,
+        value_json TEXT NOT NULL, tags_json TEXT, ttl_ms INTEGER, provenance_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(namespace_kind, namespace_id, fact_key),
+        CHECK(namespace_kind IN ('flow','agent','user','global')), CHECK(length(namespace_id)>0),
+        CHECK(length(fact_key)>0), CHECK(ttl_ms IS NULL OR ttl_ms>=0)) STRICT",
+    "CREATE INDEX memory_facts_expires_at_idx ON memory_facts (updated_at_ms + ttl_ms) WHERE ttl_ms IS NOT NULL",
+    "CREATE INDEX memory_facts_recent_idx ON memory_facts(namespace_kind,namespace_id,updated_at_ms DESC,fact_key)",
+    "CREATE TABLE memory_notes (
+        namespace_kind TEXT NOT NULL, namespace_id TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL,
+        tags_json TEXT NOT NULL, provenance_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'accepted',
+        created_at_ms INTEGER NOT NULL, status_at_ms INTEGER, accepted_todo TEXT,
+        PRIMARY KEY(namespace_kind,namespace_id,id), CHECK(length(id)>0),
+        CHECK(namespace_kind IN ('flow','agent','user','global')), CHECK(length(namespace_id)>0),
+        CHECK(status IN ('pending','accepted','rejected'))) STRICT",
+    "CREATE INDEX memory_notes_namespace_order_idx ON memory_notes(namespace_kind,namespace_id,created_at_ms,id)",
+    "CREATE TABLE memory_note_supersedes (
+        namespace_kind TEXT NOT NULL, namespace_id TEXT NOT NULL, superseder_id TEXT NOT NULL,
+        target_id TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(namespace_kind,namespace_id,superseder_id,target_id),
+        FOREIGN KEY(namespace_kind,namespace_id,superseder_id) REFERENCES memory_notes(namespace_kind,namespace_id,id),
+        FOREIGN KEY(namespace_kind,namespace_id,target_id) REFERENCES memory_notes(namespace_kind,namespace_id,id),
+        CHECK(superseder_id<>target_id)) STRICT",
+    "CREATE INDEX memory_note_supersedes_target_idx ON memory_note_supersedes(namespace_kind,namespace_id,target_id,superseder_id)",
+    "CREATE TABLE memory_threads (
+        namespace_kind TEXT NOT NULL, namespace_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+        title TEXT, metadata_json TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(namespace_kind,namespace_id,thread_id), CHECK(length(thread_id)>0),
+        CHECK(namespace_kind IN ('flow','agent','user','global')), CHECK(length(namespace_id)>0)) STRICT",
+    "CREATE TABLE memory_messages (
+        namespace_kind TEXT NOT NULL, namespace_id TEXT NOT NULL, thread_id TEXT NOT NULL, id TEXT NOT NULL,
+        role TEXT NOT NULL, text TEXT NOT NULL, at_ms INTEGER NOT NULL,
+        PRIMARY KEY(namespace_kind,namespace_id,thread_id,id), CHECK(length(id)>0),
+        FOREIGN KEY(namespace_kind,namespace_id,thread_id) REFERENCES memory_threads(namespace_kind,namespace_id,thread_id)) STRICT",
+    "CREATE INDEX memory_messages_thread_order_idx ON memory_messages(namespace_kind,namespace_id,thread_id,at_ms,id)",
+    "CREATE TABLE memory_snapshots (
+        lineage_id TEXT NOT NULL, iteration INTEGER NOT NULL, snapshot_json TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        PRIMARY KEY(lineage_id,iteration), CHECK(length(lineage_id)>0), CHECK(iteration>=0)) STRICT",
+]
+
+priv fn require_store(db: smithers.sqlite.Connection) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT version FROM memory_blood")?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? || smithers.sqlite.natural(stmt, 0)? != .Some(1) || smithers.sqlite.next(stmt)? {
+        fail store_error()
+    }
+}
+
+/// Create with owner-only mode and exclusive creation, or reopen an existing
+/// regular file. The caller owns the returned connection and its directory.
+pub fn connect(path: str, create: bool = false) -> smithers.sqlite.Connection
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    if create {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+    }
+    let db = smithers.sqlite.open(path, .Writer)?
+    errdefer { let _ = try smithers.sqlite.close(move db) }
+    initialize(db)?
+    if create { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))? }
+    move db
+}
+
+// A matching version number alone cannot certify a damaged or substituted
+// primary key. Verify the DDL of every table and explicit index we own.
+priv fn check_schema(db: smithers.sqlite.Connection)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT sql FROM sqlite_schema WHERE tbl_name GLOB 'memory_*'
+        AND type IN ('table','index') AND sql IS NOT NULL")?
+    defer smithers.sqlite.finalize(move stmt)?
+    let matched = 0u64
+    while smithers.sqlite.next(stmt)? {
+        let ddl = text(stmt, 0)?
+        if !(schema.any { expected => expected == ddl }) { fail store_error() }
+        matched += 1
+    }
+    if matched + 1 != schema.len() { fail store_error() }
+}
+
+pub fn initialize(db: smithers.sqlite.Connection) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let count = {
+        let stmt = smithers.sqlite.prepare(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name GLOB 'memory_*'")?
+        defer smithers.sqlite.finalize(move stmt)?
+        if !smithers.sqlite.next(stmt)? { fail store_error() }
+        smithers.sqlite.natural(stmt, 0)? ?? 0
+    }
+    if count == 0 {
+        for ddl in schema { smithers.sqlite.execute(db, ddl)? }
+    } else if count != 7 { fail store_error() }
+    require_store(db)?
+    check_schema(db)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+priv enum Param { Text(str), Time(u64), Optional(Option<str>), Ttl(Option<u64>) }
+
+priv fn query(db: smithers.sqlite.Connection, sql: str, space: Namespace, args: Vec<Param>)
+    -> smithers.sqlite.Statement needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    check_scope(space)?
+    require_store(db)?
+    let stmt = smithers.sqlite.prepare(db, sql)?
+    errdefer { let _ = try smithers.sqlite.finalize(move stmt) }
+    smithers.sqlite.bind_text(stmt, 1, .Some(spelling(space.kind)))?
+    smithers.sqlite.bind_text(stmt, 2, .Some(space.id.clone()))?
+    let index = 3i32
+    for param in args {
+        match param {
+            .Text(value) => {
+                plain(value, "text", true)?
+                smithers.sqlite.bind_text(stmt, index, .Some(value.clone()))?
+            },
+            .Time(value) => {
+                if value > max_safe { fail bad("at") }
+                smithers.sqlite.bind_natural(stmt, index, .Some(value))?
+            },
+            .Optional(value) => {
+                if value is .Some(text) { plain(text, "text", true)? }
+                smithers.sqlite.bind_text(stmt, index, value)?
+            },
+            .Ttl(value) => smithers.sqlite.bind_natural(stmt, index, value)?,
+        }
+        index += 1
+    }
+    move stmt
+}
+
+priv fn execute(db: smithers.sqlite.Connection, sql: str, space: Namespace, args: Vec<Param>) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = query(db, sql, space, args)?
+    defer smithers.sqlite.finalize(move stmt)?
+    if smithers.sqlite.next(stmt)? { fail store_error() }
+}
+
+priv fn changes(db: smithers.sqlite.Connection) -> u64 needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT changes()")?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { fail store_error() }
+    number(stmt, 0)?
+}
+
+priv fn number(stmt: smithers.sqlite.Statement, column: i32) -> u64
+    needs { smithers.sqlite.Native } fails { smithers.sqlite.Error, Error } {
+    let .Some(value) = smithers.sqlite.natural(stmt, column)? else { fail store_error() }
+    value
+}
+
+priv fn text(stmt: smithers.sqlite.Statement, column: i32) -> str
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let .Some(value) = smithers.sqlite.text(stmt, column, max_text)? else { fail store_error() }
+    if value.contains("\0") { fail store_error() }
+    value.clone()
+}

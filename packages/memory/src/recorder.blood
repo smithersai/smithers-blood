@@ -1,0 +1,63 @@
+namespace smithers.memory;
+
+// The rendered digest is public. A second checksum binds all fields,
+// including a primer's invisible key, to the recorder identity.
+priv fn fingerprint(input: SourceInput, raw: str) -> str {
+    smithers.crypto.digest_sync(std.json.encode((input.lineage_id.clone(), input.iteration, raw.clone())))
+}
+
+priv fn identity(stmt: smithers.sqlite.Statement, input: SourceInput)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error } {
+    smithers.sqlite.bind_text(stmt, 1, .Some(input.lineage_id.clone()))?
+    smithers.sqlite.bind_natural(stmt, 2, .Some(input.iteration))?
+}
+
+priv fn existing_snapshot(db: smithers.sqlite.Connection, input: SourceInput, context: Context)
+    -> Option<Declared> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = smithers.sqlite.prepare(db, "SELECT snapshot_json,fingerprint FROM memory_snapshots
+        WHERE lineage_id=? AND iteration=?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    identity(stmt, input)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let raw = text(stmt, 0)?
+    if text(stmt, 1)? != fingerprint(input, raw) { fail store_error() }
+    let snapshot = parse<Declared>(raw)?
+    if smithers.crypto.digest_sync(render(snapshot.rows)) != snapshot.digest { fail store_error() }
+    for row in snapshot.rows {
+        let included = if row.origin == .Primer { context.primer.any { bank => bank.name == row.bank } }
+            else { context.query.banks.contains(row.bank) }
+        if !included { fail invalid_bank() }
+    }
+    .Some(move snapshot)
+}
+
+/// Freeze the first successful result, including an empty result. An
+/// identity is one lineage and iteration, independent of later queries.
+pub fn record_snapshot(db: smithers.sqlite.Connection, policy: Option<Policy>, input: SourceInput)
+    -> Declared needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    let .Some(context) = requested(policy, input)? else { return of_rows([]) }
+    plain(input.lineage_id, "lineageId")?
+    if input.iteration > max_safe { fail bad("iteration") }
+    require_store(db)?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let snapshot = if existing_snapshot(db, input, context)? is .Some(saved) {
+        saved.clone()
+    } else {
+        let result = read_context(db, context)?
+        let raw = std.json.encode(result)
+        if raw.len() > max_text { fail store_error() }
+        let stmt = smithers.sqlite.prepare(db,
+            "INSERT INTO memory_snapshots(lineage_id,iteration,snapshot_json,fingerprint) VALUES(?,?,?,?)")?
+        defer smithers.sqlite.finalize(move stmt)?
+        identity(stmt, input)?
+        smithers.sqlite.bind_text(stmt, 3, .Some(raw.clone()))?
+        smithers.sqlite.bind_text(stmt, 4, .Some(fingerprint(input, raw)))?
+        if smithers.sqlite.next(stmt)? { fail store_error() }
+        move result
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    move snapshot
+}

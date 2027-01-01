@@ -1,0 +1,87 @@
+namespace smithers.memory;
+
+pub struct PutFact {
+    pub space: Namespace, pub key: str, pub value: std.json.Value, pub tags: Option<Vec<str>> = .None,
+    pub ttl_ms: Option<u64> = .None, pub provenance: Provenance = Provenance {},
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Fact {
+    @std.Json(rename: "namespace") pub space: Namespace,
+    pub key: str, pub value: std.json.Value,
+    @std.Json(omit_empty) pub tags: Option<Vec<str>>,
+    @std.Json(omit_empty) pub ttl_ms: Option<u64>,
+    pub provenance: Provenance, pub created_at_ms: u64, pub updated_at_ms: u64,
+}
+
+priv const fact_columns: str = "fact_key,value_json,tags_json,ttl_ms,provenance_json,created_at_ms,updated_at_ms"
+
+priv fn decode_fact(stmt: smithers.sqlite.Statement, space: Namespace) -> Fact
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let tags: Option<Vec<str>> = if smithers.sqlite.text(stmt, 2, max_text)? is .Some(raw) { .Some(tags_of(raw)?) } else { .None }
+    let key = text(stmt, 0)?
+    if key.is_empty() { fail store_error() }
+    Fact {
+        space: space.clone(), key: move key, value: parse<std.json.Value>(text(stmt, 1)?)?,
+        tags: move tags, ttl_ms: smithers.sqlite.natural(stmt, 3)?, provenance: parse<Provenance>(text(stmt, 4)?)?,
+        created_at_ms: number(stmt, 5)?, updated_at_ms: number(stmt, 6)?,
+    }
+}
+
+pub fn put_fact(db: smithers.sqlite.Connection, input: PutFact) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    check_scope(input.space)?
+    plain(input.key, "key")?
+    if input.ttl_ms is .Some(ttl) && ttl > max_safe { fail bad("ttlMs") }
+    let value = value_snapshot(input.value)?
+    let tags_json: Option<str> = .None
+    if input.tags is .Some(tags) { validate_tags(tags)?; tags_json = .Some(std.json.encode(tags)) }
+    let provenance = provenance_bytes(input.provenance)?
+    let at = now()?
+    execute(db, "INSERT INTO memory_facts(namespace_kind,namespace_id,$fact_columns)
+        VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace_kind,namespace_id,fact_key) DO UPDATE SET
+        value_json=excluded.value_json,tags_json=excluded.tags_json,ttl_ms=excluded.ttl_ms,
+        provenance_json=excluded.provenance_json,updated_at_ms=excluded.updated_at_ms",
+        input.space, [.Text(input.key.clone()), .Text(move value), .Optional(move tags_json), .Ttl(input.ttl_ms),
+            .Text(move provenance), .Time(at), .Time(at)])?
+}
+
+pub fn get_fact(db: smithers.sqlite.Connection, space: Namespace, key: str) -> Option<Fact> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    plain(key, "key")?
+    let stmt = query(db, "SELECT $fact_columns FROM memory_facts WHERE namespace_kind=? AND namespace_id=? AND fact_key=?",
+        space, [.Text(key.clone())])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    let fact = decode_fact(stmt, space)?
+    if fact.ttl_ms is .Some(ttl) && fact.updated_at_ms + ttl <= now()? { return .None }
+    .Some(move fact)
+}
+
+pub fn list_facts(db: smithers.sqlite.Connection, space: Namespace, prefix: str = "", limit: u64 = max_rows)
+    -> Vec<Fact> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    if limit > max_rows { fail bad("limit") }
+    let stmt = query(db, "SELECT $fact_columns FROM memory_facts WHERE namespace_kind=? AND namespace_id=?
+        AND (ttl_ms IS NULL OR updated_at_ms+ttl_ms>?) AND substr(fact_key,1,length(?4))=?4 ORDER BY fact_key LIMIT ?5",
+        space, [.Time(now()?), .Text(prefix.clone()), .Time(limit)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    let rows: Vec<Fact> = []
+    let remaining = max_list_bytes
+    while smithers.sqlite.next(stmt)? { collect(mut rows, decode_fact(stmt, space)?, mut remaining)? }
+    move rows
+}
+
+pub fn delete_fact(db: smithers.sqlite.Connection, space: Namespace, key: str) -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    plain(key, "key")?
+    execute(db, "DELETE FROM memory_facts WHERE namespace_kind=? AND namespace_id=? AND fact_key=?", space,
+        [.Text(key.clone())])?
+    changes(db)? > 0
+}
+
+pub fn delete_expired_facts(db: smithers.sqlite.Connection) -> u64 needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    require_store(db)?
+    let stmt = smithers.sqlite.prepare(db, "DELETE FROM memory_facts WHERE ttl_ms IS NOT NULL AND updated_at_ms+ttl_ms<=?")?
+    defer smithers.sqlite.finalize(move stmt)?
+    smithers.sqlite.bind_natural(stmt, 1, .Some(now()?))?
+    if smithers.sqlite.next(stmt)? { fail store_error() }
+    changes(db)?
+}

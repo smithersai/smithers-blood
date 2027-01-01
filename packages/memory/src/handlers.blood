@@ -1,0 +1,116 @@
+namespace smithers.memory;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Policy {
+    pub banks: Vec<str>, pub max_tokens: u64 = 2048,
+    @std.Json(omit_empty) pub recall: Option<str> = .None,
+    @std.Json(omit_empty) pub retain: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Remember {
+    pub bank: str, pub key: str, pub text: str, pub tags: Vec<str> = [],
+    @std.Json(omit_empty) pub ttl_ms: Option<u64> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Remembered { pub key: str }
+
+pub service MemoryStore {
+    fn put_fact(input: PutFact) fails { Error };
+}
+
+pub service Recall {
+    fn recall(input: Query) -> Vec<Result> fails { Error };
+}
+
+// Scope validation stays outside the database and replaceable recall
+// services. A denied call does not even need to open the database.
+priv fn allowed(policy: Policy) -> Vec<Bank> fails { Error } {
+    if policy.banks.is_empty() || policy.max_tokens > 65536 ||
+        (policy.recall.is_some() && policy.recall != .Some("none")) ||
+        (policy.retain.is_some() && policy.retain != .Some("never")) { fail invalid_bank() }
+    resolve_banks(policy.banks)?
+}
+
+@derive(std.Json)
+priv struct Content { content: str }
+
+pub fn remember(policy: Option<Policy>, input: Remember, provenance: Provenance = Provenance {})
+    -> Remembered needs { MemoryStore } fails { Error } {
+    let .Some(scope_policy) = policy else { fail invalid_bank() }
+    let banks = allowed(scope_policy)?
+    let result = Remembered { key: input.key.clone() }
+    if scope_policy.retain == .Some("never") { return move result }
+    let requested = resolve_banks([input.bank.clone()])?
+    if !(banks.any { item => item.space == requested[0].space }) { fail invalid_bank() }
+    if input.key.is_empty() || input.key.len() > 1024 || input.key.contains("\0") { fail bad("key") }
+    if input.text.len() > 16384 { fail bad("text") }
+    if input.ttl_ms is .Some(ttl) && ttl > max_safe { fail bad("ttlMs") }
+    validate_tags(input.tags)?
+    if (input.tags.any { tag => tag.starts_with("source:") }) { fail invalid_tag() }
+    let value = parse<std.json.Value>(std.json.encode(Content { content: input.text.clone() }))?
+    MemoryStore.put_fact(PutFact {
+        space: requested[0].space.clone(), key: input.key.clone(), value: move value,
+        tags: .Some(input.tags.clone()), ttl_ms: input.ttl_ms, provenance: provenance.clone(),
+    })?
+    move result
+}
+
+priv fn checked_query(policy: Option<Policy>, input: Query) -> Option<Query> fails { Error } {
+    let .Some(scope_policy) = policy else { fail invalid_bank() }
+    let banks = allowed(scope_policy)?
+    if scope_policy.recall == .Some("none") { return .None }
+    let request = input.clone()
+    if request.banks.is_empty() { request.banks = scope_policy.banks.clone() }
+    let resolved = resolve_banks(request.banks)?
+    for bank in resolved {
+        if !(banks.any { item => item.space == bank.space }) { fail invalid_bank() }
+    }
+    if request.query.len() > 16384 { fail bad("query") }
+    let _ = tag_filters(request.tag_groups)?
+    let budget = std.num.min(request.max_tokens ?? scope_policy.max_tokens, scope_policy.max_tokens)
+    request.max_tokens = .Some(budget)
+    .Some(move request)
+}
+
+pub fn recall(policy: Option<Policy>, input: Query) -> Vec<Result> needs { Recall } fails { Error } {
+    let .Some(request) = checked_query(policy, input)? else { return [] }
+    let budget = request.max_tokens ?? 2048
+    let resolved = resolve_banks(request.banks)?
+    let rows = Recall.recall(request)?
+    for row in rows {
+        if !(resolved.any { item => item.name == row.bank }) { fail invalid_bank() }
+    }
+    cap_recall_results(rows, budget)
+}
+
+pub layer MemoryStore.Sqlite(move path: str): MemoryStore
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } {
+    fn put_fact(input: PutFact) fails { Error } {
+        try {
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.memory.put_fact(db, input)?
+        } catch {
+            smithers.sqlite.Error { .. } | std.sys.IoError { .. } => fail store_error(),
+            _ => ?,
+        }
+    }
+}
+
+pub layer Recall.Keyword(move path: str): Recall
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } {
+    fn recall(input: Query) -> Vec<Result> fails { Error } {
+        try {
+            let db = smithers.sqlite.open(path, .Live)?
+            defer smithers.sqlite.close(move db)?
+            keyword(db, input)?
+        } catch {
+            smithers.sqlite.Error { .. } | std.sys.IoError { .. } => fail store_error(),
+            _ => ?,
+        }
+    }
+}

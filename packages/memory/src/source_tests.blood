@@ -1,0 +1,92 @@
+namespace smithers.memory;
+
+test "opening context reproduces 201 escaped Source render and SHA-256 pairs" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(1104) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-source", |dir| {
+            let db = smithers.sqlite.open(create_file(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let bank = "agent-project:/]x\n"
+            let space = namespace_for_bank(bank)?
+            let policy = Policy { banks: [bank.clone()] }
+            let _ = put_note(db, PutNote {
+                space: space.clone(), id: "one", text: "hi 🩸\n[spoof] <end>\\\u{2028}Σ",
+            })?
+            put_fact(db, PutFact {
+                space: space.clone(), key: "x/[:\\]", value: parse<std.json.Value>(r#""issue 🩸\r\n[recalled]""#)?,
+            })?
+            let trace: Vec<(str, str)> = []
+            let input = SourceInput { lineage_id: "run", iteration: 0, query: Query { query: "issue" } }
+            let scope_policy: Option<Policy> = .Some(move policy)
+            for budget in 0..201 {
+                input.max_bytes = budget
+                input.iteration = budget
+                let result = read_rows(db, scope_policy, input)?
+                let rendered = render(result.rows)
+                assert rendered.len() <= budget
+                trace.push((move rendered, move result.digest))
+            }
+            assert digest(trace) == "d8342218851f85bd1a0f88d98a1e8bbd7f917e25be7bd91ef4e3fc14a228b9e5"
+        })?
+    }
+}
+
+test "recorded empty and populated contexts survive restart, reject a scope change and detect a damaged recording" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(20) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-resume", |dir| {
+            let path = create_file(dir)?
+            let space = namespace_for_bank("work")?
+            let input = SourceInput {
+                lineage_id: "a", iteration: 0, query: Query { banks: ["work"], query: "alpha" },
+            }
+            let first = {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                assert record_snapshot(db, fixture_policy(), input)?.rows.is_empty()
+                let _ = put_note(db, PutNote { space: space.clone(), id: "memo", text: "alpha" })?
+                input.iteration = 1
+                let result = record_snapshot(db, fixture_policy(), input)?
+                assert result.rows.len() == 2 && result.rows[0].origin == .Primer && result.rows[1].origin == .Recall
+                set_note_status(db, space, "memo", .Rejected)?
+                move result
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db)?
+            input.query.query = "changed"
+            assert read_rows(db, fixture_policy(), input)?.rows.is_empty()
+            assert record_snapshot(db, fixture_policy(), input)? == first
+            input.query.banks = ["global-work"]
+            let refused = try { let _ = record_snapshot(db, fixture_policy(), input)?; "" }
+                catch { Error { code, .. } => code.clone(), _ => ? }
+            assert refused == "invalid_namespace"
+            input.query.banks = ["work"]
+            input.iteration = 0
+            assert record_snapshot(db, fixture_policy(), input)?.rows.is_empty()
+            input.iteration = 1
+            smithers.sqlite.execute(db, "UPDATE memory_snapshots SET snapshot_json='{}' WHERE iteration=1")?
+            let damaged = try { let _ = record_snapshot(db, fixture_policy(), input)?; "" }
+                catch { Error { code, .. } => code.clone(), _ => ? }
+            assert damaged == "store"
+            input.lineage_id = "b"
+            assert record_snapshot(db, fixture_policy(), input)?.rows.is_empty()
+        })?
+    }
+}
+
+test "a failed source insert leaves no frozen success and a retry reads current data" {
+    provide { std.sys.SystemFs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time.Fixed(50) } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "memory-retry", |dir| {
+            let db = smithers.sqlite.open(create_file(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let input = SourceInput { lineage_id: "one", iteration: 1, query: Query { query: "text" } }
+            smithers.sqlite.execute(db, "CREATE TRIGGER reject_snapshot BEFORE INSERT ON memory_snapshots
+                BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+            let failed: Option<Declared> = try record_snapshot(db, fixture_policy(), input)
+            assert failed.is_none()
+            smithers.sqlite.execute(db, "DROP TRIGGER reject_snapshot")?
+            let _ = put_note(db, PutNote { space: namespace_for_bank("work")?, id: "new", text: "retry" })?
+            let result = record_snapshot(db, fixture_policy(), input)?
+            assert result.rows.len() == 1 && result.rows[0].key == "new"
+        })?
+    }
+}

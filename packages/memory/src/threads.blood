@@ -1,0 +1,87 @@
+namespace smithers.memory;
+
+pub struct CreateThread {
+    pub space: Namespace, pub id: str, pub title: Option<str> = .None, pub metadata: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Thread {
+    pub id: str, @std.Json(rename: "namespace") pub space: Namespace,
+    @std.Json(omit_empty) pub title: Option<str>, @std.Json(omit_empty) pub metadata: Option<std.json.Value>,
+    pub created_at_ms: u64, pub updated_at_ms: u64,
+}
+
+priv const thread_columns: str = "thread_id,title,metadata_json,created_at_ms,updated_at_ms"
+
+priv fn metadata_text(value: Option<std.json.Value>) -> Option<str> fails { Error } {
+    if value is .Some(body) { .Some(canonical(body)?) } else { .None }
+}
+
+priv fn decode_thread(stmt: smithers.sqlite.Statement, space: Namespace) -> Thread
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let id = text(stmt, 0)?
+    if id.is_empty() { fail store_error() }
+    let title = smithers.sqlite.text(stmt, 1, max_text)?
+    let metadata: Option<std.json.Value> = .None
+    if smithers.sqlite.text(stmt, 2, max_text)? is .Some(raw) { metadata = .Some(parse<std.json.Value>(raw)?) }
+    Thread {
+        id: move id, space: space.clone(), title: move title, metadata: move metadata,
+        created_at_ms: number(stmt, 3)?, updated_at_ms: number(stmt, 4)?,
+    }
+}
+
+pub fn get_thread(db: smithers.sqlite.Connection, space: Namespace, id: str) -> Option<Thread> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    plain(id, "threadId")?
+    let stmt = query(db, "SELECT $thread_columns FROM memory_threads
+        WHERE namespace_kind=? AND namespace_id=? AND thread_id=?", space, [.Text(id.clone())])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(decode_thread(stmt, space)?)
+}
+
+pub fn list_threads(db: smithers.sqlite.Connection, space: Namespace, limit: u64 = max_rows) -> Vec<Thread> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if limit > max_rows { fail bad("limit") }
+    let stmt = query(db, "SELECT $thread_columns FROM memory_threads
+        WHERE namespace_kind=? AND namespace_id=? ORDER BY created_at_ms,thread_id LIMIT ?", space, [.Time(limit)])?
+    defer smithers.sqlite.finalize(move stmt)?
+    let rows: Vec<Thread> = []
+    let remaining = max_list_bytes
+    while smithers.sqlite.next(stmt)? { collect(mut rows, decode_thread(stmt, space)?, mut remaining)? }
+    move rows
+}
+
+pub fn create_thread(db: smithers.sqlite.Connection, input: CreateThread) -> Thread needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    check_scope(input.space)?
+    plain(input.id, "id")?
+    let metadata = metadata_text(input.metadata)?
+    let at = now()?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    execute(db, "INSERT INTO memory_threads(namespace_kind,namespace_id,$thread_columns)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(namespace_kind,namespace_id,thread_id) DO NOTHING", input.space,
+        [.Text(input.id.clone()), .Optional(input.title.clone()), .Optional(metadata.clone()), .Time(at), .Time(at)])?
+    let .Some(row) = get_thread(db, input.space, input.id)? else { fail store_error() }
+    if row.title != input.title || metadata_text(row.metadata)? != metadata {
+        fail Error { code: "idempotency_conflict", path: ["threadId"] }
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    row.clone()
+}
+
+pub fn delete_thread(db: smithers.sqlite.Connection, space: Namespace, id: str) -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    plain(id, "threadId")?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    execute(db, "DELETE FROM memory_messages WHERE namespace_kind=? AND namespace_id=? AND thread_id=?",
+        space, [.Text(id.clone())])?
+    execute(db, "DELETE FROM memory_threads WHERE namespace_kind=? AND namespace_id=? AND thread_id=?",
+        space, [.Text(id.clone())])?
+    let deleted = changes(db)? > 0
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    deleted
+}

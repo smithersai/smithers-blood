@@ -1,0 +1,184 @@
+namespace smithers.memory;
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Status { Pending, Accepted, Rejected }
+
+pub struct PutNote {
+    pub space: Namespace, pub id: str, pub text: str, pub tags: Vec<str> = [],
+    pub provenance: Provenance = Provenance {}, pub status: Status = .Accepted, pub supersedes: Vec<str> = [],
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Note {
+    @std.Json(rename: "namespace") pub space: Namespace,
+    pub id: str, pub text: str, pub tags: Vec<str>, pub provenance: Provenance, pub status: Status,
+    pub created_at_ms: u64, @std.Json(omit_empty) pub accepted_todo: Option<str>,
+}
+
+pub struct NoteFilter {
+    pub prefix: str = "", pub statuses: Vec<Status> = [.Accepted], pub include_superseded: bool = false,
+    pub tag_groups: Vec<std.json.Value> = [], pub limit: u64 = max_rows,
+}
+
+priv const note_columns: str = "id,text,tags_json,provenance_json,status,created_at_ms,accepted_todo"
+priv const current_note: str = "NOT EXISTS (
+    SELECT 1 FROM memory_note_supersedes e JOIN memory_notes s
+    ON s.namespace_kind=e.namespace_kind AND s.namespace_id=e.namespace_id AND s.id=e.superseder_id
+    WHERE e.namespace_kind=n.namespace_kind AND e.namespace_id=n.namespace_id
+      AND e.target_id=n.id AND s.status='accepted')"
+
+priv fn status_text(status: Status) -> str {
+    match status { .Pending => "pending", .Accepted => "accepted", .Rejected => "rejected" }
+}
+
+priv fn conflict() -> Error { Error { code: "supersede_conflict" } }
+
+priv fn decode_note(stmt: smithers.sqlite.Statement, space: Namespace) -> Note
+    needs { smithers.sqlite.Native, std.Unsafe } fails { smithers.sqlite.Error, Error } {
+    let status: Status = match text(stmt, 4)? {
+        "pending" => .Pending, "accepted" => .Accepted, "rejected" => .Rejected, _ => fail store_error(),
+    }
+    let todo = smithers.sqlite.text(stmt, 6, max_text)?
+    if todo is .Some(value) && (value.is_empty() || value.contains("\0") || status != .Accepted) { fail store_error() }
+    let id = text(stmt, 0)?
+    if id.is_empty() { fail store_error() }
+    Note {
+        space: space.clone(), id: move id, text: text(stmt, 1)?, tags: tags_of(text(stmt, 2)?)?,
+        provenance: parse<Provenance>(text(stmt, 3)?)?, status, created_at_ms: number(stmt, 5)?, accepted_todo: move todo,
+    }
+}
+
+pub fn get_note(db: smithers.sqlite.Connection, space: Namespace, id: str) -> Option<Note> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    plain(id, "id")?
+    let stmt = query(db, "SELECT $note_columns FROM memory_notes WHERE namespace_kind=? AND namespace_id=? AND id=?",
+        space, [.Text(id.clone())])?
+    defer smithers.sqlite.finalize(move stmt)?
+    if !smithers.sqlite.next(stmt)? { return .None }
+    .Some(decode_note(stmt, space)?)
+}
+
+priv fn flag(value: bool) -> Param { .Time(if value { 1 } else { 0 }) }
+
+pub fn list_notes(db: smithers.sqlite.Connection, space: Namespace, filter: NoteFilter = NoteFilter {})
+    -> Vec<Note> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    if filter.limit > max_rows { fail bad("limit") }
+    let groups = tag_filters(filter.tag_groups)?
+    let stmt = query(db, "SELECT $note_columns FROM memory_notes n WHERE namespace_kind=? AND namespace_id=?
+        AND substr(id,1,length(?3))=?3 AND (?4 OR $current_note)
+        AND ((?5 AND status='accepted') OR (?6 AND status='pending') OR (?7 AND status='rejected'))
+        ORDER BY created_at_ms,id", space,
+        [.Text(filter.prefix.clone()), flag(filter.include_superseded), flag(filter.statuses.contains(.Accepted)),
+         flag(filter.statuses.contains(.Pending)), flag(filter.statuses.contains(.Rejected))])?
+    defer smithers.sqlite.finalize(move stmt)?
+    let rows: Vec<Note> = []
+    let remaining = max_list_bytes
+    while rows.len() < filter.limit && smithers.sqlite.next(stmt)? {
+        let note = decode_note(stmt, space)?
+        if passes(groups, note.tags) { collect(mut rows, move note, mut remaining)? }
+    }
+    move rows
+}
+
+priv fn insert_edge(db: smithers.sqlite.Connection, space: Namespace, id: str, target: str, at: u64) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    execute(db, "INSERT INTO memory_note_supersedes(namespace_kind,namespace_id,superseder_id,target_id,created_at_ms)
+        VALUES (?,?,?,?,?) ON CONFLICT(namespace_kind,namespace_id,superseder_id,target_id) DO NOTHING",
+        space, [.Text(id.clone()), .Text(target.clone()), .Time(at)])?
+}
+
+priv fn same_edges(db: smithers.sqlite.Connection, space: Namespace, id: str, targets: Vec<str>) -> bool needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let stmt = query(db, "SELECT target_id FROM memory_note_supersedes
+        WHERE namespace_kind=? AND namespace_id=? AND superseder_id=?", space, [.Text(id.clone())])?
+    defer smithers.sqlite.finalize(move stmt)?
+    let count = 0u64
+    while smithers.sqlite.next(stmt)? {
+        if !targets.contains(text(stmt, 0)?) { return false }
+        count += 1
+    }
+    count == targets.len()
+}
+
+pub fn put_note(db: smithers.sqlite.Connection, input: PutNote) -> Note needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    check_scope(input.space)?
+    plain(input.id, "id")?
+    plain(input.text, "text", true)?
+    validate_tags(input.tags)?
+    let provenance = provenance_bytes(input.provenance)?
+    if input.supersedes.len() > max_rows { fail bad("supersedes") }
+    let targets: Vec<str> = []
+    let unique = Set.new<str>()
+    for target in input.supersedes {
+        if target == input.id || target.is_empty() { fail conflict() }
+        if unique.insert(target.clone()) { targets.push(target.clone()) }
+    }
+    let at = now()?
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    execute(db, "INSERT INTO memory_notes(namespace_kind,namespace_id,id,text,tags_json,provenance_json,status,created_at_ms)
+        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(namespace_kind,namespace_id,id) DO NOTHING",
+        input.space, [.Text(input.id.clone()), .Text(input.text.clone()), .Text(std.json.encode(input.tags)),
+            .Text(move provenance), .Text(status_text(input.status)), .Time(at)])?
+    let created = changes(db)? == 1
+    let .Some(stored) = get_note(db, input.space, input.id)? else { fail store_error() }
+    if created {
+        for target in targets {
+            if get_note(db, input.space, target)?.is_none() { fail conflict() }
+            insert_edge(db, input.space, input.id, target, at)?
+        }
+    } else if stored.text != input.text || stored.tags != input.tags || stored.provenance != input.provenance ||
+        !same_edges(db, input.space, input.id, targets)? {
+        // Status can have changed since creation. A retry must never reset it.
+        fail conflict()
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    stored.clone()
+}
+
+pub fn set_note_status(db: smithers.sqlite.Connection, space: Namespace, id: str, status: Status,
+    accepted_todo: Option<str> = .None) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    if accepted_todo is .Some(todo) {
+        plain(todo, "acceptedTodo")?
+        if status != .Accepted { fail Error { code: "invalid_argument" } }
+    }
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let .Some(note) = get_note(db, space, id)? else { fail Error { code: "not_found" } }
+    if note.accepted_todo.is_some() && (status != .Accepted ||
+        (accepted_todo.is_some() && accepted_todo != note.accepted_todo)) {
+        fail Error { code: "idempotency_conflict" }
+    }
+    if status != note.status || (accepted_todo.is_some() && accepted_todo != note.accepted_todo) {
+        execute(db, "UPDATE memory_notes SET status=?4,
+            status_at_ms=CASE WHEN status=?4 THEN status_at_ms ELSE ?5 END,
+            accepted_todo=coalesce(?6,accepted_todo) WHERE namespace_kind=?1 AND namespace_id=?2 AND id=?3",
+            space, [.Text(id.clone()), .Text(status_text(status)), .Time(now()?), .Optional(accepted_todo.clone())])?
+    }
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
+
+pub fn supersede(db: smithers.sqlite.Connection, space: Namespace, id: str, target: str) needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, Time } fails { smithers.sqlite.Error, Error } {
+    plain(id, "supersederId")?
+    plain(target, "targetId")?
+    if id == target { fail conflict() }
+    smithers.sqlite.execute(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    if get_note(db, space, id)?.is_none() || get_note(db, space, target)?.is_none() { fail conflict() }
+    {
+        let stmt = query(db, "WITH RECURSIVE descendants(id) AS (
+            SELECT target_id FROM memory_note_supersedes WHERE namespace_kind=?1 AND namespace_id=?2 AND superseder_id=?3
+            UNION SELECT e.target_id FROM memory_note_supersedes e JOIN descendants d ON e.superseder_id=d.id
+            WHERE e.namespace_kind=?1 AND e.namespace_id=?2)
+            SELECT 1 FROM descendants WHERE id=?4 LIMIT 1", space, [.Text(target.clone()), .Text(id.clone())])?
+        defer smithers.sqlite.finalize(move stmt)?
+        if smithers.sqlite.next(stmt)? { fail conflict() }
+    }
+    insert_edge(db, space, id, target, now()?)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+}
