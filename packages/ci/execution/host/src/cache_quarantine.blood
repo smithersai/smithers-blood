@@ -1,0 +1,87 @@
+namespace ci.execution.cache;
+
+@derive(Copy, Eq)
+pub enum AuthorityError { Unavailable, Rejected }
+
+/// A successful call is a receipt for every layer: finish the fences,
+/// conditionally delete, then open the next generation. Repeating a key
+/// must resume the same operation, including after a partial outage.
+pub service Quarantine {
+    fn quarantine(key: str, trust_scope: str, keys: Vec<str>) fails { AuthorityError };
+}
+
+/// A read-only barrier usable without an authority. Unknown or malformed
+/// pending demands are errors in the strict journal reader.
+pub fn acknowledged(db: smithers.sqlite.Connection, lineage: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { ci.execution.line.LineError } {
+    let count = ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?.len()
+    if count > 0 { fail ci.execution.line.port(lineage, "quarantine_pending:$count") }
+}
+
+// Reconstruct the join from the recorded incident before touching any
+// backend. An empty key list fences the whole generation, so a subset
+// check against the cumulative quarantined keys would be insufficient.
+priv fn quarantine_join(state: ci.chain.core.State, key: str, trust: str, keys: Vec<str>)
+    -> bool fails { ci.chain.EncodingError } {
+    if trust != ci.chain.cache_triage.trust_scope_of(state)? { return false }
+    let count = 0u64
+    for item in state.cache.ledger {
+        let .Some(value) = item.record.signal else { continue }
+        let signal = try { ci.chain.cache.decode_signal(std.json.encode(value))? }
+            catch { _ => fail ci.chain.EncodingError.Invalid }
+        let .Catastrophic(incident) = signal else { continue }
+        count += 1
+        if ci.chain.sorted_unique(incident.quarantined_keys) != keys { continue }
+        let expected = ci.chain.evidence.join_key(ci.chain.evidence.JoinParts {
+            tenant: state.tenant.clone(), repo: state.repo.clone(), line: state.line.clone(), epoch: item.record.epoch,
+            oid: incident.oid.clone(), subject: trust.clone(), input: ci.chain.canonical_digest(keys)?,
+            phase: "quarantine", attempt: "$count",
+        })?
+        if expected == key { return true }
+    }
+    false
+}
+
+priv fn settle_quarantine(db: smithers.sqlite.Connection, directory: str, lineage: str, request: ci.chain.core.Requested)
+    -> str needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Quarantine }
+    fails { ci.execution.line.LineError } {
+    let .QuarantineCache { keys, trust_scope } = request.demand else {
+        fail ci.execution.line.port(lineage, "not_quarantine")
+    }
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let .Ok(true) = try quarantine_join(state, request.key, trust_scope, keys) else {
+        fail ci.execution.line.port(lineage, "invalid_quarantine")
+    }
+    let receipt = try { ci.chain.canonical_digest(("quarantined", request.clone()))? }
+        catch { _ => fail ci.execution.line.port(lineage, "quarantine:encoding") }
+    let claim = ci.execution.line.claim(db, lineage, request.key)?
+    let stored = if claim is .Settled { result } { result.clone() } else {
+        // Unknown is a possible interrupted call. The authority reconciles
+        // the same key instead of allocating another generation.
+        try { Quarantine.quarantine(request.key, trust_scope, keys)? } catch {
+            error => {
+                let reason = match error { .Unavailable => "unavailable", .Rejected => "rejected" }
+                let pending = "quarantine_pending:$reason"
+                let latest = ci.execution.line.load_line(db, directory, lineage)?
+                ci.execution.line.commit_step(db, directory, latest, ci.chain.core.fact(latest, pending))?
+                return move pending
+            },
+        }
+        ci.execution.line.settle(db, lineage, request.key, receipt)?
+    }
+    if stored != receipt { fail ci.execution.line.port(lineage, "invalid_quarantine_receipt") }
+    let count = keys.len()
+    let fact = "quarantined:$count"
+    let latest = ci.execution.line.load_line(db, directory, lineage)?
+    ci.execution.line.commit_ack(db, directory, latest, ci.chain.core.fact(latest, fact), request.key)?
+    move fact
+}
+
+/// Drive only pending fences. No advisor, shadow or repair is invoked.
+pub fn require_quarantined(db: smithers.sqlite.Connection, directory: str, lineage: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Quarantine }
+    fails { ci.execution.line.LineError } {
+    let pending = ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?
+    for request in pending { let _ = settle_quarantine(db, directory, lineage, request)? }
+    acknowledged(db, lineage)?
+}

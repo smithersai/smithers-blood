@@ -1,0 +1,158 @@
+namespace ci.execution.cache;
+
+test "a fix and its acknowledgment are atomic and a restart reuses the validated reply" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let lineage = cache_line()?.lineage
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                assert seed_cache(db, dir)? == lineage
+                let lookup = miss(lineage, "c0")?
+                let step = record_lookup(db, dir, lineage, lookup)?
+                assert step.requests.len() == 1 && step.requests[0].demand is .ProposeCacheFix
+                assert record_lookup(db, dir, lineage, lookup)?.facts == ["duplicate_lookup"]
+                provide { NoRepeat, NoRefence, Target } {
+                    let .Err(denied) = try settle_cache(db, dir, lineage, CacheOptions { issuer: "other" })
+                        else { fail ci.journal.Error.Invalid }
+                    assert denied.detail == "untrusted_issuer"
+                }
+                interrupt_ack(db)?
+                provide { Suggest(["CI_BUILD_URL"]), NoRefence, Target } {
+                    let .Err(lost) = try settle_cache(db, dir, lineage, host()) else { fail ci.journal.Error.Invalid }
+                    assert lost.detail == "journal:database"
+                }
+                let previous = ci.execution.line.load_line(db, dir, lineage)?
+                assert previous.cache.cases[0].status == .Open && previous.cache.ledger.len() == 1
+                assert ci.journal.strict_outbox(db, lineage)? == step.requests
+                let .Settled { result } = ci.journal.claim_effect(db, lineage, step.requests[0].key)?
+                    else { fail ci.journal.Error.Invalid }
+                assert !result.contains("CI_BUILD_URL") && !result.contains("https://ci/1")
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            smithers.sqlite.execute(db, "DROP TRIGGER interrupt")?
+            provide { NoRepeat, NoRefence, DownShadow } {
+                let facts = settle_cache(db, dir, lineage, host())?
+                assert facts.len() == 1 && facts[0].starts_with("case_accepted:")
+                assert settle_cache(db, dir, lineage, host())?.is_empty()
+            }
+            let saved = ci.execution.line.load_line(db, dir, lineage)?
+            let .Some(fixes) = saved.cache.fixes else { fail ci.journal.Error.Invalid }
+            assert fixes.len() == 1 && fixes[0].target == "app"
+            assert fixes[0].fix == "4897b0fe8225a628e4bad93580c3d370627212ee3ad397bbea3918ba541286c6"
+            assert ci.chain.cache_triage.toolset_scope_of(saved, "app")? != saved.toolset
+            assert ci.chain.cache_triage.toolset_scope_of(saved, "lib")? == saved.toolset
+            assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+        })?
+    }
+}
+
+test "a claimed call without a reply and an unavailable judge leave no fix or silence" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let lineage = cache_line()?.lineage
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let _ = seed_cache(db, dir)?
+                let step = record_lookup(db, dir, lineage, miss(lineage, "c0")?)?
+                assert ci.journal.claim_effect(db, lineage, step.requests[0].key)? == .New
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            provide { NoRepeat, NoRefence, Target } {
+                assert settle_cache(db, dir, lineage, host())?[0].starts_with("case_unavailable:")
+            }
+            let _ = record_lookup(db, dir, lineage, miss(lineage, "c1")?)?
+            provide { NoAdvice, NoRefence, Target } {
+                let facts = settle_cache(db, dir, lineage, host())?
+                assert facts.len() == 1 && facts[0].starts_with("pending:") && facts[0].ends_with(":unavailable")
+            }
+            let saved = ci.execution.line.load_line(db, dir, lineage)?
+            assert saved.cache.cases[0].status == .Unavailable && saved.cache.silences.is_empty()
+            assert saved.cache.recurrences[0].verdict == .Some(.Unavailable)
+            assert ci.chain.cache_triage.tools_of(saved)? == saved.toolset
+            assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+        })?
+    }
+}
+
+test "an old judgment cannot silence the later recurrence and a catastrophe defeats a valid silence" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let lineage = seed_cache(db, dir)?
+            let _ = record_lookup(db, dir, lineage, miss(lineage, "c0")?)?
+            provide { NoAdvice, NoRefence, Target } {
+                assert settle_cache(db, dir, lineage, host())?[0].starts_with("case_unavailable:")
+            }
+            let _ = record_lookup(db, dir, lineage, miss(lineage, "c1")?)?
+            let _ = record_lookup(db, dir, lineage, miss(lineage, "c2")?)?
+            provide { Suggest(["CI_BUILD_URL"]), NoRefence, Target } {
+                let facts = settle_cache(db, dir, lineage, host())?
+                assert facts.len() == 2 && facts[0] == "stale_reply:wrong_key" && facts[1].starts_with("silenced:")
+            }
+            let saved = ci.execution.line.load_line(db, dir, lineage)?
+            assert saved.cache.silences.len() == 1 && saved.cache.silences[0].distinct_commits_at_silence == 3
+            let again = miss(lineage, "c2")?
+            again.attempt = "a2"
+            assert record_lookup(db, dir, lineage, again)?.facts[0].starts_with("suppressed:")
+            let incident = record_lookup(db, dir, lineage, broken(lineage, ["poison"])?)?
+            assert incident.facts[0] == "catastrophic:classifier:cas_integrity_mismatch"
+            assert incident.state.cache.silences.is_empty()
+            assert ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?.len() == 1
+        })?
+    }
+}
+
+test "a lucky cold run cannot install a fix when a later perturbation moves the output" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs,
+        Suggest(["CI_BUILD_URL", "SECOND"]), NoRefence, Target } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let lineage = seed_cache(db, dir)?
+            let facts = cache_step(db, dir, measurement(miss(lineage, "c0")?))?
+            assert facts.len() == 2 && facts[0].starts_with("case:") && facts[1].starts_with("case_rejected:")
+            let saved = ci.execution.line.load_line(db, dir, lineage)?
+            let .Some(v) = saved.cache.cases[0].validation else { fail ci.journal.Error.Invalid }
+            assert v.structural && v.cold_parity && !v.perturbed && v.reuse_gain_ppm == 1000000
+            assert ci.chain.cache_triage.tools_of(saved)? == saved.toolset
+        })?
+    }
+}
+
+test "a substituted demand or receipt cannot authorize a fix or consume the open request" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, NoRepeat, NoRefence, Target } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let lineage = seed_cache(db, dir)?
+            let step = record_lookup(db, dir, lineage, miss(lineage, "c0")?)?
+            let request = step.requests[0]
+            smithers.sqlite.execute(db, "UPDATE l1_outbox SET demand = json_set(demand, '$.signal', 'other')")?
+            let .Err(tampered) = try settle_cache(db, dir, lineage, host()) else { fail ci.journal.Error.Invalid }
+            assert tampered.detail == "invalid_cache_request"
+            {
+                let restore = smithers.sqlite.prepare(db, "UPDATE l1_outbox SET demand = ?")?
+                defer smithers.sqlite.finalize(move restore)?
+                smithers.sqlite.bind_text(restore, 1, .Some(std.json.encode(request.demand)))?
+                assert !smithers.sqlite.next(restore)?
+            }
+            assert ci.journal.claim_effect(db, lineage, request.key)? == .New
+            let reply = ci.chain.evidence.answer(request.key, "other", "host",
+                std.json.decode<std.json.Value>(std.json.encode(empty_fix(.Unavailable)))?)?
+            ci.journal.settle_effect(db, lineage, request.key, std.json.encode(reply))?
+            let .Err(changed) = try settle_cache(db, dir, lineage, host()) else { fail ci.journal.Error.Invalid }
+            assert changed.detail == "invalid_cache_reply"
+            assert ci.journal.strict_outbox(db, lineage)? == step.requests
+            assert ci.execution.line.load_line(db, dir, lineage)?.cache.cases[0].status == .Open
+        })?
+    }
+}

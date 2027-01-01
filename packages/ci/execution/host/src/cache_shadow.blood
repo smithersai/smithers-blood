@@ -1,0 +1,110 @@
+namespace ci.execution.cache;
+
+pub const perturbations: u64 = 2
+pub const samples: u64 = 4
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct FixProposal { pub drop: Vec<str>, pub rationale: str }
+
+/// The interpreter selects a target from the open case. The proposal
+/// cannot name a target, inject a command, or supply validation evidence.
+pub struct ShadowTarget {
+    pub lineage: str, pub key: str, pub target: str, pub scope_digest: str,
+}
+
+@derive(Copy, Eq)
+pub enum ShadowError { Unavailable }
+
+pub service Shadow {
+    fn inputs(target: ShadowTarget) -> Map<str, str> fails { ShadowError };
+    fn run(target: ShadowTarget, inputs: Map<str, str>) -> str fails { ShadowError };
+}
+
+priv fn input_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !(c >= 'A' && c <= 'Z') && !(i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+priv fn empty_fix(verdict: ci.chain.core.FixVerdict) -> ci.chain.core.FixReply {
+    ci.chain.core.FixReply { verdict, fix: ci.chain.graph.Nullable { value: .None }, validation: .None }
+}
+
+priv fn without(inputs: Map<str, str>, names: Vec<str>) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    for key in inputs.keys_view() {
+        if !names.contains(key) { result.insert(key.clone(), inputs.get_cloned_str(key) ?? "") }
+    }
+    move result
+}
+
+priv fn sample_key(inputs: Map<str, str>) -> str fails { ci.chain.EncodingError } {
+    let pairs: Vec<(str, str)> = []
+    for name in inputs.keys_view() { pairs.push((name.clone(), inputs.get_cloned_str(name) ?? "")) }
+    pairs.sort_by { a, b => ci.chain.compare_text(a.0, b.0) }
+    ci.chain.canonical_digest(pairs)?
+}
+
+// Repeated keys are hits. The before/after sample counts are equal, so
+// the change in hits is the reduction in distinct keys.
+priv fn reuse_gain(inputs: Map<str, str>, names: Vec<str>) -> i64 fails { ci.chain.EncodingError } {
+    let before = Set.new<str>()
+    let after = Set.new<str>()
+    for k in 0..samples {
+        let sample = inputs.clone()
+        for name in names { sample.insert(name.clone(), "sample-$k") }
+        let _ = before.insert(sample_key(sample)?)
+        let _ = after.insert(sample_key(without(sample, names))?)
+    }
+    let gained = before.len().to_i64() - after.len().to_i64()
+    let repeats = samples.to_i64() - 1
+    (gained * 1000000 + repeats / 2) / repeats
+}
+
+priv fn output(target: ShadowTarget, inputs: Map<str, str>) -> str needs { Shadow } fails { ShadowError } {
+    let digest = Shadow.run(target, inputs)?
+    if digest.is_empty() { fail ShadowError.Unavailable }
+    move digest
+}
+
+priv fn measure(target: ShadowTarget, names: Vec<str>) -> ci.chain.core.FixValidation
+    needs { Shadow } fails { ShadowError, ci.chain.EncodingError } {
+    let inputs = Shadow.inputs(target)?
+    let distinct = ci.chain.sorted_unique(names)
+    if names.len() != distinct.len() || (names.any { name => !inputs.contains_str(name) }) {
+        return ci.chain.core.FixValidation { structural: false, perturbed: false, cold_parity: false, reuse_gain_ppm: 0 }
+    }
+    let baseline = output(target, inputs)?
+    let perturbed = true
+    for name in names {
+        let original = inputs.get_cloned_str(name) ?? ""
+        for i in 0..perturbations {
+            let k = i + 1
+            let varied = inputs.clone()
+            varied.insert(name.clone(), "$original-perturbed-$k")
+            if output(target, varied)? != baseline { perturbed = false }
+        }
+    }
+    let cold_parity = output(target, without(inputs, names))? == baseline
+    ci.chain.core.FixValidation { structural: true, perturbed, cold_parity, reuse_gain_ppm: reuse_gain(inputs, names)? }
+}
+
+/// Parse the original proposal bytes strictly, then measure independently.
+/// A failed negative control retains the measurements for the reducer.
+pub fn validate_fix(proposal: str, target: ShadowTarget) -> ci.chain.core.FixReply needs { Shadow } {
+    let .Ok(decoded) = try ci.chain.decode_wire<FixProposal>(proposal) else { return empty_fix(.NoFix) }
+    if decoded.drop.is_empty() || decoded.drop.len() > 16 || decoded.rationale.is_empty() ||
+        std.utf16.utf8_to_utf16(decoded.rationale).len() > 500 || (decoded.drop.any { name => !input_name(name) }) {
+        return empty_fix(.NoFix)
+    }
+    let .Ok(digest) = try ci.chain.canonical_digest(("cache-fix", decoded.clone())) else { return empty_fix(.Unavailable) }
+    let measured: Option<ci.chain.core.FixValidation> = try measure(target, decoded.drop)
+    let .Some(result) = measured else { return empty_fix(.Unavailable) }
+    ci.chain.core.FixReply {
+        verdict: .Proposed, fix: ci.chain.graph.Nullable { value: .Some(move digest) }, validation: .Some(result),
+    }
+}

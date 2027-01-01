@@ -1,0 +1,164 @@
+namespace ci.execution.cache;
+
+/// The host authenticates this service. A proposal is untrusted JSON,
+/// never a self-signed FixReply. A judgment still needs the line grant.
+pub service Advisor {
+    fn issuer() -> str;
+    fn propose_fix(key: str, case_id: str, signal: str, scope_digest: str) -> str fails { AuthorityError };
+    fn judge(key: str, fingerprint: str, commits: Vec<str>, scope_digest: str)
+        -> ci.chain.core.JudgeReply fails { AuthorityError };
+}
+
+priv fn unavailable_judgment() -> ci.chain.core.JudgeReply {
+    ci.chain.core.JudgeReply {
+        judgment: .Unavailable, rationale: ci.chain.graph.Nullable { value: .None },
+        model_digest: ci.chain.graph.Nullable { value: .None },
+    }
+}
+
+// The key binds the case ID and scope. The cause-specific signal digest
+// also has to name an observed signal on the commit opening that case.
+priv fn observed(state: ci.chain.core.State, item: ci.chain.core.CacheImprovementCase, digest: str)
+    -> bool fails { ci.chain.EncodingError } {
+    for row in state.cache.ledger {
+        if row.record.oid != item.opened_at_oid || row.record.target != item.target { continue }
+        let .Some(payload) = row.record.signal else { continue }
+        let signal = try { ci.chain.cache.decode_signal(std.json.encode(payload))? }
+            catch { _ => fail ci.chain.EncodingError.Invalid }
+        if signal is .Efficiency(event) && ci.chain.canonical_digest(event)? == digest &&
+            ci.chain.cache_triage.fingerprint_of(signal)? == item.fingerprint { return true }
+    }
+    false
+}
+
+priv enum Work { Fix { target: ShadowTarget }, Judge, Superseded }
+
+// Check the join before claiming work. Old questions are still passed to
+// the reducer, which records the stale reply without asking an advisor.
+priv fn work_for(state: ci.chain.core.State, request: ci.chain.core.Requested)
+    -> Work fails { ci.chain.EncodingError } {
+    if request.demand is .ProposeCacheFix { case_id, signal, scope_digest } {
+        for item in state.cache.cases {
+            if item.id != case_id || item.status != .Open { continue }
+            let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+                oid: item.opened_at_oid.clone(), subject: item.scope_digest.clone(), input: case_id.clone(),
+                phase: "fix", attempt: "0",
+            })?
+            if key != request.key || item.scope_digest != scope_digest || !observed(state, item, signal)? {
+                fail ci.chain.EncodingError.Invalid
+            }
+            return .Fix(ShadowTarget {
+                lineage: state.lineage.clone(), key: move key, target: item.target.clone(), scope_digest: scope_digest.clone(),
+            })
+        }
+        return .Superseded
+    }
+    let .JudgeBenignRecurrence { fingerprint, commits, scope_digest } = request.demand else {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let count = commits.len()
+    if count < 2 { fail ci.chain.EncodingError.Invalid }
+    let key = ci.chain.core.key_of(state, ci.chain.core.Join {
+        oid: commits[count-1].clone(), subject: scope_digest.clone(), input: fingerprint.clone(),
+        phase: "recurrence", attempt: "$count",
+    })?
+    if request.key != key { fail ci.chain.EncodingError.Invalid }
+    for item in state.cache.recurrences {
+        if !item.judging || item.fingerprint != fingerprint || item.scope_digest != scope_digest { continue }
+        if count > item.commits.len() { fail ci.chain.EncodingError.Invalid }
+        for i in 0..count {
+            if item.commits[i] != commits[i] { fail ci.chain.EncodingError.Invalid }
+        }
+        if item.commits.len() == count { return .Judge }
+    }
+    .Superseded
+}
+
+priv fn evaluate(work: Work, request: ci.chain.core.Requested) -> ci.chain.core.FixReply needs { Advisor, Shadow } {
+    let .Fix(target) = work else { return empty_fix(.Unavailable) }
+    let .ProposeCacheFix { case_id, signal, scope_digest } = request.demand else { return empty_fix(.Unavailable) }
+    let .Ok(raw) = try Advisor.propose_fix(request.key, case_id, signal, scope_digest) else { return empty_fix(.Unavailable) }
+    validate_fix(raw, target)
+}
+
+priv fn judgment(work: Work, request: ci.chain.core.Requested) -> ci.chain.core.JudgeReply needs { Advisor } {
+    let .Judge = work else { return unavailable_judgment() }
+    let .JudgeBenignRecurrence { fingerprint, commits, scope_digest } = request.demand else { return unavailable_judgment() }
+    let .Ok(body) = try Advisor.judge(request.key, fingerprint, commits, scope_digest) else { return unavailable_judgment() }
+    if (body.rationale.value is .Some(text) && text.is_empty()) ||
+        (body.model_digest.value is .Some(model) && model.is_empty()) {
+        let invalid = unavailable_judgment()
+        invalid.judgment = .Uncertain
+        return move invalid
+    }
+    move body
+}
+
+priv fn expected_reply(request: ci.chain.core.Requested) -> ci.chain.evidence.Expected fails { ci.chain.EncodingError } {
+    match request.demand {
+        .ProposeCacheFix { scope_digest, .. } => ci.chain.evidence.Expected {
+            key: request.key.clone(), subject: scope_digest.clone(), capability: .ProposeCacheFix,
+        },
+        .JudgeBenignRecurrence { scope_digest, .. } => ci.chain.evidence.Expected {
+            key: request.key.clone(), subject: scope_digest.clone(), capability: .JudgeBenignRecurrence,
+        },
+        _ => fail ci.chain.EncodingError.Invalid,
+    }
+}
+
+// If interrupted between a claim and its settlement, the call may already
+// have happened. Record unavailability rather than launching it a second
+// time or assuming a positive result.
+priv fn answer_for(work: Work, request: ci.chain.core.Requested, expected: ci.chain.evidence.Expected,
+    issuer: str, fresh: bool) -> str needs { Advisor, Shadow } fails { ci.chain.EncodingError } {
+    let body = match request.demand {
+        .ProposeCacheFix { .. } => std.json.encode(if fresh { evaluate(work, request) } else { empty_fix(.Unavailable) }),
+        .JudgeBenignRecurrence { .. } => std.json.encode(if fresh { judgment(work, request) } else { unavailable_judgment() }),
+        _ => fail ci.chain.EncodingError.Invalid,
+    }
+    let value = ci.chain.decode_wire<std.json.Value>(body)?
+    std.json.encode(ci.chain.evidence.answer(request.key, expected.subject, issuer, value)?)
+}
+
+priv fn apply_answer(state: ci.chain.core.State, request: ci.chain.core.Requested, expected: ci.chain.evidence.Expected,
+    issuer: str, raw: str) -> ci.chain.core.Transition fails { ci.chain.EncodingError } {
+    let reply = ci.chain.evidence.decode_answer(raw)?
+    if reply.issuer != issuer || ci.chain.evidence.reject_reply(state, expected, reply)?.is_some() {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let event: ci.chain.core.CoreEvent = match request.demand {
+        .ProposeCacheFix { case_id, .. } => .CacheFixEvaluated { case_id: case_id.clone(), reply: move reply },
+        .JudgeBenignRecurrence { fingerprint, .. } => .CacheRecurrenceJudged {
+            fingerprint: fingerprint.clone(), reply: move reply,
+        },
+        _ => fail ci.chain.EncodingError.Invalid,
+    }
+    let step = ci.chain.derive.reduce(state, event)?
+    if (step.facts.any { fact => fact.starts_with("invalid_reply:") }) { fail ci.chain.EncodingError.Invalid }
+    move step
+}
+
+priv fn settle_advice(db: smithers.sqlite.Connection, directory: str, lineage: str,
+    request: ci.chain.core.Requested, issuer: str) -> Vec<str>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Advisor, Shadow }
+    fails { ci.execution.line.LineError } {
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let expected = try { expected_reply(request)? } catch { _ => fail ci.execution.line.port(lineage, "invalid_demand") }
+    if Advisor.issuer() != issuer || !ci.chain.evidence.authorized(state, issuer, expected.capability) {
+        fail ci.execution.line.port(lineage, "untrusted_issuer")
+    }
+    let work = try { work_for(state, request)? } catch { _ => fail ci.execution.line.port(lineage, "invalid_cache_request") }
+    let claim = ci.execution.line.claim(db, lineage, request.key)?
+    let raw = if claim is .Settled { result } { result.clone() } else {
+        let answer = try { answer_for(work, request, expected, issuer, claim is .New)? }
+            catch { _ => fail ci.execution.line.port(lineage, "invalid_cache_request") }
+        ci.execution.line.settle(db, lineage, request.key, answer)?
+    }
+    // Reload after the call. A newer commit may supersede this request or
+    // remove a grant. Recheck the actual saved result, including on replay.
+    let latest = ci.execution.line.load_line(db, directory, lineage)?
+    let step = try { apply_answer(latest, request, expected, issuer, raw)? }
+        catch { _ => fail ci.execution.line.port(lineage, "invalid_cache_reply") }
+    ci.execution.line.commit_ack(db, directory, latest, step, request.key)?
+    move step.facts
+}

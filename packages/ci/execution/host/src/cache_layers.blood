@@ -1,0 +1,62 @@
+namespace ci.execution.cache;
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Scope { pub partition: str, pub generation: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Generation { pub number: u64, pub name: str, pub opened_by: Option<str> }
+
+/// Host configuration, never fields supplied in a proposal.
+pub struct Layers { pub ledgers: Vec<str>, pub cleanups: Vec<str> }
+
+/// Each fence must survive a process restart. Cleanup applies only to the
+/// expected writer in the old generation. A false return means that there
+/// is no longer a matching entry, not that the backend is unavailable.
+pub service Backend {
+    fn current(partition: str) -> Generation fails { AuthorityError };
+    fn quarantine_key(ledger: str, scope: Scope, key: str, reason: str) fails { AuthorityError };
+    fn quarantine_generation(ledger: str, scope: Scope, reason: str) fails { AuthorityError };
+    fn cleanup(store: str, scope: Scope, key: str) -> bool fails { AuthorityError };
+    fn advance(partition: str, from: Generation, by: str) fails { AuthorityError };
+}
+
+priv fn current(partition: str) -> Generation needs { Backend } fails { AuthorityError } {
+    if partition.is_empty() { fail AuthorityError.Rejected }
+    let value = Backend.current(partition)?
+    if value.number == 0 || value.number > 9007199254740991 || value.name.is_empty() ||
+        (value.opened_by is .Some(opener) && opener.is_empty()) { fail AuthorityError.Rejected }
+    move value
+}
+
+pub fn read_scope(partition: str) -> Scope needs { Backend } fails { AuthorityError } {
+    let generation = current(partition)?
+    Scope { partition: partition.clone(), generation: move generation.name }
+}
+
+/// The retry point is the durable generation, not an in-memory counter.
+/// On a partial failure the next invocation repeats the idempotent fences.
+/// No conditional delete is attempted until every ledger has confirmed.
+pub layer Quarantine.AllLayers(move layers: Layers): Quarantine needs { Backend } {
+    fn quarantine(key: str, trust_scope: str, keys: Vec<str>) fails { AuthorityError } {
+        if key.is_empty() || keys.contains("") || layers.ledgers.contains("") || layers.cleanups.contains("") {
+            fail AuthorityError.Rejected
+        }
+        let generation = current(trust_scope)?
+        if generation.opened_by is .Some(opener) && opener == key { return }
+        let scope = Scope { partition: trust_scope.clone(), generation: generation.name.clone() }
+        for ledger in layers.ledgers {
+            for item in keys { Backend.quarantine_key(ledger, scope, item, key)? }
+            Backend.quarantine_generation(ledger, scope, key)?
+        }
+        for store in layers.cleanups {
+            for item in keys { let _ = Backend.cleanup(store, scope, item)? }
+        }
+        Backend.advance(trust_scope, generation, key)?
+        // A concurrent quarantine may have advanced the partition first.
+        // An unchanged generation is never an acknowledgement.
+        let now = current(trust_scope)?
+        if now.number <= generation.number || now.name == generation.name { fail AuthorityError.Unavailable }
+    }
+}

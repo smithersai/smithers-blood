@@ -1,0 +1,141 @@
+namespace ci.execution.cache;
+
+test "a backend outage survives restart and disqualifies the read that drains the fence" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let lineage = cache_line()?.lineage
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let _ = seed_cache(db, dir)?
+                let lookup = broken(lineage, ["poison", "poison"])?
+                provide { Down, NoRepeat, Target } {
+                    let .Err(blocked) = try cache_step(db, dir, measurement(lookup)) else { fail ci.journal.Error.Invalid }
+                    assert blocked.reason == .Port && blocked.detail == "quarantine_pending:1"
+                    assert settle_cache(db, dir, lineage, host())? == ["quarantine_pending:unavailable"]
+                    let .Err(repair) = try require_quarantined(db, dir, lineage) else { fail ci.journal.Error.Invalid }
+                    assert repair.detail == "quarantine_pending:1"
+                }
+                let pending = ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?
+                assert pending.len() == 1 && ci.journal.claim_effect(db, lineage, pending[0].key)? == .Unknown
+                let saved = ci.execution.line.load_line(db, dir, lineage)?
+                assert saved.cache.quarantined == ["poison"] && saved.cache.catastrophic == 1
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            let probe = ci.execution.line.pending_of(db, lineage, [.Probe])?
+            assert probe.len() == 1
+            let .Err(pending) = try acknowledged(db, lineage) else { fail ci.journal.Error.Invalid }
+            assert pending.detail == "quarantine_pending:1"
+            provide { Available, NoRepeat, Target } {
+                let step = measurement(hit(lineage, "a1"))
+                let .Err(fenced) = try cache_step(db, dir, step) else { fail ci.journal.Error.Invalid }
+                assert fenced.detail == "quarantined_read:1"
+                acknowledged(db, lineage)?
+                let .Err(replay) = try cache_step(db, dir, step) else { fail ci.journal.Error.Invalid }
+                assert replay.detail == "duplicate_lookup"
+                assert cache_step(db, dir, measurement(hit(lineage, "a2")))? == ["lookup:hit"]
+                assert ci.journal.strict_outbox(db, lineage)? == probe
+            }
+        })?
+    }
+}
+
+test "a whole-generation fence rejects the triggering measurement even with a healthy backend" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, Available, NoRepeat, Target } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let lineage = seed_cache(db, dir)?
+            let event = measurement(broken(lineage, [])?)
+            let .Err(raised) = try cache_step(db, dir, event) else { fail ci.journal.Error.Invalid }
+            assert raised.detail == "quarantined_read:1"
+            acknowledged(db, lineage)?
+            let .Err(duplicate) = try cache_step(db, dir, event) else { fail ci.journal.Error.Invalid }
+            assert duplicate.detail == "duplicate_lookup"
+            assert ci.execution.line.load_line(db, dir, lineage)?.cache.catastrophic == 1
+        })?
+    }
+}
+
+test "a saved quarantine receipt survives a lost acknowledgement without refencing or advising" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let lineage = cache_line()?.lineage
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                let _ = seed_cache(db, dir)?
+                let _ = record_lookup(db, dir, lineage, miss(lineage, "c0")?)?
+                let _ = record_lookup(db, dir, lineage, broken(lineage, ["poison"])?)?
+                interrupt_ack(db)?
+                provide { Available } {
+                    let .Err(lost) = try require_quarantined(db, dir, lineage) else { fail ci.journal.Error.Invalid }
+                    assert lost.detail == "journal:database"
+                }
+                let pending = ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?
+                assert pending.len() == 1 && ci.journal.claim_effect(db, lineage, pending[0].key)? is .Settled
+                assert (try acknowledged(db, lineage)) is .Err
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            smithers.sqlite.execute(db, "DROP TRIGGER interrupt")?
+            provide { NoRefence } {
+                require_quarantined(db, dir, lineage)?
+                require_quarantined(db, dir, lineage)?
+            }
+            acknowledged(db, lineage)?
+            assert ci.execution.line.pending_of(db, lineage, [.ProposeCacheFix])?.len() == 1
+        })?
+    }
+}
+
+test "a changed quarantine demand cannot fence another key or turn a corrupt row into clearance" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, NoRefence } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let lineage = seed_cache(db, dir)?
+            let _ = record_lookup(db, dir, lineage, broken(lineage, ["poison"])?)?
+            smithers.sqlite.execute(db, "UPDATE l1_outbox SET demand = replace(demand,'poison','other')")?
+            let .Err(invalid) = try require_quarantined(db, dir, lineage) else { fail ci.journal.Error.Invalid }
+            assert invalid.detail == "invalid_quarantine"
+            assert ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?.len() == 1
+            smithers.sqlite.execute(db, "UPDATE l1_outbox SET demand = '{}'")?
+            let .Err(corrupt) = try acknowledged(db, lineage) else { fail ci.journal.Error.Invalid }
+            assert corrupt.detail == "journal:corrupt"
+        })?
+    }
+}
+
+test "foreign and malformed observations never count as successful measurements" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, NoRepeat, NoRefence, Target } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let db = smithers.sqlite.open(ci.journal.ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            let lineage = seed_cache(db, dir)?
+            let missing = measurement(hit("unknown", "a"))
+            let .Err(error) = try cache_step(db, dir, missing) else { fail ci.journal.Error.Invalid }
+            assert error.reason == .UnknownLine
+            for i in 0u64..7 {
+                let payload = measurement(miss(lineage, "c0")?)
+                match i {
+                    0 => payload.lookup.lineage = "foreign",
+                    1 => payload.lookup.epoch = 1,
+                    2 => payload.lookup.oid = "c1",
+                    3 => payload.lookup.target = "other",
+                    4 => payload.lookup.attempt = "",
+                    5 => payload.lookup.signal = .Some(std.json.decode<std.json.Value>("{}")?),
+                    _ => payload.issuer = "",
+                }
+                assert (try cache_step(db, dir, payload)) is .Err
+            }
+            assert ci.execution.line.load_line(db, dir, lineage)?.cache.ledger.is_empty()
+            assert ci.journal.strict_outbox(db, lineage)?.is_empty()
+        })?
+    }
+}

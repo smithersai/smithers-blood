@@ -1,0 +1,75 @@
+namespace ci.execution.cache;
+
+priv service Trace {
+    fn write(event: str);
+    fn events() -> Vec<str>;
+}
+
+priv layer Log: Trace {
+    let data: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn write(event: str) { data.with { mut events => events.push(event.clone()) } }
+    fn events() -> Vec<str> { data.with { mut events => events.clone() } }
+}
+
+priv layer TwoCaches(stop_at_peer: bool, stalled: bool): Backend needs { Trace } {
+    fn current(partition: str) -> Generation {
+        assert partition == "scope"
+        if !stalled && Trace.events().contains("advance:reason") {
+            return Generation { number: 2, name: "g2", opened_by: .Some("reason") }
+        }
+        Generation { number: 1, name: "g1", opened_by: .None }
+    }
+
+    fn quarantine_key(ledger: str, scope: Scope, key: str, reason: str) {
+        assert scope.partition == "scope" && scope.generation == "g1" && reason == "reason"
+        Trace.write("key:$ledger:$key")
+    }
+
+    fn quarantine_generation(ledger: str, scope: Scope, reason: str) fails { AuthorityError } {
+        assert scope.partition == "scope" && scope.generation == "g1" && reason == "reason"
+        Trace.write("generation:$ledger")
+        if stop_at_peer && ledger == "peer" { fail AuthorityError.Unavailable }
+    }
+
+    fn cleanup(store: str, scope: Scope, key: str) -> bool {
+        assert scope.partition == "scope" && scope.generation == "g1"
+        Trace.write("delete:$store:$key")
+        key != "changed"
+    }
+
+    fn advance(partition: str, from: Generation, by: str) {
+        assert partition == "scope" && from.name == "g1" && from.number == 1
+        Trace.write("advance:$by")
+    }
+}
+
+priv fn two_layers() -> Layers { Layers { ledgers: ["local", "peer"], cleanups: ["remote"] } }
+
+test "fence every key and generation before deletes and resume only behind the new generation" {
+    let layers = two_layers()
+    provide { Log, TwoCaches(false, false), Quarantine.AllLayers(move layers) } {
+        assert read_scope("scope")?.generation == "g1"
+        let keys: Vec<str> = ["a", "changed"]
+        Quarantine.quarantine("reason", "scope", keys)?
+        assert read_scope("scope")?.generation == "g2"
+        Quarantine.quarantine("reason", "scope", keys)?
+        assert Trace.events() == [
+            "key:local:a", "key:local:changed", "generation:local",
+            "key:peer:a", "key:peer:changed", "generation:peer",
+            "delete:remote:a", "delete:remote:changed", "advance:reason",
+        ]
+    }
+}
+
+test "a partial fence prevents every delete and a stalled partition is never acknowledged" {
+    let layers = two_layers()
+    provide { Log, TwoCaches(true, false), Quarantine.AllLayers(move layers) } {
+        assert (try Quarantine.quarantine("reason", "scope", ["a"])) is .Err(.Unavailable)
+        assert Trace.events() == ["key:local:a", "generation:local", "key:peer:a", "generation:peer"]
+    }
+    let stalled = two_layers()
+    provide { Log, TwoCaches(false, true), Quarantine.AllLayers(move stalled) } {
+        assert (try Quarantine.quarantine("reason", "scope", [])) is .Err(.Unavailable)
+        assert Trace.events() == ["generation:local", "generation:peer", "advance:reason"]
+    }
+}

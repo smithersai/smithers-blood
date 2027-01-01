@@ -1,0 +1,85 @@
+namespace ci.execution.cache;
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CacheOptions { pub issuer: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CacheStep { pub lineage: str, pub issuer: str, pub lookup: ci.chain.core.CacheLookupRecord }
+
+// A classifier may report a soundness break on a strict backend lookup.
+// Its source and decision can differ. It must still describe this target,
+// revision and epoch.
+priv fn same_read(lookup: ci.chain.core.CacheLookupRecord) -> bool {
+    let .Some(value) = lookup.signal else { return true }
+    let .Ok(text) = try ci.chain.evidence.payload_text(value) else { return false }
+    let .Ok(signal) = try ci.chain.cache.decode_signal(text) else { return false }
+    match signal {
+        .Catastrophic(item) => item.target == lookup.target && item.oid == lookup.oid && item.epoch == lookup.epoch,
+        .Efficiency(item) => item.target == lookup.target && item.oid == lookup.oid && item.epoch == lookup.epoch,
+    }
+}
+
+priv fn record(db: smithers.sqlite.Connection, directory: str, state: ci.chain.core.State,
+    lookup: ci.chain.core.CacheLookupRecord) -> ci.chain.core.Transition
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { ci.execution.line.LineError } {
+    if lookup.lineage != state.lineage { fail ci.execution.line.port(state.lineage, "foreign_lineage") }
+    if lookup.epoch != state.epoch { fail ci.execution.line.port(state.lineage, "stale_epoch") }
+    if !ci.chain.cache_triage.valid_lookup(lookup) || !same_read(lookup) {
+        fail ci.execution.line.port(state.lineage, "invalid_lookup")
+    }
+    ci.execution.line.apply_event(db, directory, state, .CacheLookupRecorded { lookup: lookup.clone() })?
+}
+
+/// Ingestion commits the observation and outbox together. A separate
+/// worker may run settle_cache on this line, even after a restart.
+pub fn record_lookup(db: smithers.sqlite.Connection, directory: str, lineage: str,
+    lookup: ci.chain.core.CacheLookupRecord) -> ci.chain.core.Transition
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { ci.execution.line.LineError } {
+    record(db, directory, ci.execution.line.load_line(db, directory, lineage)?, lookup)?
+}
+
+/// Drain a single ordered snapshot. Other kinds, such as the cold probe
+/// opened by a catastrophe, remain owned by their own interpreters.
+pub fn settle_cache(db: smithers.sqlite.Connection, directory: str, lineage: str, options: CacheOptions)
+    -> Vec<str> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Quarantine, Advisor, Shadow }
+    fails { ci.execution.line.LineError } {
+    if options.issuer.is_empty() { fail ci.execution.line.port(lineage, "missing_issuer") }
+    let pending = ci.execution.line.pending_of(db, lineage, [.QuarantineCache, .ProposeCacheFix, .JudgeBenignRecurrence])?
+    let facts: Vec<str> = []
+    for request in pending {
+        if request.demand is .QuarantineCache {
+            facts.push(settle_quarantine(db, directory, lineage, request)?)
+        } else {
+            facts.append_cloned(settle_advice(db, directory, lineage, request, options.issuer)?)
+        }
+    }
+    move facts
+}
+
+/// The measurement path also refuses the read that raised a fence and one
+/// made while a fence was pending, even if delivery succeeded in this call.
+/// Only a fresh read can qualify after a restart or lost response.
+pub fn cache_step(db: smithers.sqlite.Connection, directory: str, payload: CacheStep)
+    -> Vec<str> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs, Quarantine, Advisor, Shadow }
+    fails { ci.execution.line.LineError } {
+    let lineage = payload.lineage
+    if payload.issuer.is_empty() { fail ci.execution.line.port(lineage, "missing_issuer") }
+    let state = ci.execution.line.load_line(db, directory, lineage)?
+    let before = ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?.len()
+    let recorded = record(db, directory, state, payload.lookup)?
+    let facts = recorded.facts.clone()
+    facts.append_cloned(settle_cache(db, directory, lineage, CacheOptions { issuer: payload.issuer.clone() })?)
+    acknowledged(db, lineage)?
+    // Count even fences raised and resolved by another worker during
+    // settlement. The ledger count is monotone across acknowledgements.
+    let latest = ci.execution.line.load_line(db, directory, lineage)?
+    if latest.epoch != state.epoch || latest.cache.catastrophic < state.cache.catastrophic {
+        fail ci.execution.line.port(lineage, "stale_read")
+    }
+    let contaminated = before + (latest.cache.catastrophic - state.cache.catastrophic)
+    if contaminated > 0 { fail ci.execution.line.port(lineage, "quarantined_read:$contaminated") }
+    if recorded.facts.contains("duplicate_lookup") { fail ci.execution.line.port(lineage, "duplicate_lookup") }
+    move facts
+}

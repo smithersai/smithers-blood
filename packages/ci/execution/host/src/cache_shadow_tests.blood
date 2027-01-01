@@ -1,0 +1,89 @@
+namespace ci.execution.cache;
+
+priv fn proposal(names: Vec<str>, rationale: str) -> str {
+    std.json.encode(FixProposal { drop: names.clone(), rationale: rationale.clone() })
+}
+
+priv fn sample_inputs() -> Map<str, str> {
+    let values = Map.new<str, str>()
+    values.insert("USED", "linux")
+    values.insert("CI_BUILD_URL", "https://ci/1")
+    values.insert("SECOND", "blue")
+    values.insert("COLD", "on")
+    values.insert("A", "1")
+    move values
+}
+
+// These outputs deliberately include two traps. A particular input only
+// changes on its second perturbation. Another only changes on removal.
+priv layer Target: Shadow {
+    fn inputs(target: ShadowTarget) -> Map<str, str> {
+        assert target.target == "app" && !target.key.is_empty() && !target.scope_digest.is_empty()
+        sample_inputs()
+    }
+
+    fn run(target: ShadowTarget, inputs: Map<str, str>) -> str {
+        assert target.target == "app"
+        let used = inputs.get_cloned_str("USED") ?? ""
+        let other = inputs.get_cloned_str("SECOND") ?? ""
+        let second = if other.ends_with("-perturbed-2") { "changed" } else { "ok" }
+        ci.chain.digest(std.json.encode((move used, move second, inputs.contains_str("COLD"))))
+    }
+}
+
+priv layer DownShadow: Shadow {
+    fn inputs(target: ShadowTarget) -> Map<str, str> {
+        assert target.target == "app"
+        sample_inputs()
+    }
+
+    fn run(target: ShadowTarget, inputs: Map<str, str>) -> str fails { ShadowError } {
+        assert !target.key.is_empty() && !inputs.keys_view().is_empty()
+        fail ShadowError.Unavailable
+    }
+}
+
+priv fn shadow_target() -> ShadowTarget {
+    ShadowTarget { lineage: "line", key: "key", scope_digest: "scope", target: "app" }
+}
+
+test "CacheFlow.validateFix agrees with all nine TypeScript replies, including the proposal IDs" {
+    provide { Target } {
+        let target = shadow_target()
+        let proposals: Vec<str> = [
+            proposal(["CI_BUILD_URL"], "unused volatile"), proposal(["USED"], "looked unused once"),
+            proposal(["NOT_AN_INPUT"], "x"), proposal(["CI_BUILD_URL", "SECOND"], "second"),
+            proposal(["COLD"], "cold"), proposal(["A", "A"], "x"), proposal(["A", "CI_BUILD_URL"], "😀雪"),
+            proposal(["rm -rf /"], "x"), proposal(["A"], std.text.repeat("😀", 251)),
+        ]
+        let replies: Vec<ci.chain.core.FixReply> = []
+        for item in proposals { replies.push(validate_fix(item, target)) }
+        let .Some(safe) = replies[0].validation else { fail ci.chain.EncodingError.Invalid }
+        let .Some(second) = replies[3].validation else { fail ci.chain.EncodingError.Invalid }
+        let .Some(cold) = replies[4].validation else { fail ci.chain.EncodingError.Invalid }
+        assert safe.perturbed && safe.cold_parity && safe.reuse_gain_ppm == 1000000
+        assert !second.perturbed && second.cold_parity && cold.perturbed && !cold.cold_parity
+        // c9faf808 CacheFlow.ts, Effect 4.1.1 with the same pure target above.
+        assert ci.chain.canonical_digest(replies)? == "994a0206037738089b56b0f864a334686219b0d6186cc9c9b5f143f7f06ed0a6"
+    }
+}
+
+test "only a bounded strict drop list reaches shadow and an unavailable run cannot propose a fix" {
+    provide { DownShadow } {
+        let target = shadow_target()
+        let invalid: Vec<str> = [
+            r#"{"drop":["A"],"rationale":"x","command":"ignored"}"#,
+            r#"{"drop":["A"],"drop":["USED"],"rationale":"x"}"#,
+            r#"{"drop":["A"],"rationale":"x","validation":{}}"#, "null", proposal([], "x"), proposal(["A"], ""),
+            proposal(["2A"], "x"), proposal(["bad"], "x"), proposal(["A\n"], "x"),
+            proposal([std.text.repeat("A", 65)], "x"), proposal(["A"], std.text.repeat("a", 501)),
+        ]
+        for raw in invalid { assert validate_fix(raw, target) == empty_fix(.NoFix) }
+        let names: Vec<str> = []
+        for i in 0u64..16 { names.push("A$i") }
+        assert validate_fix(proposal(names, "x"), target).verdict == .Proposed
+        names.push("A16")
+        assert validate_fix(proposal(names, "x"), target) == empty_fix(.NoFix)
+        assert validate_fix(proposal(["A"], std.text.repeat("😀", 250)), target) == empty_fix(.Unavailable)
+    }
+}
