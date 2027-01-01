@@ -277,6 +277,19 @@ Run the [replay tests](../examples/opencode/test/test_generate.py) against that 
 SMITHERS_OPENCODE_REPORT=/path/to/opencode-report.json python3 -B -m unittest discover -s examples/opencode/test
 ```
 
+### Recompute the saved scores independently
+
+The [offline comparison](../test/opencode_saved_contract.py) checks both OpenCode recordings against pinned Smithers functions and a [Blood consumer](../test/opencode_saved_contract.blood.in). Use the two selected runs in the review kit. The first report contains one selected batch. Supply the native test result for the second report. Keep the full audit separate.
+
+```sh
+BLOOD_JOBS=1 python3 -B test/opencode_saved_contract.py "$BLOODY_CI" "$RUNTIME" "$SMITHERS" \
+  "$REPORTS/Run-77775.json" "$REPORTS/Run-77922.json"
+```
+
+Here `RUNTIME` is the installed `codemode` directory. The local Smithers object store must have [6f2a69c](https://github.com/smithersai/smithers/tree/6f2a69ca1f9d6b22fee783c7ac08813bc5257c51) for the original Bun selector and [1737ced2](https://github.com/smithersai/smithers/tree/1737ced2cff41827520e37a5a20c4cef7bb518ce) for the later Blood test rule. The script checks the source digests before loading any reference function. It uses recorded names, ownership, paths and graph distances. It does not rediscover the graph or rerun OpenCode.
+
+The check recomputes 1,320 model scores, 1,320 disabled-model scores and 465 native test scores. It allows an absolute difference of 10⁻¹² while requiring identical decisions, order, execution grouping and Code Mode projections. Four negative cases change a score, duplicate a file, swap ranked tests or change a graph distance. The selected-run coverage command must report 1,315 unverified files and exit 3. This check cannot certify a merge.
+
 ## Configure and recover
 
 Edit the trusted Blood sources linked above and rebuild the binary. The `.config.blood` suffix distinguishes these files from Blood's own package and workspace manifests on case-insensitive disks. A checkout's package scripts supply the test flags. Explicit `--targets` takes the directories left after Turbo filtering. Omit the step when Turbo has no remaining packages.
