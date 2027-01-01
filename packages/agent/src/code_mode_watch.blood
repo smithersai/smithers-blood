@@ -27,13 +27,28 @@ priv fn start_watch(config: ContainerConfig, name: str) -> std.sys.IoChild
 }
 
 priv fn finish_watch(move watch: std.sys.IoChild, cleaned: bool) needs { std.sys.Process } fails { SandboxError } {
-    if cleaned {
-        watch.abort()
-        return
-    }
+    // Aborting closes the pipe before killing the watcher. That races
+    // the EOF cleanup path and can leave a second removal in flight.
+    // IoChild holds a SIGPIPE guard until close_stdin. On a failed write
+    // leave the watcher armed and require a successful fallback cleanup.
+    let sent = cleaned && (try watch.write_some(b"D")) is .Ok(1)
     watch.close_stdin()
-    let exit = try { watch.wait()? } catch { _ => fail SandboxError.RuntimeFailed { stage: .Cleanup } }
-    if !(exit is .Code { code: 0 }) { fail SandboxError.RuntimeFailed { stage: .Cleanup } }
+    let stage = if sent { SandboxStage.Watchdog } else { SandboxStage.Cleanup }
+    let exit = try { watch.wait()? } catch { _ => fail SandboxError.RuntimeFailed { stage } }
+    if !(exit is .Code { code: 0 }) { fail SandboxError.RuntimeFailed { stage } }
+}
+
+// Require one disarm byte followed by EOF within the original deadline.
+// A partial, malformed or abandoned control message never cancels cleanup.
+priv fn disarmed() -> bool needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let control = std.bytes.Bytes.new()
+    let size = std.sys.read_fd_within(0, "code-mode-watch", mut control, watchdog_wait_ns, false)?
+    if size != 1 || control.view_of()[0] != 'D' { return false }
+    let now = std.sys.Clock.now()
+    let elapsed = now - std.num.min(started, now)
+    if elapsed >= watchdog_wait_ns { return false }
+    std.sys.read_fd_within(0, "code-mode-watch", mut control, watchdog_wait_ns - elapsed, false)? == 0
 }
 
 pub fn watch(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
@@ -43,9 +58,8 @@ pub fn watch(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.P
     if !valid_config(config) || name.len() != 78 || !name.starts_with("smithers-code-") ||
         !smithers.keys.is_sha256_hex(name[14..78]) { return 2 }
     try { std.sys.Stdio.write_out(std.bytes.of_str("ready\n"))? } catch { std.sys.IoError { .. } => return 1 }
-    let control = std.bytes.Bytes.new()
     try {
-        let _ = std.sys.read_fd_within(0, "code-mode-watch", mut control, watchdog_wait_ns, false)?
+        if disarmed()? { return 0 }
     } catch {
         std.sys.IoError { kind, .. } => {
             // The deadline and a lost control pipe both transfer cleanup to this process.

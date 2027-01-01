@@ -43,6 +43,10 @@ elif args[:2] == ["image", "inspect"]:
         sys.exit(125)
     print("ready")
 elif args[:2] == ["container", "rm"]:
+    failures = root / "cleanup-failures"
+    if failures.exists() and (remaining := int(failures.read_text())) > 0:
+        failures.write_text(str(remaining - 1))
+        sys.exit(125)
     live = root / args[-1]
     if live.exists():
         os.kill(int(live.read_text()), signal.SIGTERM)
@@ -289,6 +293,39 @@ else:
         names.append(name)
     removals = [args for args in calls if args[1:3] == ["container", "rm"]]
     assert len(set(names)) == len(names) and [args[-1] for args in removals] == names
+
+    # Acknowledge verified cleanup with exactly one byte and EOF. A missing
+    # or malformed acknowledgment leaves the watchdog responsible for removal.
+    name = "smithers-code-" + "4" * 64
+    watch = [binary, "code-mode-watch", driver, socket, image, name]
+    for message in (b"", b"?", b"D!", b"D"):
+        before = (root / "calls").read_bytes()
+        result = subprocess.run(watch, input=message, capture_output=True, timeout=14)
+        assert result.returncode == 0 and result.stdout == b"ready\n" and not result.stderr, result
+        delta = (root / "calls").read_bytes()[len(before):]
+        expected = [] if message == b"D" else [["--host=unix://" + socket, "container", "rm", "-f", name]]
+        assert [json.loads(line) for line in delta.splitlines()] == expected, (message, delta)
+
+    # Exhaust the host's three attempts. A reply must await the watchdog,
+    # including when it too exhausts its cleanup budget.
+    failures = root / "cleanup-failures"
+    for failed, removals in ((3, 4), (6, 6)):
+        failures.write_text(str(failed))
+        before = (root / "calls").read_bytes()
+        result = call(b"hello")
+        if failed == 3:
+            assert result.returncode == 0 and not result.stderr, result
+            assert json.loads(result.stdout) == {"status": "completed", "output": "hello"}
+        else:
+            assert result.returncode == 1 and not result.stdout, result
+            assert json.loads(result.stderr) == {"error": "runtime_failed", "stage": "cleanup"}, result
+        assert failures.read_text() == "0"
+        failures.unlink()
+        calls = [json.loads(line) for line in (root / "calls").read_bytes()[len(before):].splitlines()]
+        launch, = [args for args in calls if args[1] == "run"]
+        name = next(arg.removeprefix("--name=") for arg in launch if arg.startswith("--name="))
+        removed = [args[-1] for args in calls if args[1:3] == ["container", "rm"]]
+        assert removed == [name] * removals, removed
 
     # When the client dies, the independent watchdog reads EOF and removes the guest.
     host_process = subprocess.Popen([binary, "code-mode", driver, socket, image], stdin=subprocess.PIPE,
