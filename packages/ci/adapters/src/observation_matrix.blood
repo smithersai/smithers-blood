@@ -40,47 +40,155 @@ priv fn matrix_scalar(doc: yaml.Doc, node: yaml.NodeId) -> Option<Atom> {
     .Some(.Text(move text))
 }
 
+// The product may be larger than the number of checks a job can emit.
+// A stride indexes an original axis in product order without cloning the
+// entire 4,096-cell product before exclusions have had a chance to narrow it.
+priv const max_matrix_product: u64 = max_matrix_cells * 64
+priv struct MatrixAxis { name: str, values: Vec<Atom>, stride: u64 = 1 }
+priv struct MatrixEntry {
+    cell: Cell,
+    // (axis index, field index) for fields shared with the original axes.
+    shared: Vec<(u64, u64)>,
+}
+
+priv fn matrix_entries(doc: yaml.Doc, node: Option<yaml.NodeId>, original: Map<str, u64>,
+    exclude: bool) -> Option<Vec<MatrixEntry>> {
+    let .Some(list) = node else { return .Some([]) }
+    let entries: Vec<MatrixEntry> = []
+    let item = doc.first_child(list)
+    while item is .Some(id) {
+        let .Some(entry) = doc.resolve(id) else { return .None }
+        if doc.kind(entry) != .Map { return .None }
+        let cell = Cell { pairs: [] }
+        let shared: Vec<(u64, u64)> = []
+        let next = doc.first_child(entry)
+        while next is .Some(key) {
+            let .Some(name) = doc.as_str(key) else { return .None }
+            let .Some(raw) = doc.next_child(entry, key) else { return .None }
+            let .Some(resolved) = doc.resolve(raw) else { return .None }
+            let .Some(value) = matrix_scalar(doc, resolved) else { return .None }
+            if original.get_cloned_str(name) is .Some(axis) {
+                shared.push((axis, cell.pairs.len()))
+            } else if exclude { return .None }
+            cell.pairs.push((move name, move value))
+            next = doc.next_child(entry, raw)
+        }
+        entries.push(MatrixEntry { cell: move cell, shared: move shared })
+        item = doc.next_child(list, id)
+    }
+    .Some(move entries)
+}
+
+// Actions expression equality coerces types and folds case. Matrix matching
+// uses strict equality, so 1, true and "1" are three distinct values.
+priv fn same_literal(a: Atom, b: Atom) -> bool {
+    if a is .Text(left) && b is .Text(right) { return left == right }
+    if a is .Number(left) && b is .Number(right) { return left == right }
+    if a is .Bool(left) && b is .Bool(right) { return left == right }
+    false
+}
+
+priv fn matrix_matches(axes: Vec<MatrixAxis>, row: u64, entry: MatrixEntry) -> bool {
+    for (axis, field_index) in entry.shared {
+        let column = axes[axis]
+        let index = row / column.stride % column.values.len()
+        if !same_literal(column.values[index], entry.cell.pairs[field_index].1) { return false }
+    }
+    true
+}
+
+priv fn extend_matrix_cell(mut cell: Cell, mut positions: Map<str, u64>, entry: Cell) {
+    for (name, value) in entry.pairs {
+        if positions.get_cloned_str(name) is .Some(index) {
+            cell.pairs[index] = (name.clone(), value.clone())
+        } else {
+            positions.insert(name.clone(), cell.pairs.len())
+            cell.pairs.push((name.clone(), value.clone()))
+        }
+    }
+}
+
+priv fn expand_matrix(axes: Vec<MatrixAxis>, product: u64, original: Map<str, u64>,
+    include: Vec<MatrixEntry>, exclude: Vec<MatrixEntry>) -> Option<Vec<Cell>> {
+    if axes.is_empty() && include.is_empty() { return .Some([Cell { pairs: [] }]) }
+    let cells: Vec<Cell> = []
+    let extended: Vec<bool> = []
+    for _ in include { extended.push(false) }
+    let rows = if axes.is_empty() { 0u64 } else { product }
+    for row in 0..rows {
+        if (exclude.any { entry => matrix_matches(axes, row, entry) }) { continue }
+        if cells.len() >= max_matrix_cells { return .None }
+        let cell = Cell { pairs: [] }
+        for axis in axes {
+            let value = axis.values[row / axis.stride % axis.values.len()]
+            cell.pairs.push((axis.name.clone(), value.clone()))
+        }
+        // Each overlay is matched against the immutable original axes. Changes
+        // to non-axis fields are visible only to later writes, in list order.
+        let positions = original.clone()
+        for i in 0..include.len() {
+            if matrix_matches(axes, row, include[i]) {
+                extend_matrix_cell(mut cell, mut positions, include[i].cell)
+                extended[i] = true
+            }
+        }
+        cells.push(move cell)
+    }
+    // Standalone rows are appended only after every kept row is complete.
+    for i in 0..include.len() {
+        if extended[i] { continue }
+        if cells.len() >= max_matrix_cells { return .None }
+        cells.push(include[i].cell.clone())
+    }
+    if cells.is_empty() { return .None }
+    .Some(move cells)
+}
+
 priv fn cells_of(doc: yaml.Doc, job: yaml.NodeId) -> Option<Vec<Cell>> {
-    let cells: Vec<Cell> = [Cell { pairs: [] }]
-    let .Some(strategy) = field(doc, job, "strategy") else { return .Some(move cells) }
-    let .Some(matrix) = field(doc, strategy, "matrix") else { return .Some(move cells) }
+    let .Some(strategy) = field(doc, job, "strategy") else { return .Some([Cell { pairs: [] }]) }
+    let .Some(matrix) = field(doc, strategy, "matrix") else { return .Some([Cell { pairs: [] }]) }
     if doc.kind(matrix) != .Map { return .None }
-    let axes: Vec<(str, yaml.NodeId)> = []
+    let axes: Vec<MatrixAxis> = []
+    let include: Option<yaml.NodeId> = .None
+    let exclude: Option<yaml.NodeId> = .None
+    let product = 1u64
     let next = doc.first_child(matrix)
     while next is .Some(key) {
         let .Some(name) = doc.as_str(key) else { return .None }
         let .Some(raw) = doc.next_child(matrix, key) else { return .None }
         let .Some(values) = doc.resolve(raw) else { return .None }
-        if name == "include" || name == "exclude" || doc.kind(values) != .Seq { return .None }
-        axes.push((move name, values))
+        if doc.kind(values) != .Seq { return .None }
         next = doc.next_child(matrix, raw)
-    }
-    axes.sort_by { a, b => ci.chain.compare_text(a.0, b.0) }
-    for (name, values) in axes {
-        let entries: Vec<Atom> = []
-        let child = doc.first_child(values)
-        while child is .Some(raw) {
-            if entries.len() >= max_matrix_cells / cells.len() { return .None }
-            let .Some(id) = doc.resolve(raw) else { return .None }
-            let .Some(value) = matrix_scalar(doc, id) else { return .None }
-            entries.push(move value)
-            child = doc.next_child(values, raw)
-        }
-        if entries.is_empty() { return .None }
-        if entries.len() == 1 {
-            // Long lists of singleton axes should not recopy every previous pair.
-            for i in 0..cells.len() { cells[i].pairs.push((name.clone(), entries[0].clone())) }
+        if name == "include" {
+            include = .Some(values)
             continue
         }
-        let product: Vec<Cell> = []
-        for cell in cells {
-            for item in entries {
-                let expanded = cell.clone()
-                expanded.pairs.push((name.clone(), item.clone()))
-                product.push(move expanded)
-            }
+        if name == "exclude" {
+            exclude = .Some(values)
+            continue
         }
-        cells = move product
+        let entries: Vec<Atom> = []
+        let child = doc.first_child(values)
+        while child is .Some(item) {
+            if entries.len() >= max_matrix_product / product { return .None }
+            let .Some(id) = doc.resolve(item) else { return .None }
+            let .Some(value) = matrix_scalar(doc, id) else { return .None }
+            entries.push(move value)
+            child = doc.next_child(values, item)
+        }
+        if entries.is_empty() { return .None }
+        product *= entries.len()
+        axes.push(MatrixAxis { name: move name, values: move entries })
     }
-    .Some(move cells)
+    axes.sort_by { a, b => ci.chain.compare_text(a.name, b.name) }
+    let original = Map.new<str, u64>()
+    let stride = product
+    for i in 0..axes.len() {
+        stride /= axes[i].values.len()
+        axes[i].stride = stride
+        original.insert(axes[i].name.clone(), i)
+    }
+    let .Some(additions) = matrix_entries(doc, include, original, false) else { return .None }
+    let .Some(removals) = matrix_entries(doc, exclude, original, true) else { return .None }
+    expand_matrix(axes, product, original, additions, removals)
 }
