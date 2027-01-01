@@ -1,0 +1,96 @@
+namespace smithers.rpc;
+
+@derive(Eq)
+pub struct Repository { pub owner: str, pub repo: str }
+
+@derive(Copy, Eq)
+pub struct Requested { pub status: u64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ConfirmationState { Pending, Approved, Rejected, Expired }
+
+@derive(Eq, std.Json)
+pub struct ConfirmationReceipt { pub confirmation: str, pub state: ConfirmationState }
+
+impl Wire for ConfirmationReceipt { fn check_fields(node: std.json.DocNode) -> bool { node.is_object() } }
+
+@derive(Eq)
+pub enum MergeResponse {
+    Confirmation { status: u64, receipt: ConfirmationReceipt },
+    Requested { status: u64, item: MythicalItem },
+}
+
+@derive(Eq)
+pub struct Queued { pub status: u64, pub item: MythicalItem }
+
+pub fn route_method(route: MythicalRoute) -> Method {
+    match route {
+        .Stack | .Events | .Item => .Get,
+        .Bootstrap | .Merge | .Todos | .Wiki => .Post,
+        .Config | .Lanes => .Put,
+    }
+}
+
+priv fn request(target: Repository, route: MythicalRoute, id: str = "", body: Option<str> = .None) -> Request fails { Error } {
+    let path = try { mythical_route(route, target.owner, target.repo, id)? }
+        catch { MythicalRouteSegmentInvalid { segment } => fail Error.InvalidRoute { segment } }
+    Request { method: route_method(route), path: move path, body: body.clone(), event_stream: route == .Events }
+}
+
+pub fn stack(target: Repository) -> MythicalStack needs { Transport } fails { Error } {
+    response<MythicalStack>(accepted(Transport.send(request(target, .Stack)?), false)?)?
+}
+
+pub fn item(target: Repository, id: str) -> MythicalItem needs { Transport } fails { Error } {
+    response<MythicalItem>(accepted(Transport.send(request(target, .Item, id)?), false)?)?
+}
+
+priv fn acknowledge(target: Repository, route: MythicalRoute, body: Option<str> = .None) -> Requested needs { Transport } fails { Error } {
+    let reply = accepted(Transport.send(request(target, route, "", body)?), true)?
+    Requested { status: reply.status }
+}
+
+/// Acknowledgment is not a completion signal. Read the authoritative stack.
+pub fn bootstrap(target: Repository) -> Requested needs { Transport } fails { Error } {
+    acknowledge(target, .Bootstrap)?
+}
+
+pub fn configure(target: Repository, config: MythicalConfig) -> Requested needs { Transport } fails { Error } {
+    acknowledge(target, .Config, .Some(validated(config)?))?
+}
+
+pub fn submit_lane(target: Repository, submission: MythicalLaneSubmission) -> Requested needs { Transport } fails { Error } {
+    acknowledge(target, .Lanes, .Some(validated(submission)?))?
+}
+
+pub fn refresh_wiki(target: Repository) -> Requested needs { Transport } fails { Error } {
+    acknowledge(target, .Wiki)?
+}
+
+pub fn queue_todo(target: Repository, submission: MythicalTodoSubmission) -> Queued needs { Transport } fails { Error } {
+    let req = request(target, .Todos, "", .Some(validated(submission)?))?
+    let reply = accepted(Transport.send(req), true)?
+    Queued { status: reply.status, item: response<MythicalItem>(reply, true)? }
+}
+
+/// ProductApi's merge endpoint carries both the reviewed head and an
+/// idempotency key. The host must handle a confirmation as a distinct outcome.
+pub fn request_merge(target: Repository, id: str, reviewed_head_sha: str, idempotency_key: str) -> MergeResponse
+    needs { Transport } fails { Error } {
+    if trimmed(idempotency_key).is_empty() { fail request_error(.Invalid) }
+    for c in idempotency_key.chars() { if c < 32 || c == 127 { fail request_error(.Invalid) } }
+    let body = validated(MythicalMerge { reviewed_head_sha: reviewed_head_sha.clone() })?
+    let req = request(target, .Merge, id, .Some(move body))?
+    req.idempotency_key = .Some(idempotency_key.clone())
+    let reply = accepted(Transport.send(req), true)?
+    if (try decode<ConfirmationReceipt>(reply.body)) is .Ok(receipt) {
+        return .Confirmation { status: reply.status, receipt: receipt.clone() }
+    }
+    // A malformed confirmation is never a successful item, even when a
+    // large body also includes all the fields of an otherwise valid item.
+    if (try std.json.Doc.parse(reply.body)) is .Ok(doc) && doc.root().get("confirmation").is_some() {
+        fail response_error(reply, .Invalid, true)
+    }
+    .Requested { status: reply.status, item: response<MythicalItem>(reply, true)? }
+}

@@ -1,0 +1,193 @@
+namespace smithers.rpc;
+
+priv fn repository() -> Repository { Repository { owner: "a", repo: "b" } }
+priv fn lane_submission() -> MythicalLaneSubmission {
+    MythicalLaneSubmission {
+        workspace_id: "w", base: std.text.repeat("a", 40), source: std.text.repeat("b", 40),
+        request_run_id: "run", summary: "review",
+    }
+}
+
+// One pinned exchange. A second call is an unexpected retry.
+priv layer Fixture(move expected: Request, move answer: Reply): Transport {
+    let consumed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn send(req: Request) -> Reply {
+        assert expected == req
+        consumed.with { mut sent => assert !sent; sent = true }
+        answer.clone()
+    }
+}
+
+priv layer NoCalls: Transport {
+    fn send(req: Request) -> Reply { assert req.path.is_empty(); .Missing }
+}
+
+priv fn ok(text: str, status: u64 = 200) -> Reply { .Received(Response { status, body: text.clone() }) }
+
+test "read and queued requests use exact route methods and typed replies" {
+    let target = repository()
+    provide { Fixture(Request { method: .Get, path: "/api/repos/a/b/mythical" }, ok(demo_stack())) } {
+        assert stack(target)?.generation == 42
+    }
+    provide { Fixture(Request { method: .Get, path: "/api/repos/a/b/mythical/items/i%2F2" }, ok(demo_item())) } {
+        assert item(target, "i/2")?.state == .Waiting
+    }
+    provide { Fixture(Request { method: .Post, path: "/api/repos/a/b/mythical/bootstrap" }, ok("", 202)) } {
+        assert bootstrap(target)?.status == 202
+    }
+    provide { Fixture(Request { method: .Post, path: "/api/repos/a/b/mythical/wiki" }, ok("", 202)) } {
+        assert refresh_wiki(target)?.status == 202
+    }
+    let cfg = Request { method: .Put, path: "/api/repos/a/b/mythical/config", body: .Some(r#"{"maxParallel":2}"#) }
+    provide { Fixture(move cfg, ok("", 202)) } {
+        assert configure(target, MythicalConfig { max_parallel: 2 })?.status == 202
+    }
+    let lane = lane_submission()
+    let req = Request { method: .Put, path: "/api/repos/a/b/mythical/lanes", body: .Some(encode(lane)?) }
+    provide { Fixture(move req, ok("", 202)) } {
+        assert submit_lane(target, lane)?.status == 202
+    }
+    let todo = Request { method: .Post, path: "/api/repos/a/b/mythical/todos",
+        body: .Some(r#"{"title":"t","body":"b"}"#) }
+    provide { Fixture(move todo, ok(demo_item().replace("waiting", "queued"), 202)) } {
+        let queued = queue_todo(target, MythicalTodoSubmission { title: "t", body: "b" })?
+        assert queued.item.state == .Queued && queued.status == 202
+    }
+}
+
+test "merge preserves the reviewed head and idempotency key, handling confirmations separately" {
+    let req = Request { method: .Post, path: "/api/repos/a/b/mythical/items/4/merge",
+        body: .Some(r#"{"reviewed_head_sha":"h"}"#), idempotency_key: .Some("k") }
+    provide { Fixture(req.clone(), ok(r#"{"confirmation":"c1","state":"pending"}"#, 202)) } {
+        assert request_merge(repository(), "4", "h", "k")? is .Confirmation { receipt, status: 202 } &&
+            receipt.confirmation == "c1" && receipt.state == .Pending
+    }
+    provide { Fixture(req.clone(), ok(demo_item(), 202)) } {
+        assert request_merge(repository(), "4", "h", "k")? is .Requested { item, status: 202 } && item.id == "task"
+    }
+    provide { Fixture(req.clone(), ok(r#"{"state":"pending"}"#, 202)) } {
+        assert (try request_merge(repository(), "4", "h", "k")) is .Err(.InvalidResponse { uncertain_write: true, .. })
+    }
+    let mixed = demo_item().replace("{\"id\"", "{\"confirmation\":\"${std.text.repeat("x", 65536)}\",\"id\"")
+    provide { Fixture(req.clone(), ok(mixed, 202)) } {
+        assert (try request_merge(repository(), "4", "h", "k")) is .Err(.InvalidResponse { uncertain_write: true, .. })
+    }
+    provide { Fixture(move req, .Missing) } {
+        let .Err(.Refused { refusal, uncertain_write: true }) = try request_merge(repository(), "4", "h", "k")
+            else { fail std.NotFound {} }
+        assert refusal.status.is_none() && refusal.origin == .Client
+    }
+}
+
+test "structural safety and size checks precede effects" {
+    let target = repository()
+    provide { NoCalls } {
+        assert (try item(target, "..")) is .Err(.InvalidRoute { segment: .Id })
+        assert (try request_merge(target, "a", "h", "k\nx")) is .Err(.InvalidRequest { .. })
+        assert (try request_merge(target, "a", "h", "")) is .Err(.InvalidRequest { .. })
+        assert (try configure(target, MythicalConfig { max_parallel: 0 })) is .Err(.InvalidRequest { .. })
+        let lane = lane_submission()
+        lane.summary = std.text.repeat("😀", 16384)
+        assert decode<MythicalLaneSubmission>(encode(lane)?)? == lane
+        lane.summary.push("x")
+        assert (try submit_lane(target, lane)) is .Err(.InvalidRequest { .. })
+        lane.summary = "ok"
+        lane.base = std.text.repeat("A", 40)
+        assert (try submit_lane(target, lane)) is .Err(.InvalidRequest { .. })
+        assert (try hover(LspPositionRequest { repo_id: "r", path: "../p", line: 1, character: 1 })) is .Err(.InvalidRequest { .. })
+        assert (try diagnostics(LspFileRequest { repo_id: std.text.repeat("x", 65536), path: "p" })) is .Err(.InvalidRequest { reason: .Limit })
+    }
+}
+
+test "language client distinguishes missing support, refusal and malformed successful output" {
+    let pos = LspPositionRequest { repo_id: "r", path: "a.ts", line: 1, character: 2 }
+    let req = Request { method: .Post, path: "/api/lsp/hover",
+        body: .Some(r#"{"repoId":"r","path":"a.ts","line":1,"character":2}"#), timeout_ms: .Some(5000) }
+    provide { Fixture(req.clone(), ok(r#"{"hover":null,"digest":"d"}"#)) } {
+        assert hover(pos)?.hover.is_none()
+    }
+    provide { Fixture(req.clone(), ok(r#"{"error":{"code":"language_server_missing","message":"missing","install":"fixture"}}"#, 404)) } {
+        assert (try hover(pos)) is .Err(.LanguageServer { status: 404, error }) && error.code == lsp_language_server_missing
+    }
+    req.path = "/api/lsp/definition"
+    provide { Fixture(req.clone(), ok(r#"{"locations":[],"total":2,"omitted":2,"digest":"d"}"#)) } {
+        assert definition(pos)?.total == 2
+    }
+    req.path = "/api/lsp/diagnostics"
+    req.body = .Some(r#"{"repoId":"r","path":"a.ts"}"#)
+    provide { Fixture(req.clone(), ok(r#"{"path":"a.ts","version":null,"items":[],"total":null,"digest":"d"}"#)) } {
+        assert (try diagnostics(LspFileRequest { repo_id: "r", path: "a.ts" })) is .Err(.InvalidResponse { uncertain_write: false, .. })
+    }
+    let get = Request { method: .Get, path: "/api/lsp/servers", timeout_ms: .Some(5000) }
+    provide { Fixture(get.clone(), ok(r#"{"servers":[{"repoId":"r","language":"typescript","state":"ready"}]}"#)) } {
+        assert servers()?.servers[0].state == .Ready
+    }
+    let failed = Response { status: 503, body: r#"{"code":"workspace_starting","message":"fixture-private"}"#, retry_after: .Some("4") }
+    provide { Fixture(move get, .Received(move failed)) } {
+        let .Err(.Refused { refusal, uncertain_write: false }) = try servers() else { fail std.NotFound {} }
+        assert refusal.retry_after == .Some(4.0) && may_auto_retry(refusal)
+        assert !refusal.message.contains("fixture-private")
+    }
+}
+
+test "failed and ambiguous writes have distinct uncertainty and no retry" {
+    let target = repository()
+    let post = Request { method: .Post, path: "/api/repos/a/b/mythical/wiki" }
+    provide { Fixture(post.clone(), ok("denied", 403)) } {
+        assert (try refresh_wiki(target)) is .Err(.Refused { uncertain_write: false, .. })
+    }
+    provide { Fixture(post.clone(), ok("service unavailable", 503)) } {
+        assert (try refresh_wiki(target)) is .Err(.Refused { uncertain_write: true, .. })
+    }
+    provide { Fixture(post.clone(), ok("bad", 700)) } {
+        assert (try refresh_wiki(target)) is .Err(.InvalidResponse { uncertain_write: true, .. })
+    }
+    let huge = std.text.repeat("a", smithers.canonical.max_input_bytes + 1)
+    provide { Fixture(move post, ok(huge, 202)) } {
+        assert (try refresh_wiki(target)) is .Err(.InvalidResponse { reason: .Limit, uncertain_write: true, .. })
+    }
+}
+
+test "repository paths, diagnostic totals, definition omissions and request caps are checked on the wire" {
+    let locations: Vec<LspLocation> = []
+    for _row in 0..lsp_locations_cap {
+        locations.push(LspLocation { path: "p", line: 1, character: 1, end_line: 1, end_character: 2 })
+    }
+    let found = LspDefinitionResponse { locations: move locations, total: 22, omitted: 2, digest: "d" }
+    assert decode<LspDefinitionResponse>(encode(found)?)? == found
+    found.omitted = 3
+    assert (try encode(found)) is .Err(.Invalid)
+    found.omitted = 0
+    found.locations[0].path = "a/../p"
+    assert (try encode(found)) is .Err(.Invalid)
+    found.locations[0].path = "p"
+    let extra = found.locations[0].clone()
+    found.locations.push(move extra)
+    assert (try encode(found)) is .Err(.Invalid)
+
+    let entries: Vec<LspDiagnostic> = []
+    for _row in 0..lsp_diagnostics_cap {
+        entries.push(LspDiagnostic { line: 1, character: 1, end_line: 1, end_character: 2, severity: .Hint, message: "m" })
+    }
+    let diag = LspDiagnosticsResponse { path: "p", version: .None, items: .Some(entries.clone()), total: .Some(50), digest: "d" }
+    assert decode<LspDiagnosticsResponse>(encode(diag)?)? == diag
+    diag.total = .Some(49)
+    assert (try encode(diag)) is .Err(.Invalid)
+    diag.total = .Some(51)
+    let entry = entries[0].clone()
+    entries.push(move entry)
+    diag.items = .Some(move entries)
+    assert (try encode(diag)) is .Err(.Invalid)
+    diag.items = .None
+    assert (try encode(diag)) is .Err(.Invalid)
+    diag.total = .None
+    assert decode<LspDiagnosticsResponse>(encode(diag)?)? == diag
+
+    let base = LspFileRequest { repo_id: "x", path: "a.ts" }
+    let bytes = encode(base)?.len()
+    base.repo_id = std.text.repeat("a", lsp_request_body_cap_bytes - bytes + 1)
+    let request = lsp_request("/api/lsp/diagnostics", base)?
+    assert (request.body ?? "").len() == lsp_request_body_cap_bytes
+    base.repo_id.push("x")
+    assert (try lsp_request("/api/lsp/diagnostics", base)) is .Err(.InvalidRequest { reason: .Limit })
+}

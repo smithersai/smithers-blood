@@ -1,0 +1,100 @@
+namespace smithers.rpc;
+
+@derive(Copy, Eq, std.Json)
+pub enum Method {
+    @std.Json(rename: "GET") Get, @std.Json(rename: "POST") Post, @std.Json(rename: "PUT") Put,
+}
+
+/// Relative request. The host owns all network policy and access decisions.
+@derive(Eq)
+pub struct Request {
+    pub method: Method, pub path: str, pub body: Option<str> = .None,
+    pub idempotency_key: Option<str> = .None, pub timeout_ms: Option<u64> = .None,
+    pub event_stream: bool = false,
+}
+
+@derive(Eq)
+pub struct Response { pub status: u64, pub body: str = "", pub retry_after: Option<str> = .None }
+
+@derive(Eq)
+pub enum Reply { Received(Response), Missing }
+
+pub service Transport {
+    fn send(request: Request) -> Reply;
+}
+
+pub enum Error {
+    InvalidRoute { segment: Segment },
+    InvalidRequest { reason: WireError },
+    InvalidResponse { reason: WireError, status: u64, uncertain_write: bool },
+    Refused { refusal: Refusal, uncertain_write: bool },
+    LanguageServer { status: u64, error: LspFailure },
+    InvalidStream { reason: WireError },
+    StreamInterrupted,
+}
+
+priv fn request_error(reason: WireError) -> Error { .InvalidRequest { reason } }
+
+priv fn response_error(reply: Response, reason: WireError, write: bool) -> Error {
+    .InvalidResponse { reason, status: reply.status, uncertain_write: write }
+}
+
+priv fn message_body(raw: str) -> std.json.Value {
+    if raw.len() > lsp_request_body_cap_bytes { return .Null }
+    let .Ok(doc) = try std.json.Doc.parse_with(raw, std.json.ParseOptions { surrogates: .Reject }) else { return .Null }
+    if !doc.root().is_object() || !smithers.canonical.unique_members(doc.root(), 32) { return .Null }
+    doc.to_value()
+}
+
+priv fn accepted(reply: Reply, write: bool, lsp: bool = false) -> Response fails { Error } {
+    let .Received(value) = reply else {
+        let refusal = refusal_of(RefusalInput { body: .Null, status: .None, message: "No response was received." })
+        fail Error.Refused { refusal: move refusal, uncertain_write: write }
+    }
+    if value.status < 100 || value.status > 599 { fail response_error(value, .Invalid, write) }
+    if value.status >= 200 && value.status < 300 {
+        if value.body.len() > smithers.canonical.max_input_bytes { fail response_error(value, .Limit, write) }
+        return value.clone()
+    }
+    if lsp && (try decode<LspErrorResponse>(value.body)) is .Ok(result) {
+        fail Error.LanguageServer { status: value.status, error: result.error.clone() }
+    }
+    let retry: Option<f64> = if value.retry_after is .Some(header) { retry_after_header(header) } else { .None }
+    let refusal = refusal_of(RefusalInput { body: message_body(value.body), status: .Some(value.status),
+        message: "RPC request refused (HTTP ${value.status}).", retry_after_seconds: retry })
+    fail Error.Refused { refusal: move refusal, uncertain_write: write && value.status >= 500 }
+}
+
+priv fn validated<T: std.Json + Wire>(value: T) -> str fails { Error } {
+    try { encode(value)? } catch { problem => fail request_error(problem) }
+}
+
+priv fn response<T: std.Json + Wire>(reply: Response, write: bool = false) -> T fails { Error } {
+    try { decode<T>(reply.body)? } catch { problem => fail response_error(reply, problem, write) }
+}
+
+priv fn lsp_request<T: std.Json + Wire>(path: str, value: T) -> Request fails { Error } {
+    let body = validated(value)?
+    if body.len() > lsp_request_body_cap_bytes { fail request_error(.Limit) }
+    Request { method: .Post, path: path.clone(), timeout_ms: .Some(lsp_request_timeout_ms), body: .Some(move body) }
+}
+
+priv fn language_request<T: std.Json + Wire>(request: Request) -> T needs { Transport } fails { Error } {
+    response<T>(accepted(Transport.send(request), false, true)?)?
+}
+
+pub fn hover(position: LspPositionRequest) -> LspHoverResponse needs { Transport } fails { Error } {
+    language_request<LspHoverResponse>(lsp_request("/api/lsp/hover", position)?)?
+}
+
+pub fn definition(position: LspPositionRequest) -> LspDefinitionResponse needs { Transport } fails { Error } {
+    language_request<LspDefinitionResponse>(lsp_request("/api/lsp/definition", position)?)?
+}
+
+pub fn diagnostics(file: LspFileRequest) -> LspDiagnosticsResponse needs { Transport } fails { Error } {
+    language_request<LspDiagnosticsResponse>(lsp_request("/api/lsp/diagnostics", file)?)?
+}
+
+pub fn servers() -> LspServersResponse needs { Transport } fails { Error } {
+    language_request<LspServersResponse>(Request { method: .Get, path: "/api/lsp/servers", timeout_ms: .Some(lsp_request_timeout_ms) })?
+}

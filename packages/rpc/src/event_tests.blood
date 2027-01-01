@@ -1,0 +1,110 @@
+namespace smithers.rpc;
+
+priv fn notification() -> str {
+    "event: mythical\r\ndata: {\"kind\":\"item\",\r\ndata: \"generation\":5,\"itemId\":\"🍋\"}\r\n\r\n"
+}
+
+priv fn collect(mut reader: EventReader, chunk: [u8], mut seen: Vec<MythicalEvent>) fails { WireError } {
+    let cursor: u64 = 0
+    while cursor < chunk.len() {
+        if read_event(mut reader, chunk, mut cursor)? is .Some(value) { seen.push(value.clone()) }
+    }
+}
+
+test "every UTF-8 and CRLF split yields only complete mythical hints in order" {
+    let wire = ""
+    std.text.push_char(mut wire, std.text.Char(0xfeff))
+    wire.push(": ping\r\nevent: future\ndata: not JSON\n\n")
+    wire.push(notification())
+    wire.push("event:mythical\rdata:{\"kind\":\"stack\",\"generation\":4}\r\r")
+    for i in 0..wire.len() + 1 {
+        let reader = EventReader {}
+        let hints: Vec<MythicalEvent> = []
+        collect(mut reader, std.bytes.of_str(wire)[..i], mut hints)?
+        collect(mut reader, std.bytes.of_str(wire)[i..], mut hints)?
+        assert event_complete(reader)
+        assert hints.len() == 2
+        assert hints[0] == MythicalEvent { generation: 5, kind: .Item, item_id: .Some("🍋") }
+        assert hints[1] == MythicalEvent { generation: 4, kind: .Stack }
+    }
+}
+
+test "a malformed, ambiguous or oversized event cannot recover into a new hint" {
+    let hints: Vec<MythicalEvent> = []
+    let reader = EventReader {}
+    let invalid: Vec<u8> = [255, 10]
+    assert (try collect(mut reader, invalid.view_of(), mut hints)) is .Err(.Malformed)
+    assert (try collect(mut reader, std.bytes.of_str(notification()), mut hints)) is .Err(.Invalid)
+    assert !event_complete(reader)
+    let dup = "event: mythical\ndata: {\"kind\":\"item\",\"generation\":2,\"generation\":4}\n\n"
+    reader = EventReader {}
+    assert (try collect(mut reader, std.bytes.of_str(dup), mut hints)) is .Err(.Ambiguous)
+    reader = EventReader {}
+    let huge = std.text.repeat("a", event_frame_bytes)
+    collect(mut reader, std.bytes.of_str(huge), mut hints)?
+    assert (try collect(mut reader, std.bytes.of_str("\n"), mut hints)) is .Err(.Limit)
+    assert hints.is_empty()
+}
+
+priv layer Feed(move wire: str, interrupted: bool, reads: u64): EventStream {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(req: Request) -> Reply {
+        assert req == Request { method: .Get, path: "/api/repos/a/b/mythical/events", event_stream: true }
+        ok("")
+    }
+    fn next() -> Chunk {
+        let n = count.with { mut v => v += 1; v }
+        if n > 1 { return if interrupted { .Interrupted } else { .End } }
+        let bytes: Vec<u8> = []
+        for b in std.bytes.of_str(wire) { bytes.push(b) }
+        .Bytes(move bytes)
+    }
+    fn close() { assert count.with { mut v => v } == reads }
+}
+
+priv layer Refresh: Transport {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn send(req: Request) -> Reply {
+        assert req == Request { method: .Get, path: "/api/repos/a/b/mythical" }
+        let n = calls.with { mut v => v += 1; v }
+        ok(demo_stack().replace("42", "${n + 40}"))
+    }
+}
+
+priv layer Observe(cancel: bool): Listener {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn update(hint: MythicalEvent, snapshot: MythicalStack) -> bool {
+        let n = calls.with { mut v => v += 1; v }
+        assert hint.generation == 5 && snapshot.generation == n + 40
+        !cancel
+    }
+}
+
+test "each hint triggers a fresh GET even with repeated generations, cancellation prevents read ahead" {
+    let two = std.text.repeat(notification(), 2)
+    provide { Feed(two.clone(), false, 2), Refresh, Observe(false) } {
+        assert watch(repository())? == Watched { delivered: 2, stop: .End }
+    }
+    provide { Feed(two.clone(), false, 1), Refresh, Observe(false) } {
+        assert watch(repository(), 1)? == Watched { delivered: 1, stop: .Limit }
+    }
+    provide { Feed("${notification()}event:mythical\ndata:no\n\n", false, 1), Refresh, Observe(true) } {
+        assert watch(repository())? == Watched { delivered: 1, stop: .Cancelled }
+    }
+}
+
+test "malformed hints, disconnects and failed refreshes never imply an empty stack" {
+    provide { Feed("event:mythical\ndata:no\n\n", false, 1), NoCalls, Observe(false) } {
+        assert (try watch(repository())) is .Err(.InvalidStream { reason: .Malformed })
+    }
+    provide { Feed("event:mythical\ndata:{", false, 2), NoCalls, Observe(false) } {
+        assert (try watch(repository())) is .Err(.StreamInterrupted)
+    }
+    provide { Feed(": ping\n\n", true, 2), NoCalls, Observe(false) } {
+        assert (try watch(repository())) is .Err(.StreamInterrupted)
+    }
+    let req = Request { method: .Get, path: "/api/repos/a/b/mythical" }
+    provide { Feed(notification(), false, 1), Fixture(move req, .Missing), Observe(false) } {
+        assert (try watch(repository())) is .Err(.Refused { uncertain_write: false, .. })
+    }
+}

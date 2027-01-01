@@ -1,0 +1,115 @@
+namespace smithers.rpc;
+
+pub const event_frame_bytes: u64 = 65536
+
+pub struct EventReader {
+    line: Vec<u8> = [], name: str = "", data: Vec<str> = [], first: bool = true,
+    skip_lf: bool = false, bytes: u64 = 0, failed: bool = false,
+}
+
+priv fn complete_line(mut reader: EventReader) -> Option<MythicalEvent> fails { WireError } {
+    let .Ok(decoded) = try std.bytes.to_str(reader.line.view_of()) else { fail WireError.Malformed }
+    reader.line.clear()
+    let line = if reader.first && decoded.len() >= 3 && decoded.byte(0) == 239 && decoded.byte(1) == 187 && decoded.byte(2) == 191 { decoded[3..].clone() } else { decoded.clone() }
+    reader.first = false
+    if line.is_empty() {
+        let notify = reader.name == "mythical" && !reader.data.is_empty()
+        reader.bytes = 0
+        reader.name = ""
+        if !notify { reader.data.clear(); return .None }
+        let payload = std.text.join(reader.data, "\n")
+        reader.data.clear()
+        return .Some(decode<MythicalEvent>(payload)?)
+    }
+    if line.starts_with(":") { return .None }
+    let split = std.text.find_byte_in(line, 0, line.len(), ':')
+    let field = line[..split].clone()
+    let start = if split == line.len() { split }
+        else if split + 1 < line.len() && line.byte(split + 1) == ' ' { split + 2 } else { split + 1 }
+    if field == "event" { reader.name = line[start..].clone() }
+    if field == "data" { reader.data.push(line[start..].clone()) }
+    .None
+}
+
+/// Read a single hint from the chunk. Continue with the advanced cursor
+/// until it reaches the end. A new chunk starts at zero on the same reader.
+pub fn read_event(mut reader: EventReader, chunk: [u8], mut cursor: u64) -> Option<MythicalEvent> fails { WireError } {
+    if reader.failed || cursor > chunk.len() { fail WireError.Invalid }
+    while cursor < chunk.len() {
+        let byte = chunk[cursor]
+        cursor += 1
+        if reader.skip_lf {
+            reader.skip_lf = false
+            if byte == '\n' { continue }
+        }
+        if reader.bytes >= event_frame_bytes { reader.failed = true; fail WireError.Limit }
+        reader.bytes += 1
+        if byte != '\n' && byte != '\r' { reader.line.push(byte); continue }
+        reader.skip_lf = byte == '\r'
+        let result = try { complete_line(mut reader)? } catch { problem => { reader.failed = true; fail problem } }
+        if result.is_some() { return move result }
+    }
+    .None
+}
+
+/// An unfinished event is never a snapshot or a valid refresh.
+pub fn event_complete(reader: EventReader) -> bool {
+    !reader.failed && reader.line.is_empty() && reader.data.is_empty() && reader.name.is_empty()
+}
+
+pub enum Chunk { Bytes(Vec<u8>), End, Interrupted }
+
+/// Opening a stream returns status and error body only. Successful SSE
+/// bytes are delivered by next(), including the first event if present.
+pub service EventStream {
+    fn open(request: Request) -> Reply;
+    fn next() -> Chunk;
+    fn close();
+}
+
+pub service Listener {
+    fn update(hint: MythicalEvent, snapshot: MythicalStack) -> bool;
+}
+
+@derive(Copy, Eq)
+pub enum Stop { End, Cancelled, Limit }
+
+@derive(Copy, Eq)
+pub struct Watched { pub delivered: u64, pub stop: Stop }
+
+/// One authoritative GET per complete hint, even on a repeated generation.
+/// False from Listener.update cancels before the following frame is parsed.
+pub fn watch(target: Repository, limit: u64 = 128, max_chunks: u64 = 4096) -> Watched
+    needs { EventStream, Transport, Listener } fails { Error } {
+    if limit == 0 || max_chunks == 0 { return Watched { delivered: 0, stop: .Limit } }
+    let opened = EventStream.open(request(target, .Events)?)
+    defer { EventStream.close() }
+    let response = accepted(opened, false)?
+    if response.status != 200 || !response.body.is_empty() { fail response_error(response, .Invalid, false) }
+    let reader = EventReader {}
+    let delivered: u64 = 0
+    for _turn in 0..max_chunks {
+        match EventStream.next() {
+            .End => {
+                if !event_complete(reader) { fail Error.StreamInterrupted }
+                return Watched { delivered, stop: .End }
+            },
+            .Interrupted => fail Error.StreamInterrupted,
+            .Bytes(bytes) => {
+                if bytes.len() > event_frame_bytes { fail Error.InvalidStream { reason: .Limit } }
+                let cursor: u64 = 0
+                while cursor < bytes.len() {
+                    let hint = try { read_event(mut reader, bytes.view_of(), mut cursor)? }
+                        catch { reason => fail Error.InvalidStream { reason } }
+                    if hint is .Some(value) {
+                        let state = stack(target)?
+                        delivered += 1
+                        if !Listener.update(value, state) { return Watched { delivered, stop: .Cancelled } }
+                        if delivered == limit { return Watched { delivered, stop: .Limit } }
+                    }
+                }
+            },
+        }
+    }
+    Watched { delivered, stop: .Limit }
+}
