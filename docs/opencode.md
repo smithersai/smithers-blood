@@ -204,7 +204,7 @@ exit "$status"
 
 Open `report.html` locally. Each square represents one test in ranking order. For suites over 1,200 tests the chart shows proportions. Click a legend entry to filter by impact, press `/` to search by name or source path, and open a test to see its exact ID, graph distance, ranking score and a [Code Mode query](../packages/codemode/README.md#inspect-an-opencode-blood-run). A preview shows unrun tests and leaves execution counts blank. A red run links directly to the failures.
 
-Open **Run details** or **Plan details** for the package scope and recorded input digests. A **Conservative** test is mandatory even without a known graph path. A change to the package manifest or lock can cause this, as can an incomplete import graph. **Retained** tests have no known path and still run under the whole-package policy.
+Open **Run details** or **Plan details** for the package scope and recorded input digests. Choose **Close** or press Escape to return focus to the button that opened the dialog. A **Conservative** test is mandatory even without a known graph path. A change to the package manifest or lock can cause this, as can an incomplete import graph. **Retained** tests have no known path and still run under the whole-package policy.
 
 **Export view** writes all matching tests across pages as a JSON extract, including any recorded lock and catalog identities. Keep the original result for Code Mode and future renders. The offline page embeds every test name, the input paths, and commit IDs, including rows hidden by filters. Review that information before sharing.
 

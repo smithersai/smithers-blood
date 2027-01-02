@@ -28,6 +28,8 @@ The [offline check](test/check.py) verifies the saved [TypeScript answers](test/
 
 Open `requests.html` offline. Each column in the chart is one request. Use the arrow keys on the chart or select a case in the list. **Fields** shows what changed, **Input** shows the shared request and **Bodies** shows both native answers. The merge matched TypeScript on every field. An unsupported result means the encoder refused the input before sending a request.
 
+Open **Run details** to inspect the run. Select **Close** with the pointer or press Enter on it to return focus to the details button. Escape also closes the dialog.
+
 Choose **Export data** to save the three recorded answer sets. The renderer rechecks the case matrix, reference, parent and merge before displaying commit names. Reordered JSON object keys leave the output unchanged. These commands reproduce the page and exercise the optional [browser checks](test/browser.mjs) with local Node, Playwright and an installed Chromium browser.
 
 ```sh
