@@ -4,6 +4,8 @@ The `patterns` package builds ordinary `smithers.flow.Flow` graphs. The referenc
 
 ## Run a pattern
 
+A capture step converts a typed failure into an ordinary value. When a check suite, saga or delegation chain captures an action, it rejects retry policies, read-only declarations and idempotency keys before invoking the action. Use the [workflow engine](../flows/README.md#retry-a-typed-infrastructure-failure) directly when the handler needs these guarantees.
+
 [The consumer test](src/consumer_tests.blood) defines an inventory handler in a separate namespace. It reserves a seat, handles a declined payment, releases the seat and calls a second flow to find a route. Run it with the rest of the package from the workspace root.
 
 ```sh

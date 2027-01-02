@@ -284,7 +284,7 @@ A fresh transport, rate-limit or provider-internal error ends the drive. Repeat 
 
 Use `artifacts put --workspace PATH` to store raw stdin and return its SHA-256 digest as a JSON string. `artifacts get --workspace PATH DIGEST` writes the verified bytes to stdout. `has` returns a JSON boolean, and `find-missing --workspace PATH` reads a JSON array of addresses and returns distinct missing addresses in input order.
 
-The store uses Smithers' `.flows/objects/xx/DIGEST` layout and accepts blobs up to 16 MiB. Supply an absolute existing workspace path whose components are directories. Publication uses private files, stable writes, and the pinned Smithers per-digest claim names. A competing lease can return `unavailable` after a bounded wait. An abandoned mutation claim requires recovery with writers stopped. The native CLI currently exposes local reads and publication.
+The store uses Smithers' `.flows/objects/xx/DIGEST` layout and accepts blobs up to 16 MiB. Supply an absolute existing workspace path whose components are directories. Publication uses private files, stable writes, and the pinned Smithers per-digest claim names. A competing lease can return `unavailable` after a bounded wait. An abandoned mutation claim requires recovery with writers stopped. The native CLI currently exposes local reads and publication. Blood hosts can also provide an HTTP transport for [shared artifacts, verified repair and publication checks](packages/artifacts/README.md).
 
 ## Run a compiled Blood workflow
 
