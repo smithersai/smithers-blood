@@ -86,3 +86,84 @@ jobs:
     assert checks[0].blocker.is_none() && checks[1].blocker == .Some("shell:sh -c {0}")
     assert checks[2].blocker == .Some("shell:pwsh") && checks[3].blocker.is_none()
 }
+
+// Only these hard-coded scripts reach a shell. Production observation
+// never evaluates GitHub Actions text from a checkout.
+test "strict shell declarations preserve pipeline and error flags in an independent step" {
+    let prefix = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "
+    let instructions = [
+        ("bash -euo pipefail {0}", "false | true", 1u64),
+        ("bash", "false | true", 1u64),
+        ("bash {0}", "false | true", 0u64),
+        ("sh -e {0}", "false; true", 1u64),
+        ("sh", "false; true", 1u64),
+        ("sh {0}", "false; true", 0u64),
+        ("bash -u {0}", r#"echo $missing; true"#, 1u64),
+        ("sh -e {0}", "test 'a b' = \"a b\"", 0u64),
+    ]
+    provide { std.sys.SystemProcess } {
+        for (template, script, expected) in instructions {
+            let tree = workflow_tree("$prefix$script\n        shell: $template\n")
+            let preview = inspection_of(tree, "linux-x64")?
+            assert preview.declarations[0].1 == "(cd '.' && $script)"
+            let plan = strict_inspection_of(tree, "linux-x64", .None, true)?
+            assert plan.declarations.len() == 1 && plan.inventory != preview.inventory
+            let command = std.sys.command("/bin/sh")
+            command.args = ["-c", plan.declarations[0].1.clone()]
+            command.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "HOME=/dev/null"])
+            let result = std.sys.run_bytes(command, 4096)?
+            assert !result.truncated && !result.timed_out
+            let .Code(code) = result.status else { assert false; return }
+            if template == "bash -u {0}" {
+                // Bash 3 on macOS returns 127, newer Bash returns 1.
+                assert code == 1 || code == 127
+                assert std.text.from_utf8_slice(result.stderr)?.contains("missing: unbound variable")
+            } else { assert code.to_u64() == expected }
+        }
+    }
+}
+
+test "strict shell defaults use the nearest scope and bind the effective program" {
+    let tree = workflow_tree(r#"on: push
+defaults:
+  run:
+    shell: bash -eu {0}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: sh -e {0}
+    steps:
+      - run: echo test
+      - run: echo test
+        shell: bash --norc -euo pipefail {0}
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo test
+"#)
+    let plan = strict_inspection_of(tree, "linux-x64")?
+    assert plan.declarations.len() == 3
+    assert plan.declarations[0].1 == "(cd '.' && sh -e -c 'echo test')"
+    assert plan.declarations[1].1 == "(cd '.' && bash --norc -euo pipefail -c 'echo test')"
+    assert plan.declarations[2].1 == "(cd '.' && bash -eu -c 'echo test')"
+}
+
+test "strict comparisons never drop workflow, job or step environment requirements" {
+    let header = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+    let step = "    steps:\n      - run: make\n"
+    let setting = "env: {MODE: custom-value}"
+    for source in ["$setting\n$header$step", "$header    $setting\n$step", "$header$step        $setting\n"] {
+        assert checks_of(workflow_tree(source))[0].blocker.is_none()
+        let plan = strict_inspection_of(workflow_tree(source), "linux-x64", .None, true)?
+        assert plan.workflows[0].blocker.value == .Some("workflow_env")
+        assert plan.units.is_empty() && plan.declarations.is_empty()
+        assert !std.json.encode(plan).contains("custom-value")
+    }
+    let empty = workflow_tree("$header$step        env: {}\n")
+    assert strict_inspection_of(empty, "linux-x64", .None, true)?.declarations.len() == 1
+    let skipped = workflow_tree("$header$step        $setting\n        if: false\n")
+    let row = strict_inspection_of(skipped, "linux-x64", .None, true)?.workflows[0]
+    assert row.condition == .No && row.condition_proof.value.is_some() && row.blocker.value.is_none()
+}
