@@ -169,6 +169,49 @@ test "HTTP timeouts close only the response, cancel once and permit a subsequent
     }
 }
 
+// Let a full internal read pass its post-read clock check. The next
+// deadline check, after the client buffers the prefix, sees the timeout.
+priv layer ExpireAfterChunk: Transport needs { Transport, Trace } {
+    let armed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn open(server: str, timeout_ms: u64) -> u64 fails { Fault } { Transport.open(server, timeout_ms)? }
+    fn close(channel: u64) { Transport.close(channel) }
+    fn carries_lf() -> bool { Transport.carries_lf() }
+    fn now_ms() -> u64 {
+        let now = Transport.now_ms()
+        if (armed.with { mut flag => let expired = flag; flag = false; expired }) { Trace.advance(10) }
+        now
+    }
+    fn write(channel: u64, frame: str, timeout_ms: u64) fails { Fault } {
+        Transport.write(channel, frame, timeout_ms)?
+    }
+    fn read(channel: u64, max_bytes: u64, timeout_ms: u64) -> std.bytes.Bytes fails { Fault } {
+        let data = Transport.read(channel, max_bytes, timeout_ms)?
+        if data.len() == 65536 { armed.with { mut flag => flag = true } }
+        move data
+    }
+}
+
+test "an HTTP timeout after a buffered prefix leaves the next POST independent" {
+    let options = Options { server: "demo", request_timeout_ms: 10 }
+    let long = good.replace("ok", std.text.repeat("x", 70000))
+    let script = script_for(json_body(3, long))
+    script.push(accepted())
+    script.push(json_body(4, good))
+    provide { Record, Web(move script), StreamableHttp(options.clone()), Authorize.Only("demo", ["lookup"]) } {
+        provide { ExpireAfterChunk } {
+            let client = connect(options)?
+            defer close(move client)
+            assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .Timeout
+            assert client.is_open()
+            let result = client.call_tool("lookup", args())?
+            assert text_field(result.content[0], "text") == .Some("ok")
+        }
+        let log = Trace.traffic()
+        assert log.starts == 1 && log.stops == 1 && log.frames.len() == 6
+        assert log.frames[4].contains("notifications/cancelled") && log.frames[5].contains("\"id\":4")
+    }
+}
+
 test "a refused ping delivery fails that call only while an ended session closes without replay" {
     let ping = r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#
     let reply = json_body(3, good).text
@@ -287,4 +330,45 @@ test "an HTTP response may use the final exchange byte before internal LF framin
     assert !accepted_case(script_for(reply.clone()), opts)?.is_error
     opts.max_exchange_bytes -= 1
     expect_http(script_for(move reply), .ProtocolError, opts)
+}
+
+test "HTTP keeps the wire bound when the same JSON number renders longer" {
+    let options = Options { server: "demo", max_frame_bytes: 256 }
+    let minimal = json_body(3, r#"{"x":[1e20,1e20,1e20,1e20],"content":[{"type":"text","text":"ok\u0001"}]}"#).text
+    for shell in [minimal.clone(), "[null, \r\n$minimal]"] {
+        let extra = std.text.repeat("x", 256 - shell.len())
+        let frame = shell.replace("ok", "ok$extra")
+        assert frame.len() == 256
+        let over = "$frame "
+        let result = accepted_case(script_for(Body { text: move frame }), options)?
+        assert text_field(result.content[0], "text") == .Some("ok$extra\u{1}")
+        expect_http(script_for(Body { text: move over }), .ProtocolError, options)
+    }
+}
+
+test "HTTP SSE consumes one leading BOM and never promotes midstream text to a data field" {
+    let options = Options { server: "demo", max_frame_bytes: 256 }
+    let minimal = json_body(3, good).text
+    let expanded = std.text.repeat("x", 256 - minimal.len())
+    let reply = minimal.replace("ok", "ok$expanded")
+    for data in ["\u{feff}data: $reply\r\n\r\n",
+            ":\n\u{feff}data: ignored\n\ndata: $reply\n\n", "data: $reply\n\u{feff}\n\n"] {
+        let result = accepted_case(script_for(stream(data, 1)), options)?
+        assert text_field(result.content[0], "text") == .Some("ok$expanded")
+    }
+    let broken = "data: {\n\u{feff}\ndata: \"id\":3,\"jsonrpc\":\"2.0\",\"result\":$good}\n\n"
+    assert !accepted_case(script_for(stream(broken, 1)), options)?.is_error
+}
+
+test "an HTTP handshake that expires after a buffered prefix sends no cancellation" {
+    let options = Options { server: "demo", handshake_timeout_ms: 10 }
+    let pad = std.text.repeat("x", 70000)
+    let long = ready.replace("\"tools\":{}", "\"tools\":{},\"note\":\"$pad\"")
+    provide { Record, Web([json_body(1, long)]), StreamableHttp(options.clone()) } {
+        provide { ExpireAfterChunk } {
+            assert (try exercise(options)) is .Err(e) && e.code == .Timeout
+        }
+        let log = Trace.traffic()
+        assert log.starts == 1 && log.stops == 1 && log.frames.len() == 1
+    }
 }

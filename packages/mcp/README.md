@@ -42,7 +42,7 @@ authentication, byte buffering outside the client and teardown.
 | `open(server, timeout_ms)` | Return an opaque live handle. An acquisition failure must leave no resource open. |
 | `write(channel, frame, timeout_ms)` | Admit exactly one complete UTF-8 JSON frame including LF. Preserve ordering. |
 | `read(channel, max_bytes, timeout_ms)` | Return up to the requested bytes. A chunk can end inside a scalar or contain several lines. Empty bytes mean EOF. |
-| `carries_lf()` | Defaults to true for byte streams. HTTP returns false because the final LF is internal framing. |
+| `carries_lf()` | Defaults to true for continuous byte streams. Return false only for independent responses with an internal LF, as in HTTP. |
 | `now_ms()` | Return monotonic milliseconds. The host must also enforce the remaining time on every blocking operation. |
 | `close(channel)` | End the session and release the handle. |
 
@@ -106,7 +106,10 @@ cross this interface.
 
 JSON replies, multiline SSE messages and JSON-RPC batches all use
 the same RPC classifier. [Event decoding](src/http_events.blood) handles
-CR, LF, split CRLF and multibyte input. The last event type wins.
+CR, LF, split CRLF and multibyte input. Only the start of a stream can
+carry a byte order mark. The last event type wins. The transport preserves
+number spellings and JSON escapes so converting an HTTP reply into an
+internal line cannot inflate an exact-size frame.
 Only empty or `message` types can carry replies. Comments and discarded
 events still consume the exchange budget. A server ping or unsupported
 method gets its own POST before the answer is published. Notifications
@@ -119,9 +122,13 @@ acceptance closes the client. The transport exposes these distinctions
 via `Fault.HttpStatus` and `Fault.Protocol`. It reports bounded generic
 protocol failures and does not copy response bodies into errors.
 Initialization timeouts never send cancellations. Later cancellation
-is best effort. An ordinary HTTP refusal of the cancellation leaves the
-session usable and preserves the original timeout or cancellation. A host that knows a POST was never dispatched should
-suppress its cancellation.
+is best effort. A timeout or cancellation discards any partial HTTP
+reply, even when the host has released the response and the client
+has read only its first 64 KiB. The next POST starts a fresh frame.
+A continuous byte stream finishes a partial line under the original
+request ID. An ordinary HTTP refusal of the cancellation leaves the
+session usable and preserves the original timeout or cancellation.
+A host that knows a POST was never dispatched should suppress its cancellation.
 
 ## Choose and authorize calls
 
