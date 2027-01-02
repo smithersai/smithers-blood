@@ -60,6 +60,12 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement.id), 'details')
     }
   }
+  // Escape can still work when an SVG symbol intercepts the button handler.
+  await click('#details')
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  assert.equal(await page.locator('dialog').isVisible(), false, 'Close must dismiss the comparison')
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'details')
+  assert.equal(await page.locator('#close').count(), 1)
   await click('[data-filter="failed"]')
   assert.equal(await text('#visible'), '6 of 32 batches')
   await click('[data-filter="changed"]')

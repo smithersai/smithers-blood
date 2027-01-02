@@ -41,7 +41,7 @@ try {
     await page.evaluate(() => document.fonts.ready)
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('use')]
       .map(use => use.getAttribute('href')).filter(href => !href?.startsWith('#') ||
-        !document.getElementById(href.slice(1)))), [], 'Missing local icon in ' + file)
+        document.getElementById(href.slice(1))?.localName !== 'symbol')), [], 'Missing local icon in ' + file)
     for (const width of widths) {
       await page.setViewportSize({ width, height: 900 })
       await page.locator('#' + action).focus()
@@ -54,6 +54,10 @@ try {
       await page.keyboard.press('Escape')
       assert.equal(await page.evaluate(() => document.activeElement.id), action)
     }
+    await click('#' + action)
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
+    assert.equal(await page.locator('dialog').isVisible(), false)
+    assert.equal(await page.evaluate(() => document.activeElement.id), action)
     await page.setViewportSize({ width: 1280, height: 900 })
   }
   await checkLayout(bun, /cutoff/)

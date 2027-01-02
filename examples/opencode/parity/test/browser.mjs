@@ -51,6 +51,14 @@ try {
       assert.deepEqual(spill, [], "overflow at "+width+" in "+mode+" "+spill.join())
     }
   }
+  await click("#details")
+  const close = page.getByRole("button", { name: "Close", exact: true })
+  await close.focus()
+  await page.keyboard.press("Enter")
+  assert.equal(await page.locator("dialog").isVisible(), false, "Close must work from the keyboard")
+  assert.equal(await page.evaluate(() => document.activeElement.id), "details")
+  assert.equal(await page.locator("#close").count(), 1)
+  assert.equal(await page.locator("button#close use").evaluate(el => document.getElementById(el.getAttribute("href").slice(1))?.localName), "symbol")
   await click('[data-filter="Unchanged"]')
   assert.equal(await page.locator("#cases button").count(),22)
   await click('[data-filter="All"]')
