@@ -981,8 +981,12 @@ sys.stdout.buffer.flush()
         assert (root / "provider-calls").read_text().splitlines().count("drive-auth") == 1
         for issued in range(1, 10):
             rejected = drive("drive-limit", "drive-limit", reasks=0)
-            assert rejected["error"] == "rate_limited" and rejected["modelTurns"] == min(issued, 8), rejected
-        assert (root / "provider-calls").read_text().splitlines().count("drive-limit") == 8
+            expected = {"session": "drive-limit", "phase": "ready", "nextFrame": 0,
+                        "error": "rate_limited", "modelTurns": min(issued, 8)}
+            if issued >= 8:
+                expected["modelAttemptsExhausted"] = True
+            assert rejected == expected, rejected
+            assert (root / "provider-calls").read_text().splitlines().count("drive-limit") == min(issued, 8)
 
         # Leave an unanswered attempt by rolling back settlement. A live lease
         # fences an exact repeat. An expired attempt never gets overwritten.
