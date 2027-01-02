@@ -1,6 +1,8 @@
 """Check the benchmark contract and refit the public dataset in the installed native CLI."""
 
 import hashlib
+import itertools
+import math
 import json
 from pathlib import Path
 import sys
@@ -11,6 +13,8 @@ from blood_comparison import augment, matrices
 from blood_history import choose, is_test
 from blood_matrix import COLUMNS, DESTINATIONS, TAIL, WHOLE, edits, inference, matrix, scale
 from blood_prepare import partition
+from blood_rank import design, first, summarize
+from blood_relevance import RANKING, block, changed_terms, relevance
 
 ROOT = Path(__file__).resolve().parent / "blood"
 COMMAND = [Path(sys.argv.pop(1)).resolve()] if len(sys.argv) == 2 else None
@@ -125,13 +129,88 @@ class Benchmark(unittest.TestCase):
         evidence = dict(schema="smithers.blood.v1", change=change, traces=[trace])
         model = dict(schema="smithers.blood.model.v1", featureSet=WHOLE)
         self.assertEqual(inference(model, before, after, evidence)["rows"], [whole])
+        ranked = dict(model, featureSet=RANKING, weights=[0] * 19)
+        request = inference(ranked, before, after, evidence)
+        (features,) = request["rows"]
+        self.assertEqual(features[9:], [1, 0.75, 1, 1, 0.5, 0.5, 0.666666667, 0.666666667, 0.5])
+        plain = dict(ranked, weights=[0] * 10)
+        inputs = dict(schema=evidence["schema"], change=change)
+        static = inference(plain, before, after, inputs)
+        self.assertEqual(static["rows"], [features[:9] + [0] * 9])
+        after["tests.blood"] = 'test "unrelated" { assert false }'
+        row["y"] = 1
+        self.assertEqual(next(relevance(*args)), features)
         trace["events"] += 1
+        with self.assertRaises(ValueError):
+            inference(ranked, before, after, evidence)
+        self.assertEqual(inference(plain, before, after, evidence), static)
         with self.assertRaises(ValueError):
             next(matrix(*args, WHOLE))
         with self.assertRaises(ValueError):
             next(matrix(*args, "unknown"))
         with self.assertRaises(ValueError):
             list(augment([dict(x=tail, y=1)], [], WHOLE))
+
+    def test_test_block_and_edited_words_ignore_unrelated_context(self):
+        code = ' if ok { f("}") } // }\n f(r##""${}"##) '
+        name = 'test "regex {m,}" '
+        self.assertEqual(block(name + "{" + code + "}" + "\nfn helper() { wrong() }"), (name, code))
+        with self.assertRaises(ValueError):
+            block(name + "{")
+        before = {"a": r'fn same() { consume("foo\r") } // while'}
+        after = {"a": r'fn same() { consume("foo\n") } // if'}
+        wanted = {r"\r", r"\n"}
+        self.assertEqual(changed_terms(before, after, ["a"]), (wanted, wanted))
+
+    def test_first_hit_and_reciprocal_rank_match_exhaustive_tie_breaks(self):
+        self.assertIsNone(first([0, 0], [0.5, 0.1]))
+        for size in range(1, 7):
+            for failed in range(1, size + 1):
+                for offset in (0, 2):
+                    counts = [1] * failed + [0] * (size - failed)
+                    scores = [1] * offset + [0.25] * size
+                    result = first([0] * offset + counts, scores)
+                    ranks = [offset + 1 + a.index(1) for a in itertools.permutations(counts)]
+                    self.assertEqual(result["hit"], ranks.count(1) / len(ranks))
+                    self.assertAlmostEqual(result["reciprocal"], sum(1 / i for i in ranks) / len(ranks))
+                    self.assertEqual((result["earliest"], result["latest"]), (min(ranks), max(ranks)))
+        self.assertEqual(first([0, 1], [0.5, 0.5 - 1e-13])["hit"], 0.5)
+
+    @unittest.skipUnless(COMMAND, "supply the installed CLI to verify ranking")
+    def test_ranking(self):
+        designs, dev, groups, _, digest = design(ROOT)
+        report = json.loads((ROOT / "rankingReport.json").read_text())
+        self.assertEqual(report["rankingSha256"], digest)
+        self.assertEqual(len(report["misses"]), 8)
+        for miss in report["misses"].values():
+            for key in ("oldDevelopment", "newDevelopment"):
+                arm = miss[key]
+                a, b = arm["passing"], arm["failing"]
+                self.assertAlmostEqual(
+                    sum(arm["failureMinusPassLogit"].values()), math.log(b * (1 - a) / (a * (1 - b)))
+                )
+        self.assertEqual(sum(g["count"] for g in groups), 85)
+        self.assertEqual(sum(g["failed"] > 0 for g in groups), 9)
+        self.assertEqual(sum(g["failed"] for g in groups), 24)
+        self.assertEqual(sum(g["count"] for g in dev), 110)
+        self.assertEqual(sum(designs["scoped"]["rankGroups"]), 410)
+        for name, data in designs.items():
+            fitted = run(COMMAND, "fit", data)
+            for key, suffix in (("staticOnly", "Static"), ("withTraces", "Full")):
+                predictions = fitted[key]["probabilities"]
+                actual, _ = summarize(
+                    dev if name.endswith("Development") else groups, data["test"], predictions
+                )
+                for language in ("blood", "typescriptVibe"):
+                    expected = report[language][name + suffix]
+                    for metric, value in actual.items():
+                        compare([value], [expected[metric]])
+                if name == "scoped":
+                    path = "rankedStatic.json" if key == "staticOnly" else "ranked.json"
+                    model = json.loads((ROOT / path).read_text())
+                    self.assertEqual(model["featureSet"], RANKING)
+                    compare(model["weights"], fitted[key]["weights"])
+                    compare(run(COMMAND, "infer", model)["probabilities"], predictions[:1])
 
     @unittest.skipUnless(COMMAND, "supply the installed CLI to verify the whole-run model")
     def test_whole_refit(self):

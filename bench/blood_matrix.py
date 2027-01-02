@@ -84,15 +84,12 @@ def counts(trace, mode):
         yield f["symbol"], f["events"], f["calls"], edges
 
 
-def vector(package, body, distance, delta, trace, mode=TAIL):
-    """Use a prior passing observation and a proposed implementation diff only."""
-    if not body or not trace["passed"] or trace["stop"] != "Complete" or trace["engine"] != "vm":
-        raise ValueError("missing body or passing VM observation")
+def static_features(body, distance, delta):
     names, tokens, churn = delta
     words = TOKEN.findall(body.partition("{")[2])
     identifiers = set(words)
     mentions = sum(name.split(".")[-1] in identifiers for name in names)
-    static = [
+    return [
         int(distance >= 0),
         1 / (1 + distance) if distance >= 0 else 0,
         scale(len(words), 1024),
@@ -103,6 +100,14 @@ def vector(package, body, distance, delta, trace, mode=TAIL):
         len(tokens & identifiers) / max(1, len(tokens | identifiers)),
         scale(churn, 2048),
     ]
+
+
+def vector(package, body, distance, delta, trace, mode=TAIL):
+    """Use a prior passing observation and a proposed implementation diff only."""
+    if not body or not trace["passed"] or trace["stop"] != "Complete" or trace["engine"] != "vm":
+        raise ValueError("missing body or passing VM observation")
+    names = delta[0]
+    static = static_features(body, distance, delta)
     prefix = package + ":"
     functions_seen, branches = set(), set()
     calls = decisions = hits = affected_branches = total = 0
@@ -158,6 +163,13 @@ def inference(model, before, after, evidence):
     ]
     if not changed or sorted(evidence["change"]["files"]) != changed:
         raise ValueError("collect prior evidence for exactly the changed implementation files")
+    from blood_relevance import RANKING, relevance, static_rows
+
+    if model.get("featureSet") == RANKING and len(model["weights"]) == 10:
+        rows = list(static_rows(before, after, changed, evidence["change"]["candidates"]))
+        if not rows:
+            raise ValueError("expected at least one test candidate")
+        return dict(model, rows=rows)
     distances = {c["target"]: c["graphDistance"] for c in evidence["change"]["candidates"]}
     rows = []
     for t in evidence["traces"]:
@@ -165,6 +177,8 @@ def inference(model, before, after, evidence):
         rows.append(dict(file=path, name=name, trace=t, distance=distances[t["target"]]))
     if not rows:
         raise ValueError("collect at least one passing VM trace")
+    if model.get("featureSet") == RANKING:
+        return dict(model, rows=list(relevance(package[1], before, after, changed, rows)))
     return dict(
         model, rows=list(matrix(package[1], before, after, changed, rows, model.get("featureSet", TAIL)))
     )

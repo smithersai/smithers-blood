@@ -3,7 +3,189 @@
 The experiment asks whether a previously passing VM trace helps rank the
 tests that will fail after an implementation edit. The comparisons fit
 logistic regressions in TypeScript/VibeLang and native Blood on the same
-examples in the same order. Only the nine dynamic features vary.
+examples in the same order. The newest comparison evaluates both the
+feature set and the objective used to rank tests.
+
+## Ranking the first failure
+
+On **nine later fixes with failures**, the new static model put a failing test
+first nine times, up from five. With prior traces the old and new models each
+did it eight times. Traces helped estimate failure probabilities on this
+sample. The new text features accounted for the first-place gains. The
+training objective alone did not establish an advantage.
+
+Both [TypeScript/VibeLang](https://github.com/smithersai/smithers/commit/ccfd2e5a0529cfefa6d9d2d0691c85bf04b2420b)
+and [Blood](../packages/blood/src/learning.blood) trained every arm. The
+[report](blood/rankingReport.json) includes separate metrics, per-commit
+ranks, the eight score breakdowns and paired intervals. The largest difference
+across fit, independent loss and cross-language reload checks was 1.34e-15
+or less. The table shows the frozen comparison. Lower losses are better.
+MRR averages the reciprocal of the first failure's rank on failing commits.
+
+| Training and evidence | First of 9 | MRR | Log loss | Brier |
+| --- | ---: | ---: | ---: | ---: |
+| Original static | 5 | .744 | .549 | .181 |
+| Original with whole-run traces | 8 | .944 | .489 | .167 |
+| Pairwise, three original static overlap features | 6 | .815 | .561 | .189 |
+| Pairwise, those three plus three original trace overlaps | 7 | .889 | .480 | .164 |
+| New static features, original pointwise fit | 9 | 1.000 | .448 | .145 |
+| New features with traces, original pointwise fit | 8 | .944 | .387 | .126 |
+| New static features, pairwise | 9 | 1.000 | .502 | .166 |
+| New features with traces, pairwise | 8 | .944 | .423 | .144 |
+
+**What changed on the later fixes.** The trace ranker recovered
+[BibTeX](https://github.com/anomalyco/blood/commit/ee377f2a561f5b9577351f33a776e872ca8c0315).
+The test of comments around values reached a larger fraction of edited
+functions and matched changed literals. It lost
+[XML](https://github.com/anomalyco/blood/commit/ceeee0d941f6cafa67e98a49c59936a19dc4bd1d).
+A broad passing DOCTYPE test covered more edited functions and edges
+than the failure at exactly the maximum token length at EOF. Static
+features ranked the boundary case first. Branch counts do not record how
+close an input was to the limit.
+
+**How much to trust this.** We retrained on all 410 earlier examples
+from 59 fixes. The 110 examples used to find the eight misses are now
+development data. Before scoring, we fixed the features, optimizer, primary
+metric and next [452 first-parent commits](https://github.com/anomalyco/blood/compare/1f7a3e70daf0a86c76dc4e900b9134060b5b3d7b...cb8f80e2937f676319ed6b19220b8dc81750f0a4).
+We widened the earlier 19-package filter to all standalone packages with
+unchanged, capability-free manifests. We kept the sampling and assertion
+rules below. Of 39 single-package fixes with separate implementation and test
+edits, 13 passed the manifest filter. One proto fix had no eligible test.
+Of 89 selected tests, 88 had a passing baseline and 85 had a valid outcome
+after reversing the implementation. The [matrix](blood/ranking.json) records
+each exclusion and group count. There were 24 assertion failures across
+12 evaluated commits, three of which stayed green. One math fix failed all
+three tests. Restricting to the eight commits containing both outcomes gives
+4/8 → 8/8 static and 7/8 → 7/8 with traces. The six failing commits in the
+original package list give 3/6 → 6/6 and 5/6 → 6/6 respectively. Removing
+ten previously observed package and target pairs leaves 75 tests and 23
+failures, with 6/9 → 9/9 static and 8/9 → 8/9 with traces.
+
+Ties within 1e-12 of the best score in a tier use uniform random order in
+expectation. The 2,000 paired commit bootstrap samples give a 95% interval
+of +12.5 to +80 percentage points for the static first-hit change and
+−33.3 to +33.3 points for the trace change. The trace log loss reduction
+of .066 has interval [−.026, .145]. These small-sample intervals condition
+on fitted models. Reversals deliberately retain regression tests from the
+fix and oversample touched tests. Results do not estimate recall on
+ordinary forward pushes. Keep required checks enabled.
+
+### Why the eight winners were wrong
+
+The old model saw an edited function hit in **both** competing tests on
+seven commits and in neither test on the constant edit. It favored the
+same passing dotted-tag test on all three HTML commits. On five commits
+the largest single term favoring the passing test was the penalty for
+decision words. Four winning probability margins were below .005.
+
+Ranks below refer to the earliest failure, using the original 300/110
+split with complete traces. The report's `misses` compares the same old
+winner and highest-scored failure in each fit. Each contribution is the
+weight times the feature difference, failing minus passing, in log odds.
+
+| Fix | First failure, old → new | What distinguished the tests |
+| --- | ---: | --- |
+| [Math 5f953e48](https://github.com/anomalyco/blood/commit/5f953e48938fb5c3793ff62ebc8e5973c9ac7052) | 2 → 1 | The signed-zero dot test won on simplicity. Overflow cancellation executed a larger fraction of the edited functions. |
+| [Color 495c8878](https://github.com/anomalyco/blood/commit/495c8878836069b00651245c9fd1e89362236741) | 5 → 2 | Missing CSS components beat hue wrapping after removing the complexity penalty. A rounding and clamping test still matched more edited words, literals and functions. No feature links the `none` token to its parsed zero. |
+| [CountMin 45d2d485](https://github.com/anomalyco/blood/commit/45d2d48567f69667f0a2520eebbc5833ba8d3ff6) | 3 → 1 | A merge test beat rejection of an all-zero row. Even `while` in a comment cost the latter .080 log odds against a .015 margin. The failing case covered more edited edges. |
+| [Bloom 8efd699f](https://github.com/anomalyco/blood/commit/8efd699f110f88c41664cd6dfca1b3dfd6c694e0) | 2 → 1 | The HLL wire test dominated event volume. A counting helper took 1,639,982 of 1,643,830 events in the saturation case. Coverage within edited functions exposed its relevant branches. |
+| [BibTeX dc3735e3](https://github.com/anomalyco/blood/commit/dc3735e35d25b3339aa3eaf8be991cc98073883e) | 2 → 1 | Identifier syntax beat CR/LF handling by .00009 probability. CR/LF and repeated commas both failed. The line-ending case reached more edited functions and edges. |
+| [HTML a689a544](https://github.com/anomalyco/blood/commit/a689a544b0a0c28e718d8227a200cb0dbfde0e96) | 5 → 1 | A raw-text tag list changed outside functions. Names and literals such as `iframe` and `xmp` surfaced a failing test even with no edited function hit. |
+| [HTML b4d4f037](https://github.com/anomalyco/blood/commit/b4d4f037283545d54e4d29d53447956be6077a9b) | 2 → 1 | The table and stray end-tag test took more VM steps. Its edited branch coverage and input literals identified the relevant path. |
+| [HTML a8066bb2](https://github.com/anomalyco/blood/commit/a8066bb2da8bbb57528a39b7a5280c0babb58108) | 6 → 1 | Decision words hid the first-newline test. Its name and edited edges connected the change to pre, listing and textarea. |
+
+The new trace model recovered seven misses and lost
+[CSV 2093d1c3](https://github.com/anomalyco/blood/commit/2093d1c3995a208e555af006f53668e43763f94e).
+A broad block-seam test covered more edited edges than the post-finish
+case, which fell from first to third. This moved development performance
+from 9/17 to 15/17 with traces and from 9/17 to 13/17 static.
+
+### Train and use the ranker
+
+Add `rankGroups` to `smithers.blood.dataset.v1` to specify the positive
+sizes of contiguous training groups in commit order. For example,
+`[3, 2, 1]` partitions six training examples. The counts must cover
+`train` exactly. Omit the field or set it to `null` for the original
+pointwise logistic fit. Holdout labels never enter the optimizer.
+
+Each of the 51 mixed training commits contributes equal total weight,
+split over all its failing versus passing pairs. At least one mixed commit
+is required. The trainer minimizes logistic loss on score differences
+for 80 full-batch steps with learning rate .5 and L2 coefficient .1.
+It then centers the scores and calibrates an intercept and nonnegative
+slope against **all training examples** for 300 steps with learning rate
+.8 and slope penalty .001. A zero slope would erase the order. In this
+edge case the trainer retains the original scores centered on the base
+log odds. This guard left every measured fit unchanged. Calibration folds
+into the same 10 or 19 portable weights.
+
+The [extractor](blood_relevance.py) defines the `editRelevance.v1` column
+order. The nine static inputs cover reachability, inverse distance, function
+mentions and recall, token Jaccard, changed-word recall, name overlap,
+literal overlap and changed-word precision. It differences word counts
+within implementation hunks, preserving digits and escaped controls.
+Only baseline test text contributes. The nine additional inputs describe
+edited function hits, event and branch shares, fraction of edits executed,
+local call share, fraction of visited functions edited, directed edge
+coverage across visited edits, highest such coverage in one function
+and the largest single edited function's local call share. Edge coverage
+uses distinct taken edges divided by available edges. Empty ratios give
+zero. A hit indicates execution of a function containing a change, with
+no guarantee that the specific changed expression ran.
+
+**Post-evaluation parser check.** The original extractor read until the
+next test declaration. This could include later helpers or split a test
+name containing a brace. The published weights use the corrected block
+boundaries. The correction changed 70 earlier and eight later static
+vectors. We retained the original comparison as `ranked` in the report
+and recorded the corrected fit separately as `scoped`. Static first hits
+stayed at 9/9 with log loss .495 and Brier .162. Trace first hits stayed
+at 8/9 with log loss .418 and Brier .141. The XML failure moved to third
+place, giving MRR .926. This is a sensitivity check on the same holdout.
+
+After the [build steps](#reproduce-the-trained-models), use the linked
+TypeScript revision or a later one with ranking support. The offline
+runner emits the corrected dataset, report and both model requests.
+Each CLI checks the other's model on all 85 predictions.
+
+```sh
+python3 -B bench/blood_rank.py bench/blood "$TS" dist/smithers-ci --output dist/rank
+node "$TS" predict blood fit < dist/rank/rankingDataset.json
+dist/smithers-ci predict blood fit < dist/rank/rankingDataset.json
+```
+
+For a proposed edit, use a trusted baseline and proposal with an unchanged
+package manifest. Collect the changed implementation paths in the baseline
+package. Substitute your path for `src/limit.blood`. The
+[static weights](blood/rankedStatic.json) score all named candidates in
+`evidence.change.candidates` order without running tests. Sort the returned
+probabilities descending with the corresponding target names.
+
+```sh
+CLI="$PWD/dist/smithers-ci"
+(cd before && "$CLI" predict blood collect demo 100 -- src/limit.blood) > dist/static.json
+python3 -B bench/blood_matrix.py bench/blood/rankedStatic.json before after dist/static.json > dist/request.json
+"$CLI" predict blood infer < dist/request.json
+node "$TS" predict blood infer < dist/request.json
+```
+
+With passing [whole-run coverage](#recapture-whole-run-coverage), use
+[ranked.json](blood/ranked.json) and the matching trace report. This
+scores only the targets in `evidence.traces` order. Keep each model paired
+with its own feature order. Neither command changes live scheduling.
+
+To rebuild the matrix from source, extend the historical Git mirror through
+`cb8f80e2937f676319ed6b19220b8dc81750f0a4` and recapture the earlier
+receipts as described below. Run from this repository with the same
+instrumented compiler. The replay writes private receipts under `dist`.
+Compare the new file with the checked-in matrix before interpreting a refit.
+
+```sh
+PATH="$PWD/dist/coverage/bin:$PATH" python3 -B bench/blood_rank_prepare.py \
+  dist/source.git bench/blood dist/receipts dist/fresh dist/ranking.json \
+  --cli dist/smithers-ci --workers 4
+cmp dist/ranking.json bench/blood/ranking.json
+```
 
 ## Whole-run results
 
@@ -107,7 +289,7 @@ unmodified parents and children.
 ## Reproduce the trained models
 
 Use Blood 0.0.30, Python 3.9 or newer and a working
-[Smithers checkout](https://github.com/smithersai/smithers/tree/fe4b8ec8c8189953388043ecd28164f7dd50c56a)
+[Smithers checkout](https://github.com/smithersai/smithers/tree/ccfd2e5a0529cfefa6d9d2d0691c85bf04b2420b)
 with its workspace dependencies installed. The benchmark used Node 26.15.1.
 From the root of smithers-blood, set `TS` to the JavaScript entry point
 in that checkout. No upstream source or network access is needed to refit

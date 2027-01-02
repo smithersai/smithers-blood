@@ -235,6 +235,17 @@ with tempfile.TemporaryDirectory() as tmp:
         inferred = json.loads(subprocess.check_output([cli, "predict", "blood", "infer"], input=payload, timeout=20))
         probability, = inferred["probabilities"]
         assert 0 < probability < 1
+        static = run(root, "collect", "static", "100", "--", "src/limit.blood")
+        assert not static["evidence"]["traces"]
+        (root / "static.json").write_text(json.dumps(static))
+        request = subprocess.check_output(
+            [sys.executable, "-B", bench / "blood_matrix.py", bench / "blood" / "rankedStatic.json",
+             root, new, root / "static.json"], timeout=20)
+        a, b = json.loads(request)["rows"]
+        assert a[:2] == [1, 0.333333333] and b[:2] == [0, 0] and a[9:] == b[9:] == [0] * 9
+        result = json.loads(subprocess.check_output([cli, "predict", "blood", "infer"], input=request, timeout=20))
+        clamped, unrelated = result["probabilities"]
+        assert 0 < unrelated < clamped < 1
     at = str(first["completedAt"] + 1)
     prior = ("--baseline", "prior.json", "--", "src/limit.blood")
     run(root, "collect", "demo", at, *prior, status=2)

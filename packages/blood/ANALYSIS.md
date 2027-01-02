@@ -139,6 +139,14 @@ result. The recorded reversal experiment found no reliable gain. None
 of the unchanged forward tests failed, so their results cannot establish
 how often either model catches a real regression.
 
+Check first-place accuracy separately from probability quality. On
+[nine later fixes with failures](../../bench/BLOOD.md#ranking-the-first-failure),
+matching test text to edited words and literals ranked a failing test first
+nine times. Adding trace features yielded eight first hits and lower log
+loss. Broad tests can cover many edited branches without exercising the
+exact value that triggers a failure. The static fixture verifies that
+both candidates receive a score without collecting a VM trace.
+
 The installed fixture changes a copy of the implementation after storing
 the passing report. It checks that the proposed edit matches a function
 in that trace and calls `predict blood infer` without executing the edited

@@ -16,6 +16,7 @@ priv struct Dataset {
     schema: str,
     objective: str,
     train: Vec<Example>,
+    @std.Json(rename: "rankGroups", omit_empty: true) rank_groups: Option<Vec<u64>> = .None,
     @std.Json(rename: "test") holdout: Vec<Example>,
 }
 
@@ -93,6 +94,92 @@ priv fn train(rows: Vec<Example>, columns: u64, intercept: f64) -> Vec<f64> {
     move weights
 }
 
+priv struct RankingGroup { red: Vec<u64>, green: Vec<u64> }
+
+priv fn ranking_groups(rows: Vec<Example>, sizes: Vec<u64>) -> Vec<RankingGroup> fails { InvalidLearningInput } {
+    let groups: Vec<RankingGroup> = []
+    let offset: u64 = 0
+    for n in sizes {
+        if n == 0 || n > rows.len() - offset { fail InvalidLearningInput {} }
+        let g = RankingGroup { red: [], green: [] }
+        for i in offset..(offset + n) {
+            if rows[i].y == 1.0 { g.red.push(i) } else { g.green.push(i) }
+        }
+        if !g.red.is_empty() && !g.green.is_empty() { groups.push(move g) }
+        offset += n
+    }
+    if offset != rows.len() || groups.is_empty() { fail InvalidLearningInput {} }
+    move groups
+}
+
+priv fn rank_values(rows: Vec<Example>, weights: Vec<f64>, mut values: Vec<f64>) {
+    for i in 0..rows.len() {
+        let z = 0.0
+        for j in 1..weights.len() { z += weights[j] * rows[i].x[j - 1] }
+        values[i] = z
+    }
+}
+
+// Give each mixed commit equal weight, then each failing/passing pair.
+// Accumulate residuals by example instead of allocating vectors per pair.
+priv fn rank_train(rows: Vec<Example>, groups: Vec<RankingGroup>, columns: u64, initial: f64) -> Vec<f64> {
+    let weights = Vec.filled<f64>(columns + 1, 0.0)
+    let gradient = Vec.filled<f64>(columns + 1, 0.0)
+    let residuals = Vec.filled<f64>(rows.len(), 0.0)
+    let values = Vec.filled<f64>(rows.len(), 0.0)
+    for _ in 0..80 {
+        rank_values(rows, weights, mut values)
+        for group in groups {
+            let mass = 1.0 / (groups.len().to_f64() * group.red.len().to_f64() * group.green.len().to_f64())
+            for a in group.red {
+                for b in group.green {
+                    let error = mass / (1.0 + std.f64.exp(values[a] - values[b]))
+                    residuals[a] -= error
+                    residuals[b] += error
+                }
+            }
+        }
+        for i in 0..rows.len() {
+            for j in 1..weights.len() { gradient[j] += residuals[i] * rows[i].x[j - 1] }
+            residuals[i] = 0.0
+        }
+        for j in 1..weights.len() {
+            weights[j] -= 0.5 * (gradient[j] + 0.1 * weights[j])
+            gradient[j] = 0.0
+        }
+    }
+    // Calibrate a centered score on the training sample, including unmixed
+    // groups. A nonnegative slope preserves the direction of the ranking.
+    rank_values(rows, weights, mut values)
+    let n = rows.len().to_f64()
+    let mean = 0.0
+    for value in values { mean += value }
+    mean = mean / n
+    let slope = 1.0
+    let intercept = initial
+    for _ in 0..300 {
+        let bias = 0.0
+        let scale = 0.0
+        for i in 0..rows.len() {
+            let centered = values[i] - mean
+            let error = 1.0 / (1.0 + std.f64.exp(-(intercept + slope * centered))) - rows[i].y
+            bias += error
+            scale += error * centered
+        }
+        intercept -= 0.8 * bias / n
+        slope = std.f64.max(0.0, slope - 0.8 * (scale / n + 0.001 * slope))
+    }
+    // When pooled outcomes erase the within-commit ordering, keep the
+    // original direction centered on the training base rate.
+    if slope == 0.0 {
+        slope = 1.0
+        intercept = initial
+    }
+    weights[0] = intercept - slope * mean
+    for j in 1..weights.len() { weights[j] = weights[j] * slope }
+    move weights
+}
+
 priv fn evaluate(move weights: Vec<f64>, holdout: Vec<Example>) -> Evaluation {
     let probabilities = Vec.with_capacity<f64>(holdout.len())
     let squared_error = 0.0
@@ -118,10 +205,18 @@ pub fn fit(json: str) -> str fails { InvalidLearningInput } {
     if positive == 0 || negative == 0 { fail InvalidLearningInput {} }
     positives(data.holdout)?
     let intercept = std.f64.ln(positive.to_f64() / negative.to_f64())
+    let groups = match data.rank_groups {
+        .Some(sizes) => ranking_groups(data.train, sizes)?,
+        .None => [],
+    }
+    let small = if groups.is_empty() { train(data.train, static_columns, intercept) }
+        else { rank_train(data.train, groups, static_columns, intercept) }
+    let full = if groups.is_empty() { train(data.train, all_columns, intercept) }
+        else { rank_train(data.train, groups, all_columns, intercept) }
     std.json.encode(FitReport {
         schema: "smithers.blood.fit.v1", objective: data.objective.clone(),
-        static_only: evaluate(train(data.train, static_columns, intercept), data.holdout),
-        with_traces: evaluate(train(data.train, all_columns, intercept), data.holdout),
+        static_only: evaluate(move small, data.holdout),
+        with_traces: evaluate(move full, data.holdout),
     })
 }
 

@@ -39,6 +39,10 @@ def candidates(repo):
     log = git(repo, "log", "--first-parent", "--max-count=2200", "--format=%H%x09%ct%x09%s", TIP).decode()
     if not log.splitlines()[-1].startswith(FIRST):
         raise ValueError("incomplete first-parent history")
+    yield from fixes(repo, log, PACKAGES)
+
+
+def fixes(repo, log, packages_allowed=None):
     for row in reversed(log.splitlines()):
         rev, timestamp, title = row.split("\t", 2)
         if not title.startswith("fix"):
@@ -50,7 +54,7 @@ def candidates(repo):
         )
         paths = [p for p in paths if p.endswith(".blood")]
         packages = {p.split("/")[1] for p in paths}
-        if len(packages) != 1 or not packages <= PACKAGES:
+        if len(packages) != 1 or (packages_allowed is not None and not packages <= packages_allowed):
             continue
         (pkg,) = packages
         files = [p.removeprefix("pkg/" + pkg + "/") for p in paths]
@@ -153,9 +157,9 @@ def choose(rev, listing, fixed, old, tests, forward=False):
     return sorted(unchanged[:2] if forward else touched[:3] + unchanged[:6])
 
 
-def trace(root, key):
+def trace(root, key, timeout=30):
     try:
-        run = compiler(root, "test", "--engine", "vm", "--trace", key[1])
+        run = compiler(root, "test", "--engine", "vm", "--trace", key[1], timeout=timeout)
         if run["executed"] != 1 or run["picked"] != 1 or run["refused"] or run["skipped"]:
             return None
         (c,) = run["choices"]
@@ -176,32 +180,37 @@ def trace(root, key):
     return None
 
 
-def replay(repo, meta, cli, forward=False):
+def standalone(fixed, old):
+    manifest = re.sub(r"//[^\n]*", "", fixed.get("package.blood", ""))
+    return bool(
+        re.fullmatch(
+            r'\s*Package\s*\{\s*name:\s*"\w+"\s*(?:src:\s*"\."\s*)?caps:\s*\[\s*\]\s*\}\s*', manifest
+        )
+    ) and fixed["package.blood"] == old.get("package.blood")
+
+
+def replay(repo, meta, cli, forward=False, instrumented=False):
     rev, parent, pkg = meta["rev"], meta["parent"], meta["package"]
     fixed, old = [source(repo, r, pkg) for r in (rev, parent)]
-    manifest = re.sub(r"//[^\n]*", "", fixed.get("package.blood", ""))
-    if not re.fullmatch(
-        r'\s*Package\s*\{\s*name:\s*"\w+"\s*(?:src:\s*"\."\s*)?caps:\s*\[\s*\]\s*\}\s*', manifest
-    ):
-        raise ValueError("not standalone pure")
-    if fixed["package.blood"] != old["package.blood"]:
-        raise ValueError("manifest change")
+    if not standalone(fixed, old):
+        raise ValueError("not standalone pure or changed manifest")
+    timeout = 120 if instrumented else 30
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "src"
         root.mkdir()
         baseline = old if forward else fixed
         install(root, baseline)
-        listing = compiler(root, "test", "--list")
+        listing = compiler(root, "test", "--list", timeout=timeout)
         selected = choose(rev, listing, baseline, fixed if forward else old, meta["tests"], forward)
         if not selected:
             raise ValueError("no eligible test")
-        check = compiler(root, "check")
-        outline = compiler(root, "map", "--outline", "--sig", "--all")
-        reach = compiler(root, "test", "--list", "--all-reaching", *meta["changed"])
+        check = compiler(root, "check", timeout=timeout)
+        outline = compiler(root, "map", "--outline", "--sig", "--all", timeout=timeout)
+        reach = compiler(root, "test", "--list", "--all-reaching", *meta["changed"], timeout=timeout)
         start = time.monotonic()
         prior = {}
         for key in selected:
-            result = trace(root, key)
+            result = trace(root, key, timeout=480 if instrumented else 30)
             if result and result["ok"]:
                 prior[key] = result
         elapsed = time.monotonic() - start
@@ -236,11 +245,11 @@ def replay(repo, meta, cli, forward=False):
                 else:
                     trial.pop(f, None)
         install(root, trial)
-        target = compiler(root, "test", "--list")
+        target = compiler(root, "test", "--list", timeout=timeout)
         labels = []
         for row in rows:
             key = (row["file"], row["name"])
-            result = trace(root, key)
+            result = trace(root, key, timeout=480 if instrumented else 30)
             if not result or result["head"] != target["head"]:
                 continue
             row.update(y=int(not result["ok"]))

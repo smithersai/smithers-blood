@@ -172,6 +172,15 @@ Use [the paired benchmark](../../bench/BLOOD.md) to train Blood-specific
 models with `predict blood fit` and score rows with `predict blood infer`.
 Both commands accept the same JSON as the TypeScript and VibeLang plugin.
 They leave live ranking and the database unchanged.
+
+To [put a likely failure first](../../bench/BLOOD.md#ranking-the-first-failure),
+pass the size of each training revision in `rankGroups`. The static model
+uses the proposed implementation diff, prior test text and reachability.
+Collect a baseline without `--trace` and score all candidates in order
+with `rankedStatic.json`. Use `ranked.json` only with prior passing whole-run
+coverage. It returns a prediction per trace. Both weight files use
+`editRelevance.v1` and the same inference command.
+
 Remove stored JSON when finished. Discard incompatible reports and regenerate
 them after a compiler change. See the [analysis guide](ANALYSIS.md) for
 additional compiler, verification and profiling techniques.
