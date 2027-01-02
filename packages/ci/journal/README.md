@@ -12,6 +12,8 @@ let current = ci.journal.load(db, directory, lineage)?
 let decisions = ci.journal.decisions(db, lineage)?
 ```
 
+Use `ci.journal.load_positioned(db, directory, lineage)?` to load a checked checkpoint with its durable step. Load decisions in the same read transaction. Then call `ci.local.checked_snapshot(move checkpoint, decisions)?` to get the state and its local projection. To check a checkpoint you already hold, read `ci.journal.position(db, lineage)?` and pass the result to `ci.local.snapshot_of`. The [position tests](src/position_tests.blood) cover equal commit counts, retries and damaged head pointers. See [local observations](../local/RECORDS.md) for the receipt required after a rewrite.
+
 [Cache projection tests](src/projection_tests.blood) reopen the writer and compare both the state digest and the projected record. Older lookup records retain their original bytes. Fenced publications, the observed generation and explicit null outputs remain in the ledger. The writer rejects records for another lineage and invalid nullable fields before publishing a checkpoint.
 
 The caller provides `std.sys.Fs`, `std.Unsafe`, `smithers.sqlite.Native` and `std.mem.Arena`. Calls borrow the connection. Keep transactions outside one another. SQLite and filesystem failures retain their native types. `ci.journal.Error` distinguishes conflicts, corrupt records, corrupt writes, rejected inputs, resource limits, unavailable WAL mode and unsafe paths.

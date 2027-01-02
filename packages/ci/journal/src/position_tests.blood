@@ -1,0 +1,85 @@
+namespace ci.journal;
+
+test "journal position orders distinct transitions at the same accepted commit count" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal-position", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            assert position(db, "other")?.is_none()
+            assert position(db, lineage_id)? == .Some(ci.chain.core.JournalPosition { step: 1, digest: initial_digest })
+            let next = Committed { before: initial_digest, state: fresh_state()? }
+            next.state.chain = ci.chain.digest("replaced")
+            commit_ack(db, dir, next, "a")?
+            let .Some(state) = load(db, dir, lineage_id)? else { fail Error.Corrupt }
+            assert state.seq == fresh_state()?.seq
+            let head = ci.chain.core.JournalPosition { step: 2, digest: ci.chain.core.state_digest(state)? }
+            assert position(db, lineage_id)? == .Some(head.clone())
+            let loaded = load_positioned(db, dir, lineage_id)?
+            let .Some(checked) = move loaded else { fail Error.Corrupt }
+            let (current, at) = ci.chain.core.unpack_checkpoint(move checked)
+            assert head == at && current.chain == state.chain
+            // A retried acknowledgement must not create another position.
+            commit_ack(db, dir, next, "a")?
+            assert position(db, lineage_id)? == .Some(head.clone())
+            for sql in ["UPDATE l1_line SET seq = 1, digest = '$initial_digest', blob = '$initial_digest'",
+                        "UPDATE l1_line SET seq = 0", "UPDATE l1_step SET after = 'stale' WHERE seq = 2",
+                        "DELETE FROM l1_step WHERE seq = 2", "UPDATE l1_line SET blob = '$initial_digest'",
+                        "DELETE FROM l1_blob", "UPDATE l1_blob SET bytes = 0"] {
+                smithers.sqlite.execute(db, "BEGIN")?
+                smithers.sqlite.execute(db, sql)?
+                assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+                assert try { let _ = load_positioned(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+                assert try { let _ = position(db, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+                smithers.sqlite.execute(db, "ROLLBACK")?
+                assert position(db, lineage_id)? == .Some(head.clone())
+            }
+        })?
+    }
+}
+
+test "the position and plain loader both reject inconsistent blob metadata after recovery" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal-position-recovery", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            smithers.sqlite.execute(db, "UPDATE l1_blob SET bytes = bytes + 1")?
+            assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+            smithers.sqlite.execute(db, "UPDATE l1_blob SET bytes = bytes - 1")?
+            let prefix = initial_digest[..2]
+            remove_file("$dir/blobs/$prefix/$initial_digest")?
+            assert recover(db, dir)?.dropped == [initial_digest]
+            assert try { let _ = position(db, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert try { let _ = load(db, dir, lineage_id)?; false } catch { Error.Corrupt => true, _ => ? }
+            forget(db, lineage_id)?
+            assert position(db, lineage_id)?.is_none() && load(db, dir, lineage_id)?.is_none()
+            assert decisions(db, lineage_id)?.len() == 1
+            commit(db, dir, first_step()?)?
+            assert position(db, lineage_id)? == .Some(ci.chain.core.JournalPosition { step: 2, digest: initial_digest })
+            assert load(db, dir, lineage_id)?.is_some()
+        })?
+    }
+}
+
+test "a stale but correctly addressed line cannot be made current by appending another step" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "journal-position-append", |dir| {
+            seed(dir)?
+            let db = smithers.sqlite.open(ready_database(dir)?, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            initialize(db, dir)?
+            let second = Committed { before: initial_digest, state: fresh_state()? }
+            second.state.chain = ci.chain.digest("second")
+            commit(db, dir, second)?
+            smithers.sqlite.execute(db, "UPDATE l1_line SET seq = 1, digest = '$initial_digest', blob = '$initial_digest'")?
+            let fork = Committed { before: initial_digest, state: fresh_state()? }
+            fork.state.chain = ci.chain.digest("fork")
+            assert try { commit(db, dir, fork)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert number(db, "SELECT COUNT(*) FROM l1_step", [])? == 2
+            assert number(db, "SELECT seq FROM l1_line", [])? == 1
+        })?
+    }
+}

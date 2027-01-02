@@ -2,6 +2,8 @@
 
 The Blood package `ci.chain` has no host capabilities. A host owns identity checks, durable storage and serialization of updates. It supplies an authenticated analyzer identity and an independent recorder. The local OpenCode command only exercises analysis.
 
+`State.seq` counts accepted commits. The [journal](../journal/README.md) also orders transitions between commits. `JournalPosition` carries that step and a canonical state digest outside the serialized state, so adding a position leaves prior checkpoint bytes unchanged. `check_position` binds the exact state to a nonzero step. The journal host supplies the trusted step number.
+
 1. Create one state per tenant, repository, lineage, epoch and model generation with `begin`. Supply the parent preceding the first observed commit, or `.None` before a root.
 2. Call `derive` with the integrated subject and an attempt identifier. Its frame binds the previous history digest, ordered parents, tree, graph, policies, model and decision digest. The attempt is part of the join key.
 3. On the trusted host, check the response identity. Pass its answer and original frame to `resume`. Wrong joins, duplicate commits, forks, old epochs and mismatched issuers leave the state untouched. Each accepted decision moves the speculative head and replaces the pending tip.

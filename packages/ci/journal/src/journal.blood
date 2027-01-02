@@ -1,14 +1,25 @@
 namespace ci.journal;
 
-priv struct Line { digest: str, blob: str }
+priv struct Line { step: u64, digest: str, bytes: u64 }
 
+// LEFT JOIN is intentional. A missing step or blob index must not turn a
+// damaged head into an absent one. Explicit forget retains past steps.
 priv fn line_row(db: smithers.sqlite.Connection, lineage: str) -> Option<Line>
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
-    let stmt = smithers.sqlite.prepare(db, "SELECT digest, blob FROM l1_line WHERE lineage = ?")?
+    let stmt = smithers.sqlite.prepare(db,
+        "SELECT l.seq, l.digest, s.after, b.bytes, (SELECT MAX(seq) FROM l1_step WHERE lineage = l.lineage)
+         FROM l1_line l LEFT JOIN l1_step s ON s.lineage = l.lineage AND s.seq = l.seq
+         LEFT JOIN l1_blob b ON b.digest = l.blob AND l.blob = l.digest
+         WHERE l.lineage = ?")?
     defer smithers.sqlite.finalize(move stmt)?
     bind(stmt, [.Text(lineage.clone())])?
     if !smithers.sqlite.next(stmt)? { return .None }
-    .Some(Line { digest: text(stmt, 0)?, blob: text(stmt, 1)? })
+    let .Some(step) = smithers.sqlite.natural(stmt, 0)? else { fail Error.Corrupt }
+    let digest = text(stmt, 1)?
+    let .Some(bytes) = smithers.sqlite.natural(stmt, 3)? else { fail Error.Corrupt }
+    if step == 0 || !valid_digest(digest) || text(stmt, 2)? != digest ||
+        bytes == 0 || bytes > max_blob_bytes || smithers.sqlite.natural(stmt, 4)? != .Some(step) { fail Error.Corrupt }
+    .Some(Line { step, digest: move digest, bytes })
 }
 
 // A silence revocation can retire a case. Its accepted fix still applies.
@@ -66,22 +77,49 @@ priv fn valid_state(state: ci.chain.core.State, requests: Vec<ci.chain.core.Requ
     true
 }
 
-/// Return None only for an absent line. Never convert a corrupt pointer,
-/// missing bytes or schema mismatch into a fresh authority.
-pub fn load(db: smithers.sqlite.Connection, directory: str, lineage: str) -> Option<ci.chain.core.State>
-    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
-    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
-    let .Some(row) = line_row(db, lineage)? else { return .None }
-    let .Some(bytes) = get_blob(directory, row.blob)? else { fail Error.Corrupt }
+priv fn load_row(directory: str, lineage: str, row: Line) -> ci.chain.core.CheckedCheckpoint
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(bytes) = get_blob(directory, row.digest)? else { fail Error.Corrupt }
+    if bytes.len() != row.bytes { fail Error.Corrupt }
     let raw = try { bytes.into_str()? } catch { _ => fail Error.Corrupt }
     let state = try { ci.chain.decode_wire<ci.chain.core.State>(raw, ["signing"])? } catch {
         ci.chain.EncodingError.ResourceLimit => fail Error.Limit,
         ci.chain.EncodingError.Invalid => fail Error.Corrupt,
     }
-    if state.lineage != lineage || !valid_state(state, []) || ci.chain.digest(encode_state(state)?) != row.digest {
-        fail Error.Corrupt
+    if state.lineage != lineage || !valid_state(state, []) { fail Error.Corrupt }
+    let at = ci.chain.core.JournalPosition { step: row.step, digest: row.digest.clone() }
+    try { ci.chain.core.check_position(move state, at)? } catch {
+        ci.chain.EncodingError.ResourceLimit => fail Error.Limit,
+        ci.chain.EncodingError.Invalid => fail Error.Corrupt,
     }
+}
+
+/// Read a checkpoint and its authenticated journal position together.
+/// Use the same SQLite snapshot for decisions associated with this state.
+pub fn load_positioned(db: smithers.sqlite.Connection, directory: str, lineage: str)
+    -> Option<ci.chain.core.CheckedCheckpoint>
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    let .Some(row) = line_row(db, lineage)? else { return .None }
+    .Some(load_row(directory, lineage, row)?)
+}
+
+/// Return None only for an absent line. Never convert a corrupt pointer,
+/// missing bytes or schema mismatch into a fresh authority.
+pub fn load(db: smithers.sqlite.Connection, directory: str, lineage: str) -> Option<ci.chain.core.State>
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, Error } {
+    let loaded = load_positioned(db, directory, lineage)?
+    let .Some(checkpoint) = move loaded else { return .None }
+    let (state, _) = ci.chain.core.unpack_checkpoint(move checkpoint)
     .Some(move state)
+}
+
+/// Inspect only the SQL head. Use load_positioned to validate the bytes.
+pub fn position(db: smithers.sqlite.Connection, lineage: str) -> Option<ci.chain.core.JournalPosition>
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, Error } {
+    let .Some(row) = line_row(db, lineage)? else { return .None }
+    .Some(ci.chain.core.JournalPosition { step: row.step, digest: move row.digest })
 }
 
 /// Return all non-null decisions, including earlier decisions for an OID.
