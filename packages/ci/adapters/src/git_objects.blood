@@ -27,7 +27,33 @@ pub fn read_ref(repo: Repository, ref_name: str) -> Option<str>
     .Some(move oid)
 }
 
-pub fn commit_info(repo: Repository, oid: str) -> CommitInfo
+// Git traversal deliberately hides parents at a shallow boundary. Read
+// only the tree and consecutive parent headers from the original object.
+// Neither a non-UTF-8 message nor a parent-looking line in it is ancestry.
+priv fn physical_parents(repo: Repository, oid: str, tree: str) -> Vec<str>
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let raw = run(command(repo.directory, ["cat-file", "commit", oid.clone()]), "cat-file", 16777216)?
+    let bytes = raw.view_of()
+    let first = "tree $tree\n"
+    let at = first.len()
+    if bytes.len() < at || text(bytes[..at])? != first { fail malformed() }
+    let parents: Vec<str> = []
+    while at + 7 <= bytes.len() && at < 131072 {
+        let header = text(bytes[at..at+7])?
+        if header == "author " { return move parents }
+        let end = at + 7 + oid.len()
+        if header != "parent " || end >= bytes.len() || bytes[end] != 10 { fail malformed() }
+        let parent = text(bytes[at+7..end])?
+        require_oid(parent)?
+        parents.push(move parent)
+        at = end + 1
+    }
+    fail malformed()
+}
+
+priv struct History { info: CommitInfo, shallow: bool }
+
+priv fn history_of(repo: Repository, oid: str) -> History
     needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     require_oid(oid)?
     let line = git(repo, ["log", "-1", "--format=%H %T %P", oid.clone(), "--"], 131072)?
@@ -36,7 +62,26 @@ pub fn commit_info(repo: Repository, oid: str) -> CommitInfo
     require_oid(parts[1])?
     let parents: Vec<str> = []
     for i in 2..parts.len() { require_oid(parts[i])?; parents.push(parts[i].clone()) }
-    CommitInfo { oid: oid.clone(), tree: parts[1].clone(), parents: move parents }
+    let shallow = false
+    if parents.is_empty() && std.sys.Fs.exists("${repo.directory}/shallow")? {
+        parents = physical_parents(repo, oid, parts[1])?
+        shallow = !parents.is_empty()
+    }
+    History { info: CommitInfo { oid: oid.clone(), tree: parts[1].clone(), parents: move parents }, shallow }
+}
+
+pub fn commit_info(repo: Repository, oid: str) -> CommitInfo
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let item = history_of(repo, oid)?
+    move item.info
+}
+
+// Cherry-pick, revert and direct diff requests require complete ancestry.
+pub fn complete_commit(repo: Repository, oid: str) -> CommitInfo
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let item = history_of(repo, oid)?
+    if item.shallow { fail Error { message: "A shallow boundary has no available parent delta." } }
+    move item.info
 }
 
 /// The newest limit commits on the first-parent path, returned oldest
@@ -79,10 +124,14 @@ pub fn certified_base(repo: Repository, local: str, remote: str, certified: Set<
 /// suppresses the patch for a merge, including changes made on its side line.
 pub fn patch_of(repo: Repository, oid: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let info = commit_info(repo, oid)?
-    let args: Vec<str> = ["diff-tree", "-p", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv"]
-    if !info.parents.is_empty() { args.push(info.parents[0].clone()) }
-    args.push(oid.clone())
+    patch(repo, complete_commit(repo, oid)?)?
+}
+
+priv fn patch(repo: Repository, info: CommitInfo) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let args: Vec<str> = ["diff-tree", "-p", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv"]
+    if info.parents.is_empty() { args.push("--root") } else { args.push(info.parents[0].clone()) }
+    args.push(info.oid.clone())
     args.push("--")
     git(repo, args, 33554432)?.trim()
 }
@@ -118,12 +167,15 @@ pub fn list_tree(repo: Repository, tree: str) -> Vec<TreeEntry>
 /// spaces, quotes and newlines, including whitespace at the path edges.
 pub fn changed_files(repo: Repository, commit: CommitInfo) -> Vec<str>
     needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    require_oid(commit.oid)?
-    let args: Vec<str> = ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z"]
-    if !commit.parents.is_empty() {
-        require_oid(commit.parents[0])?
-        args.push(commit.parents[0].clone())
-    }
+    let actual = complete_commit(repo, commit.oid)?
+    if actual != commit { fail malformed() }
+    names_of(repo, actual)?
+}
+
+priv fn names_of(repo: Repository, commit: CommitInfo) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let args: Vec<str> = ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z"]
+    if commit.parents.is_empty() { args.push("--root") } else { args.push(commit.parents[0].clone()) }
     args.push(commit.oid.clone())
     args.push("--")
     let names = git(repo, args)?
@@ -131,4 +183,16 @@ pub fn changed_files(repo: Repository, commit: CommitInfo) -> Vec<str>
     let paths: Vec<str> = []
     for file in names.split("\0") { if !file.is_empty() { paths.push(file.clone()) } }
     move paths
+}
+
+pub struct Change { pub paths: Vec<str>, pub patch: str }
+
+/// Resolve metadata once. A truncated base has neither a changed-file
+/// list nor a patch. An empty delta on complete history is still known.
+pub fn changes_of(repo: Repository, oid: str) -> (CommitInfo, Option<Change>)
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let item = history_of(repo, oid)?
+    if item.shallow { return (move item.info, .None) }
+    let change = Change { paths: names_of(repo, item.info)?, patch: patch(repo, item.info)? }
+    (move item.info, .Some(move change))
 }
