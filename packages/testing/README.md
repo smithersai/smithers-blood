@@ -132,6 +132,8 @@ must satisfy their declared schema. No fixture is read automatically.
 
 ## Reproduce
 
+The two consumers use the [compiler package graph](../../test/consumer_workspace.py) to stage only reachable packages. The workflow variant includes the engine store and its artifact dependency. The basic variant needs neither. Run `python3 -B test/test_consumer_workspace.py` to check both dependency sets.
+
 From the repository root with Blood 0.0.30 on the path, run
 
 ```sh

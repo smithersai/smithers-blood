@@ -1,12 +1,15 @@
 """Build a fresh Blood consumer and compare it to the pinned Smithers FS source."""
 import io
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "test"))
+from consumer_workspace import stage
 
 REVISION = "ab9230be5db134584945d7306f01fb7b9ed36cc0"
 FLOW_PACKAGES = ("core", "flow", "canonical", "capability", "plan", "crypto", "keys")
@@ -18,11 +21,6 @@ DEPENDENCIES = {
     "effect": "4.1.1", "yaml": "2.9.1", "incur": "0.5.1", "vibelang": "0.0.13",
     "vibelang-runtime": "0.0.16",
 }
-ROUTER = ("fs", "registry", "canonical", "plan")
-BLOOD = (*ROUTER, "fs/directive", "core", "flows", "platform-bun",
-    "platform-node", "flow", "capability", "crypto", "keys", "engine",
-    "engine-store", "database", "run-store", "journal",
-)
 
 
 def source(repo: str, dest: Path, deps: Path) -> None:
@@ -74,19 +72,12 @@ def main() -> None:
         raise SystemExit("usage: consumer.py [SMITHERS_REPO TRUSTED_NODE_MODULES]")
     differential = len(sys.argv) == 3
     suite = Path(__file__).resolve().parent
-    packages = suite.parent.parent
     with tempfile.TemporaryDirectory(prefix="fs-consumer-") as scratch:
         base = Path(scratch)
         root = base / "consumer"
         app = root / "packages" / "fs-consumer"
         (app / "src").mkdir(parents=True)
-        members = '["packages/*", "packages/fs/directive"]' if differential else '["packages/*"]'
-        (root / "workspace.blood").write_text('Workspace { members: ' + members + ', toolchain: "0.0.30" }\n')
-        shutil.copyfile(packages.parent / "package.lock", root / "package.lock")
-        for name in (BLOOD if differential else ROUTER):
-            dest = root / "packages" / name
-            shutil.copytree(packages / name / "src", dest / "src")
-            shutil.copyfile(packages / name / "package.blood", dest / "package.blood")
+        stage(root, ["packages/fs-consumer"], ["fs", "registry"] + (["fs.directive"] if differential else []))
         readme = (suite.parent / "README.md").read_text()
         example = readme.split("```blood\n", 1)[1].split("```", 1)[0]
         if not differential:

@@ -6,23 +6,20 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "test"))
+from consumer_workspace import stage
+
 
 HERE = Path(__file__).resolve().parent
-PACKAGES = HERE.parents[1]
 
 
 def workspace(root, oracle, workflow):
-    names = ["canonical", "model", "crypto", "plan", "testing"]
+    names = ["testing", "model", "plan"]
+    consumers = ["."]
     if workflow:
-        names.extend(["flow", "engine", "run-store", "keys", "engine-store", "database", "journal"])
-    for name in names:
-        source = PACKAGES / name
-        dest = root / "packages" / name
-        shutil.copytree(source / "src", dest / "src")
-        shutil.copy(source / "package.blood", dest)
-    (root / "workspace.blood").write_text(
-        'Workspace { members: [".", "packages/*"], toolchain: "0.0.30" }\n'
-    )
+        names.extend(["flow", "crypto", "engine", "engine-store", "database"])
+        consumers.append("packages/testing-consumer")
+    stage(root, consumers, names)
     if workflow:
         # Keep the consumer and each of engine's transitive packages in
         # their own package scope during compiler test discovery.

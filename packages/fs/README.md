@@ -135,6 +135,8 @@ no shell expansion.
 
 ## Verification
 
+The [consumer workspace](../../test/consumer_workspace.py) uses the frozen package graph. The routing example needs only the router and registry dependency trees. The comparison also stages `fs.directive` and its workflow dependencies.
+
 From the workspace root, run the guarded native tests and scoped linter.
 
 ```sh

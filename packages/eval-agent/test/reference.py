@@ -9,6 +9,9 @@ import sys
 import tarfile
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "test"))
+from consumer_workspace import stage
+
 REV = "ab9230be5db134584945d7306f01fb7b9ed36cc0"
 ROOT = "packages/smithers/"
 REG = ROOT + "agent/regression/"
@@ -26,8 +29,6 @@ FILES = [path + name + ".ts" for path, names in SOURCES.items() for name in name
 FILES += [REG + name for name in (
     "baseline.json", "character/example/cases", "character/example/suite.yaml", "character/example/world/world.yaml"
 )]
-BLOOD = ("eval-agent", "evals", "scorers", "agent", "canonical", "crypto", "database", "engine-store",
-         "journal", "run-store", "plan", "model", "kernel", "keys", "capability")
 
 
 def sources(repo, dest, deps):
@@ -110,7 +111,6 @@ def oracle(base, tester):
 
 def main():
     test = Path(__file__).resolve().parent
-    packages = test.parent.parent
     with tempfile.TemporaryDirectory(prefix="eval-agent-") as scratch:
         base = Path(scratch)
         sources(sys.argv[1], base, Path(sys.argv[2]))
@@ -119,12 +119,7 @@ def main():
         root = base / "blood"
         app = root / "packages" / "evaluation"
         (app / "src").mkdir(parents=True)
-        (root / "workspace.blood").write_text('Workspace { members: ["packages/*"], toolchain: "0.0.30" }\n')
-        shutil.copyfile(packages.parent / "package.lock", root / "package.lock")
-        for name in BLOOD:
-            dest = root / "packages" / name
-            shutil.copytree(packages / name / "src", dest / "src")
-            shutil.copyfile(packages / name / "package.blood", dest / "package.blood")
+        stage(root, ["packages/evaluation"], ["eval-agent", "evals", "scorers", "agent"])
         (app / "package.blood").write_text("""Package {
     name: "evaluation"
     entry: "evaluation.main"

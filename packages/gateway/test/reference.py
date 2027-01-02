@@ -8,6 +8,9 @@ import sys
 import tarfile
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "test"))
+from consumer_workspace import stage
+
 REV = "ab9230be5db134584945d7306f01fb7b9ed36cc0"
 MODULES = {
     "gateway": "Diagnosis GatewayError GatewayProjection GatewaySchema GatewayServer Projections "
@@ -22,8 +25,6 @@ MODULES = {
 }
 FILES = {f"packages/smithers/{pkg}/src/{name}.ts": f"{Path(pkg).name}/src/{name}.ts"
          for pkg, names in MODULES.items() for name in names.split()}
-PACKAGES = ("control", "crypto", "database", "journal", "engine-store", "run-store",
-            "canonical", "keys", "plan", "gateway")
 
 
 def reference(base, checkout, dependencies):
@@ -72,7 +73,6 @@ def reference(base, checkout, dependencies):
 
 def main():
     test = Path(__file__).resolve().parent
-    packages = test.parent.parent
     with tempfile.TemporaryDirectory(prefix="gateway-") as directory:
         base = Path(directory)
         reference(base, sys.argv[1], Path(sys.argv[2]))
@@ -80,12 +80,7 @@ def main():
         root = base / "blood"
         app = root / "packages" / "consumer"
         (app / "src").mkdir(parents=True)
-        (root / "workspace.blood").write_text('Workspace { members: ["packages/*"], toolchain: "0.0.30" }\n')
-        shutil.copyfile(packages.parent / "package.lock", root / "package.lock")
-        for name in PACKAGES:
-            package = root / "packages" / name
-            shutil.copytree(packages / name / "src", package / "src")
-            shutil.copyfile(packages / name / "package.blood", package / "package.blood")
+        stage(root, ["packages/consumer"], ["gateway"])
         (app / "package.blood").write_text("""Package {
     name: "consumer"
     entry: "consumer.main"

@@ -79,6 +79,8 @@ The host should bound reads before materializing a history. Paged event reads al
 
 ## Verify
 
+The comparison stages a separate Blood workspace rooted at `gateway`. The [workspace helper](../../test/consumer_workspace.py) follows the compiler graph through the engine store to its artifact dependency.
+
 From the workspace root, use Blood 0.0.30 and a trusted Smithers checkout containing `ab9230be5`. The offline comparison also needs Bun, Effect 4.1.1 and matching installed Smithers dependencies in `node_modules`.
 
 ```sh

@@ -165,6 +165,8 @@ and usage accounting are outside this offline evaluator. `focus` and
 
 ## Verify
 
+The external example declares `eval-agent`, `evals`, `scorers` and `agent`. The [workspace helper](../../test/consumer_workspace.py) stages their transitive dependencies from the frozen Blood graph, including the engine store and artifacts.
+
 From the workspace root, use Blood 0.0.30. For the differential, also
 supply an existing trusted checkout containing the pinned Git object and
 a local dependency directory with Effect 4.1.1 and yaml 2.9.1.
