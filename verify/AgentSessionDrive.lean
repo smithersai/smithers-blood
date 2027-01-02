@@ -85,4 +85,65 @@ theorem appended_history_respects_the_entry_limit (bytes entries next byteLimit 
 theorem trimming_history_keeps_retained_order {A : Type} (history : List A) (trim : Nat) (current : A) :
     (history.drop trim ++ [current]).drop (history.drop trim).length = [current] := by simp
 
+/-- The preceding decideTurn models the correction allowance in isolation.
+    drive_session also has eight durable attempt slots per frame. A recorded
+    retryable provider failure is retried on explicit resume only. An expired
+    issue has no recorded error to return. Neither consumes a correction. -/
+inductive FailureStep where
+  | again (ordinal corrections : Nat)
+  | ready (frame : Nat) (error : String) (exhausted : Option Bool)
+  | closed
+
+/-- Only the failure branches of drive_session. None means ModelAttemptExpired.
+    retryOnResume and correctable represent the retained transport decision
+    and reask_note's content checks respectively. Successful frames follow
+    decideTurn and do not set modelAttemptsExhausted. -/
+def failureStep (frame attempt corrections allowed : Nat) (error : Option String)
+    (retryOnResume correctable : Bool) : FailureStep :=
+  match error with
+  | none => if attempt + 1 ≥ 8 then .closed else .again (attempt + 1) corrections
+  | some code =>
+    if attempt + 1 < 8 ∧ retryOnResume = true then .again (attempt + 1) corrections
+    else if attempt + 1 < 8 ∧ correctable = true ∧ corrections < allowed then
+      .again (attempt + 1) (corrections + 1)
+    else .ready frame code (if attempt + 1 = 8 then some true else none)
+
+theorem no_failure_path_can_issue_a_ninth_attempt (frame attempt corrections allowed next used : Nat)
+    (error : Option String) (retry correctable : Bool)
+    (again : failureStep frame attempt corrections allowed error retry correctable = .again next used) :
+    next = attempt + 1 ∧ next < 8 ∧ (used = corrections ∨ used = corrections + 1 ∧ used ≤ allowed) := by
+  cases error <;> simp only [failureStep] at again <;> split at again
+  · contradiction
+  · cases again
+    omega
+  · cases again
+    omega
+  · split at again
+    · cases again
+      omega
+    · contradiction
+
+theorem only_the_last_recorded_failure_signals_exhaustion (frame attempt corrections allowed : Nat)
+    (code : String) (retry correctable : Bool) :
+    failureStep frame attempt corrections allowed (some code) retry correctable =
+      .ready frame code (some true) ↔ attempt = 7 := by
+  simp only [failureStep]
+  split
+  · simp
+    omega
+  · split
+    · simp
+      omega
+    · split <;> simp_all <;> omega
+
+theorem depleting_reasks_alone_leaves_the_signal_absent (frame attempt corrections allowed : Nat)
+    (code : String) (room : attempt + 1 < 8) (used : allowed ≤ corrections) :
+    failureStep frame attempt corrections allowed (some code) false true =
+      .ready frame code none := by
+  simp [failureStep, Nat.not_lt_of_ge used, Nat.ne_of_lt room]
+
+theorem a_final_expired_issue_closes_without_a_model_result (frame corrections allowed : Nat)
+    (retry correctable : Bool) :
+    failureStep frame 7 corrections allowed none retry correctable = .closed := rfl
+
 end Smithers.AgentSessionDrive
