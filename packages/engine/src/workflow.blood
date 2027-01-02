@@ -15,6 +15,10 @@ pub struct Step {
     pub imported_contract: Option<ActionContract> = .None,
     @std.Json(omit_empty: true)
     pub retry: Option<smithers.retry.RetryPolicy> = .None,
+    @std.Json(rename: "readOnly", omit_empty: true)
+    pub read_only: Option<bool> = .None,
+    @std.Json(rename: "idempotencyKey", omit_empty: true)
+    pub idempotency_key: Option<str> = .None,
     @std.Json(rename: "when", omit_empty: true)
     pub condition: Option<BranchGuard> = .None,
     @std.Json(rename: "allowSkippedDependencies", omit_empty: true)
@@ -74,6 +78,10 @@ pub struct ActionDeclaration {
     /// An opt-in identity for importing the pinned JS declaration.
     @std.Json(rename: "contractDigest", omit_empty: true)
     pub contract_digest: Option<str> = .None,
+    /// The compiled adapter accepts the authored read/key contract. A raw
+    /// submitted step cannot elevate an ordinary or irreversible handler.
+    @std.Json(rename: "acceptsRepeatEvidence", omit_empty: true)
+    pub accepts_repeat_evidence: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -88,6 +96,7 @@ pub struct Call {
     pub step: str,
     pub action: str,
     pub attempt: u64,
+    pub idempotency_key: Option<str> = .None,
     pub input: str,
     pub dependencies: Vec<StepValue>,
     priv interruption: Option<std.tasks.CancelToken> = .None,
@@ -223,6 +232,12 @@ priv fn prepare_at_depth(definition: Definition, run_id: str, payload: str, dept
         }
         if declaration.effect_kind is .Some(kind) &&
             (declaration.replayable || !smithers.run_store.effect_kind_allowed(kind, "irreversible", false)) {
+            fail WorkflowError.InvalidDefinition
+        }
+        if (step.read_only.is_some() || step.idempotency_key.is_some()) &&
+            (declaration.accepts_repeat_evidence != .Some(true) || !declaration.replayable || system_action(step.action) ||
+            step.imported_contract.is_some() || step.read_only == .Some(false)) { fail WorkflowError.InvalidDefinition }
+        if step.idempotency_key is .Some(key) && !smithers.run_store.durable_identifier(key) {
             fail WorkflowError.InvalidDefinition
         }
         if step.retry is .Some(policy) && (system_action(step.action) || !declaration.replayable || !smithers.retry.valid(policy)) {
@@ -603,7 +618,7 @@ priv fn restore_cancelled(request: RunRequest, prepared: Prepared, slots: Vec<Op
         if slots[index].is_some() || system_action(step.action) { continue }
         let declaration = prepared.declarations[index]
         let binding = bind_attempt(request.run_id, request.owner, step, declaration, prepared.key_origins)?
-        let .Some(row) = cancelled_attempt(move binding.id, step.retry.is_some())? else { continue }
+        let .Some(row) = cancelled_attempt(move binding.id, retry_step(step))? else { continue }
         let .Some(artifact) = restored_value(step.node.id, row, declaration.replayable, remaining)? else { continue }
         remaining -= std.json.encode(artifact).len()
         outputs.push(move artifact)
@@ -630,7 +645,7 @@ priv fn drive(request: RunRequest, state: RunState, move prepared: Prepared) -> 
     let blocking = false
     for index in 0..request.definition.steps.len() {
         let step = request.definition.steps[index]
-        let ordinary = parallel_step(prepared.declarations[index].replayable, step.retry.is_some(), system_action(step.action))
+        let ordinary = parallel_step(prepared.declarations[index].replayable, retry_step(step), system_action(step.action))
         if !ordinary { blocking = true }
         runnable.push(ordinary)
     }
@@ -736,7 +751,8 @@ priv struct AttemptBinding {
 priv fn attempt_key(origin: str, step: Step, tier: str) -> str needs { smithers.keys.Digest } fails { WorkflowError } {
     try {
         let scope = smithers.keys.allocation_scope(smithers.keys.AllocationIdentity { kind: "action", name: step.action.clone(),
-            site: std.json.encode(step.node.id) })?
+            site: std.json.encode(step.node.id),
+            idempotency: if step.idempotency_key is .Some(key) { std.json.encode(key) } else { "" } })?
         let invocation = smithers.keys.invocation_key(smithers.keys.Invocation { run_id: origin.clone(),
             parent_scope: std.json.encode(scope), ordinal: "1", tier: tier.clone() })?
         smithers.keys.sha256_hex(invocation)?
@@ -783,7 +799,8 @@ priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration
     let admission = binding.admission
     let origin: Option<u64> = .None
     let retry_cause: Option<str> = .None
-    if step.retry.is_some() && smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? is .Some(history) {
+    let retry = dispatch_policy(step)
+    if retry.is_some() && smithers.run_store.AttemptStore.survivors(id.run_id, id.step_key_digest)? is .Some(history) {
         if history.earliest_attempt == 0 { fail WorkflowError.PersistenceFailed }
         id.attempt = history.latest
         origin = .Some(history.earliest_started_at_ms)
@@ -794,11 +811,11 @@ priv fn dispatch(request: RunRequest, step: Step, declaration: ActionDeclaration
             match route_attempt(row.state, !row.outcome.is_empty(), !row.error.is_empty(), declaration.replayable) {
                 .ReplayValue => return .Succeeded { value: bounded_result(step.node.id, row.outcome, remaining)? },
                 .ReplayFailure => {
-                    if step.retry is .Some(policy) && next_retry(policy, row, origin ?? row.started_at_ms)? is .Some(window) {
+                    if retry is .Some(policy) && next_retry(policy, step.retry.is_none(), row, origin ?? row.started_at_ms)? is .Some(window) {
                         match await_retry(request, window)? {
                             .Cancelled => return .Cancelled,
                             .Ready => {
-                                origin = .Some(origin ?? row.started_at_ms)
+                                origin = .Some(window.origin)
                                 admission.latest_start_ms = .Some(window.expires_at)
                                 retry_cause = .Some(row.error.clone())
                                 id.attempt += 1
@@ -843,7 +860,8 @@ priv fn invoke_and_settle(id: smithers.run_store.AttemptId, step: Step, admissio
     fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
     let result = try {
         invoke_with_lease(Call { run_id: id.run_id.clone(), step: step.node.id.clone(), action: step.action.clone(),
-            attempt: id.attempt, input: input.clone(), dependencies: dependencies.clone() }, admission.owner)?
+            attempt: id.attempt, idempotency_key: step.idempotency_key.clone(),
+            input: input.clone(), dependencies: dependencies.clone() }, admission.owner)?
     } catch {
         WorkflowError.FenceLost => fail WorkflowError.FenceLost,
         error => {

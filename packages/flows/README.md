@@ -45,7 +45,7 @@ let run = provide { std.tasks.PoolTasks, flows.Interpreter.Greetings } { plan.ex
 
 Each runtime owns its registry and rejects duplicate names. Planning checks the graph without calling the interpreter. `plan.key()` covers the workflow definition, action declarations and canonical payload. `plan.json()` includes the run-specific identities. Before executing any step the engine verifies the plan against the live action versions. A missing implementation or changed version raises `flows.Error`. A domain failure returns a run with `status() == "failed"`, `failed_step()` and `cause_json()`. Read a successful result with `run.value<str>("greet")?`. `runtime.execute` combines planning and execution.
 
-The local `execute` methods run replayable actions once and reject retry declarations before starting any handler. Use `execute_with_retries` to opt into the clock and policy below. Both local paths start fresh, even with the same run ID. Neither needs a database, Bun executable or process grant. The SQLite adapter preserves progress across invocations. Use `plan.submission_json()` for a custom engine host. Treat payloads and outputs as application data.
+The local `execute` methods run replayable actions once and reject explicit or implicit retry plans before starting any handler. Use `execute_with_retries` to opt into the clock and policy below. Both local paths start fresh, even with the same run ID. Neither needs a database, Bun executable or process grant. The SQLite adapter preserves progress across invocations. Use `plan.submission_json()` for a custom engine host. Treat payloads and outputs as application data.
 
 ## Choose between two paths
 
@@ -91,20 +91,38 @@ provide { Lookup, std.tasks.PoolTasks, std.sys.Clock.Test } {
 
 The example’s enclosing host supplies randomness for planning and stdio for the trace. In production, supply a real monotonic clock with `std.sys.Clock.Live`. The same opt-in method is available on `Flow` and `Runtime`. Use only idempotent actions. Both local paths reject irreversible steps, waits and human tasks during preflight.
 
-- `Action.with_retry` validates and copies a policy. Each call of the returned action embeds that policy in the workflow key. Calls without a policy run once. Attempts start at one and reuse the resolved input and dependencies.
+- `Action.with_retry` validates and copies a policy. Each call of the returned action embeds that policy in the workflow key. Without a policy or repeat evidence, a typed failure ends the call. Attempts start at one and reuse the resolved input and dependencies.
 - `max_attempts` includes the first invocation. `expiration_ms` limits the start of another attempt, measured from the first start. It cannot interrupt an already running handler. Set either bound or both. The Smithers default `RetryPolicy {}` starts at 200 ms with factor 1.5 and a 30 s delay cap, with no count or lifetime bound. `RetryPolicy.transient()` starts at 5 s, doubles up to 5 min and expires after 2 h.
 - Return `Outcome.fail_with(error)` for a known failure. The engine matches the JSON `_tag` or fallback `name` with an optional exact string `code`. Omitting `retryable` allows all failures except denied tags. An empty list allows none. `non_retryable` and the built-in corruption and quarantine exclusions take priority. The last failure survives in `cause_json()`.
 - The example’s first failure asks for `retryAfterMillis: 13`, raising 10 ms to 13 ms. The next delay is 20 ms. Hints respect the delay cap and expiration. `policy.next_delay(attempt)?` previews the backoff. `policy.decide(attempt, error)?` also applies tags, codes and hints. Pass optional elapsed milliseconds and a sample in [0, 1] for deterministic previews. Execution derives jitter from the step identity and attempt.
 - Both hosts round waits up to whole milliseconds. A zero jitter draw can retry immediately with a count limit. Without that limit it requires one millisecond of progress. A frozen or regressing clock during a wait raises `clock_unavailable`, as does a wake time beyond the clock’s range. A local wait checks cancellation in intervals of at most 100 ms.
 - If the outcome is unknown, return `Outcome.unresolved()`. This stops the drive with `unresolved_attempt` and spends no additional attempt. A later explicit durable resume can invoke the interrupted replayable action again under the same attempt number. Keep irreversible operations outside this interpreter.
 
-This interface covers declared action policies. It does not install the TypeScript engine’s implicit infrastructure policy, wrap arbitrary effects with `Action.retry`, handle heartbeat timeouts or add graph-level recovery handlers. Use `failed_step()` and `cause_json()` to inspect the failure in the caller.
+### Retry a typed infrastructure failure
+
+For a lookup that writes nothing, declare `read_only()`. For an operation that really deduplicates repeated requests, supply a stable key. Each method returns a new action.
+
+```blood
+let lookup = flows.Action.make("lookup", "v1").read_only()
+let start = flows.Action.make("start", "v1").with_idempotency_key("job-42")?
+let job = start.call("job", flows.Input.literal("job-42"))
+let check = lookup.call("status", flows.Input.from(job.planned()))
+let flow = flows.Flow.make("jobs", [move job, move check])?
+```
+
+Use the SQLite host or `execute_with_retries`. The handler receives the same `call.idempotency_key` on every keyed attempt and must enforce it wherever it writes. Use a separate key for each logical operation. The string is stored in the plan and must be nonempty, without NUL, at most 1,024 UTF-16 code units. Keep sensitive data out of keys. A run ID or flow execution key alone grants no action retries.
+
+When no policy was declared, the engine retries only known infrastructure failures, starting at 5 seconds, doubling to 5 minutes and stopping after 2 hours. For example, `Outcome.fail_with` carrying `{"_tag":"@smthrs/kernel/Unreachable"}` can retry. An unregistered error, ordinary text such as `EAI_AGAIN`, or a later business failure stops the retry. The innermost registered tag in up to 16 cause objects wins. This subset implements the pinned core fault table, including code checks for cancellation and sandbox provider errors. It has no global extension registry. A declared `with_retry` policy always takes precedence, including when it rejects a failure.
+
+The [SQLite consumer tests](example/src/infrastructure_tests.blood) cover both eligible forms, key drift, cancellation and expiry. The adapter accepts these declarations for its replayable handlers. A custom engine host must explicitly set `ActionDeclaration.accepts_repeat_evidence = .Some(true)` for a compatible replayable handler. The engine rejects such declarations on irreversible, imported or system steps. It does not wrap arbitrary effects with `Action.retry` or turn unknown outcomes into typed failures.
 
 The [reference comparison](test/retry_reference.ts) uses the original Smithers source at `ab9230be5` with dependencies installed. It checks the source hashes, nine invalid policies and one-based attempts. The [native fixture](src/retry_reference_tests.blood) independently checks the same 5,760 generated delay and decision pairs, including exact expiration boundaries and full jitter.
 
 ```sh
 bun --no-install --no-env-file packages/flows/test/retry_reference.ts "$SMITHERS/packages/smithers/flows/flow"
+bun --no-install --no-env-file packages/flows/test/infrastructure_reference.ts "$SMITHERS/packages/smithers/flows/flow"
 blood test --guard --engine native packages/flows/src/retry_reference_tests.blood
+blood test --guard --engine native packages/engine/src/infrastructure_tests.blood packages/flow/src/infrastructure_tests.blood packages/flows/example/src/infrastructure_tests.blood
 ```
 
 ## Durable execution with SQLite
@@ -251,7 +269,7 @@ The [process test](example/check_recovery.py) starts a second action after consu
 
 ### Recover a retry after restart
 
-Use the same policy with `host.run(plan)` or `host.submit(plan)` and `host.resume(id)`. The SQLite host waits inside the drive, renewing its lease as needed. A fresh drive recomputes the remaining wait from the recorded finish, keeping the first attempt’s start as the expiration origin. Policy drift returns `plan_changed`. Resuming after expiry returns the saved failure without another invocation.
+Use the same policy with `host.run(plan)` or `host.submit(plan)` and `host.resume(id)`. The SQLite host waits inside the drive, renewing its lease as needed. The first attempt’s start anchors expiration across restarts. A fresh drive recomputes a declared policy’s remaining wait from the recorded finish. For an implicit infrastructure retry, it reevaluates the delay at resume time using the last attempt number. If a clock correction puts the first recorded start in the future, the drive uses the current time as its origin. Exactly 5 seconds left permits one final start at expiry. Less time leaves the last typed failure intact. Policy, read-only declaration or key drift returns `plan_changed`. Resuming after expiry returns the saved failure without another invocation.
 
 After building the executables above, try the [lookup consumer](example/src/retry.blood) in separate processes.
 

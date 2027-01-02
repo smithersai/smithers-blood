@@ -1,0 +1,133 @@
+namespace durable_flow;
+
+// Exact boundaries from @smthrs/engine TransientRetry and TransientRetryResume.
+// No resolver, wall clock or remote service participates in these failures.
+@derive(std.Json)
+priv struct SyntheticFault {
+    @std.Json(rename: "_tag") tag: str = "@smthrs/kernel/Unreachable",
+    attempt: u64,
+}
+
+priv layer Outage: flows.Interpreter needs { std.sys.Stdio, std.sys.Clock } {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        let at = std.sys.Clock.now() / 1000000
+        std.sys.Stdio.eprintln("${call.attempt}@$at")
+        if call.run_id == "keyed" { assert call.idempotency_key == .Some("status-雪") }
+        if call.run_id == "declared" || call.run_id == "bug" || (call.run_id == "mixed" && call.attempt == 2) {
+            return flows.Outcome.fail_with(SyntheticFault { tag: "application/InvalidInput", attempt: call.attempt })
+        }
+        if call.run_id == "unknown" { return flows.Outcome.unresolved() }
+        if call.attempt >= 4 { return flows.Outcome.succeed(42u64) }
+        flows.Outcome.fail_with(SyntheticFault { attempt: call.attempt })
+    }
+}
+
+priv fn probe_runtime(action: flows.Action) -> flows.Runtime fails { flows.Error } {
+    flows.Runtime.make([flows.Flow.make("probe", [action.call("check", flows.Input.literal(true))])?])?
+}
+
+test "implicit read and keyed infrastructure retries cross the same SQLite and local clock boundaries" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "infra", |dir| {
+            let read = flows.Action.make("get", "v1")
+            for id in ["read", "keyed"] {
+                let action = if id == "read" { read.read_only() } else { read.with_idempotency_key("status-雪")? }
+                let runtime = probe_runtime(action)?
+                let plan = runtime.plan("probe", id, true)?
+                let host = flows.sqlite(runtime, "$dir/infra.db", "first", no_renewal)?
+                let trace = "1@0\n2@5000\n3@15000\n4@35000\n"
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    let result = host.run(plan)?
+                    assert result.status() == "completed" && result.value<u64>("check")? == 42
+                    assert host.resume(id)?.json() == result.json()
+                    assert std.sys.Stdio.Capture.stderr_text()? == trace
+                }
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    assert plan.execute_with_retries()?.value<u64>("check")? == 42
+                    assert std.sys.Stdio.Capture.stderr_text()? == trace
+                }
+            }
+        })?
+    }
+}
+
+test "default retry requires repeat evidence and a typed infrastructure failure on every attempt" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "eligibility", |dir| {
+            let action = flows.Action.make("get", "v1")
+            assert (try action.with_idempotency_key("")) is .Err(flows.Error { code: "invalid_definition" })
+            for id in ["unkeyed", "bug", "mixed", "unknown", "declared", "refused"] {
+                let configured = if id == "unkeyed" { action.clone() } else { action.read_only() }
+                if id == "refused" {
+                    configured = configured.with_retry(flows.RetryPolicy { retryable: .Some([]), max_attempts: .Some(4) })?
+                }
+                if id == "declared" {
+                    configured = configured.with_retry(flows.RetryPolicy { initial_ms: 17.0, max_ms: 17.0,
+                        factor: 1.0, max_attempts: .Some(2) })?
+                }
+                let runtime = probe_runtime(configured)?
+                let plan = runtime.plan("probe", id, true)?
+                let host = flows.sqlite(runtime, "$dir/infra.db", "first", no_renewal)?
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    if id == "unknown" {
+                        let code = try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                        assert code == "unresolved_attempt"
+                    } else {
+                        let result = host.run(plan)?
+                        assert result.status() == "failed" && host.resume(id)?.json() == result.json()
+                        if id == "mixed" || id == "declared" {
+                            assert result.cause_json() == .Some(r#"{"reasons":[{"_tag":"Fail","error":{"_tag":"application/InvalidInput","attempt":2}}]}"#)
+                        }
+                    }
+                    let expected = if id == "mixed" { "1@0\n2@5000\n" }
+                        else if id == "declared" { "1@0\n2@17\n" } else { "1@0\n" }
+                    assert std.sys.Stdio.Capture.stderr_text()? == expected
+                }
+            }
+        })?
+    }
+}
+
+test "reopened attempts pin the original key and two-hour origin down to the last complete interval" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "late", |dir| {
+            let action = flows.Action.make("get", "v1")
+            let runtime = probe_runtime(action.with_idempotency_key("one")?)?
+            for id in ["edge", "short", "cancel"] {
+                let db = "$dir/infra.db"
+                let plan = runtime.plan("probe", id, true)?
+                let first = flows.sqlite(runtime, db, "first", no_renewal)?
+                provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Outage } {
+                    let code = try { let _ = first.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                    assert code == "clock_unavailable" && std.sys.Stdio.Capture.stderr_text()? == "1@0\n"
+                }
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    let changed = probe_runtime(action.with_idempotency_key("two")?)?
+                    let wrong = flows.sqlite(changed, db, "wrong", no_renewal)?
+                    let code = try { let _ = wrong.resume(id)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                    assert code == "plan_changed"
+                    let restored = probe_runtime(action.with_idempotency_key("one")?)?
+                    let host = flows.sqlite(restored, db, "again", no_renewal)?
+                    if id == "cancel" {
+                        let _ = host.interrupt("probe", id)?
+                        assert host.resume(id)?.status() == "cancelled"
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                    } else {
+                        let edge = id == "edge"
+                        std.sys.Clock.Test.advance(std.time.millis(if edge { 7195000 } else { 7195001 }))
+                        let result = host.resume(id)?
+                        assert result.status() == "failed" && host.resume(id)?.json() == result.json()
+                        let n = if edge { 2u64 } else { 1u64 }
+                        assert result.cause_json() == .Some("{\"reasons\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"@smthrs/kernel/Unreachable\",\"attempt\":$n}}]}")
+                        let trace = if edge { "2@7200000\n" } else { "" }
+                        assert std.sys.Stdio.Capture.stderr_text()? == trace
+                    }
+                }
+            }
+        })?
+    }
+}

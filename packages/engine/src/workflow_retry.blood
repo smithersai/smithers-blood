@@ -15,7 +15,7 @@ priv struct CauseReason {
 priv struct AttemptCause { pub reasons: Vec<CauseReason> }
 
 @derive(Copy)
-priv struct RetryWindow { ready_at: u64, expires_at: u64 }
+priv struct RetryWindow { origin: u64, ready_at: u64, expires_at: u64 }
 
 priv fn retry_window(origin: u64, finished: u64, delay: f64, expiration: Option<f64>) -> Option<RetryWindow> {
     let current = std.num.max(origin, finished)
@@ -27,7 +27,7 @@ priv fn retry_window(origin: u64, finished: u64, delay: f64, expiration: Option<
         std.f64.min(limit, (max_retry_time - origin).to_f64()).to_u64() + origin
     } else { max_retry_time }
     if ready_at > expires_at { return .None }
-    .Some(RetryWindow { ready_at, expires_at })
+    .Some(RetryWindow { origin, ready_at, expires_at })
 }
 
 priv fn jitter(digest: str, attempt: u64) -> f64 needs { smithers.keys.Digest } fails { WorkflowError } {
@@ -43,16 +43,41 @@ priv fn jitter(digest: str, attempt: u64) -> f64 needs { smithers.keys.Digest } 
     bits.to_f64() / 4503599627370496.0
 }
 
-priv fn next_retry(policy: smithers.retry.RetryPolicy, row: smithers.run_store.Attempt, origin: u64) -> Option<RetryWindow>
-    needs { smithers.keys.Digest } fails { WorkflowError } {
+// Successful preflight has already bound any repeat evidence to a
+// replayable handler. A flow-level key or attempt digest is insufficient.
+priv fn retry_step(step: Step) -> bool {
+    step.retry.is_some() || step.read_only == .Some(true) || step.idempotency_key.is_some()
+}
+
+priv fn dispatch_policy(step: Step) -> Option<smithers.retry.RetryPolicy> {
+    if step.retry.is_some() { return step.retry.clone() }
+    if !retry_step(step) { return .None }
+    .Some(smithers.retry.transient())
+}
+
+priv fn next_retry(policy: smithers.retry.RetryPolicy, infra_only: bool, row: smithers.run_store.Attempt,
+    origin: u64) -> Option<RetryWindow>
+    needs { smithers.keys.Digest, std.sys.Clock } fails { WorkflowError } {
     if row.attempt >= max_retry_time { return .None }
     let .Some(finished) = row.finished_at_ms else { fail WorkflowError.PersistenceFailed }
     let cause = try { std.json.decode<AttemptCause>(row.error)? } catch { _ => fail WorkflowError.PersistenceFailed }
     let .Some(reason) = cause.reasons.get_cloned(0) else { return .None }
     if cause.reasons.len() != 1 || reason.tag != "Fail" { return .None }
     let failure = try { smithers.decode_retry_failure(reason.error)? } catch { _ => fail WorkflowError.PersistenceFailed }
+    if infra_only {
+        if !failure.infrastructure { return .None }
+        // Dispatch reconsiders a resumed transient failure at the current
+        // wall time. It must still have one full initial interval left.
+        let ns = std.sys.Clock.wall().ns
+        if ns < 0 { fail WorkflowError.ClockUnavailable }
+        // Persisted timestamps can lie in the future after clock
+        // correction. Start this drive from now and carry the corrected
+        // origin forward rather than sleeping until the old clock catches up.
+        finished = ns.to_u64() / retry_ns_per_ms
+    }
     let sample: Option<f64> = if (policy.jitter_ratio ?? 0.0) > 0.0 { .Some(jitter(row.step_key_digest, row.attempt)?) } else { .None }
-    policy_window(policy, row.attempt, failure, origin, finished, sample)
+    let start = if infra_only { std.num.min(origin, finished) } else { origin }
+    policy_window(policy, row.attempt, failure, start, finished, sample)
 }
 
 // Local and durable attempts use the same failure and expiration rules.
