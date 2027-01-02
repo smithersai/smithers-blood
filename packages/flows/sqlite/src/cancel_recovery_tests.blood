@@ -1,0 +1,67 @@
+namespace flows;
+
+priv layer RetiringWorker(available: bool): Interpreter {
+    fn version(action: str) -> Option<str> {
+        assert action == "read"
+        if available { .Some("v1") } else { .None }
+    }
+    fn invoke(call: Call) -> Outcome { assert false; Outcome.unresolved() }
+}
+
+priv layer OwnerPresent: smithers.run_store.HostLiveness {
+    fn inspect(owner: smithers.run_store.Owner, claimant: smithers.run_store.Owner) -> smithers.run_store.ProcessWitness {
+        .Present
+    }
+}
+
+test "a cancelled stale run requires the original dead owner but no retired handler" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cancel-recovery", |dir| {
+            let path = "$dir/run.sqlite"
+            let read = Action.make("read", "v1").call("read", Input.literal(true))
+            let runtime = Runtime.make([Flow.make("letter", [move read])?])?
+            let host = sqlite(runtime, path, "local", "/usr/bin/false")?
+            let plan = runtime.plan("letter", "recover", "value")?
+            provide { RetiringWorker(true) } { assert host.submit(plan)?.status == "pending" }
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, """
+                    UPDATE flows_runs SET status='running', started_at_ms=created_at_ms,
+                    owner_host_id='local', owner_pid=2147483601, owner_nonce='old', heartbeat_at_ms=created_at_ms
+                    WHERE run_id='recover'
+                    """)?
+                smithers.sqlite.execute(db, """
+                    INSERT INTO flows_consensus_leases(run_id,owner_host_id,owner_pid,owner_nonce,granted_at_ms,heartbeat_at_ms)
+                    SELECT run_id,owner_host_id,owner_pid,owner_nonce,started_at_ms,heartbeat_at_ms
+                    FROM flows_runs WHERE run_id='recover'
+                    """)?
+            }
+            let .CancelRequested { requested_at_ms } = host.interrupt("letter", "recover")? else { assert false; return }
+            provide { RetiringWorker(false) } {
+                provide { RacingProbe(path.clone(), false) } {
+                    let code = try { let _ = host.recover("recover")?; "" } catch { Error { code } => code.clone(), _ => ? }
+                    assert code == "recovery_precondition_changed"
+                }
+                std.sys.Clock.Test.advance(std.time.millis(32000))
+                provide { OwnerPresent } {
+                    let code = try { let _ = host.recover("recover")?; "" } catch { Error { code } => code.clone(), _ => ? }
+                    assert code == "owner_alive"
+                }
+                provide { RacingProbe(path.clone(), true) } {
+                    let code = try { let _ = host.recover("recover")?; "" } catch { Error { code } => code.clone(), _ => ? }
+                    assert code == "busy"
+                    assert host.observe("recover")? is .Some(row) && row.status == "running" && row.result.is_none()
+                }
+                provide { RacingProbe(path.clone(), false) } {
+                    let closed = host.recover("recover")?
+                    assert closed.status() == "cancelled"
+                    assert host.resume("recover")?.json() == closed.json()
+                    assert host.observe("recover")? is .Some(row) && row.status == "cancelled" &&
+                        row.cancel_requested_at_ms == .Some(requested_at_ms)
+                }
+            }
+        })?
+    }
+}

@@ -391,17 +391,60 @@ pub fn run(request: RunRequest) -> RunResult
         smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
         smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
-    let payload = if request.payload.is_empty() { "" } else { canonical_value(request.payload)? }
     let prior: Option<smithers.run_store.RunDocument> = if request.resume_existing || request.recovery.is_some() {
-        let .Some(existing) = smithers.run_store.RunStore.document(request.run_id)? else {
-            fail smithers.run_store.RunStoreError.NotFoundRow
-        }
-        if request.resume_existing && request.recovery.is_none() && cancel_before_dispatch(existing.metadata) {
-            return cancel_saved(request, existing, payload)?
-        }
-        .Some(move existing)
+        .Some(require_run(request.run_id)?)
     } else { .None }
+    run_bound(request, .None, move prior)?
+}
+
+/// Drive an already admitted top-level run. The host's verified key stays
+/// binding across the final store read, including a concurrent cancellation.
+pub fn run_checked(request: RunRequest, expected_key: str) -> RunResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    if !request.resume_existing { fail WorkflowError.PlanChanged }
+    run_bound(request, .Some(expected_key.clone()), .Some(require_run(request.run_id)?))?
+}
+
+/// The CLI may resume a child as well as a root. Read its definition
+/// and its cancellation from one document and fence that document on claim.
+pub fn run_saved(run_id: str, owner: smithers.run_store.Owner, evidence: Option<smithers.run_store.LivenessEvidence>,
+    recovery: Option<smithers.run_store.Snapshot>) -> RunResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let record = require_run(run_id)?
+    let saved = submission_from(run_id, record)?
+    let request = RunRequest { run_id: run_id.clone(), owner: owner.clone(), evidence: evidence.clone(),
+        definition: move saved.definition, payload: move saved.payload, recovery: recovery.clone(), resume_existing: true }
+    run_bound(request, .None, .Some(move record))?
+}
+
+priv fn require_run(run_id: str) -> smithers.run_store.RunDocument
+    needs { smithers.run_store.RunStore } fails { WorkflowError, smithers.run_store.RunStoreError } {
+    let .Some(record) = smithers.run_store.RunStore.document(run_id)? else { fail smithers.run_store.RunStoreError.NotFoundRow }
+    if record.metadata.run_id != run_id { fail WorkflowError.PlanChanged }
+    move record
+}
+
+priv fn run_bound(request: RunRequest, expected_key: Option<str>,
+    move prior: Option<smithers.run_store.RunDocument>) -> RunResult
+    needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
+        smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait,
+        smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait, ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { WorkflowError, std.sys.IoError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let payload = if request.payload.is_empty() { "" } else { canonical_value(request.payload)? }
+    if prior is .Some(existing) {
+        if expected_key.is_some() { require_root(request.run_id, existing.metadata)? }
+        if eligible_cancellation(request, existing.metadata)? {
+            return cancel_saved(request, existing, payload, expected_key)?
+        }
+    }
     let prepared = prepare_at_depth(request.definition, request.run_id, payload, 0)?
+    if expected_key is .Some(key) && key != prepared.key { fail WorkflowError.PlanChanged }
     let state = RunState { flow_name: request.definition.name.clone(), workflow_key: prepared.key.clone(),
         definition: request.definition.clone(), payload: move payload }
     let record = match move prior {
@@ -421,7 +464,7 @@ pub fn run(request: RunRequest) -> RunResult
     if record.metadata.status == "cancelled" { return RunResult { status: "cancelled", outputs: [] } }
     if terminal(record.metadata.status) { fail WorkflowError.PersistenceFailed }
     claim(request, record.metadata)?
-    try { drive_owned(request, recorded, move prepared, record.state)? } catch {
+    try { drive_owned(request, recorded, move prepared, record)? } catch {
         WorkflowError.UnresolvedAttempt => {
             release_failed_drive(request, true)?
             fail WorkflowError.UnresolvedAttempt
@@ -445,7 +488,7 @@ pub fn run(request: RunRequest) -> RunResult
     }
 }
 
-priv fn drive_owned(request: RunRequest, state: RunState, move prepared: Prepared, original: str) -> RunResult
+priv fn drive_owned(request: RunRequest, state: RunState, move prepared: Prepared, original: smithers.run_store.RunDocument) -> RunResult
     needs { Actions, smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptAdmission,
         smithers.run_store.AttemptStore, smithers.run_store.EventWait, smithers.run_store.TimerWait, smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait,
         ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
@@ -454,13 +497,16 @@ priv fn drive_owned(request: RunRequest, state: RunState, move prepared: Prepare
     drive(request, state, move prepared)?
 }
 
-priv fn verify_owned(request: RunRequest, original: str) needs { smithers.run_store.RunStore }
+priv fn verify_owned(request: RunRequest, original: smithers.run_store.RunDocument) needs { smithers.run_store.RunStore }
     fails { WorkflowError, smithers.run_store.RunStoreError } {
     let .Some(owned) = smithers.run_store.RunStore.document(request.run_id)? else { fail WorkflowError.FenceLost }
     if owned.metadata.owner != .Some(request.owner.clone()) || owned.metadata.status != "running" {
         fail WorkflowError.FenceLost
     }
-    if owned.state != original { fail WorkflowError.PlanChanged }
+    if owned.metadata.run_id != request.run_id || owned.metadata.parent_run_id != original.metadata.parent_run_id ||
+        owned.state != original.state { fail WorkflowError.PlanChanged }
+    if original.metadata.cancel_requested_at_ms.is_some() &&
+        owned.metadata.cancel_requested_at_ms != original.metadata.cancel_requested_at_ms { fail WorkflowError.FenceLost }
 }
 
 priv fn release_failed_drive(request: RunRequest, quarantine: bool) needs { smithers.run_store.RunStore }
@@ -481,7 +527,10 @@ priv fn release_failed_drive(request: RunRequest, quarantine: bool) needs { smit
 /// Re-open the previously submitted graph and payload with the current compiled host.
 pub fn saved_submission(run_id: str) -> Submission needs { smithers.run_store.RunStore }
     fails { WorkflowError, smithers.run_store.RunStoreError } {
-    let .Some(record) = smithers.run_store.RunStore.document(run_id)? else { fail smithers.run_store.RunStoreError.NotFoundRow }
+    submission_from(run_id, require_run(run_id)?)?
+}
+
+priv fn submission_from(run_id: str, record: smithers.run_store.RunDocument) -> Submission fails { WorkflowError } {
     let stored = try { std.json.decode<RunState>(record.state)? } catch { _ => fail WorkflowError.PlanChanged }
     Submission { run_id: run_id.clone(), parent: record.metadata.parent_run_id.clone(),
         definition: stored.definition.clone(), payload: stored.payload.clone() }

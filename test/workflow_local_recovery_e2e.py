@@ -1,5 +1,6 @@
 """Reclaim a proven-dead local owner through the normal running-workflow claim."""
 
+import hashlib
 import json
 from pathlib import Path
 import signal
@@ -90,12 +91,30 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-recovery-") as directory
         foreign = launch("c-foreign", host_id="other-pid-namespace")
         fresh = launch("d-fresh")
         uncertain = launch("e-irreversible", action="publish-external")
-        for worker in (dead, foreign, fresh, uncertain):
+        interrupted = launch("k-interrupted")
+        for worker in (dead, foreign, fresh, uncertain, interrupted):
             kill(worker)
         # A pulse admitted before SIGSTOP or SIGKILL may still finish. Wait
         # beyond its bounded child-process budget before publishing stale leases.
         time.sleep(2.75)
-        age("a-live", "b-dead", "c-foreign", "e-irreversible")
+        age("a-live", "b-dead", "c-foreign", "e-irreversible", "k-interrupted")
+
+        # An interrupted worker was running a previous version. Retain its
+        # exact admission, unresolved attempt and original request timestamp.
+        def workflow_key(definition, version):
+            material = {"kind": "blood-workflow/v1", "definition": definition,
+                        "declarations": [{"version": version, "replayable": True}]}
+            data = json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
+            return "key1_" + hashlib.sha256(data).hexdigest()
+
+        with sqlite3.connect(db) as sql:
+            saved = json.loads(sql.execute("SELECT state_json FROM flows_runs WHERE run_id='k-interrupted'").fetchone()[0])
+            assert saved["bloodWorkflow"] == workflow_key(saved["definition"], "1"), saved
+            old_key = workflow_key(saved["definition"], "0")
+            sql.execute("UPDATE flows_runs SET state_json=json_set(state_json,'$.bloodWorkflow',?) WHERE run_id='k-interrupted'",
+                        (old_key,))
+        stop = call(["runs", "cancel", "k-interrupted", "--state", db, "--json"], {})
+        assert stop["_tag"] == "CancelRequested", stop
 
         template = request("claim-template", "count-lines", host)
         template["definition"]["steps"][0]["input"] = "waiting"
@@ -137,7 +156,15 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-recovery-") as directory
             }
             assert seen["a-live"] == {"runId": "a-live", "reason": "recovery", "error": "owner_alive"}
             assert not {"c-foreign", "d-fresh"} & seen.keys()
+            wait_for(lambda: outcomes().get("k-interrupted") == {
+                "runId": "k-interrupted", "reason": "recovery", "status": "cancelled",
+            }, "a cancelled owner with a retired handler was not reclaimed")
             view = runs()
+            assert view["k-interrupted"] == ("cancelled", None)
+            assert call(["workflow-example", db, observations], {"runId": "k-interrupted", "hostId": host}) == {
+                "status": "cancelled", "outputs": []}
+            assert not any(f.read_text() == "k-interrupted" and not f.name.startswith(f"{interrupted.pid}-")
+                           for f in observations.glob("*-summarize"))
             assert view["b-dead"] == ("completed", None)
             assert view["a-live"] == ("running", live.pid)
             assert view["c-foreign"] == ("running", foreign.pid)
@@ -153,6 +180,11 @@ with tempfile.TemporaryDirectory(prefix="blood-workflow-recovery-") as directory
                 cleared = {"runId": name, "reason": "claim-recovery", "status": "released"}
                 wait_for(lambda: cleared in all_outcomes(), f"{name} did not have its claim released")
             with sqlite3.connect(db) as sql:
+                assert sql.execute("SELECT state,attempt FROM flows_attempts WHERE run_id='k-interrupted'").fetchall() == [
+                    ("running", 1)]
+                assert sql.execute("""SELECT json_extract(state_json,'$.bloodWorkflow'), cancel_requested_at_ms, owner_pid
+                                      FROM flows_runs WHERE run_id='k-interrupted'""").fetchone() == (
+                    old_key, stop["requestedAtMs"], None)
                 assert sql.execute("SELECT waiting_reason FROM flows_runs WHERE run_id = 'e-irreversible'").fetchone() == ("quarantine",)
                 assert sql.execute("SELECT count(*) FROM flows_attempts WHERE run_id = 'b-dead' AND state = 'succeeded'").fetchone() == (1,)
                 assert sql.execute("SELECT count(*) FROM flows_attempts WHERE run_id = 'e-irreversible' AND state = 'running'").fetchone() == (1,)

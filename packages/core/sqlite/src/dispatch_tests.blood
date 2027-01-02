@@ -236,3 +236,99 @@ test "host paths and version must be configured before opening an engine databas
         })?
     }
 }
+
+priv fn interrupt(path: str, id: str)
+    needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.sys.Clock }
+    fails { smithers.run_store.RunStoreError } {
+    provide {
+        std.mem.Arena, smithers.run_store.Consensus.Sqlite, smithers.journal.Redaction.Durable,
+        smithers.journal.OwnershipJournal.Sqlite, smithers.journal.ClockJournal.Sqlite,
+        smithers.journal.WorkflowDecisionJournal.Sqlite, smithers.run_store.RunStore.Sqlite(path.clone(), .Writer),
+    } {
+        assert smithers.run_store.RunStore.request_cancel(id)? is .CancelRequested { .. }
+        assert smithers.run_store.RunStore.request_cancel(id)? is .AlreadyRequested { .. }
+    }
+}
+
+test "recorded cancellation needs the trusted Markdown binding but no installed implementation" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let store = smithers.markdown.sqlite(review()?, path, "writer", helper)?
+            let receipt = provide { NoRepeat("v1") } { store.submit("pending", input())? }
+            // A normal resume still requires the installed implementation.
+            provide { NoRepeat("") } {
+                assert try { let _ = store.resume("pending")?; false } catch {
+                    flows.Error { code } => code == "unknown_action", _ => ?,
+                }
+            }
+            interrupt(path, "pending")?
+            let changed = review()?
+            changed.version = "v2"
+            let wrong = smithers.markdown.sqlite(changed, path, "worker", helper)?
+            provide { Never } {
+                assert try { let _ = wrong.resume("pending")?; false } catch {
+                    flows.Error { code } => code == "plan_changed", _ => ?,
+                }
+                assert try { let _ = store.run("pending", smithers.markdown.Input { args: "other" })?; false } catch {
+                    flows.Error { code } => code == "plan_changed", _ => ?,
+                }
+                assert store.observe("pending")? is .Some(saved) && saved.status == "pending"
+                for worker in ["first", "again"] {
+                    let reopened = smithers.markdown.sqlite(review()?, path, worker, helper)?
+                    assert try { let _ = reopened.resume("pending")?; false } catch {
+                        flows.Error { code } => code == "cancelled", _ => ?,
+                    }
+                    assert reopened.observe("pending")? is .Some(row) &&
+                        row.status == "cancelled" && row.workflow_key == receipt.workflow_key
+                }
+            }
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Live)?
+                defer smithers.sqlite.close(move db)?
+                let stmt = smithers.sqlite.prepare(db, """
+                    SELECT 1 FROM flows_runs WHERE run_id='pending' AND status='cancelled'
+                      AND cancel_acknowledgement_json IS NOT NULL AND owner_host_id IS NULL
+                      AND claim_host_id IS NULL AND NOT EXISTS (SELECT 1 FROM flows_attempts)
+                    """)?
+                defer smithers.sqlite.finalize(move stmt)?
+                assert smithers.sqlite.next(stmt)?
+            }
+        })?
+    }
+}
+
+test "a suspended skill can close after an unknown outcome without replaying the attempt" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "markdown", |dir| {
+            let path = std.path.join(dir, "runs.db")
+            let store = smithers.markdown.sqlite(skill()?, path, "writer", helper)?
+            provide { Failures } {
+                assert try { let _ = store.run("lost", input())?; false } catch {
+                    flows.Error { code } => code == "unresolved_attempt", _ => ?,
+                }
+            }
+            assert store.observe("lost")? is .Some(row) && row.status == "suspended"
+            interrupt(path, "lost")?
+            let reopened = smithers.markdown.sqlite(skill()?, path, "worker", helper)?
+            provide { Never } {
+                assert try { let _ = reopened.resume("lost")?; false } catch {
+                    flows.Error { code } => code == "cancelled", _ => ?,
+                }
+            }
+            assert reopened.observe("lost")? is .Some(row) && row.status == "cancelled"
+            provide { std.mem.Arena } {
+                let db = smithers.sqlite.open(path, .Live)?
+                defer smithers.sqlite.close(move db)?
+                let stmt = smithers.sqlite.prepare(db, """
+                    SELECT count(*) FROM flows_attempts WHERE run_id='lost'
+                    HAVING count(*)=1 AND min(state)='running'
+                    """)?
+                defer smithers.sqlite.finalize(move stmt)?
+                assert smithers.sqlite.next(stmt)?
+            }
+        })?
+    }
+}

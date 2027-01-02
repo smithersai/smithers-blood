@@ -71,3 +71,54 @@ test "a recovery probe cannot follow a changed heartbeat even when both readings
         })?
     }
 }
+
+// Inject a second writer deterministically at the boundary between host
+// validation and the engine read. Move the closed databases together with
+// their sidecars so the replacement is a real, independently admitted run.
+priv layer RacingVersion(move version_id: str, move swap: Option<str>): Interpreter needs { std.sys.Fs } {
+    fn version(action: str) -> Option<str> {
+        assert action == "read"
+        if swap is .Some(dir) {
+            try {
+                std.sys.Fs.rename("$dir/live", "$dir/original")?
+                std.sys.Fs.rename("$dir/next", "$dir/live")?
+            } catch { _ => { assert false; return .None } }
+        }
+        .Some(version_id.clone())
+    }
+
+    fn invoke(call: Call) -> Outcome { assert false; Outcome.unresolved() }
+}
+
+priv fn checked_runtime(version_id: str) -> Runtime fails { Error } {
+    let read = Action.make("read", version_id).call("read", Input.literal(true))
+    Runtime.make([Flow.make("checked", [move read])?])?
+}
+
+test "a cancellation during version lookup cannot settle a different workflow key" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "swapped", |dir| {
+            std.sys.Fs.make_dir_all("$dir/live")?
+            std.sys.Fs.make_dir_all("$dir/next")?
+            let path = "$dir/live/run.sqlite"
+            let first = checked_runtime("v1")?
+            let second = checked_runtime("v2")?
+            let host = sqlite(first, path, "local", "/usr/bin/false")?
+            let other = sqlite(second, "$dir/next/run.sqlite", "other", "/usr/bin/false")?
+            let before = first.plan("checked", "same", true)?
+            let after = second.plan("checked", "same", true)?
+            assert before.submission_json() == after.submission_json() && before.key() != after.key()
+            provide { RacingVersion("v1", .None) } { assert host.submit(before)?.status == "pending" }
+            provide { RacingVersion("v2", .None) } { assert other.submit(after)?.status == "pending" }
+            assert other.interrupt("checked", "same")? is .CancelRequested { .. }
+            provide { RacingVersion("v1", .Some(dir.clone())) } {
+                let code = try { let _ = host.resume("same")?; "" } catch { Error { code } => code.clone(), _ => ? }
+                assert code == "plan_changed"
+            }
+            let replacement = sqlite(second, path, "other", "/usr/bin/false")?
+            assert replacement.observe("same")? is .Some(row) && row.workflow_key == after.key() &&
+                row.status == "pending" && row.cancel_requested_at_ms.is_some() && row.started_at_ms.is_none()
+        })?
+    }
+}

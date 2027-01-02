@@ -1,17 +1,18 @@
 namespace smithers.workflow;
 
 /// A durable cancellation is work even when no implementation of a
-/// previous action version remains. Only a saved, unowned admission
-/// qualifies. A caller supplying a replacement plan must still preflight.
+/// previous action version remains. A caller supplying a replacement
+/// plan must still preflight.
 priv fn cancel_before_dispatch(row: smithers.run_store.Metadata) -> bool {
-    row.cancel_requested_at_ms.is_some() && row.owner.is_none() && row.claim.is_none() &&
+    row.cancel_requested_at_ms.is_some() && row.owner.is_none() && row.claim.is_none() && row.claimed_at_ms.is_none() &&
         (row.status == "pending" || row.status == "suspended" || row.status == "cancelled")
 }
 
-priv fn cancelled_submission(request: RunRequest, payload: str, raw: str) -> RunState fails { WorkflowError } {
+priv fn cancelled_submission(request: RunRequest, payload: str, raw: str, expected_key: Option<str>) -> RunState fails { WorkflowError } {
     let saved = try { std.json.decode<RunState>(raw)? } catch { _ => fail WorkflowError.PlanChanged }
     let key = saved.workflow_key
     if !key.starts_with("key1_") || key.len() != 69 || !smithers.keys.is_sha256_hex(key[5..69]) ||
+        (expected_key is .Some(bound) && bound != key) ||
         saved.flow_name != request.definition.name || saved.payload != payload ||
         std.json.encode(saved.definition) != std.json.encode(request.definition) {
         fail WorkflowError.PlanChanged
@@ -47,10 +48,45 @@ priv fn cancelled_outputs(request: RunRequest, origins: Vec<str>) -> Vec<StepVal
     move outputs
 }
 
-priv fn cancel_saved(request: RunRequest, record: smithers.run_store.RunDocument, payload: str) -> RunResult
+/// Never upgrade a normal resume into a takeover. Recovery must use
+/// the exact snapshot that justified the host's liveness check. The
+/// store validates the evidence and lease again inside claim_and_own.
+priv fn eligible_cancellation(request: RunRequest, row: smithers.run_store.Metadata) -> bool fails { WorkflowError } {
+    if !request.resume_existing { return false }
+    if request.recovery is .Some(expected) {
+        if row.status != expected.status || row.owner != expected.owner ||
+            row.heartbeat_at_ms != expected.heartbeat_at_ms { fail WorkflowError.Busy }
+        return row.status == "running" && row.owner.is_some() && row.heartbeat_at_ms.is_some() &&
+            row.claim.is_none() && row.claimed_at_ms.is_none() && row.cancel_requested_at_ms.is_some() &&
+            request.evidence.is_some()
+    }
+    request.evidence.is_none() && cancel_before_dispatch(row)
+}
+
+priv fn require_root(id: str, row: smithers.run_store.Metadata) fails { WorkflowError } {
+    if row.run_id != id || row.parent_run_id.is_some() { fail WorkflowError.PlanChanged }
+}
+
+/// Resume a top-level cancellation before resolving action versions. The
+/// host pins the exact submission it loaded, even if another writer
+/// replaces it between the host read and the engine's ownership claim.
+/// None leaves ordinary work on the normal preflight path.
+pub fn resume_cancellation(request: RunRequest, expected_key: str) -> Option<RunResult>
     needs { smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptStore, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
-    let saved = cancelled_submission(request, payload, record.state)?
+    if !request.resume_existing { return .None }
+    let record = require_run(request.run_id)?
+    require_root(request.run_id, record.metadata)?
+    if !eligible_cancellation(request, record.metadata)? { return .None }
+    let payload = if request.payload.is_empty() { "" } else { canonical_value(request.payload)? }
+    .Some(cancel_saved(request, record, payload, .Some(expected_key.clone()))?)
+}
+
+priv fn cancel_saved(request: RunRequest, record: smithers.run_store.RunDocument, payload: str,
+    expected_key: Option<str>) -> RunResult
+    needs { smithers.keys.Digest, smithers.run_store.RunStore, smithers.run_store.AttemptStore, std.sys.Clock }
+    fails { WorkflowError, smithers.run_store.RunStoreError, smithers.run_store.AttemptStoreError } {
+    let saved = cancelled_submission(request, payload, record.state, expected_key)?
     if saved.result is .Some(result) {
         if result.status != "cancelled" || record.metadata.status != result.status { fail WorkflowError.PersistenceFailed }
         return result.clone()
@@ -58,7 +94,7 @@ priv fn cancel_saved(request: RunRequest, record: smithers.run_store.RunDocument
     if record.metadata.status == "cancelled" { return RunResult { status: "cancelled", outputs: [] } }
     claim(request, record.metadata)?
     try {
-        verify_owned(request, record.state)?
+        verify_owned(request, record)?
         let outputs = cancelled_outputs(request, saved.fork_key_run_ids)?
         finish(request, saved, RunResult { status: "cancelled", outputs: move outputs })?
     } catch {
@@ -74,7 +110,7 @@ test "workflow cancellation only trusts an exact stored definition and input" (s
         run_id: "old", owner: smithers.run_store.Owner { host_id: "test", pid: 7, nonce: "new" },
         evidence: .None, definition: Definition { name: "Same", steps: [] }, payload: "true", resume_existing: true,
     }
-    let edits = tape.pick(16)
+    let edits = tape.pick(32)
     let key = "key1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let stored = RunState {
         flow_name: if edits & 1 == 0 { "Same" } else { "Other" },
@@ -82,7 +118,10 @@ test "workflow cancellation only trusts an exact stored definition and input" (s
         payload: if edits & 4 == 0 { "true" } else { "false" },
         definition: Definition { name: if edits & 8 == 0 { "Same" } else { "Changed" }, steps: [] },
     }
-    let result = try cancelled_submission(request, request.payload, std.json.encode(stored))
+    let bound = if edits & 16 == 0 { key.clone() } else {
+        "key1_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+    let result = try cancelled_submission(request, request.payload, std.json.encode(stored), .Some(bound))
     if edits == 0 { assert result is .Ok(state) && state.workflow_key == key }
     else { assert result is .Err(WorkflowError.PlanChanged) }
 }

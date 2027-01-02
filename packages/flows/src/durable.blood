@@ -224,14 +224,14 @@ pub fn Runtime.drive(runtime: Runtime, request: Execution, owner: smithers.run_s
         smithers.workflow.ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError } {
     provide { smithers.keys.Digest.Native } {
-        let checked = match request {
-            .Run { plan } => runtime.admission(plan)?,
+        let (checked, mode) = match request {
+            .Run { plan } => (runtime.admission(plan)?, DriveMode.Submit),
             .Resume { run_id } => {
                 let .Some(saved) = runtime.load(run_id)? else { fail Error { code: "run_not_found" } }
-                move saved.plan
+                let requested = saved.observation.cancel_requested_at_ms.is_some()
+                (move saved.plan, DriveMode.Resume { requested })
             },
         }
-        let mode: DriveMode = if request is .Run { .. } { .Submit } else { .Resume }
         drive_checked(checked, owner, move mode)?
     }
 }
@@ -253,15 +253,15 @@ pub fn Runtime.recover(runtime: Runtime, run_id: str, claimant: smithers.run_sto
         match smithers.run_store.local_evidence(owner, claimant, at) {
             .Refused { reason } => fail Error { code: move reason },
             .Eligible { evidence } => drive_checked(saved.plan, claimant, .Recover {
-                evidence: move evidence, snapshot: expected.clone(),
+                evidence: move evidence, snapshot: expected.clone(), requested: saved.observation.cancel_requested_at_ms.is_some(),
             })?,
         }
     }
 }
 
 priv enum DriveMode {
-    Submit, Resume,
-    Recover { evidence: smithers.run_store.LivenessEvidence, snapshot: smithers.run_store.Snapshot },
+    Submit, Resume { requested: bool },
+    Recover { evidence: smithers.run_store.LivenessEvidence, snapshot: smithers.run_store.Snapshot, requested: bool },
 }
 
 priv fn drive_checked(checked: Plan, owner: smithers.run_store.Owner, move mode: DriveMode) -> Run
@@ -270,38 +270,48 @@ priv fn drive_checked(checked: Plan, owner: smithers.run_store.Owner, move mode:
         smithers.run_store.ReviewWait, smithers.run_store.ChildWait, smithers.run_store.RaceWait,
         smithers.workflow.ActionLease, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError } {
-    let versions = bindings(checked)?
-    provide { Interpreted(move versions) } {
-        verify(checked)?
-        let input = checked.raw.submission
-        let request = smithers.workflow.RunRequest {
-            run_id: input.run_id.clone(), owner: owner.clone(), evidence: .None,
-            definition: input.definition.clone(), payload: input.payload.clone(), resume_existing: true,
-        }
-        match move mode {
-            .Submit => { let _ = admit(checked)? },
-            .Resume => (),
-            .Recover { evidence, snapshot } => {
+    let input = checked.raw.submission
+    let request = smithers.workflow.RunRequest {
+        run_id: input.run_id.clone(), owner: owner.clone(), evidence: .None,
+        definition: input.definition.clone(), payload: input.payload.clone(), resume_existing: true,
+    }
+    try {
+        // load already matched the registered graph and canonical input. Only
+        // the engine may recheck ownership and settle a recorded cancellation.
+        let submit = mode is .Submit
+        let cancel = match move mode {
+            .Submit => false,
+            .Resume { requested } => requested,
+            .Recover { evidence, snapshot, requested } => {
                 request.evidence = .Some(move evidence)
                 request.recovery = .Some(move snapshot)
+                requested
             },
         }
-        try {
-            let result = smithers.workflow.run(request)?
-            Run { raw: move result }
-        } catch {
-            std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
-            smithers.run_store.RunStoreError.InvalidRun => fail Error { code: "invalid_run" },
-            smithers.run_store.RunStoreError.NotFoundRow => fail Error { code: "run_not_found" },
-            smithers.run_store.AttemptStoreError.InvalidAttempt => fail Error { code: "invalid_attempt" },
-            smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.AttemptStoreError.DecodeFailed =>
-                fail Error { code: "decode_failed" },
-            smithers.run_store.RunStoreError.Constraint { .. } | smithers.run_store.AttemptStoreError.Constraint { .. } =>
-                fail Error { code: "constraint" },
-            smithers.run_store.RunStoreError.PersistenceFailed { .. } |
-            smithers.run_store.AttemptStoreError.PersistenceFailed { .. } => fail Error { code: "persistence_failed" },
-            error => fail failure(error),
+        if cancel {
+            let stopped = smithers.workflow.resume_cancellation(request, checked.key())?
+            if move stopped is .Some(result) { return Run { raw: move result } }
         }
+        let versions = bindings(checked)?
+        provide { Interpreted(move versions) } {
+            verify(checked)?
+            if submit { let _ = admit(checked)? }
+            let result = smithers.workflow.run_checked(request, checked.key())?
+            Run { raw: move result }
+        }
+    } catch {
+        Error { code } => fail Error { code: code.clone() },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
+        smithers.run_store.RunStoreError.InvalidRun => fail Error { code: "invalid_run" },
+        smithers.run_store.RunStoreError.NotFoundRow => fail Error { code: "run_not_found" },
+        smithers.run_store.AttemptStoreError.InvalidAttempt => fail Error { code: "invalid_attempt" },
+        smithers.run_store.RunStoreError.DecodeFailed | smithers.run_store.AttemptStoreError.DecodeFailed =>
+            fail Error { code: "decode_failed" },
+        smithers.run_store.RunStoreError.Constraint { .. } | smithers.run_store.AttemptStoreError.Constraint { .. } =>
+            fail Error { code: "constraint" },
+        smithers.run_store.RunStoreError.PersistenceFailed { .. } |
+        smithers.run_store.AttemptStoreError.PersistenceFailed { .. } => fail Error { code: "persistence_failed" },
+        error => fail failure(error),
     }
 }
 

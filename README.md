@@ -318,7 +318,7 @@ printf '{"hostId":"local-host"}\n' | smithers-blood workflow-drain state.sqlite 
 smithers-blood workflow-next-wake RUN --state state.sqlite --json
 ```
 
-When draining an unowned pending or suspended run with a cancellation request, the engine can settle the saved run even if its handler version has changed. It checks the saved definition and input, acquires ownership and reads committed outputs without invoking the replacement handler. A new submission or takeover still requires the registered plan.
+When draining an unowned pending or suspended run with a cancellation request, the engine can settle the saved run even if its handler version has changed. It checks the saved definition and input, acquires ownership and reads committed outputs without invoking the replacement handler. A local recovery can do the same for a cancelled running workflow only after proving that the stale owner died. A new heartbeat invalidates that proof. Cancellation preserves the original request time and the record of any unresolved attempt. New submissions and recovery that continues work still require the registered plan.
 
 `workflow-submit STATE OBSERVATIONS` validates and records a run without acquiring its lease. It accepts `{"runId":"RUN_ID","definition":{...}}` and optional `parentRunId` and JSON `payload`. The response includes the recorded status and workflow key. Concurrent submissions of the same plan and parent converge on one run. A different plan, parent, or payload for the same run ID returns `plan_changed`. A later drain, watcher, or direct driver can pick up the pending run.
 

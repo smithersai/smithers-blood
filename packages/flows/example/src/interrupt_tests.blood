@@ -133,3 +133,89 @@ test "interrupt and poll distinguish absent, pending, cancelled, completed and f
         })?
     }
 }
+
+// Keep the registered graph while replacing its interpreter. Cancellation
+// must use durable evidence without even resolving a retired handler.
+priv layer RetiredLetters(move publish: Option<str>): flows.Interpreter needs { std.sys.Stdio } {
+    fn version(action: str) -> Option<str> {
+        std.sys.Stdio.eprintln("lookup $action")
+        if action == "publish" { return publish.clone() }
+        .Some("v1")
+    }
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        std.sys.Stdio.eprintln("unexpected dispatch ${call.step}")
+        flows.Outcome.unresolved()
+    }
+}
+
+test "a parked cancellation survives a missing or upgraded interpreter while normal admission still refuses both" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cancel-restart", |dir| {
+            let path = "$dir/parked.db"
+            let runtime = flows.Runtime.make([letter()?])?
+            let original = flows.sqlite(runtime, path, "original", no_renewal)?
+            let changed = flows.Flow.make("letter", [flows.Node.input("changed")])?
+            let foreign = flows.sqlite(flows.Runtime.make([move changed])?, path, "different", no_renewal)?
+            for id in ["missing", "upgraded"] {
+                let plan = runtime.plan("letter", id, Request { recipient: "Jo" })?
+                provide { Letters } { assert original.run(plan)?.status() == "suspended" }
+                let current = flows.sqlite(flows.Runtime.make([letter()?])?, path, "replacement", no_renewal)?
+                let version = if id == "missing" { "" } else { "v2" }
+                let expected = if id == "missing" { "unknown_action" } else { "plan_changed" }
+                provide { Worker(version.clone(), false) } {
+                    let normal = try { let _ = current.resume(id)?; "" } catch {
+                        flows.Error { code } => code.clone(), _ => ?,
+                    }
+                    assert normal == expected
+                    assert current.observe(id)? is .Some(row) && row.status == "suspended" &&
+                        row.cancel_requested_at_ms.is_none() && row.result.is_none() && row.workflow_key == plan.key()
+                }
+                let .CancelRequested { requested_at_ms } = original.interrupt("letter", id)? else { assert false; return }
+                provide { Worker(version.clone(), false) } {
+                    let submitted = try { let _ = current.run(plan)?; "" } catch {
+                        flows.Error { code } => code.clone(), _ => ?,
+                    }
+                    assert submitted == expected
+                }
+                let publish: Option<str> = if version.is_empty() { .None } else { .Some(version.clone()) }
+                provide { RetiredLetters(move publish) } {
+                    let drift = try { let _ = foreign.resume(id)?; "" } catch {
+                        flows.Error { code } => code.clone(), _ => ?,
+                    }
+                    assert drift == "plan_changed"
+                    assert current.observe(id)? is .Some(row) && row.status == "suspended" &&
+                        row.cancel_requested_at_ms == .Some(requested_at_ms)
+                    let result = current.resume(id)?
+                    assert result.status() == "cancelled" && result.value<str>("draft")? == "Hello, Jo!"
+                    assert result.waiting_token().is_none()
+                    assert original.resume(id)?.json() == result.json()
+                    assert original.observe(id)? is .Some(after) && after.status == "cancelled" &&
+                        after.cancel_requested_at_ms == .Some(requested_at_ms) && after.workflow_key == plan.key()
+                }
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "running draft\nrunning draft\n"
+        })?
+    }
+}
+
+test "pending cancellation and terminal replay do not consult retired handlers" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cancel-pending", |dir| {
+            let runtime = flows.Runtime.make([letter()?])?
+            let host = flows.sqlite(runtime, "$dir/pending.db", "worker", no_renewal)?
+            let plan = runtime.plan("letter", "pending", Request { recipient: "Rae" })?
+            provide { Letters } { assert host.submit(plan)?.status == "pending" }
+            assert host.interrupt("letter", "pending")? is .CancelRequested { .. }
+            provide { RetiredLetters(.None) } {
+                let result = host.resume("pending")?
+                assert result.status() == "cancelled"
+                assert (try result.value<str>("draft")) is .Err(flows.Error { code: "missing_output" })
+                assert host.resume("pending")?.json() == result.json()
+                assert host.poll("letter", "pending")?.is_none()
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        })?
+    }
+}

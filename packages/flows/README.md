@@ -64,7 +64,7 @@ The `greeting` handler in the example reads `call.dependencies`. With the join a
 
 - The plan includes the subject, both arms and a single-step join. Give each step a distinct ID. `Flow.call` scopes the steps of an inline arm. An arm with an existing guard or a multi-step join raises `invalid_definition`.
 - Use a join with literal input and no extra dependencies to receive just the selected arm. If the subject is skipped, both arms and this join are skipped. A selected failure fails the run. Extra dependencies also reach the join, and a binding to a skipped result skips the join.
-- Both arms must pass version and execution checks, including the unselected arm. Any wait requires a durable host. A skipped arm creates no action attempts. Resume validates the saved graph, including the comparison and the implementations of both arms.
+- Both arms must pass version and execution checks, including the unselected arm. Any wait requires a durable host. A skipped arm creates no action attempts. Resume validates the saved graph, including the comparison. Continuing execution requires the original versions of both arms.
 - This operator uses the Blood engine's equality guard and an explicit join. It accepts no predicate callback and creates no child runs. Use replayable actions throughout.
 
 ## Retry a replayable action
@@ -164,7 +164,7 @@ Choose an absolute database path in an existing, trusted directory and a stable 
 | `host.resume(id)` | Reopens the stored input and uses the registered workflow. Restores settled attempts and returns the stored result for a finished run. A missing ID fails with `run_not_found`. |
 | `host.recover_local(id)` | Attempts to take over a stale, running, top-level workflow after its local worker has exited. |
 
-For a suspended run, `waiting_token()` identifies an event wait and `wake_at()` gives the epoch millisecond deadline for `Node.sleep`. The caller schedules the next resume after delivering a signal or reaching a deadline. A suspended observation has no final result. To recover in another application process, register the same workflow and versions, open the same database and call `resume` with the original ID.
+For a suspended run, `waiting_token()` identifies an event wait and `wake_at()` gives the epoch millisecond deadline for `Node.sleep`. The caller schedules the next resume after delivering a signal or reaching a deadline. A suspended observation has no final result. To continue execution in another application process, register the same workflow and versions, open the same database and call `resume` with the original ID.
 
 This adapter drives top-level, replayable workflows. The engine can repeat an interrupted action, so use idempotent handlers and change the declared version when semantics change. The host creates a fresh owner nonce for every drive. Ordinary `run` and `resume` calls supply no takeover evidence. They return `busy` when another worker owns the run, even if its heartbeat is old. A domain failure is a saved failed `Run`. Authorization, identity and storage errors remain failures of the operation.
 
@@ -214,9 +214,11 @@ assert host.poll("letter", id)?.is_none()
 
 A missing ID or another flow's ID returns `.Ignored`. A finished run returns `.Terminal { status }`. For a live run, the request commits before the worker can act on it. Both `.CancelRequested` and `.AlreadyRequested` carry the same original `requested_at_ms`. A refused write fails with `cancel_request_failed` and can be retried. A different registered definition fails with `plan_changed`. Neither case authorizes a new action. `host.observe(id)?` exposes `cancel_requested_at_ms` separately from terminal status.
 
-- **Pending or suspended** — Call `host.resume(id)?` with the original interpreter to settle the cancellation. No new action starts. A waiting signal or human answer is refused, and a signal that arrived earlier cannot restart the workflow. There is no background sweeper.
+- **Pending or suspended** — Call `host.resume(id)?` to settle the cancellation. Keep the original workflow registered and provide an interpreter. Once the engine confirms the recorded request, saved input, graph identity and lack of an owner, it can cancel without looking up handlers or starting actions. This also lets you replay the cancelled result after a handler changes version or is retired. A waiting signal or human answer is refused, and a signal that arrived earlier cannot restart the workflow. There is no background sweeper.
 - **Running** — The owner sees the request at a workflow boundary or through the active lease monitor. A long handler can call `call.interrupted()` at a safe point or `call.wait_interrupted(timeout_ns)` with `std.tasks.Tasks`. Both also detect lease loss. Without a monitor both immediately return `false`. If a stop leaves the outcome unknown, return `flows.Outcome.unresolved()`. The engine decides how to settle the run.
 - **Finished** — Existing results stay intact. A cancelled `Run` preserves committed outputs. Its interrupted attempt may still say `running` in the journal because no action result was reported. Use the run status to decide whether the workflow finished.
+
+If a worker dies after a cancellation request, `recover_local` can also settle without its handlers. The owner must be stale, local and confirmed dead. A changed heartbeat or owner invalidates the probe. The store checks the original lease and transfers ownership atomically before cancellation. Ordinary execution, submission, `run(plan)` and recovery without a cancellation still require the registered versions. A changed workflow still fails with `plan_changed`.
 
 The result channel follows Smithers `FlowRuntime.poll`. Missing IDs fail with `execution_not_found`. A run of a different flow, an unsettled run or a cancelled run returns `.None`. A completed or failed run returns `.Some(run)`. Use `observe` to distinguish those states.
 

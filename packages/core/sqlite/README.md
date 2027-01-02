@@ -53,6 +53,10 @@ The trusted application must authorize access to each run. Supply the same local
 | `store.run(id, input)` | Submit and drive the same ID. Return a string or the stored typed domain failure. |
 | `store.resume(id)` | Drive an existing ID using its saved input. Missing IDs fail with `run_not_found`. |
 
+When a trusted controller records cancellation through `smithers.run_store.RunStore.request_cancel(id)`, call `store.resume(id)` to settle it. A pending or suspended run with no owner or claim closes through the engine's ownership fence. Resume reports `flows.Error { code: "cancelled" }` and observation returns a cancelled receipt. Reopening it reports the same cancellation. This path requires the original trusted registration and saved arguments, but calls neither `DurableHost.version` nor `DurableHost.invoke`. A changed registration or argument still fails with `plan_changed`. A cancellation does not undo external effects or turn a lost reply into a known outcome.
+
+New submissions and `store.run` still check the installed version. An ordinary resume also checks it when the saved row has no cancellation request. If cancellation arrives during version lookup and the lookup fails, retry `store.resume` to observe the request. The engine rechecks the workflow key and request before dispatch.
+
 A known terminal result is replayed without invoking the host. The engine treats the dispatch boundary as irreversible even when the declared task tier is sealed or compensable. The host still receives the declared tier. An unknown outcome fails with `unresolved_attempt` and stays suspended. A process that disappears mid-call can leave a running lease. A second worker without takeover evidence gets `busy`. Reconcile such work with the external system before deciding on any new run. A fresh run ID represents new work.
 
 This adapter handles top-level calls. It does not take over live claims, schedule retries or resolve external outcomes. Arguments, results and domain errors can be persisted. Keep secrets out of them and protect the database and its companion files. The in-memory `Plan.execute` path retains its original replayable contract.
