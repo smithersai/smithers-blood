@@ -1,0 +1,44 @@
+namespace durable_flow;
+
+priv layer ParallelLookup: flows.Interpreter needs { std.sys.Clock, std.sys.Stdio } {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        let at = std.sys.Clock.now() / 1000000
+        std.sys.Stdio.eprintln("${call.step}${call.attempt}@$at")
+        if call.step == "a" {
+            assert call.idempotency_key == .Some("order-1")
+            if call.attempt == 1 { return flows.Outcome.fail_with(SyntheticFault { attempt: 1 }) }
+        } else { assert call.step == "b" && call.idempotency_key.is_none() }
+        flows.Outcome.succeed(at)
+    }
+}
+
+test "implicit retry breadth admits fresh peers before waiting and never redelivers a success" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "breadth", |dir| {
+            for width in [1u64, 2u64] {
+                let first = flows.Action.make("put", "v1").with_idempotency_key("order-1")?
+                let second = flows.Action.make("get", "v1").read_only()
+                let flow = flows.Flow.make("wave", [first.call("a", flows.Input.literal(true)),
+                    second.call("b", flows.Input.literal(true))])?
+                flow.set_concurrency(width)?
+                let runtime = flows.Runtime.make([flow])?
+                let id = "wave-$width"
+                let plan = runtime.plan("wave", id, true)?
+                let host = flows.sqlite(runtime, "$dir/infra.db", "writer", no_renewal)?
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, ParallelLookup } {
+                    let result = host.run(plan)?
+                    assert result.status() == "completed"
+                    assert result.value<u64>("a")? == 5000
+                    assert result.value<u64>("b")? == (if width == 1 { 5000u64 } else { 0u64 })
+                    assert host.resume(id)?.json() == result.json()
+                    let trace = std.sys.Stdio.Capture.stderr_text()?
+                    if width == 1 { assert trace == "a1@0\na2@5000\nb1@5000\n" } else {
+                        assert trace == "a1@0\nb1@0\na2@5000\n" || trace == "b1@0\na1@0\na2@5000\n"
+                    }
+                }
+            }
+        })?
+    }
+}

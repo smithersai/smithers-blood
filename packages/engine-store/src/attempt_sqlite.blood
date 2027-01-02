@@ -38,17 +38,11 @@ pub layer AttemptStore.Sqlite(move path: str, mode: smithers.sqlite.OpenMode, mo
     }
 
     fn survivors(run_id: str, step_key_digest: str) -> Option<AttemptSurvivors> fails { AttemptStoreError } {
-        if !durable_identifier(run_id) || !durable_identifier(step_key_digest) { fail AttemptStoreError.InvalidAttempt }
-        try {
-            let db = smithers.sqlite.open(path, mode)?
-            defer smithers.sqlite.close(move db)?
-            smithers.sqlite.lower_length_limit(db, attempt_row_limit)
-            read_attempt_survivors(db, run_id, step_key_digest)?
-        } catch {
-            smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
-            std.sys.IoError { .. } => fail attempt_filesystem_error(),
-            _ => ?,
-        }
+        stored_survivors(path, mode, run_id, step_key_digest, false)?
+    }
+
+    fn infrastructure_survivors(run_id: str, step_key_digest: str) -> Option<AttemptSurvivors> fails { AttemptStoreError } {
+        stored_survivors(path, mode, run_id, step_key_digest, true)?
     }
 
     fn put(input: Attempt, owner: Owner) -> AttemptPut fails { AttemptStoreError } {
@@ -121,7 +115,23 @@ priv fn survivor_extends(latest: u64, next: u64) -> bool {
     next > latest && next - latest == 1
 }
 
-priv fn read_attempt_survivors(db: smithers.sqlite.Connection, run_id: str, step_key_digest: str)
+priv fn stored_survivors(path: str, mode: smithers.sqlite.OpenMode, run_id: str, step_key_digest: str, minimum_start: bool)
+    -> Option<AttemptSurvivors> needs { smithers.sqlite.Native, std.Unsafe, std.sys.Fs, std.mem.Arena }
+    fails { AttemptStoreError } {
+    if !durable_identifier(run_id) || !durable_identifier(step_key_digest) { fail AttemptStoreError.InvalidAttempt }
+    try {
+        let db = smithers.sqlite.open(path, mode)?
+        defer smithers.sqlite.close(move db)?
+        smithers.sqlite.lower_length_limit(db, attempt_row_limit)
+        read_attempt_survivors(db, run_id, step_key_digest, minimum_start)?
+    } catch {
+        smithers.sqlite.Error { stage, code } => fail attempt_sql_error(stage, code),
+        std.sys.IoError { .. } => fail attempt_filesystem_error(),
+        _ => ?,
+    }
+}
+
+priv fn read_attempt_survivors(db: smithers.sqlite.Connection, run_id: str, step_key_digest: str, minimum_start: bool)
     -> Option<AttemptSurvivors> needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
     fails { smithers.sqlite.Error, AttemptStoreError } {
     let stmt = smithers.sqlite.prepare(db, """
@@ -139,9 +149,41 @@ priv fn read_attempt_survivors(db: smithers.sqlite.Connection, run_id: str, step
     while smithers.sqlite.next(stmt)? {
         let .Some(next) = smithers.sqlite.natural(stmt, 0)? else { fail AttemptStoreError.DecodeFailed }
         if !survivor_extends(latest, next) { break }
+        // An attempt after a gap is outside this history even if its clock is earlier.
+        if minimum_start {
+            let .Some(at) = smithers.sqlite.natural(stmt, 1)? else { fail AttemptStoreError.DecodeFailed }
+            started_at_ms = std.num.min(started_at_ms, at)
+        }
         latest = next
     }
     .Some(AttemptSurvivors { earliest_attempt: first, earliest_started_at_ms: started_at_ms, latest })
+}
+
+test "infrastructure clock takes the minimum only within the surviving attempt prefix" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("smithers-attempt-clock", |dir| {
+            let parent = std.sys.Fs.resolve(dir)?
+            let path = "$parent/state.sqlite"
+            std.sys.Fs.write(path, [])?
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            smithers.sqlite.execute(db, """
+                CREATE TABLE flows_attempts (run_id TEXT, step_key_digest TEXT, attempt INTEGER, started_at_ms INTEGER)
+                """)?
+            smithers.sqlite.execute(db, """
+                INSERT INTO flows_attempts VALUES
+                    ('r','s',35,1), ('r','s',31,900), ('r','s',33,600), ('r','s',32,300),
+                    ('r','later',33,1), ('other','s',30,0)
+                """)?
+            provide { AttemptStore.Sqlite(path.clone(), .Live, AttemptPolicy {}) } {
+                assert AttemptStore.survivors("r", "s")? is .Some(original) && original.earliest_attempt == 31 &&
+                    original.latest == 33 && original.earliest_started_at_ms == 900
+                assert AttemptStore.infrastructure_survivors("r", "s")? is .Some(clock) && clock.earliest_attempt == 31 &&
+                    clock.latest == 33 && clock.earliest_started_at_ms == 300
+                assert AttemptStore.infrastructure_survivors("r", "later")?.is_none()
+            }
+        })?
+    }
 }
 
 test "attempt survivor continuation agrees with a checked successor" (seed: u64, mut tape: std.Tape) {

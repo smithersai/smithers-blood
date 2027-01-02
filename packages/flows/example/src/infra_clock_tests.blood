@@ -1,0 +1,101 @@
+namespace durable_flow;
+
+// Stop during a backoff after the preceding failure has been committed.
+// Reopening with a new test clock also discards the drive's in-memory origin.
+priv layer StopAfter(limit_ms: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        if std.sys.Clock.now() / 1000000 < limit_ms { std.sys.Clock.sleep(d) }
+    }
+    ..
+}
+
+test "SQLite infrastructure expiry survives a clock correction and repeated restarts" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "correction", |dir| {
+            let runtime = probe_runtime(flows.Action.make("get", "v1").read_only())?
+            let db = "$dir/probe.db"
+            for id in ["edge", "short", "middle"] {
+                let first = flows.sqlite(runtime, db, "future", no_renewal)?
+                let plan = runtime.plan("probe", id, true)?
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    std.sys.Clock.Test.advance(std.time.millis(86400000))
+                    let code = provide { StopAfter(0) } {
+                        try { let _ = first.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                    }
+                    assert code == "clock_unavailable" && std.sys.Stdio.Capture.stderr_text()? == "1@86400000\n"
+                }
+
+                let second = flows.sqlite(runtime, db, "corrected", no_renewal)?
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    let code = provide { StopAfter(5000) } {
+                        try { let _ = second.resume(id)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                    }
+                    assert code == "clock_unavailable" && std.sys.Stdio.Capture.stderr_text()? == "2@5000\n"
+                }
+                if id == "middle" {
+                    // Once a third attempt survives, the minimum is neither endpoint.
+                    let third = flows.sqlite(runtime, db, "later", no_renewal)?
+                    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                        std.sys.Clock.Test.advance(std.time.millis(1000000))
+                        let code = provide { StopAfter(1010000) } {
+                            try { let _ = third.resume(id)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                        }
+                        assert code == "clock_unavailable" && std.sys.Stdio.Capture.stderr_text()? == "3@1010000\n"
+                    }
+                }
+
+                // The earliest surviving start is 5,000. Backoff can shrink to
+                // the initial 5,000 ms, so the last eligible resume is 7,200,000.
+                let host = flows.sqlite(runtime, db, "final", no_renewal)?
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                    let start = if id == "edge" { 7200000 } else { 7200001 }
+                    std.sys.Clock.Test.advance(std.time.millis(start))
+                    let result = host.resume(id)?
+                    assert result.status() == "failed" && host.resume(id)?.json() == result.json()
+                    let n = if id == "short" { 2u64 } else { 3u64 }
+                    let trace = if id == "edge" { "3@7205000\n" } else { "" }
+                    assert std.sys.Stdio.Capture.stderr_text()? == trace
+                    let actual = result.cause_json() ?? ""
+                    assert actual == "{\"reasons\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"@smthrs/kernel/Unreachable\",\"attempt\":$n}}]}"
+                }
+            }
+        })?
+    }
+}
+
+test "explicit transient policy retains the first row's clock after a SQLite restart" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "declared-clock", |dir| {
+            let action = flows.Action.make("get", "v1").read_only().with_retry(flows.RetryPolicy.transient())?
+            let runtime = probe_runtime(action)?
+            let path = "$dir/probe.db"
+            let host = flows.sqlite(runtime, path, "first", no_renewal)?
+            let plan = runtime.plan("probe", "explicit", true)?
+            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                let code = provide { StopAfter(5000) } {
+                    try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                }
+                assert code == "clock_unavailable" && std.sys.Stdio.Capture.stderr_text()? == "1@0\n2@5000\n"
+            }
+            // Model existing rows whose first timestamp exceeds the second.
+            // Explicit policy schedules from max(first start, latest finish).
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                smithers.sqlite.execute(db, """
+                    UPDATE flows_attempts SET started_at_ms=86400000, finished_at_ms=86400000
+                    WHERE run_id='explicit' AND attempt=1
+                    """)?
+            }
+            let fresh = flows.sqlite(runtime, path, "next", no_renewal)?
+            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outage } {
+                std.sys.Clock.Test.advance(std.time.millis(86400000))
+                let result = fresh.resume("explicit")?
+                assert result.status() == "completed" && result.value<u64>("check")? == 42
+                assert std.sys.Stdio.Capture.stderr_text()? == "3@86410000\n4@86430000\n"
+            }
+        })?
+    }
+}

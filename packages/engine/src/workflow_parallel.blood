@@ -19,7 +19,7 @@ priv fn parallel_step(replayable: bool, retries: bool, suspension: bool) -> bool
 priv fn can_parallelize(definition: Definition, declarations: Vec<ActionDeclaration>, batch: Vec<smithers.scheduling.Candidate>) -> bool {
     for node in batch {
         let step = definition.steps[node.order]
-        if !parallel_step(declarations[node.order].replayable, retry_step(step), system_action(step.action)) {
+        if !parallel_step(declarations[node.order].replayable, step.retry.is_some(), system_action(step.action)) {
             return false
         }
     }
@@ -163,7 +163,7 @@ priv fn settle_parallel(job: Job, step: Step, observation: Observation, remainin
 }
 
 priv fn dispatch_parallel(request: RunRequest, prepared: Prepared, slots: Vec<Option<StepValue>>,
-    batch: Vec<smithers.scheduling.Candidate>, remaining: u64) -> Vec<DispatchResult>
+    batch: Vec<smithers.scheduling.Candidate>, remaining: u64) -> Option<Vec<DispatchResult>>
     needs { Actions, ActionLease, std.tasks.Tasks, smithers.keys.Digest, smithers.run_store.AttemptAdmission,
         smithers.run_store.AttemptStore, smithers.run_store.RunStore, std.sys.Clock }
     fails { WorkflowError, smithers.run_store.AttemptStoreError, smithers.run_store.RunStoreError } {
@@ -175,8 +175,12 @@ priv fn dispatch_parallel(request: RunRequest, prepared: Prepared, slots: Vec<Op
         let order = batch[index].order
         let step = request.definition.steps[order]
         let dependencies = dependency_values(prepared, step, slots)?
-        if cancelled(request)? { return all_cancelled(batch.len()) }
+        if cancelled(request)? { return .Some(all_cancelled(batch.len())) }
         let binding = bind_attempt(request.run_id, request.owner, step, prepared.declarations[order], prepared.key_origins)?
+        // Do not admit any calls until every member has been inspected.
+        // Prior attempts may be pruned or waiting on a retry deadline.
+        if retry_step(step) && smithers.run_store.AttemptStore.survivors(
+            binding.id.run_id, binding.id.step_key_digest)?.is_some() { return .None }
         match inspect_parallel(binding, step, remaining)? {
             .Replayed { result } => {
                 if result is .Failed { has_failure = true }
@@ -184,7 +188,8 @@ priv fn dispatch_parallel(request: RunRequest, prepared: Prepared, slots: Vec<Op
             },
             .Execute { adopt } => {
                 let call = Call { run_id: request.run_id.clone(), step: step.node.id.clone(),
-                    action: step.action.clone(), attempt: binding.id.attempt, input: resolve_action_input(prepared, slots, order)?,
+                    action: step.action.clone(), attempt: binding.id.attempt,
+                    idempotency_key: step.idempotency_key.clone(), input: resolve_action_input(prepared, slots, order)?,
                     dependencies: move dependencies }
                 calls.push(ParallelCall { call: move call, owner: request.owner.clone() })
                 jobs.push(Job { order, segment: index, binding: move binding, adopt })
@@ -192,12 +197,12 @@ priv fn dispatch_parallel(request: RunRequest, prepared: Prepared, slots: Vec<Op
             },
         }
     }
-    if has_failure || calls.is_empty() { return move outputs }
+    if has_failure || calls.is_empty() { return .Some(move outputs) }
     for job in jobs {
-        if cancelled(request)? { return all_cancelled(batch.len()) }
+        if cancelled(request)? { return .Some(all_cancelled(batch.len())) }
         admit_parallel(job)?
     }
-    if cancelled(request)? { return all_cancelled(batch.len()) }
+    if cancelled(request)? { return .Some(all_cancelled(batch.len())) }
     if !(smithers.run_store.RunStore.renew_lease(request.run_id, request.owner, .None, .Reconfirm)? is .Updated) {
         fail WorkflowError.FenceLost
     }
@@ -207,7 +212,7 @@ priv fn dispatch_parallel(request: RunRequest, prepared: Prepared, slots: Vec<Op
         let step = request.definition.steps[job.order]
         outputs[job.segment] = settle_parallel(job, step, observations[index], remaining)?
     }
-    move outputs
+    .Some(move outputs)
 }
 
 priv fn all_cancelled(total: u64) -> Vec<DispatchResult> {

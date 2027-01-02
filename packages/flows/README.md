@@ -114,6 +114,8 @@ Use the SQLite host or `execute_with_retries`. The handler receives the same `ca
 
 When no policy was declared, the engine retries only known infrastructure failures, starting at 5 seconds, doubling to 5 minutes and stopping after 2 hours. For example, `Outcome.fail_with` carrying `{"_tag":"@smthrs/kernel/Unreachable"}` can retry. An unregistered error, ordinary text such as `EAI_AGAIN`, or a later business failure stops the retry. The innermost registered tag in up to 16 cause objects wins. This subset implements the pinned core fault table, including code checks for cancellation and sandbox provider errors. It has no global extension registry. A declared `with_retry` policy always takes precedence, including when it rejects a failure.
 
+With SQLite and `set_concurrency(2)`, two independent fresh lookups can start together. Both outcomes are recorded before either step sleeps. The [concurrency test](example/src/implicit_wave_tests.blood) checks that a peer finishes at 0 ms even when a keyed write retries at 5,000 ms. Retry waits run in declaration order. A batch with prior implicit attempts, explicitly configured retries, or conditional branches uses the sequential dispatcher to preserve recovery semantics.
+
 The [SQLite consumer tests](example/src/infrastructure_tests.blood) cover both eligible forms, key drift, cancellation and expiry. The adapter accepts these declarations for its replayable handlers. A custom engine host must explicitly set `ActionDeclaration.accepts_repeat_evidence = .Some(true)` for a compatible replayable handler. The engine rejects such declarations on irreversible, imported or system steps. It does not wrap arbitrary effects with `Action.retry` or turn unknown outcomes into typed failures.
 
 The [reference comparison](test/retry_reference.ts) uses the original Smithers source at `ab9230be5` with dependencies installed. It checks the source hashes, nine invalid policies and one-based attempts. The [native fixture](src/retry_reference_tests.blood) independently checks the same 5,760 generated delay and decision pairs, including exact expiration boundaries and full jitter.
@@ -269,7 +271,14 @@ The [process test](example/check_recovery.py) starts a second action after consu
 
 ### Recover a retry after restart
 
-Use the same policy with `host.run(plan)` or `host.submit(plan)` and `host.resume(id)`. The SQLite host waits inside the drive, renewing its lease as needed. The first attempt’s start anchors expiration across restarts. A fresh drive recomputes a declared policy’s remaining wait from the recorded finish. For an implicit infrastructure retry, it reevaluates the delay at resume time using the last attempt number. If a clock correction puts the first recorded start in the future, the drive uses the current time as its origin. Exactly 5 seconds left permits one final start at expiry. Less time leaves the last typed failure intact. Policy, read-only declaration or key drift returns `plan_changed`. Resuming after expiry returns the saved failure without another invocation.
+Use the same policy with `host.run(plan)` or `host.submit(plan)` and `host.resume(id)`. The SQLite host waits inside the drive, renewing its lease as needed.
+
+- A declared policy keeps the start of the first surviving attempt as its expiration origin. A fresh drive recomputes the remaining wait from the recorded finish.
+- An implicit infrastructure retry computes its delay at resume time using the last attempt number. SQLite anchors the two-hour limit to the minimum start timestamp across consecutive surviving attempts. If all those timestamps are in the future after a clock correction, the current drive uses its own wall time. Once a corrected attempt starts, its timestamp bounds future restarts. For example, after starts at 86,400,000 ms and 5,000 ms, a reopened run expires at 7,205,000 ms. Exactly five seconds left permits one final start at expiry. Less time leaves the last typed failure intact.
+
+Policy, read-only declaration or key drift returns `plan_changed`. Resuming after expiry returns the saved failure without another invocation.
+
+The [clock regression tests](example/src/infra_clock_tests.blood) reopen the database before and after a correction. A custom store with nonmonotonic timestamps must implement `AttemptStore.infrastructure_survivors` to compute this minimum within the same contiguous rows. The default delegates to `survivors` for stores with monotonic starts.
 
 After building the executables above, try the [lookup consumer](example/src/retry.blood) in separate processes.
 
