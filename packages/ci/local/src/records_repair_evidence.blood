@@ -1,0 +1,157 @@
+namespace ci.local.records;
+
+// Projection data is local to the host. Adding it to the reducer would
+// change v4 transition identities for already journaled replacements.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RepairMove {
+    pub old: str,
+    @std.Json(rename: "new") pub replacement: Option<str>,
+    pub action: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GuardTrap {
+    pub assumption: str, pub oid: str, pub attempt: str, pub location: str,
+    pub kind: str, pub invalidated: u64, pub at: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct RepairFacts {
+    @std.Json(omit_empty) pub unrun: Vec<str> = [],
+    @std.Json(omit_empty) pub moves: Vec<RepairMove> = [],
+    @std.Json(omit_empty) pub new_tip: Option<str> = .None,
+    @std.Json(omit_empty) pub trap: Option<GuardTrap> = .None,
+}
+
+/// The host associates the authenticated attempt with its original trap.
+/// Neither the attempt id nor its timestamp can be inferred from a read.
+pub struct TrapObservation {
+    pub assumption: str, pub oid: str, pub attempt: str, pub at: i64,
+}
+
+priv fn merge_repair(saved: RepairFacts, observation: RepairFacts) -> RepairFacts {
+    let merged = saved.clone()
+    if observation.new_tip.is_some() {
+        merged.new_tip = observation.new_tip.clone()
+        merged.moves = observation.moves.clone()
+    }
+    if merged.trap.is_none() && observation.trap.is_some() { merged.trap = observation.trap.clone() }
+    if !observation.unrun.is_empty() {
+        merged.unrun.append_cloned(observation.unrun)
+        merged.unrun = ci.chain.sorted_unique(merged.unrun)
+    }
+    move merged
+}
+
+/// Read only the original scheduler disposition of probed revisions.
+/// A passing probe is still originally UNRUN. A missing measurement alone
+/// is never enough to classify a revision as skipped by the scheduler.
+pub fn mark_unrun(mut source: Source, ledger: ci.factory.schedule.UltraLedger) fails { Error } {
+    let .Some(incident) = source.incident else { return }
+    let probed = Set.new<str>()
+    for probe in incident.probes { let _ = probed.insert(probe.oid.clone()) }
+    let groups = Map.new<str, u64>()
+    for i in 0..ledger.groups.len() {
+        let id = ledger.groups[i].id
+        if groups.contains_str(id) { fail Error.InvalidWire }
+        groups.insert(id.clone(), i)
+    }
+    let found = Set.new<str>()
+    let unrun: Vec<str> = []
+    for row in ledger.unrun {
+        if !probed.contains_str(row.oid) { continue }
+        let .Some(i) = groups.get_cloned_str(row.group_id) else { fail Error.InvalidWire }
+        let group = ledger.groups[i]
+        if !found.insert(row.oid.clone()) || group.members.len() < 2 || group.tip == row.oid ||
+            group.members[group.members.len() - 1].oid != group.tip { fail Error.InvalidWire }
+        let interior = false
+        for index in 0..group.members.len() - 1 {
+            if group.members[index].pr == row.pr { interior = true }
+        }
+        if !interior { fail Error.InvalidWire }
+        unrun.push(row.oid.clone())
+    }
+    source.details = merge_repair(source.details, RepairFacts { unrun: move unrun })
+}
+
+priv fn replacement_facts(before: ci.chain.core.State, after: ci.chain.core.State, dropped: Vec<str>,
+    survivors: Vec<ci.chain.classifier.Commit>) -> RepairFacts fails { Error } {
+    let .Some(open) = after.incident else { fail Error.InvalidWire }
+    if open.phase != .Releasing || open.spine.is_empty() || after.spine.is_empty() ||
+        before.epoch == after.epoch { fail Error.InvalidWire }
+    let base = ci.chain.commit.spine_index(before, open.spine[0])
+    if base < 0 || base.to_u64() >= after.spine.len() { fail Error.InvalidWire }
+    let removed = Set.new<str>()
+    for item in dropped { let _ = removed.insert(item.clone()) }
+    let retained = after.spine.len()
+    let tip = after.spine[retained - 1].oid.clone()
+    let items: Vec<RepairMove> = []
+    let cursor = 0u64
+    // The reducer validated the survivor order against the original spine.
+    // Arrivals held behind the rewrite are not part of the replacement.
+    for index in (base.to_u64() + 1)..before.spine.len() {
+        let prior = before.spine[index].oid
+        let updated: Option<str> = .None
+        if index < retained { updated = .Some(prior.clone()) }
+        else if !removed.contains_str(prior) {
+            if cursor >= survivors.len() { fail Error.InvalidWire }
+            tip = survivors[cursor].oid.clone()
+            updated = .Some(tip.clone())
+            cursor += 1
+        }
+        if before.spine.len() - index <= 100 {
+            let action = if updated.is_none() { "drop" } else if updated == .Some(prior.clone()) { "keep" } else { "rebase" }
+            items.push(RepairMove { old: prior.clone(), replacement: move updated, action: move action })
+        }
+    }
+    if cursor != survivors.len() { fail Error.InvalidWire }
+    RepairFacts { moves: move items, new_tip: .Some(move tip) }
+}
+
+priv fn guard_facts(before: ci.chain.core.State, after: ci.chain.core.State, evidence: ci.chain.core.Evidence,
+    observed: TrapObservation) -> RepairFacts fails { Error } {
+    let .Some(id) = evidence.assumption.value else { fail Error.InvalidWire }
+    let .Some(open) = after.incident else { fail Error.InvalidWire }
+    if before.incident.is_some() || open.trigger != .Guard || evidence.kind != .Trap ||
+        id != observed.assumption || observed.attempt.is_empty() || observed.oid != evidence.oid ||
+        !open.spine.contains(evidence.oid) || after.revoked.len() < before.revoked.len() { fail Error.InvalidWire }
+    for rule in before.assumptions {
+        if rule.id != id { continue }
+        let trap = GuardTrap {
+            assumption: id_of(id)?, oid: evidence.oid.clone(), attempt: id_of(observed.attempt)?,
+            location: clip(rule.site, 256), kind: id_of(rule.guard)?,
+            invalidated: after.revoked.len() - before.revoked.len(), at: iso_time(observed.at)?,
+        }
+        let _ = wire("Trap", trap)?
+        return RepairFacts { trap: .Some(move trap) }
+    }
+    fail Error.InvalidWire
+}
+
+/// Enrich a committed repair from the host's authenticated event and both
+/// snapshots. Reject stale, refused and cross-line inputs before projection.
+pub fn capture_repair(before: ci.chain.core.State, event: ci.chain.core.CoreEvent,
+    committed: ci.chain.core.State, trap: Option<TrapObservation> = .None) -> Source fails { Error } {
+    if !(event is .Invalidated { .. } || event is .Replaced { .. }) { fail Error.InvalidWire }
+    let .Ok(step) = try ci.chain.derive.reduce(before, event) else { fail Error.Encoding }
+    let .Ok(expected) = try ci.chain.core.state_digest(step.state) else { fail Error.Encoding }
+    let .Ok(actual) = try ci.chain.core.state_digest(committed) else { fail Error.Encoding }
+    if actual != expected { fail Error.InvalidWire }
+    let details = match event {
+        .Replaced { survivors, dropped, .. } => {
+            if trap.is_some() { fail Error.InvalidWire }
+            replacement_facts(before, committed, dropped, survivors)?
+        },
+        .Invalidated { evidence } => {
+            let .Some(observed) = trap else { fail Error.InvalidWire }
+            guard_facts(before, committed, evidence, observed)?
+        },
+        _ => fail Error.InvalidWire,
+    }
+    let source = capture(committed)?
+    source.details = move details
+    move source
+}

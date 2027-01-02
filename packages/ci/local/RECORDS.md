@@ -20,6 +20,18 @@ let projection = ci.local.records.present(source, facts, now)?
 
 `observe(previous, state, at)` and `project(state, facts, now)` are the corresponding one-shot functions. Each public record passes `ci.api.validate_body` before it appears in the projection. Invalid times, malformed signals and invalid response bodies stop the read.
 
+## Recover the evidence behind a repair
+
+Use the same local progress transaction with an enriched snapshot when the host has the evidence.
+
+* For a queue probe, call `ci.local.scheduled_snapshot_of(state, decisions, ledger)?` with the line’s committed Ultra ledger. Only a probe on an interior revision recorded as UNRUN gets `originallyUnrun: true`. Its outcome is independent. A checkpoint tip, unknown group or mismatched pull request in a matching record fails the read.
+* After applying a fenced replacement, call `ci.local.repair_snapshot_of(before, event, committed, decisions)?`. The projection checks the event against the original line, then compares the entire replayed checkpoint with the committed one. It reports the new tip and up to the last 100 moves in original spine order. Retained commits above the anchor stay in place, dropped commits have no replacement, and rebased commits point to the authenticated survivor. Later arrivals remain separate.
+* For a runtime guard invalidation, pass a fifth argument `.Some(observation)` with the host’s `ci.local.records.TrapObservation`. The event must match the assumption and revision and open a guard repair. The attempt and time come from the observation, the location and guard from the original rule, and the invalidation count from newly revoked proofs.
+
+Record the snapshot with `ci.local.advance` on the first observation of that journal position. In memory, use `capture_repair` or `mark_unrun` followed by `record`. The [projection tests](src/records_repair_evidence_tests.blood) cover restart, replay, stale receipts and invalid joins. These records are diagnostics. They confer no authority to publish a replacement or advance the safe head.
+
+A state-only read cannot recover a missing receipt, a guard attempt or an absent scheduler record. Old snapshots remain readable with their original empty fields. Hosts that supply only `snapshot_of` retain that behavior.
+
 ## Integrity diagnostics
 
 For a contradictory cache hit, `cacheSignals` and `cacheHealth.catastrophic24h` use the effective incident recorded by the [chain reducer](../chain/README.md#detect-a-contradictory-hit). An absent or lower-severity producer report cannot hide the incident. Both cache sources emit one catastrophic row per affected lookup, with the original lookup ID, first-observed time, cause fingerprint and quarantined key. The original hit still contributes to the strict Bazel hit rate when its source is `strict_bazel`.
