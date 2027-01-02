@@ -1,0 +1,142 @@
+namespace smithers.markdown;
+
+/// This adapter consumes a measured registry descriptor, never raw YAML.
+/// Supply the approval from the host's trusted policy or prior admission.
+pub struct RegisteredFlow {
+    priv flow: Flow,
+    priv directory: str,
+    priv inputs: Option<Vec<smithers.registry.PromptInput>>,
+    priv digest: str,
+}
+
+priv struct BoundPrompt { digest: str, rendered: str }
+
+@derive(Copy, Eq)
+pub enum RegistrationError { ApprovalChanged, InvalidDeclaration, NotMarkdown, ConflictingDirectory }
+
+priv fn normalized(values: Vec<str>) -> Vec<str> {
+    let result = values.clone()
+    result.sort_by { a, b => compare_text(a, b) }
+    result.dedup()
+    move result
+}
+
+priv fn registered_models(model: smithers.registry.Model) -> Vec<str> fails { RegistrationError } {
+    let .Some { value, .. } = model else { return ["smart"] }
+    let seats: Vec<str> = if value.as_str() is .Some(name) { [name.clone()] } else {
+        let .Ok(names) = try std.json.decode<Vec<str>>(value.encode()) else { fail RegistrationError.InvalidDeclaration }
+        move names
+    }
+    if seats.is_empty() || (seats.any { name => name.trim().is_empty() }) { fail RegistrationError.InvalidDeclaration }
+    move seats
+}
+
+priv fn registered_effects(data: smithers.registry.Effects) -> Effects {
+    Effects {
+        reads: normalized(data.reads), writes: normalized(data.writes),
+        mode: match data.mode { .Expected => .Expected, .Hermetic => .Hermetic },
+        on_conflict: match data.on_conflict { .Lane => .Lane, .Fail => .Fail, .Serialize => .Serialize },
+        tier: .Some(match data.tier {
+            .Sealed => .Sealed, .Compensable => .Compensable, .Irreversible => .Irreversible,
+        }),
+    }
+}
+
+priv fn whole(value: Option<u64>) -> bool {
+    if value is .Some(n) { n > 0 && n <= safe_integer } else { true }
+}
+
+priv fn registered_limits(mut flow: Flow, budget: smithers.registry.Budget) fails { RegistrationError } {
+    if !whole(budget.tokens) || !whole(budget.milliseconds) || !whole(budget.deadline) ||
+        (budget.usd is .Some(usd) && (!std.f64.is_finite(usd) || usd <= 0.0)) { fail RegistrationError.InvalidDeclaration }
+    flow.deadline_ms = budget.deadline
+    if budget.tokens.is_none() && budget.milliseconds.is_none() && budget.usd.is_none() {
+        if budget.on_exceeded.is_some() || budget.deadline.is_none() { fail RegistrationError.InvalidDeclaration }
+        return
+    }
+    let rule: Option<OnExceeded> = .None
+    if budget.on_exceeded is .Some(value) {
+        rule = .Some(match value {
+            .Fail => .Fail, .Warn => .Warn, .SkipRemaining => .SkipRemaining, .Park => .Park,
+        })
+    }
+    flow.budget = .Some(Budget {
+        tokens: budget.tokens, milliseconds: budget.milliseconds, usd: budget.usd, on_exceeded: rule,
+    })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct NetworkAllow { allow: Vec<str> }
+
+priv fn registered_sandbox(data: smithers.registry.Sandbox) -> Sandbox fails { RegistrationError } {
+    let provider: Provider = match data.provider {
+        .Aws => .Aws, .Cloudflare => .Cloudflare, .Command => .Command, .Container => .Container,
+        .Daytona => .Daytona, .Directory => .Directory, .JustBash => .JustBash, .Kubernetes => .Kubernetes,
+        .Microsandbox => .Microsandbox, .Vercel => .Vercel,
+    }
+    if !whole(data.memory_mib) || !whole(data.timeout_secs) ||
+        (data.cpus is .Some(n) && (!std.f64.is_finite(n) || n <= 0.0)) { fail RegistrationError.InvalidDeclaration }
+    let network: Option<Network> = .None
+    if data.network is .Some(value) {
+        if value.as_str() == .Some("none") { network = .Some(.Deny) }
+        else if value.as_str() == .Some("open") { network = .Some(.Open) }
+        else {
+            let .Ok(policy) = try std.json.decode<NetworkAllow>(value.encode()) else { fail RegistrationError.InvalidDeclaration }
+            network = .Some(.Allow { hosts: move policy.allow })
+        }
+    }
+    Sandbox { provider, network: move network, cpus: data.cpus, memory_mib: data.memory_mib, timeout_secs: data.timeout_secs }
+}
+
+/// Project the registry's policy exactly once. An implicit wildcard inherits
+/// the caller. An explicit wildcard and a library's default denial are ceilings.
+pub fn from_registry(source: smithers.registry.Verified, approved_digest: str)
+    -> RegisteredFlow fails { RegistrationError, smithers.registry.Error } {
+    if source.execution_digest() != approved_digest { fail RegistrationError.ApprovalChanged }
+    let descriptor = source.descriptor()
+    let body = source.body()?
+    let .Prompt { text, base_directory, inputs } = move body else { fail RegistrationError.NotMarkdown }
+    if !(descriptor.input is .MarkdownArgs) || !(descriptor.output is .MarkdownOutput) {
+        fail RegistrationError.InvalidDeclaration
+    }
+    let flow = Flow {
+        name: descriptor.name.clone(), description: .Some(descriptor.description.clone()),
+        models: registered_models(descriptor.model)?, flows: descriptor.flows.clone(), prompt: move text,
+        effects: .Some(registered_effects(descriptor.effects)), model_invocable: descriptor.model_invocable,
+    }
+    if descriptor.frontmatter.get_view("capabilities").is_some() || !descriptor.capabilities.contains("*") {
+        flow.capabilities = .Some(normalized(descriptor.capabilities))
+    }
+    if descriptor.placement is .Some { value, .. } {
+        flow.placement = .Some(match value {
+            .Local => .Local, .Remote => .Remote {}, .Client => .Client, .Sandbox => .Sandbox {},
+        })
+    }
+    if descriptor.budget is .Some(limits) { registered_limits(mut flow, limits)? }
+    if descriptor.sandbox is .Some(sandbox) {
+        if flow.placement is .Some(place) && !(place is .Sandbox) { fail RegistrationError.InvalidDeclaration }
+        flow.placement = .Some(.Sandbox {})
+        flow.sandbox = .Some(registered_sandbox(sandbox)?)
+    }
+    RegisteredFlow { flow: move flow, directory: move base_directory, inputs: move inputs, digest: approved_digest.clone() }
+}
+
+/// Supply ordinary Markdown arguments. A declared named input is substituted
+/// once before planning. The graph payload retains the original arguments.
+pub fn RegisteredFlow.call(selected: RegisteredFlow, input: Input, context: Context = Context {})
+    -> Call fails { RegistrationError, smithers.registry.Error } {
+    if context.base_directory is .Some(path) && path != selected.directory { fail RegistrationError.ConflictingDirectory }
+    let body = smithers.registry.FlowBody.Prompt {
+        text: selected.flow.prompt.clone(), base_directory: selected.directory.clone(), inputs: selected.inputs.clone(),
+    }
+    let rendered = smithers.registry.render_prompt(body, input.args)?
+    let call = selected.flow.call(input, context)
+    call.context.base_directory = .Some(selected.directory.clone())
+    call.bound = .Some(BoundPrompt { digest: selected.digest.clone(), rendered: move rendered })
+    move call
+}
+
+/// A copy for inspecting the declaration or constructing a local durable
+/// registration. Invoke through RegisteredFlow.call to retain the approval.
+pub fn RegisteredFlow.declaration(selected: RegisteredFlow) -> Flow { selected.flow.clone() }

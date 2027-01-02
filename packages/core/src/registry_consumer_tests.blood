@@ -1,0 +1,105 @@
+namespace registry_consumer;
+
+priv fn scan(tree: smithers.registry.Tree) -> smithers.registry.Registry fails { smithers.registry.Error } {
+    provide { smithers.registry.Discovery.Memory(tree) } {
+        smithers.registry.make(smithers.registry.Config { sources: smithers.registry.project_sources("/repo", ["skills"])? })?
+    }
+}
+
+// This inert host just inspects the request at the action boundary.
+priv layer Preview(move approval: str): smithers.markdown.Host {
+    fn supports(name: str) -> bool { name == "review" }
+
+    fn invoke_replayable(request: smithers.markdown.Invocation) -> str {
+        assert request.execution_digest == .Some(approval.clone()) && request.context.caller == .Model
+        assert request.context.base_directory == .Some("/repo/skills/review")
+        assert request.flow.flows == ["Read", "Glob"] && request.flow.models == ["smart"]
+        assert request.flow.prompt == "Review [args.branch]"
+        assert request.input.args == r#"{"branch":"雪"}"#
+        assert request.prompt.starts_with("Review 雪\n\nSupporting") && request.prompt.ends_with("</skill_resources>")
+        assert !request.allows("fs:read", "source.blood") && !request.allows("net:get", "example.org")
+        request.prompt.clone()
+    }
+}
+
+test "a skill library approval denies undeclared authority and pinned recovery uses only the approved prompt" {
+    let file = smithers.registry.File {
+        path: "/repo/skills/review/SKILL.md",
+        contents: "---\nname: review\ndescription: Review\nallowed-tools: Read Glob\nmetadata: {smithers.input.branch: main}\n---\nReview [args.branch]",
+    }
+    let inventory = smithers.registry.tree([file.clone()])?
+    let catalog = scan(inventory)?
+    let store = smithers.registry.snapshots("/repo")?
+    let pin = store.pin(inventory, catalog.get("review")?)?
+    file.contents.push(" changed")
+    let changed = smithers.registry.tree([file.clone()])?
+    let fresh = scan(changed)?
+    assert (try fresh.resolve(changed, "review", .Some(pin.clone()))) is .Err(_)
+    let newer = fresh.resolve(changed, "review")?
+    assert try { let _ = smithers.markdown.from_registry(newer, pin)?; false } catch {
+        smithers.markdown.RegistrationError.ApprovalChanged => true, _ => ?,
+    }
+    let measured = fresh.resolve(changed, "review", .Some(pin.clone()), store)?
+    let selected = smithers.markdown.from_registry(measured, pin)?
+    let input = smithers.markdown.Input { args: r#"{"branch":"雪"}"# }
+    let caller = smithers.markdown.Context { caller: .Model, ceilings: [["*"]] }
+    let call = selected.call(input, caller)?
+    assert call.graph().nodes[0].payload.args == input.args
+    assert std.json.encode(call.graph().nodes[0].capability_ceilings) == r#"[["*"],[],[]]"#
+    caller.base_directory = .Some("/wrong")
+    assert try { let _ = selected.call(input, caller)?; false } catch {
+        smithers.markdown.RegistrationError.ConflictingDirectory => true, _ => ?,
+    }
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Preview(pin.clone()) } {
+        let plan = call.plan("approved")?
+        assert plan.execute()? == call.prompt()
+    }
+}
+
+test "a disabled model caller cannot enter a registered flow and direct calls intersect caller grants" {
+    let file = smithers.registry.File {
+        path: "/repo/.smithers/flows/update/flow.mdx",
+        contents: "---\ndescription: Update\ndisable-model-invocation: true\ncapabilities: ['fs:write:out/**']\nmodel: [primary, backup]\nbudget: {tokens: 19, usd: 1.25, milliseconds: 2000, onExceeded: park}\ndeadline: 2.5 seconds\nsandbox: {provider: just-bash, network: {allow: [example.org]}, cpus: 0.5, memoryMib: 128, timeoutSecs: 3}\n---\nUpdate",
+    }
+    let tree = smithers.registry.tree([move file], ["/repo/skills"])?
+    let source = scan(tree)?.resolve(tree, "update")?
+    let registered = smithers.markdown.from_registry(source, source.execution_digest())?
+    let input = smithers.markdown.Input { args: "x" }
+    let context = smithers.markdown.Context { caller: .Model, ceilings: [["fs:*:out/report/**"]] }
+    provide { std.sys.Random.Fixed } {
+        let denied = registered.call(input, context)?
+        assert try { let _ = denied.plan("hidden")?; false } catch {
+            flows.Error { code } => code == "model_invocation_denied", _ => ?,
+        }
+        context.caller = .Direct
+        let request = registered.call(input, context)?.plan("direct")?.invocation()
+        assert request.tier == .Compensable && request.flow.models == ["primary", "backup"]
+        assert request.flow.placement is .Some(.Sandbox { .. }) && request.flow.deadline_ms == .Some(2500)
+        let .Some(selection) = request.flow.sandbox else { fail smithers.markdown.RegistrationError.InvalidDeclaration }
+        assert selection.provider == .JustBash && selection.network is .Some(.Allow { hosts }) && hosts == ["example.org"]
+        assert selection.cpus == .Some(0.5) && selection.memory_mib == .Some(128) && selection.timeout_secs == .Some(3)
+        let .Some(budget) = request.flow.budget else { fail smithers.markdown.RegistrationError.InvalidDeclaration }
+        assert budget.tokens == .Some(19) && budget.usd == .Some(1.25) && budget.milliseconds == .Some(2000)
+        assert budget.on_exceeded == .Some(.Park)
+        assert request.allows("fs:write", "out/report/item") && !request.allows("fs:write", "out/other")
+        assert !request.allows("fs:read", "out/report/item")
+    }
+}
+
+test "the Markdown launch boundary rejects module or schema substitution before planning" {
+    let file = smithers.registry.File {
+        path: "/repo/.smithers/flows/a/flow.mdx", contents: "---\ndescription: Hello\n---\nHello",
+    }
+    let tree = smithers.registry.tree([file.clone()], ["/repo/skills"])?
+    let descriptor = scan(tree)?.get("a")?
+    descriptor.input = .None
+    let changed = smithers.registry.verify(tree, descriptor)?
+    assert try { let _ = smithers.markdown.from_registry(changed, changed.execution_digest())?; false } catch {
+        smithers.markdown.RegistrationError.InvalidDeclaration => true, _ => ?,
+    }
+    descriptor.body = .Module { path: file.path.clone(), content_digest: .Some(smithers.registry.digest(file.contents)) }
+    let module = smithers.registry.verify(tree, descriptor)?
+    assert try { let _ = smithers.markdown.from_registry(module, module.execution_digest())?; false } catch {
+        smithers.markdown.RegistrationError.NotMarkdown => true, _ => ?,
+    }
+}

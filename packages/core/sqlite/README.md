@@ -22,6 +22,20 @@ dist/durable-markdown "$db" "$helper" review review-1 resume </dev/null
 
 Submission returns a pending receipt. The first resume prints `dispatching review` to stderr, reads one UTF-8 JSON string through EOF and returns that string. The second resume returns the same value without reading stdin. Changing the argument under `review-1` fails with `plan_changed`. Replace `review review-1` with `quote quote-1` to exercise a skill. The example accepts responses up to 64 KiB. Missing or malformed responses simulate a lost outcome. No provider, agent, collaborator or skill resource is contacted.
 
+## Resume an approved registry flow
+
+Use the [measured launch path](../README.md#launch-an-approved-registry-entry) when the source comes from a flow or skill catalog. Reconstruct the registration from the same trusted approval and host version in every worker.
+
+```blood
+let selected = smithers.markdown.from_registry(source, approved_digest)?
+let registration = smithers.markdown.Registration.from_registry(selected, "preview-v1", caller)
+let store = smithers.markdown.sqlite(registration, db, "local", helper)?
+let receipt = store.submit("review-42", smithers.markdown.Input { args: "topic" })?
+let result = store.resume(receipt.run_id)?
+```
+
+The [restart test](src/registry_tests.blood) reopens SQLite after submission, rejects a different source with the same visible prompt, and replays a completed result without a second invocation. The caller retains the trusted source and policy outside the run database. Unknown named arguments fail with `invalid_input` before host lookup or submission. A changed binding fails with `plan_changed`. The adapter never fetches a missing source.
+
 ## Register a host
 
 The [example manifest](../example/package.blood) grants the adapter filesystem, clock, process and SQLite FFI access. The caller supplies the host, scheduler, randomness and system services shown in the example. The application controls the absolute database path, host ID and matching absolute `smithers-blood` path. Use a trusted directory and executable. Long actions can start the helper with the fixed argument `workflow-pulse` to renew ownership.

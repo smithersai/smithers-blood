@@ -74,6 +74,37 @@ let context = smithers.markdown.Context {
 - Check `request.allows(action, resource)` before performing any protected operation. Each group is a union, and every group must allow the request. The flow and action each add their declared ceiling. Without any caller or declaration ceilings, recognized operations are unrestricted by this check. Pass `ceilings: [[]]` to deny all. Malformed patterns grant nothing. In particular, `fs:read` needs a resource such as `fs:read:src/**`. A host still needs its own authority for every operation.
 - Missing implementations fail preflight with `flows.Error` code `unknown_action`. A typed `HostError` returns through the failure channel. Successful output is always a string, even when it resembles an encoded error.
 
+## Launch an approved registry entry
+
+For a discovered flow or skill, use the [registry](../registry/README.md) to measure and resolve the source. Supply an execution digest previously approved by the trusted host. A digest taken from the current unreviewed input tells you what is present but cannot confer approval. The optional snapshot store supports recovery of an approved version when the current file changes.
+
+```blood
+let source = catalog.resolve(inventory, "review", .Some(approved_digest.clone()), store)?
+let selected = smithers.markdown.from_registry(source, approved_digest)?
+let input = smithers.markdown.Input { args: r#"{"branch":"topic"}"# }
+let caller = smithers.markdown.Context { caller: .Model, ceilings: [["fs:read:src/**"]] }
+let call = selected.call(input, caller)?
+let plan = call.plan("review-42")?
+let result = plan.execute()?
+```
+
+The [tested consumer](src/registry_consumer_tests.blood) supplies an inert host, scheduler and randomness. Declare both `core` and `registry` in the consumer manifest. The [adapter](src/registry.blood) rejects a different digest, a module, a non-Markdown schema or a conflicting resource directory. The host owns path confinement, approvals and every protected operation. The adapter opens no files and evaluates no prompt content.
+
+* A project source can allow undeclared capabilities to inherit the caller's policy. A skill library's default empty list stays empty, including when it names allowed tools. Explicit ceilings apply at both the flow and action boundary. Model callers cannot plan a descriptor with model invocation disabled.
+* The registry supplies the models, collaborators, inferred effect tier and limits. A deadline without a budget remains a flow deadline. A host must enforce the requested placement and limits or refuse the call.
+* Named inputs use the registry's single-pass substitution and blank-value defaults. The action gets the original argument string, the rendered prompt and the approved execution digest. Its workflow key binds the source digest and rendered bytes. A source-only change such as a YAML comment requires fresh approval even when the rendered prompt stays identical.
+
+Use `selected.call` for a measured launch. `selected.declaration()` gives an inspection copy. Calling that copy, loading a file directly or using `lower_skill` authors a standalone flow without the registry binding. Those paths retain their original call identities.
+
+### Compare with Smithers
+
+The [offline reference](test/registry_reference.ts) calls the original `MarkdownFlow.fromMarkdown`, `toCoreFrontmatter`, `fillInputs`, `renderPrompt` and `Markdown.lowerMarkdown` from Smithers `ab9230be5`. It checks the digest for 12 projected signatures and 60 prompt outcomes against [the Blood vectors](src/registry_tests.blood). Use a trusted source checkout, Bun and installed package directories for Effect 4.1.1 and YAML 2.9.1. These fixtures do not load a project module or contact a provider.
+
+```sh
+bash packages/core/test/registry_reference.sh "$SMITHERS" "$EFFECT" "$YAML"
+blood test --guard --engine native --all-reaching packages/core/src/ packages/core/sqlite/src/
+```
+
 ## Durable Markdown and skill runs
 
 Use the optional [core-sqlite adapter](sqlite/README.md) for a persistent top-level invocation. It accepts the same lowered `Flow`, `Input` and trusted `Context`. A local registration pins the host implementation version. The engine records a non-replayable action, restores completed values or typed domain failures and refuses a second dispatch if the first outcome is unknown.

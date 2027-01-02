@@ -31,6 +31,8 @@ assert render_prompt(body, "topic")?.starts_with("Review topic\n")
 
 For an unpinned preview use `catalog.run_prompt(inventory, "review")?`. It renders text. A module-backed entry fails with `NotPromptFlow`. Named inputs use `metadata.smithers.input.<name>` with a string default and `[args.<name>]` in the body. A plain argument sets the first input. A JSON object supplies declared names. Unknown inputs, undeclared placeholders and non-string values fail. Hidden flows remain directly addressable by trusted code.
 
+For execution, pass an entry resolved against a trusted approval to the [core launch adapter](../core/README.md#launch-an-approved-registry-entry). This preserves the registry’s capability ceilings, invocation policy, measured source identity and named inputs across planning and [durable restart](../core/sqlite/README.md#resume-an-approved-registry-flow).
+
 ## Choose the narrowest service
 
 | Interface | Contract |
