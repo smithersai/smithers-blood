@@ -37,7 +37,7 @@ try {
   const widths=[320,342,360,375,390,412,430,480,536,600,601,680,768,820,849,850,851,930,1024,1152,1280,1440,1700]
   async function size(width) {
     const bad = await page.evaluate(() => {
-      const offenders = Array.from(document.querySelectorAll("body, .work, #detail, #head, .toolbar, #groups, #tabs, pre, .row"))
+      const offenders = Array.from(document.querySelectorAll("body, .work, #detail, #head, .toolbar, #groups, #tabs, pre, .row, .chips, .chips code"))
         .filter(e=>e.offsetWidth && e.scrollWidth>e.clientWidth+1)
         .map(e=>e.id||e.className||e.tagName)
       return offenders
@@ -70,8 +70,17 @@ try {
   await named("#tabs","Dependencies")
   await page.locator("#items").getByText("flows",{exact:true}).first().click()
   assert.equal(await text("#head h2"),"flows")
-  await named("#tabs","TS exports")
+  await named("#tabs","TS paths")
+  const paths = expected.upstream.find(p=>p.name==="@smthrs/flows")
+  assert.deepEqual(paths.excluded,["./*/index","./NodeRuntime","./SandboxedFlow","./internal/*"])
+  assert.deepEqual(await page.locator("#items .excluded code").allTextContents(),paths.excluded)
+  assert.deepEqual((await page.locator("#items .chips:not(.excluded) code").allTextContents()).sort(),
+    paths.exports.filter(key=>!paths.excluded.includes(key)))
   assert.ok((await text("#items")).includes("./Runtime"))
+  await fill("./SandboxedFlow")
+  assert.deepEqual(await page.locator("#items code").allTextContents(),["./SandboxedFlow"])
+  assert.ok((await text("#items")).includes("Excluded paths · 1"))
+  await fill("")
   await named("#tabs","Tests")
   assert.equal(await page.locator(".entry").count(),expected.packages.find(p=>p.name==="flows").tests.length)
   await named("#groups","Agent")
@@ -108,6 +117,26 @@ try {
   await named("#items","ci.search")
   assert.equal(await text("#head h2"),"ci.search")
   await size(375)
+  await click("#reset")
+  await page.setViewportSize({width:320,height:860})
+  const totals=[0,0,0,0]
+  for (const upstream of expected.upstream) {
+    if(!upstream.member)continue
+    await page.selectOption("#jump",upstream.member)
+    await named("#tabs","TS paths")
+    const groups=await page.locator("#items .chips").evaluateAll(nodes=>nodes.map(n=>
+      Array.from(n.querySelectorAll("code"),code=>code.textContent)))
+    const classified=[[],[],[],[]]
+    for (const key of upstream.exports) {
+      const index=upstream.excluded.includes(key)?3:key==="./package.json"?2:key.includes("*")?1:0
+      classified[index].push(key)
+      totals[index]++
+    }
+    assert.deepEqual(groups,classified.filter(group=>group.length),upstream.name)
+    if(!upstream.exports.length)assert.match(await text("#items"),/no export map/)
+    await size(320)
+  }
+  if(!unmatched)assert.deepEqual(totals,[1056,5,66,184])
   const download = page.waitForEvent("download",{timeout:30000})
   await click("#save")
   const saved = await download

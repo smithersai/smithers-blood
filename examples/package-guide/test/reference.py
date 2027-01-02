@@ -19,6 +19,7 @@ def check(checkout, index):
     specs = [spec.split("/") for spec in workspace if spec.startswith("packages/")]
     folders = git("ls-tree", "-r", "--name-only", REVISION, "--", "packages").decode().splitlines()
     expected = {}
+    excluded = {}
     for filename in folders:
         *parts, leaf = filename.split("/")
         if leaf != "package.json" or not any(
@@ -27,12 +28,17 @@ def check(checkout, index):
         ):
             continue
         manifest = json.loads(git("show", REVISION + ":" + filename))
-        expected["/".join(parts)] = manifest["name"], sorted(manifest.get("exports", {}))
+        paths = manifest.get("exports", {})
+        expected["/".join(parts)] = manifest["name"], sorted(paths)
+        excluded[manifest["name"]] = sorted(key for key, target in paths.items() if target is None)
     upstream = result["upstream"]
     assert len(upstream) == len(expected) == 74
     assert len(set(item["name"] for item in upstream)) == len(expected)
     assert {r["path"]: (r["name"], r["exports"]) for r in upstream} == expected
     members = {p["dir"]: p["name"] for p in result["packages"]}
+    assert {r["name"]: r["excluded"] for r in upstream} == excluded
+    assert sum(len(keys) for keys in excluded.values()) == 184
+    assert sum(len(r["exports"]) for r in upstream) == 1311
     linked = set()
     for item in upstream:
         name = item["name"].removeprefix("@smthrs/")
