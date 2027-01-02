@@ -9,9 +9,22 @@ Isolation uses a full local bare clone without hardlinks, alternates, remote acc
 A [shallow source](src/git_shallow_tests.blood) stays shallow. The isolated copy preserves the boundary commit and tree IDs, even when its original parent object is unavailable. Traversal sees the boundary as the oldest visible commit. On a cut, `commit_info` reports the physical parent IDs from the commit header even when Git traversal hides them. `changes_of` returns that metadata with no delta. `changed_files`, `patch_of`, cherry-pick and revert refuse to treat the cut as an addition of the whole tree. A true root retains the initial delta even if listed in shallow metadata. A missing link to an existing line cannot be used to advance it. Deepen the source until the recorded tip becomes reachable and sync again.
 
 * [first_parents](src/git_objects.blood) takes the newest requested suffix and returns it oldest first. Ask for one extra commit to identify the boundary. The maximum is 100,000. Merge patches compare with the first parent explicitly.
-* [changes_of](src/git_objects.blood) returns `(CommitInfo, Option<Change>)`. An empty change on complete history has a present delta with no paths or patch text. Resolving hidden ancestry caps the commit object at 16 MiB and parent headers at 128 KiB. Invalid or oversized input fails closed.
+* [changes_of](src/git_objects.blood) returns `(CommitInfo, Option<Change>)`. An empty change on complete history has a present delta with no paths and an empty text patch. Resolving hidden ancestry caps the commit object at 16 MiB and parent headers at 128 KiB. Invalid or oversized input fails closed.
 * [list_tree](src/git_objects.blood) preserves tabs and newlines in paths. [read_blobs](src/git_blobs.blood) reads a bounded batch with strict UTF-8, 256 KiB per object and 64 MiB total by default. Use `read_blob_bytes` for binary data.
 * [materialize](src/git_isolate.blood) creates a separate detached worktree. The caller owns that directory. A tracked symlink becomes an ordinary file. Materialization grants no permission to execute repository code.
+
+### Patch bytes and identity
+
+`Change.patch` now holds a [typed patch](src/git_patch.blood). Match `.Text { value }` for a trimmed UTF-8 patch or `.Raw { bytes }` for the complete output of `git diff-tree -p` when UTF-8 decoding fails. This distinction matters for files such as Latin-1 text without NUL bytes. The existing `patch_of` text helper still rejects invalid UTF-8. Changed names are read separately with NUL delimiters. Invalid UTF-8 in a path, manifest or workflow remains an error wherever strict decoding is required.
+
+Call `patch_digest(move change.patch, .Derive)` when attaching. Use `.Replay` for a replayed survivor. Each cell gives the input to `ci.chain.canonical_digest`. Here `h` is the lowercase hexadecimal SHA-256 of the exact raw patch, including any final newline.
+
+| Git output | Derivation | Replay |
+| --- | --- | --- |
+| UTF-8 | `["patch", value]` | `value` |
+| Invalid UTF-8 | `["patch-bytes-v1", h]` | `["replay-patch-bytes-v1", h]` |
+
+Valid text keeps the existing encodings. The pinned [TypeScript decoder](https://github.com/smithersai/smithers/blob/4b2ef0181be25bc11a960d558491027a0a6ac9f0/packages/ci/src/adapters/ChildIO.ts#L33-L36) replaces malformed bytes with U+FFFD. Blood deliberately preserves the distinction between malformed sequences and a literal replacement character. [Byte vectors and Git fixtures](src/git_patch_tests.blood) exercise both cases and path refusal. The 32 MiB patch output bound and the canonical JSON limit for text remain in effect.
 
 Run `blood test --guard --engine native --all-reaching packages/ci/adapters/src/` with Git at `/usr/bin/git`. The [Git tests](src/git_tests.blood) create temporary repositories, including a merge and a detached linked worktree. They exercise missing objects, early subprocess exits, checkout preservation, path ownership and cleanup.
 
