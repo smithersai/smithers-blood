@@ -8,6 +8,7 @@ namespace ci.local;
 pub struct ObservedAt {
     pub lineage: str, pub seq: u64, pub chain: str,
     @std.Json(omit_empty) pub position: Option<ci.chain.core.JournalPosition> = .None,
+    @std.Json(omit_empty) pub survivors: Option<records.Survivors> = .None,
 }
 
 priv fn validate_history(at: ObservedAt, source: records.Source, position: Option<ci.chain.core.JournalPosition>)
@@ -28,33 +29,70 @@ priv fn duplicate_position(at: ObservedAt, source: records.Source, position: Opt
     position.is_none() && at.seq == source.seq && at.chain == source.chain
 }
 
-// A completed sync can leave durable timestamps for a tip the journal
-// subsequently dropped. A new sync must use the retained tip, even when
-// no survivor will be derived. An exact replacement receipt must have
-// advanced that same history without accepting another commit.
-priv fn replaced_tip(facts: Facts, layer: Snapshot) -> bool {
-    let .Some(at) = facts.observed else { return false }
-    let .Some(source) = layer.source else { return false }
-    if at.lineage != source.lineage || at.seq != source.seq || at.chain == source.chain { return false }
-    records.replaces(source, at.chain)
+// Extend the exact post-replacement chain over only the named survivor
+// prefix. Neither a larger sequence nor an OID at the tip proves this join.
+priv fn accepted_prefix(path: records.Survivors, layer: Snapshot, source: records.Source,
+    prior: Option<ObservedAt>) -> records.Survivors fails { Error } {
+    if source.epoch != path.epoch || source.seq < path.seq { fail Error.Conflict }
+    let count = source.seq - path.seq
+    let spine = layer.state.spine
+    if count > path.queued.len() || count >= spine.len() { fail Error.Conflict }
+    let start = spine.len() - count
+    if spine[start - 1].oid != path.base { fail Error.Conflict }
+    let chain = path.chain.clone()
+    let parent = path.base.clone()
+    let matched = prior.is_none()
+    if prior is .Some(at) && at.seq == path.seq && (at.chain == chain || records.replaces(source, at.chain)) {
+        matched = true
+    }
+    for i in 0..count {
+        let item = spine[start + i]
+        let .Some(decision) = layer.decisions.get_cloned_str(item.oid) else { fail Error.Invalid }
+        if decision.epoch != path.epoch || item.oid != path.queued[i] || item.parents.is_empty() ||
+            item.parents[0] != parent { fail Error.Conflict }
+        let .Ok(next) = try ci.chain.canonical_digest((chain.clone(), item.oid.clone(), decision.id.clone()))
+            else { fail Error.Invalid }
+        chain = move next
+        parent = item.oid.clone()
+        if prior is .Some(at) && at.seq == path.seq + i + 1 && at.chain == chain { matched = true }
+    }
+    if !matched || chain != source.chain || layer.cursor != .Some(parent.clone()) { fail Error.Conflict }
+    records.Survivors { seq: source.seq, chain: move chain, epoch: path.epoch, base: move parent,
+        queued: path.queued.slice(count, path.queued.len()) }
 }
 
-priv fn observations(facts: Facts, layer: Snapshot) -> records.Facts fails { Error } {
+priv fn replacement_path(facts: Facts, layer: Snapshot) -> Option<records.Survivors> fails { Error } {
+    let .Some(source) = layer.source else { return .None }
+    if records.replacement(source) is .Some(path) {
+        return .Some(accepted_prefix(path, layer, source, facts.observed)?)
+    }
+    if facts.observed is .Some(at) && at.survivors is .Some(path) {
+        if path.seq != at.seq || path.chain != at.chain { fail Error.Conflict }
+        return .Some(accepted_prefix(path, layer, source, facts.observed)?)
+    }
+    .None
+}
+
+priv fn observations(facts: Facts, layer: Snapshot, now: i64) -> records.Facts fails { Error } {
     let .Some(source) = layer.source else { fail Error.Conflict }
     if source.repo != layer.state.repo || source.line != layer.state.line || source.epoch != layer.state.epoch ||
         source.held != layer.state.held.len() { fail Error.Conflict }
     if facts.observed is .Some(at) { validate_history(at, source, layer.position)? }
     if facts.incidents.len() > 100 || facts.signals.len() > 1000 { fail Error.Invalid }
-    records.Facts {
+    let saved = records.Facts {
         updated_at: facts.updated_at, incidents: facts.incidents.clone(),
         signals: facts.signals.clone(), silences: facts.silences.clone(),
     }
+    records.with_released(saved, source, now)
 }
 
-priv fn observe_progress(mut facts: Facts, layer: Snapshot, now: i64) fails { Error } {
+priv fn observe_progress(mut facts: Facts, layer: Snapshot, now: i64, decided: bool) fails { Error } {
     let .Some(source) = layer.source else { return }
-    let before = observations(facts, layer)?
-    if replaced_tip(facts, layer) {
+    let before = observations(facts, layer, now)?
+    // A staged decision has its own ExpectedStep and starts ordinary sync
+    // again. No other progress can silently move past a replacement.
+    let survivors: Option<records.Survivors> = if decided { .None } else { replacement_path(facts, layer)? }
+    if survivors.is_some() {
         let retained: Vec<DecisionTime> = []
         for stamp in facts.decided {
             if layer.decisions.contains_str(stamp.oid) { retained.push(stamp.clone()) }
@@ -72,6 +110,7 @@ priv fn observe_progress(mut facts: Facts, layer: Snapshot, now: i64) fails { Er
     }
     facts.observed = .Some(ObservedAt {
         lineage: source.lineage.clone(), seq: source.seq, chain: source.chain.clone(), position: layer.position.clone(),
+        survivors: move survivors,
     })
 }
 
@@ -81,7 +120,7 @@ priv fn observation_view(facts: Facts, layer: Snapshot, now: i64) -> Option<reco
             !facts.silences.is_empty() { fail Error.Conflict }
         return .None
     }
-    let saved = observations(facts, layer)?
+    let saved = observations(facts, layer, now)?
     let .Ok(view) = try records.present(source, saved, now) else { fail Error.Invalid }
     .Some(move view)
 }

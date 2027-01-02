@@ -1,0 +1,184 @@
+namespace ci.local.records;
+
+// Exercise the actual reducer and the same two evidence joins as a drained
+// survivor. No checkout, lock service or runner is involved.
+priv fn accept_survivor(released: ci.chain.core.State, commit: ci.chain.classifier.Commit)
+    -> (ci.chain.core.State, Vec<ci.chain.classifier.Decision>) fails { ci.chain.EncodingError, std.json.Bad } {
+    let first = ci.chain.derive.derive(released, commit)?
+    let .Need { key, resume: frame, .. } = first else { fail ci.chain.EncodingError.Invalid }
+    let inventory = std.json.Value.parse(r#"{"inventory":"i","labels":"l","platform":"p","env":"e","declarations":[],"units":[],"workflows":[],"removals":[]}"#)?
+    let inspect = ci.chain.evidence.answer(key, commit.tree, "host", inventory)?
+    let second = ci.chain.derive.resume(released, frame, inspect)?
+    let .Need { key: next, resume: tail, demand: .Analyze { graph, .. } } = second else { fail ci.chain.EncodingError.Invalid }
+    let analysis = std.json.Value.parse(r#"{"diffKnown":true,"changedFiles":[],"units":[],"assumptions":[]}"#)?
+    let answer = ci.chain.evidence.answer(next, graph, "host", analysis)?
+    let .Done { state, decision: .Some(decision), .. } = ci.chain.derive.resume(released, tail, answer)?
+        else { fail ci.chain.EncodingError.Invalid }
+    let decisions = rewrite_decisions(released)
+    decisions.push(decision.clone())
+    (state.clone(), move decisions)
+}
+
+// Persist a real retained time as well as the old tip. Removing all
+// timestamps would otherwise hide the stale cursor after an early sync.
+priv fn settled_before_repair(db: smithers.sqlite.Connection, before: ci.chain.core.State)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.local.Error, ci.chain.EncodingError } {
+    let empty = ci.local.snapshot_of(initial()?, [])?
+    let attach = request("attach", r#"{"rev":0,"key":"before"}"#)
+    attach.target = .Some(fourth)
+    let result = ci.local.answer(db, empty, attach, now)?
+    let .Some(job) = result.pending else { fail ci.local.Error.Invalid }
+    let prior = empty
+    let ids: Vec<str> = [other, third, fourth]
+    for i in 0..ids.len() {
+        let step = ci.local.ExpectedStep { oid: ids[i].clone(), total: 3, boundary: .Some(oid) }
+        ci.local.advance(db, prior, ci.local.Progress { operation: job.operation.clone(), next: .Some(move step) }, now + 1)?
+        let state = before.clone()
+        if i < 2 {
+            state.spine.truncate(i + 2)
+            state.seq = i + 2
+            state.unsafe_head = .Some(ids[i].clone())
+            state.cursor = .Some(ids[i].clone())
+            state.incident = .None
+            state.head_lock = .None
+            state.chain = ci.chain.digest(ids[i])
+        }
+        prior = ci.local.snapshot_of(state, rewrite_decisions(state), cursor_of(state, 9 + i)?)?
+        let stamp = ci.local.DecisionTime { oid: ids[i].clone(), at: now + 1, history: true }
+        let sync = ci.factory.projection.Sync { done: i + 1, total: .Some(3), gap: 2 - i, boundary: .Some(oid) }
+        ci.local.advance(db, prior, ci.local.derived(job.operation, stamp, sync)?, now + 1)?
+    }
+    let done = ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(fourth)) }
+    ci.local.advance(db, prior, ci.local.Progress { operation: job.operation.clone(), patch: .Some(move done) }, now + 2)?
+    let facts = ci.local.facts_of(ci.local.read(db, "repo", "main", now + 3)?)?
+    assert facts.pending.is_none() && facts.decided.len() == 3 && facts.decided[2].oid == fourth
+}
+
+priv fn settle_current(db: smithers.sqlite.Connection, layer: ci.local.Snapshot, tip: str, at: i64)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena } fails { smithers.sqlite.Error, ci.local.Error } {
+    let saved = ci.local.read(db, "repo", "main", at)?
+    let call = request("sync", "{\"key\":\"sync-$at\",\"rev\":${saved.rev}}")
+    call.principal.scopes = ["read", "run"]
+    call.target = .Some(tip.clone())
+    let accepted = ci.local.answer(db, layer, call, at)?
+    let .Some(pending) = accepted.pending else { fail ci.local.Error.Invalid }
+    assert pending.base == .Some(tip.clone())
+    let done = ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(tip.clone())) }
+    ci.local.advance(db, layer, ci.local.Progress { operation: pending.operation.clone(), patch: .Some(move done) }, at + 1)?
+    let facts = ci.local.facts_of(ci.local.read(db, "repo", "main", at + 2)?)?
+    assert facts.pending.is_none() && facts.decided.len() == 1
+    assert facts.decided[0].oid == other && facts.decided[0].at == now + 1
+}
+
+priv fn repaired_after_sync(early: bool)
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, ci.local.Error, ci.chain.EncodingError, std.json.Bad, std.NotFound } {
+    let line = rewrite_line()?
+    line.issuers = [ci.chain.proof.Issuer { id: "host", capabilities: [.Inspect, .Analyze] }]
+    let opened = ci.chain.reconcile.open_withdrawn(line, .Queue, .Some(oid), fourth, .None, [third])?
+    let .Some(open) = opened.state.incident else { fail ci.local.Error.Invalid }
+    let lock = ci.chain.core.Lock {
+        id: "lock", owner: "host", fence: 1, expected: fourth, epoch: line.epoch, base_proof: .None,
+        generation: line.generation, lease: "lease", incident: open.id.clone(),
+    }
+    let before = ci.chain.derive.reduce(opened.state, .Lease { op: .Acquired, lock: lock.clone() })?.state
+    let .Some(locked) = before.incident else { fail ci.local.Error.Invalid }
+    let .Some(intent) = locked.intent else { fail ci.local.Error.Invalid }
+    let event = ci.chain.core.CoreEvent.Replaced {
+        fence: 1, receipt: "accepted", intent: intent.clone(), dropped: [third],
+        survivors: [ci.chain.classifier.Commit { oid: rebased, tree: hash, order: 3, parents: [other], diff: .None }],
+    }
+    let replaced = ci.chain.derive.reduce(before, event)?.state
+    let released = ci.chain.derive.reduce(replaced, .Lease { op: .Released, lock: lock.clone() })?.state
+    let .Some(survivor) = ci.chain.reconcile.next_held(released) else { fail ci.local.Error.Invalid }
+    let (accepted, decisions) = accept_survivor(released, survivor)?
+    assert accepted.cursor == .Some(rebased) && accepted.seq == before.seq + 1 && accepted.held.is_empty()
+    let plain = ci.local.snapshot_of(accepted, decisions, cursor_of(accepted, 14)?)?
+    // This alternative also has a legitimate decision at seq+1 on the
+    // retained base, but it was never a survivor in the authenticated event.
+    let unrelated = survivor.clone()
+    unrelated.oid = "ffffffffffffffffffffffffffffffffffffffff"
+    let (branch, fork_decisions) = accept_survivor(released, unrelated)?
+    let fork = ci.local.snapshot_of(branch, fork_decisions, cursor_of(branch, 14)?)?
+    assert (try ci.local.repaired_snapshot_of(before, event, replaced, branch, fork_decisions)) is .Err(.Conflict)
+    let wrong = accepted.clone()
+    wrong.chain = branch.chain.clone()
+    assert (try ci.local.repaired_snapshot_of(before, event, replaced, wrong, decisions)) is .Err(.Conflict)
+    let wrong_chain = ci.local.snapshot_of(wrong, decisions, cursor_of(wrong, 14)?)?
+    std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "survivor", |dir| {
+        let file = "$dir/l2.sqlite"
+        std.sys.Fs.write(file, [])?
+        {
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            settled_before_repair(db, before)?
+            if early {
+                let changed = ci.local.repair_snapshot_of(before, event, replaced, rewrite_decisions(replaced),
+                    .None, cursor_of(replaced, 12)?)?
+                settle_current(db, changed, other, now + 4)?
+            }
+        }
+        let db = smithers.sqlite.open(file, .Writer)?
+        defer smithers.sqlite.close(move db)?
+        ci.local.initialize(db)?
+        let old = ci.local.read(db, "repo", "main", now + 7)?
+        for stale in [fork, wrong_chain] {
+            assert try { let _ = ci.local.answer(db, stale, request("status", "{}"), now + 7)?; false }
+                catch { ci.local.Error.Invalid | ci.local.Error.Conflict => true, _ => ? }
+        }
+        let layer = if early { plain.clone() } else {
+            // A later journal sequence and the current tip alone cannot
+            // prove which replacement was previously authorized.
+            assert try { let _ = ci.local.answer(db, plain, request("status", "{}"), now + 7)?; false }
+                catch { ci.local.Error.Invalid => true, _ => ? }
+            ci.local.repaired_snapshot_of(before, event, replaced, accepted, decisions, cursor_of(accepted, 14)?)?
+        }
+        assert ci.local.answer(db, layer, request("status", "{}"), now + 7)?.outcome.ok
+        assert ci.local.read(db, "repo", "main", now + 7)?.facts == old.facts
+        settle_current(db, layer, rebased, now + 8)?
+        assert ci.local.answer(db, plain, request("status", "{}"), now + 11)?.outcome.ok
+        let saved = ci.local.read(db, "repo", "main", now + 12)?
+        let projected = ci.local.current(saved, plain, now + 12)?
+        assert projected.repairs.len() == 1
+        assert projected.repairs[0].get("phase")?.as_str() == .Some("resolved")
+        assert projected.repairs[0].get("newTip")?.as_str() == .Some(rebased)
+        // A consumed receipt cannot cover the next ordinary commit.
+        let extra = unrelated.clone()
+        extra.order += 1
+        extra.parents = [rebased]
+        let (later, later_rows) = accept_survivor(accepted, extra)?
+        let newer = ci.local.snapshot_of(later, later_rows, cursor_of(later, 15)?)?
+        assert try { let _ = ci.local.answer(db, newer, request("status", "{}"), now + 13)?; false }
+            catch { ci.local.Error.Conflict => true, _ => ? }
+        // The same successor is valid under a normal, explicitly staged sync.
+        let sync = request("sync", "{\"key\":\"later\",\"rev\":${saved.rev}}")
+        sync.principal.scopes = ["read", "run"]
+        sync.target = .Some(extra.oid.clone())
+        let start = ci.local.answer(db, plain, sync, now + 14)?
+        let .Some(job) = start.pending else { fail ci.local.Error.Invalid }
+        let step = ci.local.ExpectedStep { oid: extra.oid.clone(), total: 1, boundary: .Some(rebased) }
+        ci.local.advance(db, plain, ci.local.Progress { operation: job.operation.clone(), next: .Some(move step) }, now + 15)?
+        let stamp = ci.local.DecisionTime { oid: extra.oid.clone(), at: now + 16, history: false }
+        let progress = ci.factory.projection.Sync { done: 1, total: .Some(1), gap: 0, boundary: .Some(rebased) }
+        ci.local.advance(db, newer, ci.local.derived(job.operation, stamp, progress)?, now + 16)?
+        let done = ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(extra.oid.clone())) }
+        ci.local.advance(db, newer, ci.local.Progress { operation: job.operation.clone(), patch: .Some(move done) }, now + 17)?
+        assert ci.local.answer(db, newer, request("status", "{}"), now + 18)?.outcome.ok
+        let final = ci.local.facts_of(ci.local.read(db, "repo", "main", now + 19)?)?
+        assert final.observed is .Some(at) && at.survivors.is_none()
+    })?
+}
+
+test "a settled sync survives a replacement recorded before accepting the held survivor" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        repaired_after_sync(true)?
+    }
+}
+
+test "a settled sync survives a replacement first reported after accepting the held survivor" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        repaired_after_sync(false)?
+    }
+}

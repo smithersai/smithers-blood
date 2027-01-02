@@ -32,9 +32,20 @@ Use the same local progress transaction with an enriched snapshot when the host 
 * After applying a fenced replacement, call `ci.local.repair_snapshot_of(before, event, committed, decisions, .None, position)?`. The projection checks the event against the original line, then compares the entire replayed checkpoint with the committed one. It reports the new tip and up to the last 100 moves in original spine order. Retained commits above the anchor stay in place, dropped commits have no replacement, and rebased commits point to the authenticated survivor. Later arrivals remain separate. The local store removes decision times for dropped revisions so a subsequent sync can start at the retained tip.
 * For a runtime guard invalidation, pass a fifth argument `.Some(observation)` with the host’s `ci.local.records.TrapObservation`. The event must match the assumption and a revision on the original line and open a guard repair. That revision may precede the repair window. The attempt and time come from the observation, the location and guard from the original rule, and the invalidation count from newly revoked proofs.
 
-Pass the enriched snapshot to `ci.local.advance` before moving to the next journal step. Supply a replacement receipt before advancing past the chain change. In memory, use `capture_repair` or `mark_unrun` followed by `record`. The [projection tests](src/records_repair_evidence_tests.blood) cover restart, replay, stale receipts and invalid joins. These records are diagnostics. They confer no authority to publish a replacement or advance the safe head.
+Pass the enriched snapshot to `ci.local.advance` at the corresponding journal step. If the repair host has already accepted a survivor, use the recovery procedure below. In memory, use `capture_repair` or `mark_unrun` followed by `record`. The [projection tests](src/records_repair_evidence_tests.blood) cover restart, replay, stale receipts and invalid joins. These records are diagnostics. They confer no authority to publish a replacement or advance the safe head.
 
 A state-only read cannot recover a missing receipt, a guard attempt or an absent scheduler record. Old snapshots remain readable with their original empty fields. Hosts that supply only `snapshot_of` retain that behavior.
+
+### Resume after a repair with survivors
+
+An L1 repair can finish between two L2 syncs. A settled sync may still have decision times for the old tip. There are two supported orders.
+
+* If L2 records the replacement first, pass the enriched `repair_snapshot_of` snapshot to `advance`. Once committed, the host can use ordinary snapshots while L1 accepts the surviving commits, even across a restart.
+* If L1 has already released the lock and accepted one or more survivors, use `ci.local.repaired_snapshot_of(before, event, replaced, current, decisions, position)?` for reads and the next sync through its first `advance`. Supply the authenticated state immediately before replacement, the exact replacement event, and its immediate committed result. The last three arguments describe the **current** journal checkpoint. Keep this evidence until L2 records the change. A status read alone never updates L2.
+
+The second path replays the replacement and checks its closed incident. Both paths verify the ordered survivor prefix on the retained base, the epoch, the accepted count, and the chain folded over each OID and decision ID. A later unrelated arrival needs its own staged sync. Record each repair before another incident opens. The host authenticates the L1 history and supplies its verified decision rows as usual.
+
+The optional `observed.survivors` field in local facts retains the cursor and outstanding OIDs. No SQL migration is required. A legacy record lacking the field needs the same explicit evidence if the survivor has already landed. The next staged ordinary decision clears the cursor. The [SQLite regressions](src/records_survivor_tests.blood) cover both orders, a reopened database, stale tips, a mismatched chain and a subsequent sync.
 
 ## Integrity diagnostics
 
