@@ -734,6 +734,8 @@ python3 test/workflow_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
+The default run checks one model at a time. Use `PROOF_JOBS=2 bash verify/check.sh` to match CI. Each worker gets a private importer and compiled model. A failure in either worker fails the batch after both logs are collected. Run `bash verify/check_manifest_test.sh` to check invalid, duplicate and case-mismatched registrations without installing Lean.
+
 The verification script compiles every model with Lean 4.35.0 and warnings treated as errors. A separate importer checks the expected theorem count and inspects transitive axiom dependencies. The audit accepts only `propext`, `Classical.choice` and `Quot.sound`. An extra axiom and a mismatched theorem count must both fail the audit. The bundled `leanchecker` rechecks each compiled model. Set `LEAN_BIN` to point to the Lean installation. [Lean 4.35.0 release notes](https://lean-lang.org/doc/reference/latest/releases/v4.35.0/)
 
 The Lean 4.35.0 proof models `reserve` in `packages/core/src/catalog.blood`. Each successful step consumes one entry and charges the serialized value's byte length plus one. The proof covers one step, intermediate `u64` additions, and any finite sequence of admitted entries. The seeded Blood test compares the production function with checked addition, including overflowing sums. The model assumes the byte count passed to `reserve` is correct. The replay codec preserves raw JSON spans for schemas and warning causes, so its byte counts can differ from JavaScript's reserialization of those values. The proof covers the budget transitions.

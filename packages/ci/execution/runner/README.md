@@ -58,6 +58,8 @@ let result = ci.execution.runner.audit(db, directory, repo, options, call)?
 
 The preview returns the key and exact ordered units for an engine permit. The worker loads the authoritative line again. A missing revision, an active verifier, a lock, an incident, a blocked requirement or an empty plan stops dispatch. The runner reconstructs historical graphs at the named revision. The key matches Smithers `api/LocalRuntime.audit` at `ab9230be` and includes the lineage, revision, cold flag, run and line sequence.
 
+If all checks are blocked, the plan can contain zero runnable units. The audit reports `blocked_check` for the first required blocker, including a false condition without a supporting witness. It returns `no_checks` only when the plan is empty and no required blocker remains. The [audit tests](src/audit_tests.blood) exercise both outcomes.
+
 The temporary checkout binding never enters the line. The journal records the attempt and cache lookups. An audit cannot change either head, create a verified anchor, start a repair or teach the classifier. A complete result describes the requested check only. Inspect `result.denials` on failure. Even a failed test can have a valid measurement envelope.
 
 Retry with the same operation identity after a lost response. A settled answer is checked against the current issuer, subject, platform, quarantine counter and proof authority before use. A revoked proof can no longer pass. A claimed key with no durable answer returns `runner:unknown` and requires reconciliation. Never allocate a new run number just to retry. The host must serialize line updates for a logical request because a later sequence has a new key.
