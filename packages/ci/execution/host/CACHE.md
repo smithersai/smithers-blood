@@ -2,6 +2,8 @@
 
 The `ci.execution.cache` host runs the cache portion of the Layer 1 reducer over an initialized private SQLite journal. The host supplies an authenticated advisor, an independent shadow runner and the cache backend. No command, credential, deployment or external service is configured here.
 
+A hit can contradict an earlier publication even when the producer reports no error. The [chain reducer](../../chain/README.md#detect-a-contradictory-hit) records that evidence before revoking the proof. The quarantine worker uses the recorded diagnosis and admission epoch to reconstruct the original request after restart. An overridden efficiency signal cannot authorize advice. [SQLite regression tests](src/cache_quarantine_tests.blood) exercise the restart and repeated drain.
+
 ## Choose one path for each observation
 
 * For ingestion, call `record_lookup(db, directory, lineage, lookup)?`. It commits the lookup, facts and pending work together and returns the transition. It requires no advisor or cache connection. A worker can call `settle_cache` later, including after reopening the database. This explicit split takes the place of a detached TypeScript fiber.

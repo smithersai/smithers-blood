@@ -33,6 +33,14 @@ The Stage 6 proof record adds `trust`, `basis` and `proved`. Its `keys` now incl
 
 Older proof-bearing checkpoints omit evidence needed to authorize reuse. `load` returns `Error.Corrupt` for these checkpoints even when their blob digest is correct. `recover` preserves intact bytes and cannot reconstruct the missing observations. Preserve the original journal, reconcile any outstanding effects and rebuild from trusted history with fresh verification in a separate private directory. Never infer the missing records from reused keys or promote a historical head solely from the SQL projection. The [migration test](src/projection_tests.blood) pins the previous checkpoint digest and checks that loading it leaves the original outbox intact.
 
+## Cache integrity evidence
+
+`l1_cache_lookup.record` retains the original lookup, including any supplied signal. `l1_cache_signal` stores the effective diagnosis under the same lookup ID. A newly inferred contradiction adds a small `integrity` witness to the checkpoint ledger entry. Loading and committing a checkpoint verify the original digest, proof, trust, revoked membership, target, key and conflicting outputs against the quarantine. An inconsistent witness or duplicate lookup ID is rejected.
+
+Existing lookups without a witness retain their original interpretation and encoding. The current proof set cannot establish which proofs were eligible at a historical read. Recovering a previously missed incident requires replay from the original ordered evidence. New checkpoints with witnesses need a reader that recognizes this optional field.
+
+[Reopening a line](../execution/host/src/derive_flow.blood) keeps its original trust. Advancing the epoch and publishing new proofs leaves older diagnoses intact. The current line model retains proof history and has no event for replacing trust, compacting proofs or moving records across lineages. A checkpoint that removes the witness proof or changes its trust or lineage fails validation. Keep the original checkpoint for historical reads and initialize a separate line for unrelated trust. Never use a revoked witness as a fresh publication.
+
 ## Open incidents and pending probes
 
 Stage 6 open incidents always include `withdrawn`, even when the list is empty. A checkpoint with an older open incident needs fresh reconciliation. Preserve the original journal and outstanding claims, then reconcile those effects before a rebuild. Adding an empty list by hand would leave earlier probe predicates and keys bound to a different request format. Closed incidents keep their previous shape.

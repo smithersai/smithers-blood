@@ -1,0 +1,82 @@
+namespace ci.chain.cache_triage;
+
+priv fn replayed(record: ci.chain.core.CacheLookupRecord) -> Option<str> fails { ci.chain.EncodingError } {
+    if record.actual_outcome != .Hit || record.key.is_none() || record.outputs_json.is_empty() { return .None }
+    try { std.json.decode<Option<str>>(record.outputs_json)? } catch { _ => fail ci.chain.EncodingError.Invalid }
+}
+
+// A key can have more than one eligible publication. One matching output
+// is sufficient, even if a conflicting proof occurs earlier in the line.
+priv fn contradiction(state: ci.chain.core.State, record: ci.chain.core.CacheLookupRecord)
+    -> Option<ci.chain.core.IntegrityWitness> fails { ci.chain.EncodingError } {
+    let .Some(outputs) = replayed(record)? else { return .None }
+    let .Some(key) = record.key else { return .None }
+    let revoked = Set.new<str>()
+    for id in state.revoked { let _ = revoked.insert(id.clone()) }
+    let witness: Option<ci.chain.core.IntegrityWitness> = .None
+    for proof in state.proofs {
+        if proof.trust != state.trust || revoked.contains_str(proof.id) { continue }
+        for row in proof.proved {
+            if row.unit != record.target || row.key != key { continue }
+            if row.outputs == outputs { return .None }
+            if witness.is_none() {
+                witness = .Some(ci.chain.core.IntegrityWitness { proof: proof.id.clone(), epoch: state.epoch })
+            }
+        }
+    }
+    move witness
+}
+
+priv fn integrity_event(record: ci.chain.core.CacheLookupRecord)
+    -> ci.chain.cache.Incident fails { ci.chain.EncodingError } {
+    let .Some(key) = record.key else { fail ci.chain.EncodingError.Invalid }
+    ci.chain.cache.Incident {
+        severity: .Catastrophic, kind: .CasIntegrityMismatch,
+        source: record.source, decision_id: record.decision_id.clone(), epoch: record.epoch,
+        oid: record.oid.clone(), target: record.target.clone(),
+        cause_fingerprint: ci.chain.canonical_digest(("cas_integrity_mismatch", record.target.clone(), key.clone()))?,
+        quarantined_keys: [key.clone()], detail: "the hit replayed outputs its key never stored",
+    }
+}
+
+/// CacheTriage.integrityBreakOf at admission, before any proof is revoked.
+pub fn integrity_break_of(state: ci.chain.core.State, record: ci.chain.core.CacheLookupRecord)
+    -> Option<ci.chain.cache.Incident> fails { ci.chain.EncodingError } {
+    if contradiction(state, record)?.is_none() { return .None }
+    .Some(integrity_event(record)?)
+}
+
+/// Decode the signal committed at admission. A derived event refers to
+/// the original lookup, a specific proof now revoked and a quarantined
+/// key. New proofs can neither create nor erase a historical signal.
+pub fn effective_signal(state: ci.chain.core.State, lookup: ci.chain.core.Lookup)
+    -> Option<ci.chain.cache.CacheSignalEvent> fails { ci.chain.EncodingError } {
+    let record = lookup.record
+    let supplied: Option<ci.chain.cache.CacheSignalEvent> = .None
+    if record.signal is .Some(value) {
+        let signal = try { ci.chain.cache.decode_signal(std.json.encode(value))? }
+            catch { _ => fail ci.chain.EncodingError.Invalid }
+        supplied = .Some(move signal)
+    }
+    let .Some(witness) = lookup.integrity else { return move supplied }
+    if supplied is .Some(.Catastrophic { .. }) || record.lineage != state.lineage || state.cache.catastrophic == 0 ||
+        witness.epoch > state.epoch || !valid_lookup(record) || lookup.id != ci.chain.canonical_digest(record)? {
+        fail ci.chain.EncodingError.Invalid
+    }
+    let .Some(outputs) = replayed(record)? else { fail ci.chain.EncodingError.Invalid }
+    let .Some(key) = record.key else { fail ci.chain.EncodingError.Invalid }
+    if !(state.revoked.any { id => id == witness.proof }) ||
+        !(state.cache.quarantined.any { value => value == key }) { fail ci.chain.EncodingError.Invalid }
+    for proof in state.proofs {
+        if proof.id != witness.proof { continue }
+        if proof.trust != state.trust || proof.epoch > witness.epoch || !ci.chain.proof.valid_record(proof) {
+            fail ci.chain.EncodingError.Invalid
+        }
+        for row in proof.proved {
+            if row.unit == record.target && row.key == key && row.outputs != outputs {
+                return .Some(.Catastrophic(integrity_event(record)?))
+            }
+        }
+    }
+    fail ci.chain.EncodingError.Invalid
+}

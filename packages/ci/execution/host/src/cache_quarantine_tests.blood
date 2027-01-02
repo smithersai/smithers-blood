@@ -139,3 +139,60 @@ test "foreign and malformed observations never count as successful measurements"
         })?
     }
 }
+
+priv layer PublishedKey: Quarantine {
+    fn quarantine(key: str, trust_scope: str, keys: Vec<str>) {
+        assert key.len() == 64 && trust_scope.len() == 64 && keys == [ci.chain.digest("published-key")]
+    }
+}
+
+test "an inferred break survives SQLite replay and closes its exact quarantine without advising on the raw miss" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "cache", |dir| {
+            let path = ci.journal.ready_database(dir)?
+            let state = cache_line()?
+            let lineage = state.lineage
+            let key = ci.chain.digest("published-key")
+            state.proofs.push(ci.chain.proof.ProofRecord {
+                id: "original", oid: "c0", epoch: 0, trust: state.trust.clone(), basis: ci.chain.digest("basis"),
+                sources: [], keys: [key.clone()], proved: [ci.chain.proof.ProvedRow {
+                    unit: "app", inputs: "input", key: key.clone(), outputs: ci.chain.digest("original"),
+                }],
+            })
+            let row = miss(lineage, "c1")?
+            row.actual_outcome = .Hit
+            row.key = .Some(key.clone())
+            row.outputs_json = std.json.encode(ci.chain.digest("wrong"))
+            let id = ci.chain.canonical_digest(row)?
+            {
+                let db = smithers.sqlite.open(path, .Writer)?
+                defer smithers.sqlite.close(move db)?
+                ci.journal.initialize(db, dir)?
+                ci.journal.commit(db, dir, ci.journal.Committed { before: "initial", state: state.clone() })?
+                let step = record_lookup(db, dir, lineage, row)?
+                assert step.facts[0] == "catastrophic:strict_bazel:cas_integrity_mismatch"
+                assert step.state.cache.ledger[0].id == id && step.state.cache.catastrophic == 1
+                assert ci.execution.line.pending_of(db, lineage, [.QuarantineCache])?.len() == 1
+                assert ci.execution.line.pending_of(db, lineage, [.ProposeCacheFix])?.is_empty()
+            }
+            let db = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.journal.initialize(db, dir)?
+            provide { PublishedKey } { require_quarantined(db, dir, lineage)? }
+            provide { NoRefence } { require_quarantined(db, dir, lineage)? }
+            let restored = ci.execution.line.load_line(db, dir, lineage)?
+            assert restored.cache.catastrophic == 1 && restored.cache.quarantined == [key.clone()]
+            assert restored.cache.ledger[0].id == id
+            assert ci.chain.canonical_digest(restored.cache.ledger[0].record)? == id
+            let stmt = smithers.sqlite.prepare(db, """
+                SELECT l.id FROM l1_cache_lookup l JOIN l1_cache_signal s USING (lineage,id)
+                WHERE json_extract(l.record,'$.signal.severity')='non_catastrophic'
+                  AND s.severity='catastrophic' AND json_extract(s.record,'$.kind')='cas_integrity_mismatch'
+                  AND json_extract(s.record,'$.quarantinedKeys[0]')=json_extract(l.record,'$.key')
+                """)?
+            defer smithers.sqlite.finalize(move stmt)?
+            assert smithers.sqlite.next(stmt)? && smithers.sqlite.text(stmt, 0, 64)? == .Some(id.clone())
+            assert !smithers.sqlite.next(stmt)?
+        })?
+    }
+}

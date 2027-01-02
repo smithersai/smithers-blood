@@ -59,6 +59,12 @@ A lookup may carry the actual and planned cache keys, a cause, publication outco
 
 [State encoding](src/model_state_checkpoint.blood) permits up to 8 MiB and 750,000 values for a trusted typed checkpoint. The existing per-record limits still apply to external observations and command inputs. The [pending-window test](src/model_state_checkpoint_tests.blood) compares its digest with the reference after crossing 100,000 values.
 
+### Detect a contradictory hit
+
+For both `classifier` and `strict_bazel`, `ci.chain.cache_triage.integrity_break_of(state, record)?` compares a hit with the unrevoked proofs in the current trust domain. It needs the actual key and a non-null output digest. At least one proof must name that target and key. If any of those proofs published the reported output, the hit passes this comparison. Misses, memo hits and unknown keys cannot establish a contradiction.
+
+`record_lookup` checks this evidence before revocation. A contradiction overrides a missing or efficiency signal with `cas_integrity_mismatch`. An explicit catastrophic signal retains priority. The reducer quarantines the key, revokes dependent anchors, and records a proof ID and admission epoch in the optional ledger field `integrity`. The lookup ID still hashes the original record. A duplicate produces no second incident or request. Use `effective_signal(state, lookup)?` to read the recorded diagnosis after that proof has been revoked. Later publications cannot change a historical finding. [Regression cases](src/derive_v4_triage_tests.blood) cover both sources, multiple publications, prior revocations and replay.
+
 ## Replay a reconciliation probe
 
 Decode original demand JSON with [core.decode_demand](src/model_state_demand.blood). Reconstruct [reconcile.pending_probe](src/derive_v4_reconcile.blood) from the authenticated checkpoint and compare the entire returned request with the pending row. A matching request authorizes exactly one probe tree. An absent `counterfactual` asks for `oid` as-is. Explicit null is invalid.

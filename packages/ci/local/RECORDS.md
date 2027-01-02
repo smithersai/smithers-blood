@@ -20,6 +20,12 @@ let projection = ci.local.records.present(source, facts, now)?
 
 `observe(previous, state, at)` and `project(state, facts, now)` are the corresponding one-shot functions. Each public record passes `ci.api.validate_body` before it appears in the projection. Invalid times, malformed signals and invalid response bodies stop the read.
 
+## Integrity diagnostics
+
+For a contradictory cache hit, `cacheSignals` and `cacheHealth.catastrophic24h` use the effective incident recorded by the [chain reducer](../chain/README.md#detect-a-contradictory-hit). An absent or lower-severity producer report cannot hide the incident. Both cache sources emit one catastrophic row per affected lookup, with the original lookup ID, first-observed time, cause fingerprint and quarantined key. The original hit still contributes to the strict Bazel hit rate when its source is `strict_bazel`.
+
+[Regression tests](src/records_cache_integrity_tests.blood) check reopening, repeated reads, severity filtering and the 24-hour boundary. This extends the earlier reference projection, which only read the producer signal.
+
 ## Retention and pagination
 
 | Record | Observation and display rules |
