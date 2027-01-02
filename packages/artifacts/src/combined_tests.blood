@@ -1,0 +1,107 @@
+namespace smithers.artifacts;
+
+priv layer Notices: TransferObserver needs { Recorded } {
+    fn dropped(operation: Transfer, code: str) { Recorded.drop(operation, code) }
+}
+
+@derive(Copy, Eq)
+priv enum Presence { Found, Missing, Corrupt, Broken, Misaddressed }
+
+priv layer Primary(initial: Presence, reject: bool): ArtifactStore needs { Recorded, smithers.keys.Digest } {
+    fn put(bytes: [u8]) -> str fails { ArtifactStoreError } {
+        if reject { fail ArtifactStoreError.Unavailable }
+        let _ = Recorded.local(true)
+        measure(bytes)?
+    }
+
+    fn get(digest: str) -> std.bytes.Bytes fails { ArtifactStoreError } {
+        let puts = Recorded.local(false)
+        if puts > 0 || initial == .Found { return copy_bytes(b"abc") }
+        if initial == .Misaddressed { return copy_bytes(b"bad") }
+        if initial == .Broken { fail ArtifactStoreError.Unavailable }
+        if initial == .Corrupt {
+            fail ArtifactStoreError.ArtifactCorruption { recorded_digest: digest.clone(), measured_digest: none_digest }
+        }
+        fail ArtifactStoreError.ArtifactMissing { digest: digest.clone() }
+    }
+
+    fn has(digest: str) -> bool fails { ArtifactStoreError } { initial == .Found && digest == sample }
+
+    fn find_missing(digests: Vec<str>) -> Vec<str> fails { ArtifactStoreError } {
+        let result: Vec<str> = []
+        for digest in digests {
+            if initial != .Found || digest != sample { result.push(digest.clone()) }
+        }
+        move result
+    }
+}
+
+test "combined artifacts repair a corrupt address even under minimal policy and preserve a local hit" {
+    for policy in [DownloadPolicy.All, .Toplevel, .Minimal] {
+        for presence in [Presence.Found, .Missing, .Corrupt, .Misaddressed] {
+            let tier = combined(remote(RemoteOptions { policy })?)
+            assert tier.download_policy() == policy
+            provide { Recorder, smithers.keys.Digest.Native } {
+                provide { Scripted([payload("abc"), payload("abc")]), Primary(presence, false), Notices } {
+                    provide { ArtifactStore.Combined(move tier) } {
+                        assert ArtifactStore.get(sample)?.into_str()? == "abc"
+                        assert ArtifactStore.get(sample)?.into_str()? == "abc"
+                    }
+                }
+                let log = Recorded.trace()
+                assert log.reads == 2 && log.dropped.is_empty()
+                if presence == .Found {
+                    assert log.requests.len() == 0 && log.writes == 0
+                } else if policy == .Minimal && presence == .Missing {
+                    assert log.requests.len() == 2 && log.writes == 0
+                } else {
+                    assert log.requests.len() == 1 && log.writes == 1
+                }
+            }
+        }
+    }
+}
+
+test "combined transfers preserve the primary write, verified remote read and failure classification" {
+    let tier = combined(remote(RemoteOptions { policy: .Minimal })?, .Some(.All))
+    provide { Recorder, smithers.keys.Digest.Native } {
+        provide { Scripted([Exchange { status: 503 }]), Primary(.Missing, false), Notices } {
+            assert tier.put(b"abc")? == sample
+        }
+        provide { Scripted([]), Primary(.Broken, true), Notices } {
+            assert (try tier.put(b"abc")) is .Err(.Unavailable)
+        }
+        let log = Recorded.trace()
+        assert log.requests.len() == 1 && log.writes == 1 && log.dropped == [Transfer.Upload]
+        assert log.codes == ["transport_failed"]
+    }
+    provide { Recorder, smithers.keys.Digest.Native } {
+        provide { Scripted([]), Primary(.Broken, true), Notices } {
+            assert (try tier.get(sample)) is .Err(.Unavailable)
+        }
+        provide { Scripted([payload("abc"),payload("wrong"),Exchange { status: 404 }]), Primary(.Missing, true), Notices } {
+            assert tier.get(sample)?.into_str()? == "abc"
+            assert (try tier.get(sample)) is .Err(.ArtifactCorruption { .. })
+            assert (try tier.get(sample)) is .Err(.ArtifactMissing { digest }) && digest == sample
+        }
+        let log = Recorded.trace()
+        assert log.requests.len() == 3 && log.writes == 0 && log.dropped == [Transfer.WriteBack]
+        assert log.codes == ["unavailable"]
+    }
+}
+
+test "combined existence checks only ask the remote tier about validated local misses" {
+    let tier = combined(remote()?)
+    let wire = std.json.encode(MissingReply { missing: [none_digest] })
+    provide { Recorder, smithers.keys.Digest.Native } {
+        provide { Scripted([Exchange { status: 404 }, payload(wire)]), Primary(.Found, false) } {
+            assert tier.has(sample)? && !tier.has(none_digest)?
+            assert tier.find_missing([sample])?.is_empty()
+            assert tier.find_missing([none_digest, sample, none_digest])? == [none_digest]
+        }
+        let log = Recorded.trace()
+        assert log.closed == [0u64, 1]
+        assert log.requests[0].method == .Head && log.requests[0].path == "/cas/$none_digest"
+        assert log.bodies[1].clone().into_str()? == std.json.encode(MissingRequest { digests: [none_digest] })
+    }
+}

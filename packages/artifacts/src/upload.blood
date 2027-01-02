@@ -1,0 +1,79 @@
+namespace smithers.artifacts;
+
+priv fn offset_of(reply: Reply) -> u64 {
+    let .Some(ack) = reply.range else { return 0 }
+    let range = ack.trim()
+    if !range.starts_with("bytes=0-") { return 0 }
+    let .Some(last) = decimal(range[8..]) else { return 0 }
+    last + 1
+}
+
+priv fn holds_whole(path: str, total: u64, time: Budget) -> bool needs { ArtifactHttp } fails { ArtifactStoreError } {
+    let head = probe(path, time)?
+    ok(head.status) && head.content_length is .Some(size) && decimal(size) == .Some(total)
+}
+
+priv fn upload(path: str, range: Option<str>, bytes: [u8], time: Budget) -> Reply
+    needs { ArtifactHttp } fails { ArtifactStoreError } {
+    let req = Request { method: .Put, path: path.clone(),
+        content_type: .Some("application/octet-stream"), content_range: range.clone() }
+    metadata(req, bytes, time)?
+}
+
+priv fn whole_only(status: u64) -> bool { ok(status) || (status is 400 | 411 | 416) }
+
+// A cache that ignores Content-Range can acknowledge a prefix as a complete
+// blob. Confirm the final length even after the last chunk is accepted.
+priv fn ranged(path: str, bytes: [u8], chunk: u64, time: Budget) -> bool
+    needs { ArtifactHttp } fails { ArtifactStoreError } {
+    let total = bytes.len()
+    if holds_whole(path, total, time)? { return true }
+    let start = upload(path, .Some("bytes */$total"), b"", time)?
+    if whole_only(start.status) { return false }
+    if start.status != 308 && start.status != 404 { fail ArtifactStoreError.TransportFailed }
+    let offset = if start.status == 308 { offset_of(start) } else { 0u64 }
+    while offset < total {
+        let end = offset + std.num.min(chunk, total - offset)
+        let reply = upload(path, .Some("bytes $offset-${end - 1}/$total"), bytes[offset..end], time)?
+        if reply.status == 308 {
+            offset = std.num.max(end, offset_of(reply))
+        } else if ok(reply.status) && end == total { break }
+        else if whole_only(reply.status) { return false }
+        else { fail ArtifactStoreError.TransportFailed }
+    }
+    holds_whole(path, total, time)?
+}
+
+pub fn RemoteArtifacts.put(store: RemoteArtifacts, bytes: [u8]) -> str
+    needs { ArtifactHttp, smithers.keys.Digest } fails { ArtifactStoreError } {
+    let digest = measure(bytes)?
+    require_digest(digest)?
+    send_verified(store, digest, bytes)?
+    move digest
+}
+
+/// Check that bytes belong to the expected address before sending them.
+pub fn RemoteArtifacts.put_at(store: RemoteArtifacts, digest: str, bytes: [u8])
+    needs { ArtifactHttp, smithers.keys.Digest } fails { ArtifactStoreError } {
+    require_digest(digest)?
+    verify_artifact(digest, bytes)?
+    send_verified(store, digest, bytes)?
+}
+
+priv fn send_verified(store: RemoteArtifacts, digest: str, bytes: [u8])
+    needs { ArtifactHttp } fails { ArtifactStoreError } {
+    let path = "/cas/$digest"
+    let time = budget(store.options.upload_ms)
+    if store.options.chunk_bytes is .Some(chunk) && bytes.len() > chunk && ranged(path, bytes, chunk, time)? {
+        return
+    }
+    if !ok(upload(path, .None, bytes, time)?.status) { fail ArtifactStoreError.TransportFailed }
+}
+
+pub layer ArtifactStore.Remote(move store: RemoteArtifacts): ArtifactStore
+    needs { ArtifactHttp, smithers.keys.Digest } {
+    fn put(bytes: [u8]) -> str fails { ArtifactStoreError } { store.put(bytes)? }
+    fn get(digest: str) -> std.bytes.Bytes fails { ArtifactStoreError } { store.get(digest)? }
+    fn has(digest: str) -> bool fails { ArtifactStoreError } { store.has(digest)? }
+    fn find_missing(digests: Vec<str>) -> Vec<str> fails { ArtifactStoreError } { store.find_missing(digests)? }
+}

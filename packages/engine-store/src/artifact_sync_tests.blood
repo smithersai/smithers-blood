@@ -1,0 +1,150 @@
+namespace smithers.run_store;
+
+priv const address: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+@derive(Copy)
+priv struct Tier {
+    present: bool = false, reads: u64 = 0, opens: u64 = 0, closes: u64 = 0,
+    writes: u64 = 0, probes: u64 = 0,
+}
+
+priv service TierState {
+    fn publish();
+    fn probe() -> bool;
+    fn fetch() -> bool;
+    fn open();
+    fn close();
+    fn snapshot() -> Tier;
+}
+
+priv layer TierHistory(exists: bool, retain: bool): TierState {
+    let state: std.sync.Mutex<Tier> = std.sync.Mutex.new(Tier {})
+    fn publish() { state.with { mut t => t.present = retain; t.writes += 1 } }
+    fn probe() -> bool { state.with { mut t => t.probes += 1; t.present || (exists && t.writes == 0) } }
+    fn fetch() -> bool { state.with { mut t => t.reads += 1; t.present || (exists && t.writes == 0) } }
+    fn open() { state.with { mut t => t.opens += 1 } }
+    fn close() { state.with { mut t => t.closes += 1 } }
+    fn snapshot() -> Tier { state.with { mut t => t } }
+}
+
+priv layer CacheHttp(status: u64, corrupt: bool, reject_confirmation: bool): smithers.artifacts.ArtifactHttp needs { TierState } {
+    let active: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn now_ms() -> u64 { 1 }
+    fn open(request: smithers.artifacts.Request, body: [u8], _remaining_ms: u64)
+        -> smithers.artifacts.Reply fails { smithers.artifacts.TransferError } {
+        TierState.open()
+        active.with { mut flag => flag = true }
+        if status != 200 { return smithers.artifacts.Reply { stream: 0, status } }
+        if request.method == .Post {
+            assert request.path == "/cas/findMissing"
+            if reject_confirmation && TierState.snapshot().writes > 0 {
+                return smithers.artifacts.Reply { stream: 0, status: 503 }
+            }
+            let query = try { std.text.from_utf8_slice(body)? } catch { _ => fail smithers.artifacts.TransferError {} }
+            assert query == "{\"digests\":[\"$address\"]}"
+            let id = if TierState.probe() { 1u64 } else { 2u64 }
+            return smithers.artifacts.Reply { stream: id, status: 200 }
+        }
+        assert request.path == "/cas/$address"
+        if request.method == .Put {
+            assert body.len() == 3 && body[0] == 97 && body[1] == 98 && body[2] == 99
+            TierState.publish()
+            return smithers.artifacts.Reply { stream: 0, status: 201 }
+        }
+        assert request.method == .Get
+        smithers.artifacts.Reply { stream: 3, status: if TierState.fetch() { 200 } else { 404 } }
+    }
+    fn read(stream: u64, _limit: u64, _remaining_ms: u64)
+        -> Option<std.bytes.Bytes> fails { smithers.artifacts.TransferError } {
+        if !(active.with { mut flag => let prior = flag; flag = false; prior }) { return .None }
+        let text = match stream {
+            1 => "{\"missing\":[]}",
+            2 => "{\"missing\":[\"$address\"]}",
+            3 => if corrupt { "bad" } else { "abc" },
+            _ => fail smithers.artifacts.TransferError {},
+        }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(std.bytes.of_str(text))
+        .Some(move data)
+    }
+    fn close(_stream: u64) { TierState.close() }
+}
+
+test "artifact publication requires a retained remote address after local commit" {
+    provide { ArtifactSync.Local } {
+        ArtifactSync.publish([address])?
+        assert !ArtifactSync.hydrate([address]) && ArtifactSync.hydrate([])
+    }
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, smithers.keys.Digest.Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?, "publish-tier", |path| {
+            let dir = std.sys.Fs.resolve(path)?
+            let shared = smithers.artifacts.remote()?
+            provide { smithers.artifacts.ArtifactStore.Filesystem(dir.clone()) } {
+                provide { TierHistory(false, true) } {
+                    provide { CacheHttp(200, false, false), ArtifactSync.Shared(shared, .None) } {
+                        assert (try ArtifactSync.publish([address])) is .Err(error) &&
+                            error.message == "this host cannot read the artifact it recorded" &&
+                            error.cause is .Some(.ArtifactMissing { .. })
+                        assert smithers.artifacts.ArtifactStore.put(b"abc")? == address
+                        ArtifactSync.publish([address, address])?
+                        ArtifactSync.publish([address])?
+                    }
+                    let s = TierState.snapshot()
+                    assert s.present && s.writes == 1 && s.probes == 4 && s.opens == s.closes && s.opens == 5
+                }
+                provide { TierHistory(false, true) } {
+                    provide { CacheHttp(200, false, true), ArtifactSync.Shared(shared, .None) } {
+                        assert (try ArtifactSync.publish(["bad"])) is .Err(error) && error.digests.is_empty() &&
+                            error.cause is .Some(.InvalidDigest)
+                        assert TierState.snapshot().opens == 0
+                        assert (try ArtifactSync.publish([address])) is .Err(error) && error.digests == [address] &&
+                            error.cause is .Some(.TransportFailed) && error.message == "the shared tier refused a probe"
+                    }
+                    let s = TierState.snapshot()
+                    assert s.present && s.probes == 1 && s.writes == 1 && s.opens == 3 && s.closes == 3
+                }
+                provide { TierHistory(false, false) } {
+                    provide { CacheHttp(200, false, false), ArtifactSync.Shared(shared, .None) } {
+                        assert (try ArtifactSync.publish([address])) is .Err(error) &&
+                            error.message == "the shared tier did not retain the uploaded artifacts" &&
+                            error.digests == [address] && error.cause.is_none()
+                    }
+                    let s = TierState.snapshot()
+                    assert s.writes == 1 && !s.present && s.opens == 3 && s.closes == 3
+                }
+            }
+        })?
+    }
+}
+
+test "artifact hydration gates replay on presence or verified bytes under each download policy" {
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, smithers.keys.Digest.Native } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?, "hydrate-tier", |path| {
+            let dir = std.sys.Fs.resolve(path)?
+            let shared = smithers.artifacts.remote()?
+            provide { smithers.artifacts.ArtifactStore.Filesystem(dir.clone()), TierHistory(true, true) } {
+                provide { CacheHttp(503, false, false), ArtifactSync.Shared(shared, .None) } {
+                    assert !ArtifactSync.hydrate([address])
+                    assert (try ArtifactSync.publish([address])) is .Err(error) &&
+                        error.message == "the shared tier refused a probe" && error.code == "artifact_publication_failed"
+                }
+                provide { CacheHttp(200, true, false), ArtifactSync.Shared(shared, .None) } {
+                    assert !ArtifactSync.hydrate([address])
+                    assert !smithers.artifacts.ArtifactStore.has(address)?
+                }
+                for policy in [smithers.artifacts.DownloadPolicy.Toplevel, .Minimal] {
+                    provide { CacheHttp(200, false, false), ArtifactSync.Shared(shared, .Some(policy)) } {
+                        assert ArtifactSync.hydrate([address])
+                        assert !smithers.artifacts.ArtifactStore.has(address)?
+                    }
+                }
+                provide { CacheHttp(200, false, false), ArtifactSync.Shared(shared, .None) } {
+                    assert ArtifactSync.hydrate([address]) && ArtifactSync.hydrate([address])
+                    assert smithers.artifacts.ArtifactStore.get(address)?.into_str()? == "abc"
+                }
+                let s = TierState.snapshot()
+                assert s.reads == 2 && s.probes == 2 && s.writes == 0 && s.opens == 6 && s.closes == 6
+            }
+        })?
+    }
+}

@@ -1,0 +1,78 @@
+namespace smithers.run_store;
+
+/// An upload error prevents publishing a remote outcome. A hydration
+/// failure simply refuses replay so the host can run the action again.
+pub struct ArtifactPublicationFailed {
+    pub code: str = "artifact_publication_failed",
+    pub digests: Vec<str>,
+    pub message: str,
+    pub cause: Option<smithers.artifacts.ArtifactStoreError> = .None,
+}
+
+pub service ArtifactSync {
+    fn publish(digests: Vec<str>) fails { ArtifactPublicationFailed };
+    fn hydrate(digests: Vec<str>) -> bool;
+}
+
+pub layer ArtifactSync.Local: ArtifactSync {
+    fn publish(_digests: Vec<str>) fails { ArtifactPublicationFailed } {}
+    fn hydrate(digests: Vec<str>) -> bool { digests.is_empty() }
+}
+
+priv fn missing_shared(remote: smithers.artifacts.RemoteArtifacts, digests: Vec<str>) -> Vec<str>
+    needs { smithers.artifacts.ArtifactHttp } fails { ArtifactPublicationFailed } {
+    try { remote.find_missing(digests)? } catch {
+        cause => fail ArtifactPublicationFailed {
+            digests: if cause is .InvalidDigest { [] } else { digests.clone() },
+            message: "the shared tier refused a probe", cause: .Some(cause.clone()),
+        },
+    }
+}
+
+priv fn publish_missing(remote: smithers.artifacts.RemoteArtifacts, digest: str)
+    needs { smithers.artifacts.ArtifactStore, smithers.artifacts.ArtifactHttp, smithers.keys.Digest }
+    fails { ArtifactPublicationFailed } {
+    let bytes = try { smithers.artifacts.ArtifactStore.get(digest)? } catch {
+        cause => fail ArtifactPublicationFailed {
+            digests: [digest.clone()], message: "this host cannot read the artifact it recorded", cause: .Some(cause.clone()),
+        },
+    }
+    try { remote.put_at(digest, bytes.view_of())? } catch {
+        cause => fail ArtifactPublicationFailed {
+            digests: [digest.clone()], cause: .Some(cause.clone()),
+            message: if cause is .ArtifactCorruption { .. } { "the local artifact differs from its address" }
+                else { "the shared tier refused an upload" },
+        },
+    }
+}
+
+pub layer ArtifactSync.Shared(remote: smithers.artifacts.RemoteArtifacts, policy: Option<smithers.artifacts.DownloadPolicy>): ArtifactSync
+    needs { smithers.artifacts.ArtifactStore, smithers.artifacts.ArtifactHttp, smithers.keys.Digest } {
+    fn publish(digests: Vec<str>) fails { ArtifactPublicationFailed } {
+        if digests.is_empty() { return }
+        let missing = missing_shared(remote, digests)?
+        if missing.is_empty() { return }
+        for digest in missing { publish_missing(remote, digest)? }
+        let lost = missing_shared(remote, missing)?
+        if !lost.is_empty() {
+            fail ArtifactPublicationFailed {
+                digests: move lost, message: "the shared tier did not retain the uploaded artifacts",
+            }
+        }
+    }
+
+    fn hydrate(digests: Vec<str>) -> bool {
+        let .Ok(missing) = try smithers.artifacts.ArtifactStore.find_missing(digests) else { return false }
+        if missing.is_empty() { return true }
+        if (policy ?? remote.download_policy()) != .All {
+            let .Ok(elsewhere) = try remote.find_missing(missing) else { return false }
+            return elsewhere.is_empty()
+        }
+        for digest in missing {
+            let .Ok(data) = try remote.get(digest) else { return false }
+            let .Ok(address) = try smithers.artifacts.ArtifactStore.put(data.view_of()) else { return false }
+            if address != digest { return false }
+        }
+        true
+    }
+}

@@ -1,0 +1,155 @@
+namespace smithers.artifacts;
+
+priv const sample: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const none_digest: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv struct Exchange {
+    status: u64 = 200, length: Option<str> = .None, range: Option<str> = .None,
+    parts: Vec<std.bytes.Bytes> = [], delay: u64 = 0, read_fault: bool = false,
+}
+
+priv struct History {
+    requests: Vec<Request> = [], bodies: Vec<std.bytes.Bytes> = [], closed: Vec<u64> = [],
+    budgets: Vec<u64> = [], limits: Vec<u64> = [], read_at: Vec<u64> = [], tick: u64 = 0,
+    writes: u64 = 0, reads: u64 = 0, dropped: Vec<Transfer> = [], codes: Vec<str> = [],
+}
+
+priv fn copy_bytes(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    move out
+}
+
+priv fn payload(data: str) -> Exchange {
+    Exchange { parts: [copy_bytes(std.bytes.of_str(data))] }
+}
+
+priv service Recorded {
+    fn send(request: Request, bytes: [u8], timeout: u64) -> u64;
+    fn read(id: u64, limit: u64) -> u64;
+    fn close(id: u64);
+    fn now() -> u64;
+    fn add(delay: u64);
+    fn local(write: bool) -> u64;
+    fn drop(op: Transfer, code: str);
+    fn trace() -> History;
+}
+
+priv layer Recorder: Recorded {
+    let log: std.sync.Mutex<History> = std.sync.Mutex.new(History {})
+    fn send(request: Request, bytes: [u8], timeout: u64) -> u64 {
+        log.with { mut row =>
+            let index = row.requests.len()
+            row.requests.push(request.clone())
+            row.bodies.push(copy_bytes(bytes))
+            row.budgets.push(timeout)
+            row.read_at.push(0)
+            index
+        }
+    }
+    fn read(id: u64, limit: u64) -> u64 {
+        log.with { mut row =>
+            let part = row.read_at[id]
+            row.read_at[id] += 1
+            row.limits.push(limit)
+            part
+        }
+    }
+    fn close(id: u64) { log.with { mut row => row.closed.push(id) } }
+    fn now() -> u64 { log.with { mut row => row.tick } }
+    fn add(delay: u64) { log.with { mut row => row.tick += delay } }
+    fn local(write: bool) -> u64 {
+        log.with { mut row =>
+            if write { row.writes += 1 } else { row.reads += 1 }
+            row.writes
+        }
+    }
+    fn drop(op: Transfer, code: str) {
+        log.with { mut row =>
+            row.dropped.push(op)
+            row.codes.push(code.clone())
+        }
+    }
+    fn trace() -> History { log.with { mut row => row.clone() } }
+}
+
+priv layer Scripted(move replies: Vec<Exchange>): ArtifactHttp needs { Recorded } {
+    fn now_ms() -> u64 { Recorded.now() }
+    fn open(request: Request, body: [u8], remaining_ms: u64) -> Reply fails { TransferError } {
+        let id = Recorded.send(request, body, remaining_ms)
+        if id >= replies.len() { fail TransferError {} }
+        let item = replies[id]
+        Recorded.add(item.delay)
+        Reply { stream: id, status: item.status, content_length: item.length.clone(), range: item.range.clone() }
+    }
+    fn read(stream: u64, limit: u64, _remaining_ms: u64) -> Option<std.bytes.Bytes> fails { TransferError } {
+        let index = Recorded.read(stream, limit)
+        if replies[stream].read_fault { fail TransferError {} }
+        if index >= replies[stream].parts.len() { return .None }
+        .Some(replies[stream].parts[index].clone())
+    }
+    fn close(stream: u64) { Recorded.close(stream) }
+}
+
+test "remote artifacts refuse invalid options and validate the entire batch before I/O" {
+    for opts in [RemoteOptions { chunk_bytes: .Some(0) }, RemoteOptions { max_download: 0 },
+                 RemoteOptions { request_ms: 0 }, RemoteOptions { upload_ms: 0 },
+                 RemoteOptions { download_ms: 0 }, RemoteOptions { max_missing: 262145 },
+                 RemoteOptions { chunk_bytes: .Some(9007199254740992) }] {
+        assert (try remote(opts)) is .Err(.InvalidConfiguration)
+    }
+    provide { Recorder, smithers.keys.Digest.Native } {
+        provide { Scripted([]), ArtifactStore.Remote(remote()?) } {
+            assert (try ArtifactStore.find_missing([sample, "/"])) is .Err(.InvalidDigest)
+            assert ArtifactStore.find_missing([])?.is_empty()
+            assert (try ArtifactStore.get("wrong")) is .Err(.InvalidDigest)
+            assert (try ArtifactStore.has("")) is .Err(.InvalidDigest)
+        }
+        assert Recorded.trace().requests.is_empty()
+    }
+}
+
+test "remote HTTP CAS verifies bytes, distinguishes misses and refuses redirects and unbounded downloads" {
+    let responses: Vec<Exchange> = [Exchange { parts: [copy_bytes(b"a"), copy_bytes(b"bc")] }, Exchange { status: 204 },
+        Exchange { status: 404 }, Exchange { status: 404 }, Exchange { status: 302 }, payload("bad"),
+        Exchange { length: .Some("4") }, Exchange { length: .Some("+1") }, payload("over"),
+        Exchange { read_fault: true }, Exchange {}, Exchange { delay: 7 }]
+    let tier = remote(RemoteOptions { max_download: 3, download_ms: 7 })?
+    provide { Recorder, smithers.keys.Digest.Native } {
+        provide { Scripted(move responses), ArtifactStore.Remote(move tier) } {
+            assert ArtifactStore.get(sample)?.into_str()? == "abc"
+            assert ArtifactStore.has(sample)? && !ArtifactStore.has(none_digest)?
+            assert (try ArtifactStore.get(sample)) is .Err(.ArtifactMissing { digest }) && digest == sample
+            assert (try ArtifactStore.has(sample)) is .Err(.TransportFailed)
+            assert (try ArtifactStore.get(sample)) is .Err(.ArtifactCorruption { recorded_digest, measured_digest }) &&
+                recorded_digest == sample && measured_digest == measure(b"bad")?
+            for _ in 0..4 { assert (try ArtifactStore.get(sample)) is .Err(.TransportFailed) }
+            assert ArtifactStore.get(none_digest)?.len() == 0
+            assert (try ArtifactStore.get(sample)) is .Err(.TransportFailed)
+        }
+        let trace = Recorded.trace()
+        assert trace.closed == [0u64,1,2,3,4,5,6,7,8,9,10,11]
+        assert trace.requests[0].method == .Get && trace.requests[0].path == "/cas/$sample"
+        assert trace.requests[1].method == .Head && trace.requests[1].content_type.is_none()
+        assert trace.limits == [4u64,3,1,4,1,4,4,4]
+    }
+}
+
+test "range upload resumes the exact suffix then proves final size against one shared deadline" {
+    let replies: Vec<Exchange> = [Exchange { status: 404, delay: 1 }, Exchange { status: 308, range: .Some(" bytes=0-1 "), delay: 2 },
+        Exchange { status: 308, range: .Some("bytes=0-3"), delay: 3 }, Exchange { status: 201, delay: 1 },
+        Exchange { length: .Some("6") }]
+    let tier = remote(RemoteOptions { chunk_bytes: .Some(2), upload_ms: 10 })?
+    provide { Recorder, smithers.keys.Digest.Native } {
+        provide { Scripted(move replies) } {
+            assert tier.put(b"abcdef")? == measure(b"abcdef")?
+        }
+        let log = Recorded.trace()
+        assert log.budgets == [10u64,9,7,4,3] && log.closed == [0u64,1,2,3,4]
+        assert log.requests[0].method == .Head && log.requests[4].method == .Head
+        assert log.requests[1].content_range == .Some("bytes */6") && log.bodies[1].len() == 0
+        assert log.requests[2].content_range == .Some("bytes 2-3/6") && log.bodies[2].clone().into_str()? == "cd"
+        assert log.requests[3].content_range == .Some("bytes 4-5/6") && log.bodies[3].clone().into_str()? == "ef"
+        assert log.requests[3].content_type == .Some("application/octet-stream")
+    }
+}
