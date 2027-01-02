@@ -1,0 +1,142 @@
+namespace durable_flow;
+
+priv layer MixedWave: flows.Interpreter needs { std.sys.Clock, std.sys.Stdio } {
+    fn version(_action: str) -> Option<str> { .Some("v1") }
+    fn invoke(call: flows.Call) -> flows.Outcome {
+        let at = std.sys.Clock.now() / 1000000
+        let step = call.step.clone()
+        let attempt = call.attempt
+        std.sys.Stdio.eprintln("$step/$attempt@$at")
+        if step == "a" {
+            assert call.idempotency_key == .Some("order-1")
+            if attempt == 1 || call.run_id == "clock" { return flows.Outcome.fail_with(SyntheticFault { attempt }) }
+        } else {
+            assert call.idempotency_key.is_none()
+            if step == "b" { return flows.Outcome.fail_with(SyntheticFault { attempt, tag: "application/InvalidInput" }) }
+        }
+        flows.Outcome.succeed(at)
+    }
+}
+
+priv fn mixed_wave(permanent_first: bool = false) -> flows.Runtime fails { flows.Error } {
+    let put = flows.Action.make("put", "v1").with_idempotency_key("order-1")?
+    let get = flows.Action.make("get", "v1").read_only()
+    let a = put.call("a", flows.Input.literal(true))
+    let b = get.call("b", flows.Input.literal(true))
+    let c = get.call("c", flows.Input.literal(true))
+    let flow = flows.Flow.make("wave", if permanent_first { [b, a, c] } else { [a, b, c] })?
+    flow.set_concurrency(3)?
+    flows.Runtime.make([flow])?
+}
+
+test "parallel settled success after a permanent failure survives interruption during sibling retry" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "breadth", |dir| {
+            let runtime = mixed_wave()?
+            let db = "$dir/wave.db"
+            let host = flows.sqlite(runtime, db, "writer", no_renewal)?
+            let baseline = provide { std.sys.Clock.Test, std.sys.Stdio.Capture, MixedWave } {
+                let result = host.run(runtime.plan("wave", "straight", true)?)?
+                assert result.status() == "failed" && result.failed_step() == .Some("b")
+                assert result.value<u64>("a")? == 5000 && result.value<u64>("c")? == 0
+                result.json()
+            }
+            provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, MixedWave } {
+                let plan = runtime.plan("wave", "held", true)?
+                let code = try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                assert code == "clock_unavailable"
+            }
+            let next = flows.sqlite(runtime, db, "next", no_renewal)?
+            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, MixedWave } {
+                let result = next.resume("held")?
+                assert result.status() == "failed" && result.failed_step() == .Some("b")
+                assert result.value<u64>("a")? == 5000
+                assert next.resume("held")?.json() == result.json()
+                assert std.sys.Stdio.Capture.stderr_text()? == "a/2@5000\n"
+                assert result.json() == baseline
+            }
+        })?
+    }
+}
+
+test "parallel expiry at corrected start plus two hours retains an already settled success" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "expiry", |dir| {
+            let runtime = mixed_wave()?
+            let db = "$dir/wave.db"
+            let host = flows.sqlite(runtime, db, "writer", no_renewal)?
+            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, MixedWave } {
+                std.sys.Clock.Test.advance(std.time.millis(86400000))
+                let plan = runtime.plan("wave", "clock", true)?
+                let code = provide { StopAfter(0) } {
+                    try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                }
+                assert code == "clock_unavailable"
+            }
+            let next = flows.sqlite(runtime, db, "next", no_renewal)?
+            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, MixedWave } {
+                let code = provide { StopAfter(5000) } {
+                    try { let _ = next.resume("clock")?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                }
+                assert code == "clock_unavailable" && std.sys.Stdio.Capture.stderr_text()? == "a/2@5000\n"
+            }
+            let final_host = flows.sqlite(runtime, db, "final", no_renewal)?
+            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, MixedWave } {
+                std.sys.Clock.Test.advance(std.time.millis(7200001))
+                let result = final_host.resume("clock")?
+                assert result.status() == "failed" && result.failed_step() == .Some("a")
+                assert final_host.resume("clock")?.json() == result.json()
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert result.value<u64>("c")? == 86400000
+            }
+        })?
+    }
+}
+
+test "only fully settled implicit waves recover retries beyond a permanent failure" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "partial", |dir| {
+            let runtime = mixed_wave(true)?
+            let path = "$dir/wave.db"
+            let host = flows.sqlite(runtime, path, "writer", no_renewal)?
+            for id in ["settled", "missing", "running"] {
+                provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, MixedWave } {
+                    let plan = runtime.plan("wave", id, true)?
+                    let code = try { let _ = host.run(plan)?; "" } catch { flows.Error { code } => code.clone(), _ => ? }
+                    assert code == "clock_unavailable"
+                }
+                // Simulate an incomplete first delivery by removing the only
+                // success or returning its row to the running state.
+                provide { std.mem.Arena } {
+                    let db = smithers.sqlite.open(path, .Writer)?
+                    defer smithers.sqlite.close(move db)?
+                    if id == "missing" {
+                        smithers.sqlite.execute(db, "DELETE FROM flows_attempts WHERE run_id='missing' AND state='succeeded'")?
+                    }
+                    if id == "running" {
+                        smithers.sqlite.execute(db, """
+                            UPDATE flows_attempts SET state='running', outcome_json=NULL, finished_at_ms=NULL
+                            WHERE run_id='running' AND state='succeeded'
+                            """)?
+                    }
+                }
+                let fresh = flows.sqlite(runtime, path, "new", no_renewal)?
+                provide { std.sys.Clock.Test, std.sys.Stdio.Capture, MixedWave } {
+                    let result = fresh.resume(id)?
+                    assert result.status() == "failed" && result.failed_step() == .Some("b")
+                    assert fresh.resume(id)?.json() == result.json()
+                    if id == "settled" {
+                        assert std.sys.Stdio.Capture.stderr_text()? == "a/2@5000\n"
+                        assert result.value<u64>("a")? == 5000 && result.value<u64>("c")? == 0
+                    } else {
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert (try result.value<u64>("c")) is .Err(flows.Error { code: "missing_output" })
+                    }
+                }
+            }
+        })?
+    }
+}
