@@ -8,6 +8,8 @@ For a local Git branch, start with [the factory CLI](local/CLI.md). It inspects 
 
 To see the CLI actually measure a commit, run the [trusted comparison demo](../../examples/ci/comparison/README.md). Its [Blood runner](local/CHECK.md) accepts two known fixture commits. The demo exercises a real pass, a real failure and recovery after two interrupted writes.
 
+The local CLI reads [journal positions](journal/README.md) alongside the decisions for each line. A host applying a fenced repair supplies the receipt to [the local projection](local/RECORDS.md) so a tip-only drop can be observed before the next commit.
+
 For an isolated recheck, the [runner](execution/runner/README.md) allocates private cache directories. The [execution ledger](adapters/README.md) checks the original attempts and measured cache reads before accepting a cold result. [Explicit receipts](execution/explicit/README.md) record that evidence in version 2 and preserve historical version 1 reads.
 
 For a recorded Smithers replay, use [`smithers-ci replay timing --text`](report/TIMING.md) to check whether the baseline and normal modes ran comparable work. Incomplete coverage still shows observed times. It cannot justify a speedup claim.

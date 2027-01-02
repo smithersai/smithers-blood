@@ -10,6 +10,7 @@ import tempfile
 
 binary = Path(sys.argv[1]).resolve(strict=True)
 trusted = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
+current = 2
 future = 2147483647
 with tempfile.TemporaryDirectory(prefix="bloody-upgrade-") as temp:
     root = Path(temp).resolve()
@@ -37,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="bloody-upgrade-") as temp:
     def snapshot():
         return {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in state.glob("l2.sqlite*")}
 
-    def refuses(*args, engine=binary, detail=f"schema version {future}"):
+    def refuses(*args, engine=binary, detail=f"schema version {future} is newer than supported version {current}"):
         before = snapshot()
         error = invoke(*args, code=4, engine=engine)
         assert detail in error, (args, error[:200])
@@ -51,13 +52,40 @@ with tempfile.TemporaryDirectory(prefix="bloody-upgrade-") as temp:
     assert op["state"] == "done"
     status = invoke("status", "--json")
     with closing(sqlite3.connect(db)) as cx:
-        assert cx.execute("pragma user_version").fetchone() == (1,)
-        cx.execute("pragma user_version=0")
-    restored = invoke("status", "--json")
-    assert all(restored[k] == status[k] for k in ("seq", "unsafeHead", "safeHead", "epoch"))
-    assert invoke("op", "--key", "persist", "--json") == op
+        assert cx.execute("pragma user_version").fetchone() == (current,)
+        [(raw,)] = cx.execute("SELECT facts FROM l2_factory_local").fetchall()
+    facts = json.loads(raw)
+    observed = facts["observed"]
+    position = observed.pop("position")
+    journal = state / "l1" / "l1.sqlite"
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as cx:
+        [(step, digest)] = cx.execute("SELECT seq, digest FROM l1_line WHERE lineage=?",
+                                     (observed["lineage"],)).fetchall()
+    assert step > 0 and position == {"step": step, "digest": digest}
+
+    # Reconstruct the old layout in this disposable fixture. As in e33665fb,
+    # the observation predates position and contains no repair evidence.
+    assert set(observed) == {"lineage", "seq", "chain"}
+    assert set(facts) == {"sync", "blockers", "decided", "updatedAt", "observed", "origin"}
+    legacy = json.dumps(facts, separators=(",", ":"))
+
+    def rows(cx):
+        tables = ("line", "request", "event", "local", "local_cursor", "measurement")
+        return [cx.execute(f"SELECT * FROM l2_factory_{table} ORDER BY rowid").fetchall() for table in tables]
+
+    for version in (1, 0):
+        with closing(sqlite3.connect(db)) as cx:
+            cx.execute("UPDATE l2_factory_local SET facts=?", (legacy,))
+            cx.execute(f"pragma user_version={version}")
+            cx.commit()
+            before = rows(cx)
+        restored = invoke("status", "--json")
+        assert all(restored[k] == status[k] for k in ("seq", "unsafeHead", "safeHead", "epoch"))
+        assert invoke("op", "--key", "persist", "--json") == op
+        with closing(sqlite3.connect(db)) as cx:
+            assert cx.execute("pragma user_version").fetchone() == (current,)
+            assert rows(cx) == before, version
     with closing(sqlite3.connect(db)) as cx:
-        assert cx.execute("pragma user_version").fetchone() == (1,)
         assert cx.execute("pragma journal_mode=DELETE").fetchone()[0] == "delete"
         cx.execute(f"pragma user_version={future}")
     for args in [("status",), ("inspect", "--json"), ("sync", "--key", "future"),
@@ -65,18 +93,18 @@ with tempfile.TemporaryDirectory(prefix="bloody-upgrade-") as temp:
         refuses(*args)
     if trusted:
         refuses("check", "--unsafe", "--key", "future", engine=trusted)
-    # Commit the new version to a live WAL while the durable base is still v1.
+    # Commit the new version to a live WAL over a current, checkpointed base.
     with closing(sqlite3.connect(db)) as cx:
-        cx.execute("pragma user_version=1")
+        cx.execute(f"pragma user_version={current}")
         assert cx.execute("pragma journal_mode=WAL").fetchone()[0] == "wal"
         cx.execute("pragma wal_autocheckpoint=0")
         cx.execute(f"pragma user_version={future}")
-        assert int.from_bytes(db.read_bytes()[60:64], "big") == 1
+        assert int.from_bytes(db.read_bytes()[60:64], "big") == current
         assert Path(str(db) + "-wal").stat().st_size > 0
         # A live SQLite reader can adjust lock bytes in the shared index.
         before = snapshot()
         error = invoke("status", "--json", code=4)
-        assert f"schema version {future}" in error, error[:200]
+        assert f"schema version {future} is newer than supported version {current}" in error, error[:200]
         after = snapshot()
         assert set(after) == set(before)
         for name in ("l2.sqlite", "l2.sqlite-wal"):
@@ -90,4 +118,4 @@ with tempfile.TemporaryDirectory(prefix="bloody-upgrade-") as temp:
         refuses("status", detail="complete SQLite")
         assert not (detached / "l2.sqlite-shm").exists()
     assert not (repo / "unexpected").exists()
-print("Verified v0 restart, v1 preservation, future DELETE and live WAL refusal and detached WAL safety")
+print("Verified v2 journal position, v1 and unstamped upgrades, future DELETE and WAL refusal, detached WAL safety")

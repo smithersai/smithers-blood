@@ -36,7 +36,7 @@ priv fn new_version_refused(path: str, expected: i64)
         smithers.sqlite.close(move db)?
         false
     } catch {
-        LocalStoreVersionError { found, supported } => found == expected && supported == 1,
+        LocalStoreVersionError { found, supported } => found == expected && supported == local_store_version,
         _ => ?,
     }
     assert refused
@@ -57,7 +57,7 @@ test "P38 refuses a newer factory store before enabling WAL or creating a missin
                 defer smithers.sqlite.close(move db)?
                 unchanged_file(path, bytes.view_of())?
                 assert try { initialize_checked(db)?; false }
-                    catch { LocalStoreVersionError { found: 2147483647, supported: 1 } => true, _ => ? }
+                    catch { LocalStoreVersionError { found: 2147483647, supported } => supported == local_store_version, _ => ? }
                 assert try { initialize(db)?; false } catch { Error.Invalid => true, _ => ? }
                 unchanged_file(path, bytes.view_of())?
             }
@@ -70,11 +70,12 @@ test "P38 immutable preflight refuses a clean newer WAL database without materia
     provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
         std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "wal-l2", |dir| {
             let path = "$dir/wal ?# %.sqlite"
-            let bytes = versioned_file(path, 2, true)?
+            let future = local_store_version + 1
+            let bytes = versioned_file(path, future, true)?
             // SQLite's read and write versions in the header identify WAL.
             assert bytes.view_of()[18] == 2 && bytes.view_of()[19] == 2
             unchanged_file(path, bytes.view_of())?
-            new_version_refused(path, 2)?
+            new_version_refused(path, future)?
             unchanged_file(path, bytes.view_of())?
             {
                 let db = smithers.sqlite.open(path, .Snapshot)?
@@ -107,7 +108,7 @@ test "an unversioned reader never stamps or changes a supported file, but the wr
             for _ in 0..2 {
                 let db = open_checked(path)?
                 defer smithers.sqlite.close(move db)?
-                assert supported_version(db)? == 1
+                assert supported_version(db)? == local_store_version
                 let migrated = read(db, repo_name, branch, 60)?
                 assert migrated.rev == 1 && migrated.preferences.cold_hours == 12 && migrated.hint == .Some("private 🔒")
                 assert migrated.attached_at == .Some(50) && migrated.detached_at.is_none()
@@ -115,6 +116,52 @@ test "an unversioned reader never stamps or changes a supported file, but the wr
                 assert migrated.log.seq == 1 && migrated.log.events[0].at_ms == 50
                 assert migrated.facts.get("updatedAt")?.as_i64() == .Some(50)
             }
+        })?
+    }
+}
+
+// Exact l2_factory_local.facts from e33665fb's "attach --history 1" on
+// the local_version_e2e fixture. Do not generate this with today's encoder.
+// The old observed object has no journal position or repair extension.
+priv const v1_facts: str = r#"{"sync":{"done":1,"total":1,"boundary":null,"gap":0},"blockers":[],"decided":[{"oid":"6c1bbf44493609ef2ce72db6dbea1c632d6e2c31","at":1798852714853,"history":true}],"updatedAt":1798852714862,"observed":{"lineage":"cd7f0958d82355c89cc253a6c5083a3ff6e4c40d600093a5be19427797493cba","seq":1,"chain":"3d9d859431a4e8e2d6eb053c1821d04b7596e11f60ca0af3f746b79b1299ab90"},"origin":"4bcb8fbeb97487db3505bcb93ac8d984ab546e56f5d5944df6c8273985e2b813"}"#
+
+test "a version one WAL snapshot upgrades without rewriting observations or manufacturing repair evidence" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "v1-l2", |dir| {
+            let path = "$dir/l2.sqlite"
+            let _ = versioned_file(path, 1, true)?
+            let earlier = smithers.sqlite.open(path, .Writer)?
+            defer smithers.sqlite.close(move earlier)?
+            {
+                let stmt = smithers.sqlite.prepare(earlier, "UPDATE l2_factory_local SET facts = ?1")?
+                defer smithers.sqlite.finalize(move stmt)?
+                bind_text(stmt, 1, v1_facts)?
+                complete(stmt)?
+            }
+            let item = observation("v1-proof", 55)?
+            measured(earlier, repo_name, branch, item)?
+            let before = read(earlier, repo_name, branch, 60)?
+            assert facts_of(before)?.decided.len() == 1
+            assert supported_version(earlier)? == 1
+            smithers.sqlite.execute(earlier, "BEGIN")?
+            assert measurements(earlier, repo_name, branch)? == [item.clone()]
+            let current = open_checked(path)?
+            defer smithers.sqlite.close(move current)?
+            assert supported_version(current)? == 2 && supported_version(earlier)? == 1
+            let stale = observation("late", 60)?
+            assert try { measured(earlier, repo_name, branch, stale)?; false }
+                catch { smithers.sqlite.Error { code, .. } => (code & 255) == 5, _ => ? }
+            smithers.sqlite.execute(earlier, "ROLLBACK")?
+            assert supported_version(earlier)? == 2
+            let after = read(current, repo_name, branch, 60)?
+            let facts = facts_of(after)?
+            assert facts.observed is .Some(at) && at.seq == 1 && at.chain.len() == 64
+            assert facts.incidents.is_empty() && facts.decided[0].history
+            assert after.rev == before.rev && after.hint == before.hint && after.log.seq == before.log.seq
+            assert operation_id(after.requests[0])? == "op_1" && after.measurements == [item.clone()]
+            let stmt = smithers.sqlite.prepare(current, "SELECT facts FROM l2_factory_local")?
+            defer smithers.sqlite.finalize(move stmt)?
+            assert smithers.sqlite.next(stmt)? && text(stmt, 0)? == v1_facts
         })?
     }
 }
@@ -228,7 +275,7 @@ test "an active WAL upgrade is visible to new opens and to already initialized w
             assert std.sys.Fs.exists("$path-shm")?
             new_version_refused(path, 17)?
             assert try { initialize_checked(peer)?; false }
-                catch { LocalStoreVersionError { found: 17, supported: 1 } => true, _ => ? }
+                catch { LocalStoreVersionError { found: 17, supported } => supported == local_store_version, _ => ? }
             assert try { initialize(peer)?; false } catch { Error.Invalid => true, _ => ? }
             reject_operations(peer, job.operation)?
             let after = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024)?
@@ -269,7 +316,7 @@ test "a failed unstamped migration rolls back every table and can be retried" {
             }
             let repaired = open_checked(path)?
             defer smithers.sqlite.close(move repaired)?
-            assert supported_version(repaired)? == 1 && read(repaired, "repo", "main", 7)?.rev == 0
+            assert supported_version(repaired)? == local_store_version && read(repaired, "repo", "main", 7)?.rev == 0
         })?
     }
 }
@@ -411,9 +458,10 @@ test "a pinned older read snapshot cannot write a measurement across an independ
             defer smithers.sqlite.close(move writer)?
             smithers.sqlite.execute(reader, "BEGIN")?
             assert measurements(reader, "repo", "main")?.is_empty()
-            smithers.sqlite.execute(writer, "PRAGMA main.user_version = 2")?
-            assert smithers.sqlite.user_version(reader)? == 1
-            assert smithers.sqlite.user_version(writer)? == 2
+            let future = local_store_version + 1
+            smithers.sqlite.execute(writer, "PRAGMA main.user_version = $future")?
+            assert supported_version(reader)? == local_store_version
+            assert smithers.sqlite.user_version(writer)? == future.to_u64()
             let item = observation("stale", 7)?
             let busy = try { measured(reader, "repo", "main", item)?; false }
                 catch { smithers.sqlite.Error { code, .. } => (code & 255) == 5, _ => ? }

@@ -22,6 +22,7 @@ priv fn rewrite_line() -> ci.chain.core.State fails { ci.chain.EncodingError } {
     state.cursor = .Some(fourth)
     state.unsafe_head = .Some(fourth)
     state.order = .Some(3)
+    state.seq = 4
     move state
 }
 
@@ -30,11 +31,54 @@ priv fn rewrite_decisions(state: ci.chain.core.State) -> Vec<ci.chain.classifier
     for item in state.spine {
         result.push(ci.chain.classifier.Decision {
             id: item.decision.clone(), step_id: hash, oid: item.oid.clone(), epoch: item.subject.epoch,
-            graph: item.subject.graph.clone(), generation: "g", features: hash, scores: [], abstain: .None,
+            graph: item.subject.graph.clone(), generation: hash, features: hash, scores: [], abstain: .None,
             assumptions: [], missing: [], reasons: [],
         })
     }
     move result
+}
+
+// First persist the previously accepted state. A repair can change the
+// journal step and the chain while leaving the accepted commit count alone.
+priv fn seeded(db: smithers.sqlite.Connection, layer: ci.local.Snapshot) -> ci.local.Progress
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { smithers.sqlite.Error, ci.local.Error } {
+    let attach = request("attach", r#"{"rev":0,"key":"observed"}"#)
+    attach.target = .Some(oid)
+    let result = ci.local.answer(db, layer, attach, now - 2)?
+    let .Some(job) = result.pending else { fail ci.local.Error.Invalid }
+    let progress = ci.local.Progress { operation: job.operation.clone() }
+    ci.local.advance(db, layer, progress, now)?
+    move progress
+}
+
+priv fn recover_repair(first: ci.local.Snapshot, changed: ci.local.Snapshot, plain: ci.local.Snapshot)
+    -> std.json.Value needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, ci.local.Error } {
+    let result: Option<std.json.Value> = .None
+    std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "repair-step", |dir| {
+        let file = "$dir/l2.sqlite"
+        std.sys.Fs.write(file, [])?
+        let progress = {
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            let commit = seeded(db, first)?
+            ci.local.advance(db, changed, commit, now + 1)?
+            ci.local.advance(db, changed, commit, now + 2)?
+            move commit
+        }
+        let db = smithers.sqlite.open(file, .Writer)?
+        defer smithers.sqlite.close(move db)?
+        ci.local.initialize(db)?
+        ci.local.advance(db, plain, progress, now + 3)?
+        let row = ci.local.read(db, "repo", "main", now + 5)?
+        let visible = ci.local.current(row, plain, now + 5)?
+        if visible.repairs.is_empty() { fail ci.local.Error.Invalid }
+        result = .Some(visible.repairs[0].clone())
+    })?
+    let .Some(observed) = move result else { fail ci.local.Error.Invalid }
+    move observed
 }
 
 test "repair projection binds moves to the replacement receipt and retains them after release" {
@@ -74,6 +118,12 @@ test "repair projection binds moves to the replacement receipt and retains them 
     assert closed.get("phase")?.as_str() == .Some("resolved")
     assert closed.get("moves")?.encode() == row.get("moves")?.encode()
     assert closed.get("newTip")?.as_str() == .Some(rebased)
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let recovered = recover_repair(ci.local.snapshot_of(before, rewrite_decisions(before))?, snapshot,
+            ci.local.snapshot_of(released, rewrite_decisions(released))?)?
+        assert recovered.get("newTip")?.as_str() == .Some(rebased)
+        assert recovered.get("moves")?.encode() == row.get("moves")?.encode()
+    }
     let tampered = after.clone()
     tampered.chain = "other"
     assert (try capture_repair(before, event, tampered)) is .Err(.InvalidWire)
@@ -106,6 +156,11 @@ test "repair projection records the first guard trap only with a matching host o
     assert trap.get("at")?.as_str() == .Some(iso_time(now)?)
     assert trap.get("invalidated")?.encode() == "0"
     assert (try capture_repair(before, event, after)) is .Err(.InvalidWire)
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        let recovered = recover_repair(ci.local.snapshot_of(before, rewrite_decisions(before))?, snapshot,
+            ci.local.snapshot_of(after, rewrite_decisions(after))?)?
+        assert recovered.get("trap")?.encode() == trap.encode()
+    }
     witness.oid = other
     assert (try capture_repair(before, event, after, .Some(witness.clone()))) is .Err(.InvalidWire)
     witness.oid = fourth
@@ -164,7 +219,7 @@ test "repair projection returns originally UNRUN through the durable local API a
                 let result = ci.local.answer(db, layer, attach, now - 2)?
                 let .Some(job) = result.pending else { fail ci.local.Error.Invalid }
                 let progress = ci.local.Progress { operation: job.operation.clone() }
-                ci.local.advance(db, layer, progress, now)?
+                ci.local.advance(db, ci.local.snapshot_of(state, [])?, progress, now)?
                 ci.local.advance(db, layer, progress, now + 20)?
             }
             let db = smithers.sqlite.open(file, .Writer)?
@@ -179,4 +234,118 @@ test "repair projection returns originally UNRUN through the durable local API a
             assert records.at(0)?.get("at")?.as_str() == .Some(iso_time(now)?)
         })?
     }
+}
+
+priv fn cursor_of(state: ci.chain.core.State, step: u64) -> Option<ci.chain.core.JournalPosition>
+    fails { ci.chain.EncodingError } {
+    .Some(ci.chain.core.JournalPosition { step, digest: ci.chain.core.state_digest(state)? })
+}
+
+test "repair projection persists a tip-only drop without waiting for another accepted commit" {
+    let line = rewrite_line()?
+    let opened = ci.chain.reconcile.open_withdrawn(line, .Queue, .Some(oid), fourth, .None, [fourth])?
+    let .Some(open) = opened.state.incident else { fail ci.local.Error.Invalid }
+    let lock = ci.chain.core.Lock {
+        id: "lock", owner: "host", fence: 1, expected: fourth, epoch: line.epoch, base_proof: .None,
+        generation: line.generation, lease: "lease", incident: open.id.clone(),
+    }
+    let before = ci.chain.derive.reduce(opened.state, .Lease { op: .Acquired, lock: lock.clone() })?.state
+    let .Some(locked) = before.incident else { fail ci.local.Error.Invalid }
+    let .Some(intent) = locked.intent else { fail ci.local.Error.Invalid }
+    let event = ci.chain.core.CoreEvent.Replaced {
+        fence: 1, receipt: "accepted", intent: intent.clone(), dropped: [fourth], survivors: [],
+    }
+    let after = ci.chain.derive.reduce(before, event)?.state
+    let released = ci.chain.derive.reduce(after, .Lease { op: .Released, lock: lock.clone() })?.state
+    assert released.seq == before.seq && released.cursor == .Some(third)
+    let first = ci.local.snapshot_of(before, rewrite_decisions(before), cursor_of(before, 11)?)?
+    let changed = ci.local.repair_snapshot_of(before, event, after, rewrite_decisions(after), .None, cursor_of(after, 12)?)?
+    let plain = ci.local.snapshot_of(released, rewrite_decisions(released), cursor_of(released, 13)?)?
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        settled_drop(first, changed, plain)?
+        let recovered = recover_repair(first, changed, plain)?
+        assert recovered.get("newTip")?.as_str() == .Some(third)
+        assert recovered.get("phase")?.as_str() == .Some("resolved")
+        let moves = recovered.get("moves")?.get("items")?
+        assert moves.len() == 3 && moves.at(2)?.get("action")?.as_str() == .Some("drop")
+        assert moves.at(2)?.get("old")?.as_str() == .Some(fourth) && moves.at(2)?.get("new")?.is_null()
+    }
+}
+
+test "journal position accepts later repairs and refuses rollback missing cursors and equal-step forks" {
+    provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs } {
+        std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "position", |dir| {
+            let file = "$dir/l2.sqlite"
+            std.sys.Fs.write(file, [])?
+            let db = smithers.sqlite.open(file, .Writer)?
+            defer smithers.sqlite.close(move db)?
+            ci.local.initialize(db)?
+            let before = initial()?
+            before.seq = 5
+            let first = ci.local.snapshot_of(before, [], cursor_of(before, 7)?)?
+            let commit = seeded(db, first)?
+            let after = before.clone()
+            let branch = before.clone()
+            branch.chain = ci.chain.digest("other history")
+            let other_history = ci.local.snapshot_of(branch, [], cursor_of(branch, 20)?)?
+            after.incident = .Some(incident(1, "progress"))
+            assert (try ci.local.snapshot_of(after, [], cursor_of(before, 8)?)) is .Err(.Conflict)
+            assert (try ci.local.snapshot_of(after, [], cursor_of(after, 0)?)) is .Err(.Conflict)
+            let later = ci.local.snapshot_of(after, [], cursor_of(after, 8)?)?
+            ci.local.advance(db, later, commit, now + 1)?
+            let row = ci.local.read(db, "repo", "main", now + 2)?
+            assert ci.local.current(row, later, now + 3)?.repairs.len() == 1
+            let fork = ci.local.snapshot_of(before, [], cursor_of(before, 8)?)?
+            let older = ci.local.snapshot_of(after, [], cursor_of(after, 7)?)?
+            let legacy = ci.local.snapshot_of(after, [])?
+            after.seq -= 1
+            let rewind = ci.local.snapshot_of(after, [], cursor_of(after, 9)?)?
+            for stale in [first, fork, older, legacy, rewind, other_history] {
+                assert (try ci.local.current(row, stale, now + 3)) is .Err(.Conflict)
+                assert try { ci.local.advance(db, stale, commit, now + 4)?; false }
+                    catch { ci.local.Error.Conflict => true, _ => ? }
+            }
+            assert ci.local.read(db, "repo", "main", now + 5)?.facts == row.facts
+        })?
+    }
+}
+
+priv fn settled_drop(first: ci.local.Snapshot, changed: ci.local.Snapshot, plain: ci.local.Snapshot)
+    needs { std.sys.Fs, smithers.sqlite.Native, std.Unsafe, std.mem.Arena }
+    fails { std.sys.IoError, smithers.sqlite.Error, ci.local.Error, ci.chain.EncodingError } {
+    std.r#test.with_temp_dir_in(std.sys.Fs.resolve(".")?, "drop-after-sync", |dir| {
+        let file = "$dir/l2.sqlite"
+        std.sys.Fs.write(file, [])?
+        let db = smithers.sqlite.open(file, .Writer)?
+        defer smithers.sqlite.close(move db)?
+        ci.local.initialize(db)?
+        let empty = ci.local.snapshot_of(initial()?, [])?
+        let attach = request("attach", r#"{"rev":0,"key":"start"}"#)
+        attach.target = .Some(fourth)
+        let result = ci.local.answer(db, empty, attach, now)?
+        let .Some(job) = result.pending else { fail ci.local.Error.Invalid }
+        let step = ci.local.ExpectedStep { oid: fourth, total: 1, boundary: .Some(third) }
+        ci.local.advance(db, empty, ci.local.Progress { operation: job.operation.clone(), next: .Some(move step) }, now + 1)?
+        let stamp = ci.local.DecisionTime { oid: fourth, at: now + 2, history: true }
+        let sync = ci.factory.projection.Sync { done: 1, total: .Some(1), gap: 0, boundary: .Some(third) }
+        ci.local.advance(db, first, ci.local.derived(job.operation, stamp, sync)?, now + 2)?
+        let done = ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(fourth)) }
+        ci.local.advance(db, first, ci.local.Progress { operation: job.operation.clone(), patch: .Some(move done) }, now + 3)?
+        let saved = ci.local.read(db, "repo", "main", now + 4)?
+        let facts = ci.local.facts_of(saved)?
+        assert facts.pending.is_none() && facts.decided.len() == 1 && facts.decided[0].oid == fourth
+        let call = request("sync", "{\"key\":\"after-drop\",\"rev\":${saved.rev}}")
+        call.principal.scopes = ["read", "run"]
+        call.target = .Some(third)
+        let accepted = ci.local.answer(db, changed, call, now + 4)?
+        let .Some(pending) = accepted.pending else { fail ci.local.Error.Invalid }
+        assert pending.base == .Some(third)
+        ci.local.advance(db, changed, ci.local.Progress { operation: pending.operation.clone() }, now + 5)?
+        let finish = ci.factory.commands.OperationUpdate { state: .Some("done"), oid: .Some(.Some(third)) }
+        ci.local.advance(db, plain, ci.local.Progress { operation: pending.operation.clone(), patch: .Some(move finish) }, now + 6)?
+        let row = ci.local.read(db, "repo", "main", now + 7)?
+        assert ci.local.facts_of(row)?.decided.is_empty()
+        let status = ci.local.answer(db, plain, request("status", "{}"), now + 8)?
+        assert status.outcome.ok
+    })?
 }

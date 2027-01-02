@@ -20,9 +20,10 @@ The host supplies an existing regular file in its trusted private directory. For
 
 | Stamp | Writer behavior |
 | --- | --- |
-| 0 | Migrate an empty or unstamped store, keep existing records and set version 1. A failed migration rolls back its table changes and leaves the stamp at zero. |
-| 1 | Ensure required tables exist without restamping the database. |
-| Greater than 1 | Refuse with `ci.local.LocalStoreVersionError { found, supported }`. Use a compatible binary. Never lower the stamp. |
+| 0 | Initialize an empty store or upgrade an unstamped store to version 2. A failed migration rolls back table changes and leaves the stamp at zero. |
+| 1 | Upgrade to version 2 without rewriting facts, settings, requests, measurements or events. Earlier observations retain their original lineage, sequence and chain. The upgrade leaves missing positions and repair evidence absent. |
+| 2 | Ensure required tables exist without restamping. Observations can include the journal step and digest alongside recorded repair evidence. A version 1 client refuses this store. |
+| Greater than 2 | Refuse with `ci.local.LocalStoreVersionError { found, supported }`. Use a compatible binary. Never lower the stamp. |
 | Negative | Refuse with a SQLite decoding error. |
 
 Use `initialize_checked(db)` for an existing writer when the host already controls its compatibility. Opening a raw SQLite writer can itself create sidecars, so use `open_checked(path)` for the first access. The original `initialize` and line and measurement APIs report an unsupported version as `ci.local.Error.Invalid`. Busy and I/O failures retain their original error types. Every line or measurement operation checks the stamp in its transaction. A pinned older WAL snapshot cannot write across an upgrade. End that transaction and reopen with the version check.

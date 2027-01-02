@@ -1,0 +1,161 @@
+namespace ci.local.records;
+
+priv fn guard_line() -> ci.chain.core.State fails { ci.chain.EncodingError } {
+    let line = rewrite_line()?
+    line.seq = 3
+    line.assumptions.push(ci.chain.graph.Assumption {
+        id: "read_guard", scope: "src", site: "src/input.blood", omits: ["docs"],
+        guard: "read", coverage: "all", status: .Armed,
+    })
+    move line
+}
+
+priv fn trap_event(commit: str, proof: Option<str> = .None) -> ci.chain.core.CoreEvent {
+    .Invalidated { evidence: ci.chain.core.Evidence {
+        kind: .Trap, oid: commit.clone(), assumption: ci.chain.graph.Nullable { value: .Some("read_guard") },
+        proof: ci.chain.graph.Nullable { value: proof.clone() }, keys: [],
+    } }
+}
+
+priv fn trap_observation(commit: str) -> TrapObservation {
+    TrapObservation { assumption: "read_guard", oid: commit.clone(), attempt: "first", at: now }
+}
+
+test "a trap from an in-flight verifier keeps its original commit and first observation after a new arrival" {
+    let line = guard_line()?
+    let arrival = line.spine.pop()?
+    line.seq = 2
+    line.cursor = .Some(third)
+    line.unsafe_head = .Some(third)
+    line.order = .Some(2)
+    let scheduled = ci.chain.heads.schedule(line)?
+    let before = ci.chain.heads.advance_unsafe(scheduled.state, fourth)?
+    before.spine.push(move arrival)
+    before.cursor = .Some(fourth)
+    before.seq = 3
+    before.order = .Some(3)
+    assert before.verifying is .Some(pending) && pending.oid == third
+    assert before.safe_head.is_none()
+
+    let event = trap_event(third)
+    let after = ci.chain.derive.reduce(before, event)?.state
+    assert after.incident is .Some(open) && open.trigger == .Guard && open.spine == [fourth]
+    let decisions = rewrite_decisions(after)
+    let first = ci.local.repair_snapshot_of(before, event, after, decisions, .Some(trap_observation(third)))?
+    let .Some(source) = first.source else { fail ci.local.Error.Invalid }
+    let saved = record(Facts { updated_at: now }, source, now + 1)?
+    let restored = ci.chain.decode_wire<Facts>(std.json.encode(saved))?
+    let later = trap_observation(third)
+    later.attempt = "second"
+    later.at += 2
+    let again = capture_repair(before, event, after, .Some(move later))?
+    let merged = record(restored, again, now + 3)?
+    let row = repairs_of(after, observe(merged, after, now + 4)?)?[0]
+    assert row.get("oldTip")?.as_str() == .Some(fourth)
+    let trap = row.get("trap")?
+    assert trap.get("oid")?.as_str() == .Some(third)
+    assert trap.get("attempt")?.as_str() == .Some("first")
+    assert trap.get("at")?.as_str() == .Some(iso_time(now)?)
+    assert trap.get("invalidated")?.encode() == "0"
+}
+
+test "a non-tip guard trap counts only the proofs it revokes when the last safe anchor falls" {
+    let before = guard_line()?
+    let anchor = ci.chain.core.Anchor { oid: third, proof: "live", tree: hash, epoch: before.epoch, seq: 2 }
+    before.safe_head = .Some(anchor.clone())
+    before.anchors.push(move anchor)
+    before.revoked = ["prior"]
+    before.proofs.push(ci.chain.proof.ProofRecord {
+        id: "live", oid: third, epoch: before.epoch, trust: before.trust.clone(), basis: hash,
+        sources: [], keys: [hash], proved: [ci.chain.proof.ProvedRow {
+            unit: "unit", inputs: hash, key: hash, outputs: hash,
+        }],
+    })
+    let event = trap_event(third, .Some("live"))
+    let after = ci.chain.derive.reduce(before, event)?.state
+    assert after.safe_head.is_none() && after.disputed == .Some(third)
+    assert after.revoked == ["live", "prior"] && after.incident is .Some(open) && open.spine == [fourth]
+    let source = capture_repair(before, event, after, .Some(trap_observation(third)))?
+    let saved = record(Facts { updated_at: now }, source, now)?
+    let trap = repairs_of(after, saved)?[0].get("trap")?
+    assert trap.get("oid")?.as_str() == .Some(third)
+    assert trap.get("invalidated")?.encode() == "1"
+}
+
+test "a matching witness cannot introduce a trapped commit outside the accepted line" {
+    let before = guard_line()?
+    let event = trap_event(rebased)
+    let after = ci.chain.derive.reduce(before, event)?.state
+    assert after.incident is .Some(open) && open.trigger == .Guard
+    assert (try ci.local.repair_snapshot_of(before, event, after, rewrite_decisions(after),
+        .Some(trap_observation(rebased)))) is .Err(.Invalid)
+}
+
+priv fn probe_source() -> Source fails { Error, ci.chain.EncodingError } {
+    let state = initial()?
+    state.incident = .Some(incident(1, "obs"))
+    capture(state)?
+}
+
+test "repair rejects a PR-only match when the probed commit is not a member" {
+    let source = probe_source()?
+    let ledger = original_schedule()
+    ledger.groups[0].members[0].oid = third
+    assert (try mark_unrun(mut source, ledger)) is .Err(.InvalidWire)
+    assert source.details.unrun.is_empty()
+}
+
+test "repair rejects ambiguous membership even when the row matches one interior member" {
+    let source = probe_source()?
+    let ledger = original_schedule()
+    let last = ledger.groups[0].members.pop()?
+    ledger.groups[0].members.push(ci.factory.schedule.GroupMember { pr: 1, source: "c", oid: third })
+    ledger.groups[0].members.push(move last)
+    assert (try mark_unrun(mut source, ledger)) is .Err(.InvalidWire)
+    ledger.groups[0].members[1].pr = 3
+    ledger.groups[0].members[1].oid = other
+    assert (try mark_unrun(mut source, ledger)) is .Err(.InvalidWire)
+    ledger.groups[0].members[1].oid = third
+    ledger.unrun.push(ci.factory.schedule.Unrun { oid: other, pr: 1, group_id: "g" })
+    assert (try mark_unrun(mut source, ledger)) is .Err(.InvalidWire)
+    assert source.details.unrun.is_empty()
+}
+
+test "repair rejects a different group's tip or a dispatched checkpoint as UNRUN" {
+    let source = probe_source()?
+    let ledger = original_schedule()
+    let next = ledger.groups[0].clone()
+    next.id = "next"
+    next.members[0].oid = third
+    next.members[1].oid = other
+    next.tip = other
+    ledger.groups.push(move next)
+    assert (try mark_unrun(mut source, ledger)) is .Err(.InvalidWire)
+    let _ = ledger.groups.pop()?
+    ledger.intents.push(ci.factory.schedule.CheckpointIntent { group_id: "next", tip: other, at: 2, dispatched: true })
+    assert (try mark_unrun(mut source, ledger)) is .Err(.InvalidWire)
+    assert source.details.unrun.is_empty()
+}
+
+test "repair binds a non-tip UNRUN claim to the exact saved original commit list" {
+    let state = initial()?
+    state.incident = .Some(incident(1, "obs"))
+    let ledger = original_schedule()
+    ledger.groups[0].members[0].oid = third
+    ledger.unrun.push(ci.factory.schedule.Unrun { oid: third, pr: 1, group_id: "g" })
+    ledger.membership.push(ci.factory.schedule.MemberCommits {
+        group_id: "g", pr: 1, integrated_tip: third, commits: [other, third],
+    })
+    let restored = ci.chain.decode_wire<ci.factory.schedule.UltraLedger>(std.json.encode(ledger))?
+    let snapshot = ci.local.scheduled_snapshot_of(state, [], restored)?
+    let .Some(source) = snapshot.source else { fail ci.local.Error.Invalid }
+    assert source.details.unrun == [other]
+    let saved = record(Facts { updated_at: now }, source, now)?
+    let row = repairs_of(state, saved)?[0]
+    assert row.get("probes")?.get("items")?.at(0)?.get("originallyUnrun")?.encode() == "true"
+    ledger.membership[0].commits = [oid, third]
+    assert (try ci.local.scheduled_snapshot_of(state, [], ledger)) is .Err(.Invalid)
+    ledger.membership[0].commits = [other, third]
+    ledger.membership[0].integrated_tip = oid
+    assert (try ci.local.scheduled_snapshot_of(state, [], ledger)) is .Err(.Invalid)
+}

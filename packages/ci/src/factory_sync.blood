@@ -19,6 +19,30 @@ priv fn read_decisions(db: smithers.sqlite.Connection, lineage: str) -> Vec<ci.c
     move rows
 }
 
+priv fn line_snapshot(db: smithers.sqlite.Connection, dir: str, location: Location)
+    -> (ci.chain.core.State, ci.local.Snapshot, Vec<ci.chain.classifier.Decision>)
+    needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs }
+    fails { ci.local.Error, ci.journal.Error, smithers.sqlite.Error, std.sys.IoError, ci.chain.EncodingError } {
+    // Pin the position, decisions and spine even if another connection
+    // commits a step. Release SQLite before projecting the local view.
+    let init = ci.execution.local_init(location.repo, location.line)
+    let lineage = ci.chain.core.lineage_of(init.tenant, init.repo, init.line)?
+    smithers.sqlite.execute(db, "BEGIN")?
+    let committed = false
+    defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
+    let loaded = ci.journal.load_positioned(db, dir, lineage)?
+    let rows = read_decisions(db, lineage)?
+    smithers.sqlite.execute(db, "COMMIT")?
+    committed = true
+    let .Some(checkpoint) = move loaded else {
+        let empty = ci.chain.core.initial_state(init)?
+        let view = ci.local.snapshot_of(empty, rows)?
+        return (move empty, move view, move rows)
+    }
+    let (state, layer) = ci.local.checked_snapshot(move checkpoint, rows)?
+    (move state, move layer, move rows)
+}
+
 priv fn current_snapshot(location: Location) -> ci.local.Snapshot
     needs { smithers.sqlite.Native, std.Unsafe, std.mem.Arena, std.sys.Fs } fails { ci.local.Error, smithers.sqlite.Error } {
     try {
@@ -27,16 +51,8 @@ priv fn current_snapshot(location: Location) -> ci.local.Snapshot
         let db = smithers.sqlite.open(path, .Writer)?
         defer smithers.sqlite.close(move db)?
         ci.journal.initialize(db, dir)?
-        // Pin decisions and their spine together even while the worker is
-        // committing its next step on the other connection.
-        smithers.sqlite.execute(db, "BEGIN")?
-        let committed = false
-        defer { if !committed { smithers.sqlite.execute(db, "ROLLBACK")? } }
-        let state = read_state(db, dir, location)?
-        let rows = read_decisions(db, state.lineage)?
-        smithers.sqlite.execute(db, "COMMIT")?
-        committed = true
-        ci.local.snapshot_of(state, rows)?
+        let (_, layer, _) = line_snapshot(db, dir, location)?
+        move layer
     } catch {
         ci.journal.Error.Conflict => fail ci.local.Error.Conflict,
         ci.local.Error.Conflict => fail ci.local.Error.Conflict,
@@ -101,14 +117,13 @@ priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.
     let journal = smithers.sqlite.open(path, .Writer)?
     defer smithers.sqlite.close(move journal)?
     ci.journal.initialize(journal, dir)?
-    let state = read_state(journal, dir, location)?
-    let rows = read_decisions(journal, state.lineage)?
+    let (state, layer, rows) = line_snapshot(journal, dir, location)?
     // L1 commits first. Restore exactly one missing projection before looking
     // at Git, including when a branch rewrite has made further work unsafe.
     let done = job.done
     if job.next is .Some(step) && state.cursor == .Some(step.oid.clone()) {
         done += 1
-        publish_step(db, ci.local.snapshot_of(state, rows)?, job, step, done, .None)?
+        publish_step(db, layer, job, step, done, .None)?
     }
     let uuid: Option<std.Uuid> = try std.Uuid.v4()
     let .Some(id) = uuid else { fail ci.local.Error.Invalid }
@@ -139,7 +154,7 @@ priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.
     } else if next.is_some() {
         // Stage the first step before its L1 commit. Each progress transaction
         // stages its successor, so there is no extra write per commit.
-        ci.local.advance(db, ci.local.snapshot_of(state, rows)?, ci.local.Progress {
+        ci.local.advance(db, layer, ci.local.Progress {
             operation: job.operation.clone(), next: move next,
         }, wall_ms())?
     }
@@ -152,7 +167,7 @@ priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.
     for index in done..total {
         let .Some(planned) = expected_step(window, index) else { fail ci.local.Error.Invalid }
         let oid = planned.oid
-        let before = ci.chain.core.state_digest(state)?
+        let before = if layer.position is .Some(at) { at.digest.clone() } else { ci.chain.core.state_digest(state)? }
         let result = ci.execution.derive_commit(state, git.repo, oid, chain.len() - total + index, host_tools)?
         let .Some(decision) = result.decision else { fail ci.local.Error.Invalid }
         if result.state.cursor != .Some(oid.clone()) || result.state.unsafe_head != result.state.cursor ||
@@ -166,15 +181,16 @@ priv fn synchronize(db: smithers.sqlite.Connection, location: Location, job: ci.
         ci.journal.commit(journal, dir, step)?
         if step.decision is .Some(row) { rows.push(row.clone()) }
         state = move step.state
-        publish_step(db, ci.local.snapshot_of(state, rows)?, job, planned, index + 1, expected_step(window, index + 1))?
+        let .Some(at) = ci.journal.position(journal, state.lineage)? else { fail ci.journal.Error.Corrupt }
+        layer = ci.local.snapshot_of(state, rows, .Some(move at))?
+        publish_step(db, layer, job, planned, index + 1, expected_step(window, index + 1))?
     }
     // A no-op sync must prove the same durable cursor and decision as a
     // newly derived one. Git HEAD alone is not an acceptance witness.
-    let saved = read_state(journal, dir, location)?
-    if saved.cursor != .Some(job.target.clone()) || ci.chain.core.state_digest(saved)? != ci.chain.core.state_digest(state)? {
+    let (saved, verified, _) = line_snapshot(journal, dir, location)?
+    if saved.cursor != .Some(job.target.clone()) || verified.position.is_none() || verified.position != layer.position {
         fail ci.local.Error.Invalid
     }
-    let verified = ci.local.snapshot_of(saved, read_decisions(journal, saved.lineage)?)?
     ci.local.advance(db, verified, ci.local.Progress {
         operation: job.operation.clone(), blockers: .Some(blockers_of(saved)),
     }, wall_ms())?
