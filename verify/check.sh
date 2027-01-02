@@ -71,6 +71,10 @@ audit_module() {
 # Every model imports only the standard library. Share the audit extension
 # read-only, but keep imports, kernel searches and outputs private to a model.
 check_model() {
+    # Keep the foreground tool in the worker group. A trapped TERM lets
+    # Bash reap that tool before exiting, including during a kernel check.
+    set +m
+    trap 'exit 143' TERM
     local module="$1" count="$2" dir="$proof_dir/$1"
     mkdir "$dir"
     export LEAN_PATH="$dir:$common"
@@ -79,19 +83,44 @@ check_model() {
     "$lean_prefix/bin/leanchecker" "$module"
 }
 
+interrupt_batch() {
+    trap '' INT TERM
+    local pid
+    # On Bash 3.2, nounset rejects an empty array after the final wait.
+    if (( ${#pids[@]} == 0 )); then exit "$1"; fi
+    for pid in "${pids[@]}"; do
+        kill -TERM -- "-$pid" 2>/dev/null || :
+    done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || :; done
+    exit "$1"
+}
+
 for ((first=0; first<size; first+=jobs)); do
     end=$((first + jobs))
     if ((end > size)); then end=$size; fi
+    # Start each worker as a process group leader. Defer interruption
+    # between fork and recording $! so the cleanup trap knows every group.
+    interrupted=0
+    trap 'interrupted=130' INT
+    trap 'interrupted=143' TERM
+    set -m
+    pids=()
     for ((i=first; i<end; i++)); do
         check_model "${models[i]}" "${counts[i]}" > "$proof_dir/$i.log" 2>&1 &
         pids[i]=$!
     done
+    set +m
+    trap 'interrupt_batch 130' INT
+    trap 'interrupt_batch 143' TERM
+    if ((interrupted)); then interrupt_batch "$interrupted"; fi
     # A bare wait would lose failed statuses. Reap every sibling before
     # printing the logs and leaving the temporary directory.
     failed=0
     for ((i=first; i<end; i++)); do
         if ! wait "${pids[i]}"; then failed=1; fi
+        unset "pids[$i]"
     done
+    trap - INT TERM
     for ((i=first; i<end; i++)); do cat "$proof_dir/$i.log"; done
     if ((failed)); then exit 1; fi
 done

@@ -734,7 +734,7 @@ python3 test/workflow_e2e.py dist/smithers-blood
 bash verify/check.sh
 ```
 
-The default run checks one model at a time. Use `PROOF_JOBS=2 bash verify/check.sh` to match CI. Each worker gets a private importer and compiled model. A failure in either worker fails the batch after both logs are collected. Run `bash verify/check_manifest_test.sh` to check invalid, duplicate and case-mismatched registrations without installing Lean.
+The default run checks one model at a time. Use `PROOF_JOBS=2 bash verify/check.sh` to match CI. Each worker gets a private importer and compiled model. A failure in either worker fails the batch after both logs are collected. Run `bash verify/check_manifest_test.sh` to check invalid, duplicate and case-mismatched registrations without installing Lean. Run `bash verify/check_workers_test.sh` to exercise each failure stage, deterministic diagnostics and worker cleanup on interrupts.
 
 The verification script compiles every model with Lean 4.35.0 and warnings treated as errors. A separate importer checks the expected theorem count and inspects transitive axiom dependencies. The audit accepts only `propext`, `Classical.choice` and `Quot.sound`. An extra axiom and a mismatched theorem count must both fail the audit. The bundled `leanchecker` rechecks each compiled model. Set `LEAN_BIN` to point to the Lean installation. [Lean 4.35.0 release notes](https://lean-lang.org/doc/reference/latest/releases/v4.35.0/)
 
