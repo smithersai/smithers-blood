@@ -25,6 +25,11 @@ priv fn transport_error(server: str, timer: Deadline, cause: Fault) -> Error {
     let method = timer.method
     let limit = timer.limit
     match cause {
+        .HttpStatus { status, server_response } => {
+            let label = if server_response { "server-response" } else { method.clone() }
+            protocol(server, "answered $label with HTTP $status")
+        },
+        .Protocol => protocol(server, "violated the transport protocol"),
         .Timeout => issue(server, .Timeout, "did not answer $method within ${limit}ms"),
         .Cancelled => issue(server, .Cancelled, "request was cancelled"),
         .StartFailed => Error { server: server.clone(), code: .SpawnFailed,
@@ -41,18 +46,29 @@ priv fn left(server: str, timer: Deadline) -> u64 needs { Transport } fails { Er
     timer.limit - elapsed
 }
 
-priv fn bounded(server: str, method: str, frame: str, maximum: u64) fails { Error } {
-    if frame.len() > maximum { fail protocol(server, "tried to send a $method frame larger than $maximum bytes") }
+// Limits count wire bytes. A line adapter can insert one delimiter
+// into the internal frame without spending the peer's byte budget.
+priv fn line_budget(maximum: u64) -> u64 needs { Transport } {
+    if Transport.carries_lf() { maximum } else { maximum + 1 }
 }
 
-priv fn send(session: Session, timer: Deadline, frame: str) needs { Transport } fails { Error } {
+priv fn bounded(server: str, method: str, frame: str, maximum: u64) needs { Transport } fails { Error } {
+    if frame.len() > line_budget(maximum) { fail protocol(server, "tried to send a $method frame larger than $maximum bytes") }
+}
+
+priv fn dispatch(session: Session, timer: Deadline, frame: str) -> Option<Fault> needs { Transport } fails { Error } {
     let server = session.options.server
     let channel = handle(session)?
     let remaining = left(server, timer)?
     try { Transport.write(channel, frame, remaining)? } catch {
-        fault => fail transport_error(server, timer, fault),
+        fault => return .Some(fault),
     }
     let _ = left(server, timer)?
+    .None
+}
+
+priv fn send(session: Session, timer: Deadline, frame: str) needs { Transport } fails { Error } {
+    if dispatch(session, timer, frame)? is .Some(fault) { fail transport_error(session.options.server, timer, fault) }
 }
 
 priv fn initialized(session: Session) needs { Transport } fails { Error } {
@@ -69,9 +85,11 @@ priv fn cancel(mut session: Session) needs { Transport } {
     let .Some(channel) = session.channel else { return }
     let id = session.next_id
     let frame = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":\"request no longer awaited\"}}\n"
-    if frame.len() <= session.options.max_outbound_frame_bytes {
+    if frame.len() <= line_budget(session.options.max_outbound_frame_bytes) {
         let attempted: Result<(), Fault> = try Transport.write(channel, frame, 1)
-        if attempted is .Err(cause) && cause != .Cancelled && cause != .Timeout { shutdown(mut session) }
+        if attempted is .Err(cause) && cause != .Cancelled && cause != .Timeout && !(cause is .HttpStatus { .. }) {
+            shutdown(mut session)
+        }
     }
 }
 
@@ -88,13 +106,17 @@ priv fn request(mut session: Session, method: str, params: str, timeout_ms: u64)
     let frame = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":$name,\"params\":$params}\n"
     bounded(server, method, frame, session.options.max_outbound_frame_bytes)?
     let timer = Deadline { method: method.clone(), start: Transport.now_ms(), limit: timeout_ms }
+    let refused = false
     let answer = try {
-        send(session, timer, frame)?
+        if dispatch(session, timer, frame)? is .Some(fault) {
+            refused = fault is .HttpStatus { .. }
+            fail transport_error(server, timer, fault)
+        }
         receive(mut session, timer)?
     } catch {
         detail => {
             if detail.code == .Timeout || detail.code == .Cancelled { cancel(mut session) }
-            else { shutdown(mut session) }
+            else if !refused { shutdown(mut session) }
             fail detail
         },
     }

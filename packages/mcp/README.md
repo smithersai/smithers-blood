@@ -42,6 +42,7 @@ authentication, byte buffering outside the client and teardown.
 | `open(server, timeout_ms)` | Return an opaque live handle. An acquisition failure must leave no resource open. |
 | `write(channel, frame, timeout_ms)` | Admit exactly one complete UTF-8 JSON frame including LF. Preserve ordering. |
 | `read(channel, max_bytes, timeout_ms)` | Return up to the requested bytes. A chunk can end inside a scalar or contain several lines. Empty bytes mean EOF. |
+| `carries_lf()` | Defaults to true for byte streams. HTTP returns false because the final LF is internal framing. |
 | `now_ms()` | Return monotonic milliseconds. The host must also enforce the remaining time on every blocking operation. |
 | `close(channel)` | End the session and release the handle. |
 
@@ -68,6 +69,59 @@ partial response begun under an earlier request cannot fulfill the next
 one. Timeouts and explicit cancellation make a single best-effort
 `notifications/cancelled` write with a 1 ms deadline. There is no automatic
 retry. An interrupted remote operation might already have taken effect.
+
+## Use Streamable HTTP
+
+[StreamableHttp](src/http_layer.blood) provides the same `Transport` over a
+host implementation of [Http](src/http.blood). Use one layer per serialized
+client. Pass it the same options as `connect` or `connected`. In an
+application that already provides `Http`, the opening example can run as
+
+```blood
+priv fn settings_over_http() -> smithers.mcp.ToolResult
+    needs { smithers.mcp.Http } fails { smithers.mcp.Error } {
+    provide { smithers.mcp.StreamableHttp(smithers.mcp.Options { server: "factory" }),
+        smithers.mcp.Authorize.Only("factory", ["ci_settings"]) } {
+        show_settings()?
+    }
+}
+```
+
+The [external consumer](test/ci.blood.in) exercises this path against
+the real CI dispatcher in memory. Initialization reads JSON. Discovery
+pages and the settings call read server-sent events in 31-byte chunks.
+
+The host maps the validated server label to an approved peer and owns
+all connection metadata. The package receives no endpoint or session
+identifier from the peer. Only opaque local channel and body handles
+cross this interface.
+
+| Host method | Required behavior |
+| --- | --- |
+| `open`, `now_ms` | Open one logical channel and supply a monotonic clock. Respect all deadlines in milliseconds. |
+| `post` | Send `request.body` as `application/json` without a trailing LF. Set `Accept` to `smithers.mcp.http_accept` and `MCP-Protocol-Version` to `request.protocol` when present. Never follow redirects. Report `used_session` when the request carried a server-issued session binding. |
+| `read` | Return at most the requested bytes, with an empty chunk only at EOF. A nested response POST can be opened while its parent response remains active. |
+| `release` | Dispose that response exactly once, including after a partial read, timeout or failure. Discard any remainder. |
+| `close` | Retire the local channel. The host handles any bounded remote teardown and must suppress further sends after a redirect or expired session. |
+
+JSON replies, multiline SSE messages and JSON-RPC batches all use
+the same RPC classifier. [Event decoding](src/http_events.blood) handles
+CR, LF, split CRLF and multibyte input. The last event type wins.
+Only empty or `message` types can carry replies. Comments and discarded
+events still consume the exchange budget. A server ping or unsupported
+method gets its own POST before the answer is published. Notifications
+and server replies must receive an empty 202 response.
+
+An ordinary HTTP refusal, including 503 on a nested reply, fails that
+call without replaying it. The caller can make a new request. A 404 on
+a bound session, a redirect, a mismatched ID, a malformed frame or a bad
+acceptance closes the client. The transport exposes these distinctions
+via `Fault.HttpStatus` and `Fault.Protocol`. It reports bounded generic
+protocol failures and does not copy response bodies into errors.
+Initialization timeouts never send cancellations. Later cancellation
+is best effort. An ordinary HTTP refusal of the cancellation leaves the
+session usable and preserves the original timeout or cancellation. A host that knows a POST was never dispatched should
+suppress its cancellation.
 
 ## Choose and authorize calls
 
@@ -127,7 +181,7 @@ error data are returned unsanitized.
 | --- | --- |
 | Initialization, notification and each discovery request | 10 seconds each |
 | Tool request, including interleaved server traffic | 120 seconds |
-| Inbound and outbound frame | 1 MiB each, outbound includes LF |
+| Inbound and outbound frame | 1 MiB each, outbound includes LF only for line transports |
 | Catalog | 256 tools, 32 pages, 128 UTF-8 bytes per tool name |
 | Description plus input schema | 64 KiB per tool, 1 MiB aggregate |
 | Retained output schemas | 4 MiB aggregate |
@@ -143,10 +197,13 @@ members, unpaired surrogate escapes, invalid numeric spellings and
 ambiguous replies. These checks and the exchange and schema work
 budgets are deliberately stricter than the TypeScript stdio adapter.
 
-The package implements the serial, newline-framed tool protocol over an
-injected byte stream. It does not ship a process launcher, HTTP or SSE
-transport, authentication provider, concurrent request multiplexer,
-prompt or resource client, or model integration.
+The serial client accepts an injected byte stream or Streamable HTTP
+host. Both apply the configured byte and message budgets. The HTTP layer
+also bounds the entire raw event stream with `max_exchange_bytes`.
+An unanswered body or broken stream closes the client. Standalone GET
+streams and reconnection by event ID are unsupported. The package ships
+no process launcher, network stack, authentication provider, concurrent
+request multiplexer, prompt or resource client, or model integration.
 
 ## Verify offline
 
@@ -189,3 +246,19 @@ frames with their deadlines, and 65 RPC classifications. Only the
 temporary differential test receives a filesystem grant to read the
 recording. The generated Unicode ranges follow the pinned Bun runtime
 and are distributed under [LICENSE.unicode](../../LICENSE.unicode).
+
+
+For the pinned Streamable HTTP comparison, run the following from a
+scratch directory that already resolves Effect 4.1.1.
+
+```sh
+python3 "$test_dir/http_reference.py" "$smithers" > http-reference.test.ts
+bun test --no-install --no-env-file http-reference.test.ts
+```
+
+The [reference generator](test/http_reference.py) loads the exact upstream
+HTTP transport and its 25 event-stream tests from the same pinned commit.
+It substitutes Bun's test runner and disables private diagnostics and the
+kernel error classifier. The suite injects its own in-memory HTTP service.
+One additional assertion compares the digest of all ten event-type input
+vectors with the [native tests](src/http_tests.blood).

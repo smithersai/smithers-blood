@@ -1,0 +1,83 @@
+namespace smithers.mcp;
+
+// A layer owns one serialized client. No host callback is made under the
+// lock. A completed POST never shares a response with the next request.
+priv struct HttpState {
+    opening: bool = false,
+    channel: Option<u64> = .None,
+    protocol: Option<str> = .None,
+    frame: str = "",
+    offset: u64 = 0,
+}
+
+pub layer StreamableHttp(move options: Options): Transport needs { Http } {
+    let state: std.sync.Mutex<HttpState> = std.sync.Mutex.new(HttpState {})
+
+    fn open(server: str, timeout_ms: u64) -> u64 fails { Fault } {
+        if server != options.server { fail Fault.StartFailed }
+        try { validate(options)? } catch { _ => fail Fault.Protocol }
+        let reserved = state.with { mut s =>
+            let free = !s.opening && s.channel.is_none()
+            if free { s.opening = true }
+            free
+        }
+        if !reserved { fail Fault.StartFailed }
+        let id = try { Http.open(server, timeout_ms)? } catch {
+            cause => { state.with { mut s => s.opening = false }; fail cause },
+        }
+        state.with { mut s => s.channel = .Some(id); s.opening = false }
+        id
+    }
+
+    fn now_ms() -> u64 { Http.now_ms() }
+    fn carries_lf() -> bool { false }
+
+    fn write(channel: u64, frame: str, timeout_ms: u64) fails { Fault } {
+        let start = Http.now_ms()
+        let (current, version) = state.with { mut s => (s.channel, s.protocol.clone()) }
+        if current != .Some(channel) { fail Fault.Closed }
+        if !frame.ends_with("\n") { fail Fault.Protocol }
+        let raw = frame[..frame.len()-1]
+        if raw.len() > options.max_outbound_frame_bytes { fail Fault.Protocol }
+        let message = try { std.json.Value.parse(raw)? } catch { _ => fail Fault.Protocol }
+        let .Some(method) = text_field(message, "method") else { fail Fault.Protocol }
+        let call = HttpCall { channel, version: move version, start, timeout: timeout_ms }
+        let .Some(key) = message.get_view("id") else {
+            // No cancellation is sent for a failed initialization.
+            if call.version.is_none() && method == "notifications/cancelled" { return }
+            deliver(call, method, raw, options.max_outbound_frame_bytes)?
+            return
+        }
+        let .Some(id) = number(key) else { fail Fault.Protocol }
+        let reply = exchange_http(call, options, method, raw, id)?
+        state.with { mut s =>
+            s.frame = reply.frame.clone()
+            s.offset = 0
+            if method == "initialize" { s.protocol = reply.version.clone() }
+        }
+    }
+
+    fn read(channel: u64, max_bytes: u64, _timeout_ms: u64) -> std.bytes.Bytes fails { Fault } {
+        let packet = state.with { mut s =>
+            let chunk = std.bytes.Bytes.new()
+            if s.channel == .Some(channel) && s.offset < s.frame.len() {
+                let end = s.offset + std.num.min(max_bytes, s.frame.len() - s.offset)
+                chunk.push_bytes(std.bytes.of_str(s.frame)[s.offset..end])
+                s.offset = end
+                if end == s.frame.len() { s.frame = ""; s.offset = 0 }
+            }
+            move chunk
+        }
+        if packet.is_empty() { fail Fault.Closed }
+        move packet
+    }
+
+    fn close(channel: u64) {
+        let owned = state.with { mut s =>
+            let found = s.channel == .Some(channel)
+            if found { s.channel = .None; s.frame = ""; s.offset = 0; s.protocol = .None }
+            found
+        }
+        if owned { Http.close(channel) }
+    }
+}

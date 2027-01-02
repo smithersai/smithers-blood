@@ -10,9 +10,10 @@ PACKAGES = HERE.parents[1]
 
 
 def main():
-    example = (HERE.parent / "README.md").read_text().split("```blood\n", 1)[1].split("```", 1)[0]
-    if example not in (HERE / "ci.blood.in").read_text():
-        raise ValueError("README example must match the independent consumer")
+    examples = (HERE.parent / "README.md").read_text().split("```blood\n")[1:]
+    code = (HERE / "ci.blood.in").read_text()
+    if len(examples) != 2 or any(code.count(block.split("```", 1)[0]) != 1 for block in examples):
+        raise ValueError("Both README examples must match the independent consumer")
     with TemporaryDirectory(prefix="mcp-client-") as temporary:
         root = Path(temporary)
         for package in ("canonical", "mcp", "ci/api"):
@@ -30,10 +31,6 @@ def main():
 }
 """)
         (root / "src").mkdir()
-        code = (HERE / "ci.blood.in").read_text()
-        example = (HERE.parent / "README.md").read_text().split("```blood\n", 1)[1].split("```", 1)[0]
-        if not example.strip() or code.count(example) != 1:
-            raise SystemExit("The MCP tutorial and executable consumer disagree")
         (root / "src/ci.blood").write_text(code)
         run(["blood", "check", "--all-errors", "src"], check=True, cwd=root)
         run(["blood", "lint", "src"], check=True, cwd=root)

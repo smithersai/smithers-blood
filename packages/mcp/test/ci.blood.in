@@ -6,21 +6,25 @@ priv const settings: str = r#"{"ok":true,"value":{"confidenceBps":9900,"budgetMi
 
 priv struct Mailbox { reply: str = "", offset: u64 = 0 }
 
+priv fn serve(options: ci.api.mcp.Options, frame: str) -> Option<str> fails { smithers.mcp.Fault } {
+    match ci.api.mcp.frame(options, frame) {
+        .Silent => .None,
+        .Reply { json } => .Some(json.clone()),
+        .Dispatch { call } => {
+            if call.name != "settings" || std.json.encode(call.input) != "{}" { fail smithers.mcp.Fault.Failed }
+            let .Some(text) = ci.api.mcp.finish(call, settings) else { fail smithers.mcp.Fault.Failed }
+            .Some(text.clone())
+        },
+    }
+}
+
 priv layer Server(move options: ci.api.mcp.Options): smithers.mcp.Transport {
     let pending: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox {})
     fn now_ms() -> u64 { 0 }
     fn open(_server: str, _timeout_ms: u64) -> u64 fails { smithers.mcp.Fault } { 1 }
     fn close(_channel: u64) {}
     fn write(_channel: u64, frame: str, _timeout_ms: u64) fails { smithers.mcp.Fault } {
-        let output = match ci.api.mcp.frame(options, frame) {
-            .Silent => return,
-            .Reply { json } => json.clone(),
-            .Dispatch { call } => {
-                if call.name != "settings" || std.json.encode(call.input) != "{}" { fail smithers.mcp.Fault.Failed }
-                let .Some(text) = ci.api.mcp.finish(call, settings) else { fail smithers.mcp.Fault.Failed }
-                text.clone()
-            },
-        }
+        let .Some(output) = serve(options, frame)? else { return }
         let stored = pending.with { mut box =>
             if box.offset != box.reply.len() { false }
             else { box = Mailbox { reply: "$output\n" }; true }
@@ -91,5 +95,62 @@ test "missing, denied and tool-reported CI failures are distinct" {
         let denied = client.call_tool("ci_settings", invalid)?
         assert denied.is_error && denied.structured_content.is_none()
         assert std.json.encode(denied.content).contains("invalid")
+    }
+}
+
+// The same real CI server over in-memory HTTP response bodies. It has
+// no endpoint, process, authentication or permission to run a workflow.
+priv layer WebServer(move options: ci.api.mcp.Options): smithers.mcp.Http {
+    let pending: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox {})
+    fn now_ms() -> u64 { 0 }
+    fn open(server: str, _timeout_ms: u64) -> u64 fails { smithers.mcp.Fault } {
+        if server != "factory" { fail smithers.mcp.Fault.StartFailed }
+        1
+    }
+    fn post(_channel: u64, request: smithers.mcp.HttpRequest, _timeout_ms: u64)
+        -> smithers.mcp.HttpResponse fails { smithers.mcp.Fault } {
+        let answer = serve(options, request.body)?
+        if request.method == "initialize" {
+            assert request.protocol.is_none()
+        } else { assert request.protocol == .Some(smithers.mcp.protocol_version) }
+        let .Some(text) = move answer else {
+            assert request.method == "notifications/initialized"
+            return smithers.mcp.HttpResponse { status: 202, stream: 1 }
+        }
+        let stream = request.method != "initialize"
+        let result = if stream { ":heartbeat\r\n\r\nevent: message\r\ndata: $text\r\n\r\n" } else { text.clone() }
+        pending.with { mut box => assert box.reply.is_empty(); box = Mailbox { reply: result.clone() } }
+        smithers.mcp.HttpResponse {
+            status: 200, stream: 1, content_type: if stream { "text/event-stream" } else { "application/json" },
+        }
+    }
+    fn read(_stream: u64, max_bytes: u64, _timeout_ms: u64) -> std.bytes.Bytes fails { smithers.mcp.Fault } {
+        pending.with { mut box =>
+            let wire = std.bytes.of_str(box.reply)
+            let end = std.num.min(wire.len(), box.offset + std.num.min(31u64, max_bytes))
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(wire[box.offset..end])
+            box.offset = end
+            move out
+        }
+    }
+    fn release(_stream: u64) { pending.with { mut box => box = Mailbox {} } }
+    fn close(_channel: u64) { pending.with { mut box => assert box.reply.is_empty() } }
+}
+
+priv fn settings_over_http() -> smithers.mcp.ToolResult
+    needs { smithers.mcp.Http } fails { smithers.mcp.Error } {
+    provide { smithers.mcp.StreamableHttp(smithers.mcp.Options { server: "factory" }),
+        smithers.mcp.Authorize.Only("factory", ["ci_settings"]) } {
+        show_settings()?
+    }
+}
+
+test "Streamable HTTP pages and invokes the public settings read across JSON and event streams" {
+    provide { WebServer(ci.api.mcp.Options { version: "fixture", page_bytes: 1 }) } {
+        let reply = settings_over_http()?
+        assert !reply.is_error && reply.content.len() == 1
+        let expected = std.json.Value.parse(settings)?.get("value")?
+        assert std.json.encode(reply.structured_content) == std.json.encode(expected)
     }
 }

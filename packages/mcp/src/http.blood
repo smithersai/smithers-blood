@@ -1,0 +1,150 @@
+namespace smithers.mcp;
+
+pub const http_accept: str = "application/json, text/event-stream"
+
+/// One POST to a host-selected peer. The body is a JSON object, without
+/// stdio framing. The host owns the endpoint, session binding and teardown.
+pub struct HttpRequest {
+    pub method: str,
+    pub protocol: Option<str>,
+    pub body: str,
+}
+
+pub struct HttpResponse {
+    pub stream: u64,
+    pub status: u64,
+    pub content_type: str = "",
+    pub used_session: bool = false,
+}
+
+/// Each successful post transfers a distinct readable body until release.
+/// Reads return at most max_bytes and empty means EOF. A server request
+/// can cause a second POST while the first response is still being read.
+pub service Http {
+    fn open(server: str, timeout_ms: u64) -> u64 fails { Fault };
+    fn now_ms() -> u64;
+    fn post(channel: u64, request: HttpRequest, timeout_ms: u64) -> HttpResponse fails { Fault };
+    fn read(stream: u64, max_bytes: u64, timeout_ms: u64) -> std.bytes.Bytes fails { Fault };
+    fn release(stream: u64);
+    fn close(channel: u64);
+}
+
+priv struct HttpCall {
+    channel: u64,
+    version: Option<str>,
+    start: u64,
+    timeout: u64,
+}
+
+priv fn remaining(call: HttpCall) -> u64 needs { Http } fails { Fault } {
+    let now = Http.now_ms()
+    if now < call.start { fail Fault.Closed }
+    if now - call.start >= call.timeout { fail Fault.Timeout }
+    call.timeout - (now - call.start)
+}
+
+priv fn http_chunk(call: HttpCall, stream: u64, limit: u64) -> std.bytes.Bytes needs { Http } fails { Fault } {
+    let chunk = Http.read(stream, limit, remaining(call)?)?
+    let _ = remaining(call)?
+    if chunk.len() > limit { fail Fault.Protocol }
+    move chunk
+}
+
+priv fn http_post(call: HttpCall, method: str, body: str, maximum: u64) -> HttpResponse needs { Http } fails { Fault } {
+    if body.len() > maximum { fail Fault.Protocol }
+    let request = HttpRequest { method: method.clone(), protocol: call.version.clone(), body: body.clone() }
+    let response = Http.post(call.channel, request, remaining(call)?)?
+    if response.status < 200 || response.status >= 300 {
+        Http.release(response.stream)
+        if response.status == 404 && response.used_session { fail Fault.Closed }
+        // Ordinary HTTP refusals fail only this request. A redirect or
+        // malformed status forbids any further request on this channel.
+        if response.status >= 400 && response.status <= 599 {
+            fail Fault.HttpStatus { status: response.status, server_response: method == "server-response" }
+        }
+        fail Fault.Protocol
+    }
+    move response
+}
+
+priv fn deliver(call: HttpCall, method: str, body: str, maximum: u64) needs { Http } fails { Fault } {
+    let response = http_post(call, method, body, maximum)?
+    defer Http.release(response.stream)
+    if response.status != 202 || !http_chunk(call, response.stream, 1)?.is_empty() { fail Fault.Protocol }
+}
+
+priv struct Reply { frame: str, version: Option<str> = .None }
+@derive(Copy)
+priv struct HttpBudget { messages: u64, requests: u64 }
+
+// HTTP responses belong to exactly one POST. Unrelated IDs, ambiguous
+// replies and non-RPC bodies are errors, even when an earlier member of
+// the batch contained a result. A nested delivery must finish first.
+priv fn http_frame(call: HttpCall, options: Options, id: i64, text: str, mut budget: HttpBudget)
+    -> Option<Reply> needs { Http } fails { Fault } {
+    let messages = try { parse_frame(options.server, text)? } catch { _ => fail Fault.Protocol }
+    if messages.is_empty() || messages.len() > budget.messages { fail Fault.Protocol }
+    budget.messages -= messages.len()
+    let answer: Option<Reply> = .None
+    for message in messages {
+        let version: Option<str> = .None
+        match move classify(message) {
+            .Notification | .UncorrelatedError => continue,
+            .Malformed { .. } => fail Fault.Protocol,
+            .Request { id: key, method } => {
+                if budget.requests == 0 { fail Fault.Protocol }
+                budget.requests -= 1
+                let body = server_reply(key, method)
+                deliver(call, "server-response", body, options.max_outbound_frame_bytes)?
+                continue
+            },
+            .Error { id: reply, .. } => { if reply != id { fail Fault.Protocol } },
+            .Result { id: reply, result } => {
+                if reply != id { fail Fault.Protocol }
+                if call.version.is_none() { version = text_field(result, "protocolVersion") }
+            },
+        }
+        if answer.is_some() { fail Fault.Protocol }
+        // Preserve the existing client's strict validation and typed remote
+        // errors. Only the correlated reply enters its byte stream.
+        let frame = std.json.encode(message)
+        frame.push("\n")
+        answer = .Some(Reply { frame: move frame, version: move version })
+    }
+    move answer
+}
+
+priv fn exchange_http(call: HttpCall, options: Options, method: str, body: str, id: i64)
+    -> Reply needs { Http } fails { Fault } {
+    let response = http_post(call, method, body, options.max_outbound_frame_bytes)?
+    defer Http.release(response.stream)
+    let media = response.content_type.split(";")[0].trim().lower()
+    let budget = HttpBudget { messages: options.max_messages, requests: options.max_server_requests }
+    let left = options.max_exchange_bytes
+    if media == "application/json" {
+        let data = std.bytes.Bytes.new()
+        loop {
+            let piece = http_chunk(call, response.stream, std.num.min(65536u64, left + 1))?
+            if piece.is_empty() { break }
+            if piece.len() > left || data.len() + piece.len() > options.max_frame_bytes { fail Fault.Protocol }
+            left -= piece.len()
+            data.push_bytes(piece.view_of())
+        }
+        let text = http_text(data.view_of())?
+        let .Some(value) = http_frame(call, options, id, text, mut budget)? else { fail Fault.Closed }
+        return move value
+    }
+    if media != "text/event-stream" { fail Fault.Protocol }
+    let event = events()
+    loop {
+        let piece = http_chunk(call, response.stream, std.num.min(65536u64, left + 1))?
+        if piece.is_empty() { fail Fault.Closed }
+        if piece.len() > left { fail Fault.Protocol }
+        left -= piece.len()
+        let at = 0u64
+        while next_event(mut event, piece.view_of(), mut at, options.max_frame_bytes)? is .Some(frame) {
+            let answer = http_frame(call, options, id, frame, mut budget)?
+            if move answer is .Some(value) { return move value }
+        }
+    }
+}

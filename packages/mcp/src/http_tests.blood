@@ -1,0 +1,290 @@
+namespace smithers.mcp;
+
+priv struct Body {
+    text: str,
+    status: u64 = 200,
+    used_session: bool = false,
+    media: str = "application/json",
+    size: u64 = 65536,
+    delay: u64 = 0,
+    fault: Option<Fault> = .None,
+}
+
+priv fn accepted() -> Body { Body { status: 202, media: "", text: "" } }
+priv fn json_body(id: u64, text: str) -> Body {
+    Body { text: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$text}" }
+}
+priv fn stream(text: str, size: u64 = 65536) -> Body {
+    Body { text: text.clone(), media: "Text/Event-Stream; charset=UTF-8", size }
+}
+priv fn script_for(move body: Body) -> Vec<Body> {
+    [json_body(1, ready), accepted(), json_body(2, offered), move body]
+}
+
+// Each response has a separate cursor. A nested reply must not replace
+// the stream that triggered it. A close must see every stream released.
+priv layer Web(move script: Vec<Body>): Http needs { Trace } {
+    let offsets: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    fn open(server: str, _timeout_ms: u64) -> u64 fails { Fault } {
+        assert server == "demo"
+        Trace.start()
+        41
+    }
+    fn now_ms() -> u64 { Trace.now() }
+    fn post(channel: u64, request: HttpRequest, timeout_ms: u64) -> HttpResponse fails { Fault } {
+        assert channel == 41 && !request.body.ends_with("\n")
+        let id = Trace.frame(request.body, timeout_ms)
+        if id >= script.len() { fail Fault.Failed }
+        if id == 0 { assert request.protocol.is_none() && request.method == "initialize" }
+        else { assert request.protocol == .Some(protocol_version) }
+        offsets.with { mut next => assert next.len() == id; next.push(0) }
+        let spec = script[id]
+        HttpResponse { stream: id, status: spec.status, used_session: spec.used_session, content_type: spec.media.clone() }
+    }
+    fn read(stream: u64, max_bytes: u64, timeout_ms: u64) -> std.bytes.Bytes fails { Fault } {
+        let _ = Trace.receive(timeout_ms)
+        let spec = script[stream]
+        Trace.advance(spec.delay)
+        if spec.fault is .Some(cause) { fail cause }
+        offsets.with { mut next =>
+            let from = next[stream]
+            let end = std.num.min(from + std.num.min(spec.size, max_bytes), spec.text.len())
+            let data = std.bytes.Bytes.new()
+            data.push_bytes(std.bytes.of_str(spec.text)[from..end])
+            next[stream] = end
+            move data
+        }
+    }
+    fn release(stream: u64) {
+        offsets.with { mut next => assert next[stream] != max_safe; next[stream] = max_safe }
+    }
+    fn close(channel: u64) {
+        assert channel == 41
+        offsets.with { mut next => for at in next { assert at == max_safe } }
+        Trace.stop()
+    }
+}
+
+priv fn http_lookup(options: Options) -> ToolResult needs { Transport, Authorize } fails { Error } {
+    let client = connected(options, ProjectionOptions { include: .Some(["lookup"]) })?
+    defer close(move client)
+    client.invoke("mcp/demo/lookup", args())?
+}
+
+priv fn expect_http(move script: Vec<Body>, code: Code, options: Options) {
+    provide { Record, Web(move script), StreamableHttp(options.clone()), Authorize.Only("demo", ["lookup"]) } {
+        assert (try http_lookup(options)) is .Err(e) && e.code == code
+        assert Trace.traffic().stops == 1
+    }
+}
+
+test "streamable HTTP connects, pages and serves nested requests under one deadline" {
+    let first = r#"{"tools":[],"nextCursor":"two"}"#
+    let ping = r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#
+    let method = r#"{"jsonrpc":"2.0","id":"other","method":"unknown"}"#
+    let reply = r#"{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"雪é"}]}}"#
+    let events = ": keep-alive\rid: 3\rdata:\r\rdata: ignored\nevent: other\n\ndata: $ping\r\n\r\n"
+    events.push("event: discard\ndata: [$reply,\ndata: $method]\nevent: message\r\n\r\n")
+    let rows: Vec<Body> = [json_body(1, ready), accepted(), json_body(2, first), json_body(3, offered),
+        stream(events, 1), accepted(), accepted()]
+    provide { Record, Web(move rows), StreamableHttp(configured()), Authorize.Only("demo", ["lookup"]) } {
+        let result = http_lookup(configured())?
+        assert !result.is_error && text_field(result.content[0], "text") == .Some("雪é")
+        let log = Trace.traffic()
+        assert log.starts == 1 && log.stops == 1 && log.frames.len() == 7
+        assert log.frames[3].contains("\"cursor\":\"two\"") && log.frames[4].contains("tools/call")
+        assert log.frames[5] == r#"{"jsonrpc":"2.0","id":4,"result":{}}"#
+        assert log.frames[6] == r#"{"jsonrpc":"2.0","id":"other","error":{"code":-32601,"message":"Method not found"}}"#
+    }
+}
+
+test "HTTP accepts only an empty 202 even for a server request following a result" {
+    let ping = r#"{"jsonrpc":"2.0","id":"ping","method":"ping"}"#
+    let answer = json_body(3, good).text
+    let body = Body { text: "[$answer,$ping]" }
+    for delivery in [Body { text: "" }, Body { status: 202, text: "x" }, Body { status: 204, text: "" }] {
+        let rows = script_for(body.clone())
+        rows.push(delivery.clone())
+        expect_http(move rows, .ProtocolError, configured())
+        expect_http([json_body(1, ready), delivery.clone()], .ProtocolError, configured())
+    }
+    let rows = script_for(body.clone())
+    rows.push(accepted())
+    provide { Record, Web(move rows), StreamableHttp(configured()), Authorize.Only("demo", ["lookup"]) } {
+        assert !http_lookup(configured())?.is_error
+        assert Trace.traffic().stops == 1
+    }
+}
+
+test "HTTP rejects wrong ids, ambiguous answers, failed bodies, redirects and unfinished streams" {
+    let answer = json_body(3, good).text
+    for body in [json_body(4, good), Body { text: "[$answer,$answer]" }, Body { text: "not a reply" },
+        Body { text: answer.clone(), status: 302 }, Body { text: answer.clone(), status: 0 },
+        Body { text: answer.clone(), media: "text/html" }, stream("data: {}\n\n"),
+        stream("data: $answer\ndata: $answer\n\n")] {
+        expect_http(script_for(body.clone()), .ProtocolError, configured())
+    }
+    for body in [stream("data: $answer\n"), stream("event: other\ndata: $answer\n\n"),
+        stream("data:\n\n"), Body { text: "", fault: .Some(.Closed) }] {
+        expect_http(script_for(body.clone()), .ConnectionClosed, configured())
+    }
+}
+
+test "HTTP counts comments, metadata, joined payloads, discarded events and server requests" {
+    let options = Options { server: "demo", max_frame_bytes: 256, max_exchange_bytes: 512, max_server_requests: 1 }
+    let part = std.text.repeat("x", 128)
+    let answer = json_body(3, good).text
+    let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#
+    for text in [":$part$part\n\ndata: $answer\n\n", "event: other\ndata: $part\ndata: $part\n\ndata: $answer\n\n",
+        std.text.repeat(":beat\n\n", 75), "data:\ndata: $part$part\n\n", "data: $part$part!\n\n"] {
+        expect_http(script_for(stream(text, 7)), .ProtocolError, options)
+    }
+    let script = script_for(stream("data: $ping\n\ndata: $ping\n\ndata: $answer\n\n"))
+    script.push(accepted())
+    expect_http(move script, .ProtocolError, options)
+}
+
+test "HTTP timeouts close only the response, cancel once and permit a subsequent call" {
+    let options = Options { server: "demo", request_timeout_ms: 10 }
+    let slow = stream("data: ", 3)
+    slow.delay = 5
+    let script = script_for(move slow)
+    script.push(accepted())
+    script.push(json_body(4, good))
+    provide { Record, Web(move script), StreamableHttp(options.clone()), Authorize.Only("demo", ["lookup"]) } {
+        {
+            let client = connect(options)?
+            defer close(move client)
+            assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .Timeout
+            assert client.is_open() && !client.call_tool("lookup", args())?.is_error
+        }
+        let log = Trace.traffic()
+        assert log.stops == 1 && log.frames.len() == 6 && log.frames[4].contains("notifications/cancelled")
+        assert log.writes[4] == 1 && log.frames[5].contains("\"id\":4")
+    }
+    let pending = Body { text: "", fault: .Some(.Timeout) }
+    provide { Record, Web([move pending]), StreamableHttp(configured()) } {
+        assert (try exercise(configured())) is .Err(e) && e.code == .Timeout
+        assert Trace.traffic().frames.len() == 1 && Trace.traffic().stops == 1
+    }
+}
+
+test "a refused ping delivery fails that call only while an ended session closes without replay" {
+    let ping = r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#
+    let reply = json_body(3, good).text
+    let rows = script_for(stream("data: $ping\n\ndata: $reply\n\n"))
+    rows.push(Body { text: "", status: 503 })
+    rows.push(json_body(4, good))
+    rows.push(Body { text: "", status: 404, used_session: true })
+    provide { Record, Web(move rows), StreamableHttp(configured()), Authorize.Only("demo", ["lookup"]) } {
+        let client = connect(configured())?
+        defer close(move client)
+        assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .ProtocolError &&
+            e.message == "MCP server \"demo\" answered server-response with HTTP 503"
+        assert client.is_open() && !client.call_tool("lookup", args())?.is_error
+        assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .ConnectionClosed
+        assert !client.is_open() && Trace.traffic().frames.len() == 7 && Trace.traffic().stops == 1
+    }
+}
+
+// All ten cases from ab9230be5 test/HttpEventStream.test.ts. The offline
+// reference program checks the same digest using the actual TS builders.
+test "all ten upstream event type vectors ignore named noise and preserve the session" {
+    let ok = r#"{"jsonrpc":"2.0","id":3,"result":"ok"}"#
+    let wrong = r#"{"jsonrpc":"2.0","id":3,"result":"wrong"}"#
+    let ping = r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#
+    let reply = "data: $ok\n\n"
+    let vectors: Vec<str> = [
+        "event: ping\ndata: {}\n\n$reply", "data: {}\nevent:ping\n\n$reply",
+        "event: other\ndata: $wrong\n\n$reply", "event: ping\n\n$reply",
+        "event: message\n$reply", "event:\n$reply", "event: other\nevent\n$reply",
+        "event: a\nevent:message\n$reply", "event: ping\rdata: {}\r\rdata: $ok\r\r",
+        "event: other\ndata: $ping\n\n$reply",
+    ]
+    assert std.enc.hex_str(std.crypto.sha256(std.json.encode(vectors))) == "08d3337cf9320cf30c466358ab23d8ee9ed8fb91740bdeda113b59c65b9f5e8b"
+    for data in vectors {
+        let rows = script_for(stream(data, 1))
+        rows.push(json_body(4, good))
+        provide { Record, Web(move rows), StreamableHttp(configured()), Authorize.Only("demo", ["lookup"]) } {
+            let client = connect(configured())?
+            defer close(move client)
+            // Exercise the transport-level string result used by the TS suite.
+            let result = request(mut client.session, "tools/call", "{}", 5000)?
+            assert result.as_str() == .Some("ok")
+            assert !client.call_tool("lookup", args())?.is_error
+            assert Trace.traffic().frames.len() == 5
+        }
+    }
+}
+
+priv fn accepted_case(move script: Vec<Body>, options: Options) -> ToolResult fails { Error } {
+    provide { Record, Web(move script), StreamableHttp(options.clone()), Authorize.Only("demo", ["lookup"]) } {
+        http_lookup(options)?
+    }
+}
+
+test "JSON and both SSE data prefixes accept the exact UTF-8 byte limit and reject the next byte" {
+    let options = Options { server: "demo", max_frame_bytes: 256 }
+    let minimal = json_body(3, r#"{"content":[{"type":"text","text":"é"}]}"#).text
+    for padding in [0u64, 1u64] {
+        let extra = std.text.repeat("x", 256 - minimal.len() + padding)
+        let frame = minimal.replace("é", "é$extra")
+        for row in [Body { text: frame.clone() }, stream("data:$frame\n\n", 1),
+            stream("event: message\r\ndata: $frame\r\n\r\n", 1)] {
+            let script = script_for(row.clone())
+            if padding == 1 { expect_http(move script, .ProtocolError, options); continue }
+            let result = accepted_case(move script, options)?
+            assert text_field(result.content[0], "text") == .Some("é$extra")
+        }
+    }
+}
+
+test "an ordinary HTTP cancellation refusal keeps the session, while redirects and expired sessions close it" {
+    for response in [Body { text: "", status: 503 }, Body { text: "", status: 302 },
+        Body { text: "", status: 404, used_session: true }] {
+        let script = script_for(Body { text: "", fault: .Some(.Timeout) })
+        script.push(response.clone())
+        script.push(json_body(4, good))
+        provide { Record, Web(move script), StreamableHttp(configured()), Authorize.Only("demo", ["lookup"]) } {
+            let client = connect(configured())?
+            defer close(move client)
+            assert (try client.call_tool("lookup", args())) is .Err(e) && e.code == .Timeout
+            assert Trace.traffic().frames.len() == 5 && Trace.traffic().frames[4].contains("notifications/cancelled")
+            if response.status == 503 {
+                assert client.is_open() && !client.call_tool("lookup", args())?.is_error
+                assert Trace.traffic().frames[5].contains("\"id\":4")
+            } else {
+                assert !client.is_open() && Trace.traffic().stops == 1
+            }
+        }
+    }
+}
+
+test "the HTTP outbound budget counts the UTF-8 body without an internal line terminator" {
+    let query = std.text.repeat("☕", 90)
+    let value = std.json.Value.parse("{\"term\":\"$query\"}")?
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"lookup\",\"arguments\":{\"term\":\"$query\"}}}"
+    for difference in 0..2 {
+        let opts = Options { server: "demo", max_outbound_frame_bytes: body.len() - difference }
+        let script = script_for(json_body(3, good))
+        provide { Record, Web(move script), StreamableHttp(opts.clone()), Authorize.Only("demo", ["lookup"]) } {
+            let client = connect(opts)?
+            defer close(move client)
+            if difference == 0 {
+                assert !client.call_tool("lookup", value)?.is_error
+                assert Trace.traffic().frames[3] == body
+            } else {
+                assert (try client.call_tool("lookup", value)) is .Err(e) && e.code == .ProtocolError
+                assert Trace.traffic().frames.len() == 3 && client.is_open()
+            }
+        }
+    }
+}
+
+test "an HTTP response may use the final exchange byte before internal LF framing" {
+    let reply = json_body(3, good.replace("ok", std.text.repeat("é", 150)))
+    let opts = Options { server: "demo", max_exchange_bytes: reply.text.len() }
+    assert !accepted_case(script_for(reply.clone()), opts)?.is_error
+    opts.max_exchange_bytes -= 1
+    expect_http(script_for(move reply), .ProtocolError, opts)
+}
