@@ -48,6 +48,14 @@ The CLI rejects invalid change identities, out-of-range frontier risks, duplicat
 - [Scheduling](src/schedule.blood) plans review and batching. [Budgets](src/budget.blood) track reservations by UTC day. Hosts own actual review, execution, cost measurement and atomic persistence.
 - [Audit clock](src/audit_clock.blood) binds a cold audit to a proof, deadline and cadence generation. A failed audit can anchor repair only at an independent, untainted entry strictly before the first occurrence of the audited subject. If history omits the subject, the anchor is `null` and the line remains blocked. [Settlement](src/settlement.blood) decides when to hold and how to reconcile a lost acknowledgement. A host owns verifier identity, remote reads and conditional ref writes.
 
+### Recover an UNRUN decision
+
+Persist the complete [UltraLedger](src/schedule_ledger.blood) atomically with the approved schedule. An UNRUN row records work deferred by the scheduler. It cannot establish a passing check or advance a safe head. A host must authenticate the ledger and the line it came from before use.
+
+The scheduler keeps the original three-field JSON when each candidate has just its integrated tip. Otherwise it adds `membership` entries only for candidates whose ordered commits differ from that singleton. Each entry binds the group ID, PR, integrated tip and exact commit list, including for the last PR. Group IDs, review keys, public group views and the original three fields retain the TypeScript format. Upgrade strict readers before writing extended ledgers. Older readers can reject the new field.
+
+[verified_unrun](src/schedule_membership.blood) checks selected OIDs against unique interior owners. A missing row gives no evidence. A duplicate, a checkpoint alias or a conflicting selected row fails the lookup with `InvalidGroup`. The single-commit lookup `unrun_of` returns `None` on invalid evidence. An old ledger without membership can establish only an interior member’s integrated tip. Recover additional commits from the trusted original approved candidates before relying on those rows. Never infer ownership from the UNRUN rows themselves.
+
 ## Verify
 
 ```sh
